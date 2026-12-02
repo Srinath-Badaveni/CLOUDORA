@@ -608,9 +608,9 @@ class MainActivity : ComponentActivity() {
 
                         Card(colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surfaceVariant)) {
                             val cleanTarget = targetDir.trim('/')
-                            val pathPreview = if (cleanTarget.isNotEmpty()) "$volLabel / $cleanTarget" else "$volLabel (Agent's Selected Folder)"
+                            val pathPreview = if (cleanTarget.isNotEmpty()) "$volLabel / $cleanTarget / <FolderName>" else "$volLabel / <FolderName>"
                             Text(
-                                "Uploads directly into Redmi's accessible folder:\n$targetDeviceName -> $pathPreview",
+                                "Uploads into Redmi's writable folder:\n$targetDeviceName -> $pathPreview",
                                 modifier = Modifier.padding(10.dp),
                                 style = MaterialTheme.typography.bodySmall,
                             )

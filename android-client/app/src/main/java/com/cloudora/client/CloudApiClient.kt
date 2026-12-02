@@ -163,10 +163,14 @@ object CloudApiClient {
         volumeKey: String,
         parentPath: String,
         folderName: String,
-    ) {
-        val existing = listFiles(serverUrl, cookie, deviceId, volumeKey, parentPath).getOrNull()?.first ?: emptyList()
-        if (existing.any { it.isDir && it.name == folderName }) return
-        createFolder(serverUrl, cookie, deviceId, volumeKey, parentPath, folderName)
+    ): Result<Unit> {
+        val listRes = listFiles(serverUrl, cookie, deviceId, volumeKey, parentPath)
+        val (existing, stale) = listRes.getOrElse { return Result.failure(it) }
+        if (stale) {
+            return Result.failure(IllegalStateException("Agent device is offline or stale"))
+        }
+        if (existing.any { it.isDir && it.name == folderName }) return Result.success(Unit)
+        return createFolder(serverUrl, cookie, deviceId, volumeKey, parentPath, folderName)
     }
 
     fun createFolder(

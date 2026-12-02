@@ -41,19 +41,25 @@ class FolderBackupWorker(
             return Result.retry()
         }
         val activeDeviceId = targetDev.id
-        if (activeDeviceId != deviceId) {
-            prefs.saveBackupTarget(activeDeviceId, volumeKey, customDir, prefs.isBackupEnabled())
-        }
-        val targetVol = targetDev.volumes.firstOrNull { it.volumeKey == volumeKey }
-        if (targetVol != null && targetVol.status != "writable") {
-            prefs.setSummary("Paused: Redmi $volumeKey is ${targetVol.status}. Select a writable volume.")
+        val targetVol = targetDev.volumes.firstOrNull { it.volumeKey == volumeKey && it.status == "writable" }
+            ?: targetDev.volumes.firstOrNull { it.status == "writable" }
+        if (targetVol == null) {
+            prefs.setSummary("Paused: No writable storage volume on ${targetDev.deviceName}. Select a folder in Redmi Agent.")
             return Result.success()
+        }
+        val activeVolumeKey = targetVol.volumeKey
+        if (activeDeviceId != deviceId || activeVolumeKey != volumeKey) {
+            prefs.saveBackupTarget(activeDeviceId, activeVolumeKey, customDir, prefs.isBackupEnabled())
         }
 
         var baseParent = ""
         if (customDir.isNotEmpty()) {
             for (seg in customDir.split('/').filter { it.isNotBlank() }) {
-                CloudApiClient.ensureFolderExists(base, cookie, activeDeviceId, volumeKey, baseParent, seg)
+                val mkRes = CloudApiClient.ensureFolderExists(base, cookie, activeDeviceId, activeVolumeKey, baseParent, seg)
+                if (mkRes.isFailure) {
+                    prefs.setSummary("Failed creating folder '$seg': ${mkRes.exceptionOrNull()?.message ?: "error"}")
+                    return Result.retry()
+                }
                 baseParent = if (baseParent.isEmpty()) seg else "$baseParent/$seg"
             }
         }
@@ -61,19 +67,29 @@ class FolderBackupWorker(
         var uploaded = 0
         var skipped = 0
         var failed = 0
+        var lastError: String? = null
         val dirCache = mutableMapOf<String, Map<String, Long>>()
 
         for (uri in sources) {
             val rootDoc = DocumentFile.fromTreeUri(applicationContext, uri) ?: continue
             if (!rootDoc.exists() || !rootDoc.isDirectory) continue
 
+            val folderName = rootDoc.name?.takeIf { it.isNotBlank() } ?: "Backup"
+            val mkRoot = CloudApiClient.ensureFolderExists(base, cookie, activeDeviceId, activeVolumeKey, baseParent, folderName)
+            if (mkRoot.isFailure) {
+                failed++
+                lastError = mkRoot.exceptionOrNull()?.message
+                continue
+            }
+            val remoteFolder = if (baseParent.isNotEmpty()) "$baseParent/$folderName" else folderName
+
             val stats = syncDirectoryRecursive(
                 base = base,
                 cookie = cookie,
                 deviceId = activeDeviceId,
-                volumeKey = volumeKey,
+                volumeKey = activeVolumeKey,
                 localDir = rootDoc,
-                remoteDirPath = baseParent,
+                remoteDirPath = remoteFolder,
                 dirCache = dirCache,
             )
             uploaded += stats.first
@@ -81,9 +97,10 @@ class FolderBackupWorker(
             failed += stats.third
         }
 
-        val volLabel = if (volumeKey == "microsd") "SD Card" else "Internal"
-        val destLabel = if (baseParent.isNotEmpty()) "$volLabel/$baseParent" else "$volLabel (Agent Root)"
-        prefs.setSummary("Saved $uploaded new, skipped $skipped, failed $failed -> ${targetDev.deviceName} ($destLabel) at ${Instant.now()}")
+        val volLabel = if (activeVolumeKey == "microsd") "SD Card" else "Internal"
+        val destLabel = if (baseParent.isNotEmpty()) "$volLabel/$baseParent/<folder>" else "$volLabel/<folder>"
+        val errNote = if (lastError != null) " ($lastError)" else ""
+        prefs.setSummary("Saved $uploaded new, skipped $skipped, failed $failed$errNote -> ${targetDev.deviceName} ($destLabel) at ${Instant.now()}")
         return Result.success()
     }
 
@@ -113,8 +130,12 @@ class FolderBackupWorker(
             if (name.startsWith(".")) continue
 
             if (child.isDirectory) {
-                val subRemote = "$remoteDirPath/$name"
-                CloudApiClient.ensureFolderExists(base, cookie, deviceId, volumeKey, remoteDirPath, name)
+                val subRemote = if (remoteDirPath.isNotEmpty()) "$remoteDirPath/$name" else name
+                val mkSub = CloudApiClient.ensureFolderExists(base, cookie, deviceId, volumeKey, remoteDirPath, name)
+                if (mkSub.isFailure) {
+                    failed++
+                    continue
+                }
                 val sub = syncDirectoryRecursive(base, cookie, deviceId, volumeKey, child, subRemote, dirCache)
                 uploaded += sub.first
                 skipped += sub.second

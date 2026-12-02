@@ -14,6 +14,8 @@ import androidx.compose.foundation.lazy.grid.items
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.text.KeyboardActions
+import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.*
 import androidx.compose.material3.*
@@ -21,10 +23,14 @@ import androidx.compose.runtime.*
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.focus.FocusRequester
+import androidx.compose.ui.focus.focusRequester
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.asImageBitmap
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.input.ImeAction
+import androidx.compose.ui.text.input.KeyboardType
 import androidx.compose.ui.text.input.PasswordVisualTransformation
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
@@ -59,6 +65,35 @@ fun SingleSignInScreen(
     var loading by remember { mutableStateOf(false) }
     var error by remember { mutableStateOf<String?>(null) }
     val scope = rememberCoroutineScope()
+    val totpFocusRequester = remember { FocusRequester() }
+
+    LaunchedEffect(needs2fa) {
+        if (needs2fa) {
+            totpFocusRequester.requestFocus()
+        }
+    }
+
+    fun submitSignIn() {
+        if (loading || !serverUrl.startsWith("http") || email.isBlank() || password.isBlank()) return
+        loading = true
+        error = null
+        scope.launchSafe(
+            work = { CloudApiClient.login(serverUrl, email, password, if (needs2fa) totp else null) },
+            onDone = { res ->
+                loading = false
+                res.onSuccess { cookie -> onSignedIn(serverUrl, cookie, email) }
+                    .onFailure { err ->
+                        val msg = err.message ?: "Login failed"
+                        if (msg.startsWith("2FA_REQUIRED:")) {
+                            needs2fa = true
+                            error = msg.removePrefix("2FA_REQUIRED:")
+                        } else {
+                            error = msg
+                        }
+                    }
+            },
+        )
+    }
 
     Column(
         modifier = Modifier.fillMaxSize().padding(24.dp),
@@ -88,6 +123,7 @@ fun SingleSignInScreen(
             onValueChange = { email = it },
             label = { Text("Email") },
             singleLine = true,
+            keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Email, imeAction = ImeAction.Next),
             shape = RoundedCornerShape(12.dp),
             modifier = Modifier.fillMaxWidth(),
         )
@@ -98,6 +134,11 @@ fun SingleSignInScreen(
             label = { Text("Password") },
             visualTransformation = PasswordVisualTransformation(),
             singleLine = true,
+            keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Password, imeAction = if (needs2fa) ImeAction.Next else ImeAction.Done),
+            keyboardActions = KeyboardActions(
+                onDone = { submitSignIn() },
+                onNext = { if (needs2fa) totpFocusRequester.requestFocus() },
+            ),
             shape = RoundedCornerShape(12.dp),
             modifier = Modifier.fillMaxWidth(),
         )
@@ -108,8 +149,10 @@ fun SingleSignInScreen(
                 onValueChange = { totp = it },
                 label = { Text("2FA Code (6 digits)") },
                 singleLine = true,
+                keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Number, imeAction = ImeAction.Done),
+                keyboardActions = KeyboardActions(onDone = { submitSignIn() }),
                 shape = RoundedCornerShape(12.dp),
-                modifier = Modifier.fillMaxWidth(),
+                modifier = Modifier.fillMaxWidth().focusRequester(totpFocusRequester),
             )
         }
 
@@ -124,26 +167,7 @@ fun SingleSignInScreen(
         Button(
             enabled = !loading && serverUrl.startsWith("http") && email.isNotBlank() && password.isNotBlank(),
             shape = RoundedCornerShape(12.dp),
-            onClick = {
-                loading = true
-                error = null
-                scope.launchSafe(
-                    work = { CloudApiClient.login(serverUrl, email, password, if (needs2fa) totp else null) },
-                    onDone = { res ->
-                        loading = false
-                        res.onSuccess { cookie -> onSignedIn(serverUrl, cookie, email) }
-                            .onFailure { err ->
-                                val msg = err.message ?: "Login failed"
-                                if (msg.startsWith("2FA_REQUIRED:")) {
-                                    needs2fa = true
-                                    error = msg.removePrefix("2FA_REQUIRED:")
-                                } else {
-                                    error = msg
-                                }
-                            }
-                    },
-                )
-            },
+            onClick = { submitSignIn() },
             modifier = Modifier.fillMaxWidth().height(50.dp),
         ) {
             Text(if (loading) "Signing in..." else "Sign In to Cloudora")

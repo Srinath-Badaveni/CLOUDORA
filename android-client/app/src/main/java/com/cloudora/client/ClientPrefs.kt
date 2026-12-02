@@ -50,7 +50,7 @@ class ClientPrefs(context: Context) {
 
     fun getTargetDevice(): String = prefs.getString("target_device", "") ?: ""
     fun getTargetVolume(): String = prefs.getString("target_volume", "microsd") ?: "microsd"
-    fun getTargetDir(): String = prefs.getString("target_dir", "SamsungBackup") ?: "SamsungBackup"
+    fun getTargetDir(): String = prefs.getString("target_dir", "") ?: ""
     fun isBackupEnabled(): Boolean = prefs.getBoolean("backup_enabled", false)
 
     fun addSourceUri(uri: Uri) {

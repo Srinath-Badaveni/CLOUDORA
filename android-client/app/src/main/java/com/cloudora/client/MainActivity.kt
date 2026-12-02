@@ -578,17 +578,17 @@ class MainActivity : ComponentActivity() {
                                 targetDir = it
                                 prefs.saveBackupTarget(selectedDev, volume, it, enabled)
                             },
-                            label = { Text("Custom Folder Name on Redmi (optional)") },
-                            placeholder = { Text("Leave blank to use source folder name") },
+                            label = { Text("Base Folder in Cloud (blank = Cloud root)") },
+                            placeholder = { Text("Leave blank for Cloud base folder") },
                             singleLine = true,
                             modifier = Modifier.fillMaxWidth(),
                         )
 
                         Card(colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surfaceVariant)) {
                             val cleanTarget = targetDir.trim('/')
-                            val pathPreview = if (cleanTarget.isNotEmpty()) "$volLabel / $cleanTarget / <SourceFolder> / ..." else "$volLabel / <SourceFolder> / ..."
+                            val pathPreview = if (cleanTarget.isNotEmpty()) "$volLabel / $cleanTarget" else "$volLabel (Agent's Selected Folder)"
                             Text(
-                                "Files will be saved inside Redmi's Cloudora root at:\n$targetDeviceName -> $pathPreview",
+                                "Uploads directly into Redmi's accessible folder:\n$targetDeviceName -> $pathPreview",
                                 modifier = Modifier.padding(10.dp),
                                 style = MaterialTheme.typography.bodySmall,
                             )

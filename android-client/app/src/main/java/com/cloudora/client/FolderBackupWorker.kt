@@ -45,8 +45,12 @@ class FolderBackupWorker(
             prefs.saveBackupTarget(activeDeviceId, volumeKey, customDir, prefs.isBackupEnabled())
         }
 
+        var baseParent = ""
         if (customDir.isNotEmpty()) {
-            CloudApiClient.ensureFolderExists(base, cookie, activeDeviceId, volumeKey, "", customDir)
+            for (seg in customDir.split('/').filter { it.isNotBlank() }) {
+                CloudApiClient.ensureFolderExists(base, cookie, activeDeviceId, volumeKey, baseParent, seg)
+                baseParent = if (baseParent.isEmpty()) seg else "$baseParent/$seg"
+            }
         }
 
         var uploaded = 0
@@ -57,9 +61,6 @@ class FolderBackupWorker(
         for (uri in sources) {
             val rootDoc = DocumentFile.fromTreeUri(applicationContext, uri) ?: continue
             if (!rootDoc.exists() || !rootDoc.isDirectory) continue
-            val folderName = rootDoc.name ?: "Folder"
-            val remoteFolder = if (customDir.isNotEmpty()) "$customDir/$folderName" else folderName
-            CloudApiClient.ensureFolderExists(base, cookie, activeDeviceId, volumeKey, customDir, folderName)
 
             val stats = syncDirectoryRecursive(
                 base = base,
@@ -67,7 +68,7 @@ class FolderBackupWorker(
                 deviceId = activeDeviceId,
                 volumeKey = volumeKey,
                 localDir = rootDoc,
-                remoteDirPath = remoteFolder,
+                remoteDirPath = baseParent,
                 dirCache = dirCache,
             )
             uploaded += stats.first
@@ -76,7 +77,7 @@ class FolderBackupWorker(
         }
 
         val volLabel = if (volumeKey == "microsd") "SD Card" else "Internal"
-        val destLabel = if (customDir.isNotEmpty()) "$volLabel/$customDir/<FolderName>" else "$volLabel/<FolderName>"
+        val destLabel = if (baseParent.isNotEmpty()) "$volLabel/$baseParent" else "$volLabel (Agent Root)"
         prefs.setSummary("Saved $uploaded new, skipped $skipped, failed $failed -> ${targetDev.deviceName} ($destLabel) at ${Instant.now()}")
         return Result.success()
     }

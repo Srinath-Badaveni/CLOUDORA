@@ -95,7 +95,7 @@ class ClientSyncWorker(
             deviceId: String,
             volumeKey: String,
             path: String,
-        ): Result<List<RemoteFileItem>> {
+        ): kotlin.Result<List<RemoteFileItem>> {
             val base = serverUrl.trim().trimEnd('/')
             val url = "$base/api/files/list?deviceId=${URLEncoder.encode(deviceId, "UTF-8")}" +
                 "&volumeKey=${URLEncoder.encode(volumeKey, "UTF-8")}" +
@@ -134,7 +134,7 @@ class ClientSyncWorker(
             volumeKey: String,
             relativePath: String,
             destUri: Uri,
-        ): Result<Long> {
+        ): kotlin.Result<Long> {
             val base = serverUrl.trim().trimEnd('/')
             val url = "$base/api/transfers/download?deviceId=${URLEncoder.encode(deviceId, "UTF-8")}" +
                 "&volumeKey=${URLEncoder.encode(volumeKey, "UTF-8")}" +

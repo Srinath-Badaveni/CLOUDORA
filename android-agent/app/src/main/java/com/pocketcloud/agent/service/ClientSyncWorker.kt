@@ -40,7 +40,7 @@ class ClientSyncWorker(
             email: String,
             password: String,
             totpCode: String?,
-        ): Result<Pair<String, List<Pair<String, String>>>> {
+        ): kotlin.Result<Pair<String, List<Pair<String, String>>>> {
             val base = serverUrl.trim().trimEnd('/')
             return runCatching {
                 val loginJson = JSONObject().apply {

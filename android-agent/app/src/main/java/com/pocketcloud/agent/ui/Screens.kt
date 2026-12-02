@@ -282,6 +282,10 @@ fun ServiceScreen(
     onStartService: () -> Unit,
     onStopService: () -> Unit,
     onOpenBatterySettings: () -> Unit,
+    updateState: com.pocketcloud.agent.update.UpdateUiState = com.pocketcloud.agent.update.UpdateUiState(),
+    installedVersionText: String = "",
+    onCheckForUpdates: () -> Unit = {},
+    onOpenUpdateDialog: () -> Unit = {},
 ) {
     Column(
         modifier = Modifier
@@ -320,6 +324,36 @@ fun ServiceScreen(
                 )
                 OutlinedButton(onClick = onOpenBatterySettings) {
                     Text("Disable Battery Optimization")
+                }
+            }
+        }
+
+        Card(modifier = Modifier.fillMaxWidth()) {
+            Column(modifier = Modifier.padding(14.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                Text("App Updates", fontWeight = FontWeight.SemiBold)
+                if (installedVersionText.isNotBlank()) {
+                    Text(
+                        "Installed version: $installedVersionText",
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    )
+                }
+                updateState.statusMessage?.let { msg ->
+                    Text(
+                        msg,
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.primary,
+                    )
+                }
+                Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                    Button(onClick = onCheckForUpdates, enabled = !updateState.isChecking) {
+                        Text(if (updateState.isChecking) "Checking..." else "Check for Updates")
+                    }
+                    if (updateState.availableRelease != null && !updateState.showDialog) {
+                        OutlinedButton(onClick = onOpenUpdateDialog) {
+                            Text("View Update")
+                        }
+                    }
                 }
             }
         }

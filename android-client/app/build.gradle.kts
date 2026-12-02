@@ -8,12 +8,43 @@ android {
     namespace = "com.cloudora.client"
     compileSdk = 35
 
+    val ciVersionCode = (project.findProperty("versionCode") as? String)?.toIntOrNull() ?: 1
+    val ciVersionName = (project.findProperty("versionName") as? String)?.takeIf { it.isNotBlank() } ?: "1.0.0"
+
     defaultConfig {
         applicationId = "com.cloudora.client"
         minSdk = 29
         targetSdk = 34
-        versionCode = 1
-        versionName = "1.0.0"
+        versionCode = ciVersionCode
+        versionName = ciVersionName
+
+        buildConfigField("String", "GITHUB_OWNER", "\"Srinath-Badaveni\"")
+        buildConfigField("String", "GITHUB_REPO", "\"CLOUDORA\"")
+        buildConfigField("String", "RELEASE_TAG_PREFIX", "\"client-v\"")
+        buildConfigField("String", "APK_ASSET_PREFIX", "\"cloudora-client\"")
+    }
+
+    val keystorePath = System.getenv("ANDROID_KEYSTORE_PATH")
+    val hasReleaseSigning = !keystorePath.isNullOrBlank() && file(keystorePath).exists()
+
+    signingConfigs {
+        if (hasReleaseSigning) {
+            create("release") {
+                storeFile = file(keystorePath!!)
+                storePassword = System.getenv("ANDROID_KEYSTORE_PASSWORD") ?: ""
+                keyAlias = System.getenv("ANDROID_KEY_ALIAS") ?: ""
+                keyPassword = System.getenv("ANDROID_KEY_PASSWORD") ?: ""
+            }
+        }
+    }
+
+    buildTypes {
+        release {
+            isMinifyEnabled = false
+            if (hasReleaseSigning) {
+                signingConfig = signingConfigs.getByName("release")
+            }
+        }
     }
 
     compileOptions {
@@ -51,4 +82,8 @@ dependencies {
     implementation("androidx.work:work-runtime-ktx:2.9.1")
     implementation("com.squareup.okhttp3:okhttp:4.12.0")
     implementation("org.jetbrains.kotlinx:kotlinx-coroutines-android:1.8.1")
+
+    testImplementation("junit:junit:4.13.2")
+    testImplementation("com.squareup.okhttp3:mockwebserver:4.12.0")
+    testImplementation("org.json:json:20240303")
 }

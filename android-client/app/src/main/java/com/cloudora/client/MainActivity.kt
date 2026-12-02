@@ -29,9 +29,12 @@ import androidx.work.PeriodicWorkRequestBuilder
 import androidx.work.WorkInfo
 import androidx.work.WorkManager
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
+import java.io.File
 import java.util.concurrent.TimeUnit
 
 class MainActivity : ComponentActivity() {
@@ -41,6 +44,146 @@ class MainActivity : ComponentActivity() {
     private var pendingUploadTarget: Triple<String, String, String>? = null // deviceId, volume, path
     private var onUploadCompleteCallback: (() -> Unit)? = null
     private var uploadBannerState by mutableStateOf<String?>(null)
+    private val updateEngine by lazy { AppUpdateEngine(UpdateConfig.fromBuildConfig()) }
+    private var updateUiState by mutableStateOf(UpdateUiState())
+    private var updateDownloadJob: Job? = null
+
+    private val installPermissionLauncher = registerForActivityResult(
+        ActivityResultContracts.StartActivityForResult()
+    ) {
+        val apk = updateUiState.verifiedApk
+        if (apk != null && AppUpdateInstaller.canInstallPackages(this)) {
+            updateUiState = updateUiState.copy(needsInstallPermission = false, errorMessage = null)
+            installOrRequestPermission(apk)
+        }
+    }
+
+    private fun checkForAppUpdates(manual: Boolean) {
+        if (updateUiState.isChecking) return
+        updateUiState = updateUiState.copy(
+            isChecking = true,
+            statusMessage = if (manual) "Checking GitHub Releases..." else updateUiState.statusMessage,
+            errorMessage = null,
+        )
+        lifecycleScope.launch(Dispatchers.IO) {
+            val res = updateEngine.fetchLatestRelease(BuildConfig.VERSION_CODE)
+            withContext(Dispatchers.Main) {
+                when (res) {
+                    is UpdateCheckResult.UpdateAvailable -> {
+                        val dismissedVc = AppUpdatePrefs.getDismissedVersionCode(this@MainActivity)
+                        val shouldShow = manual || res.release.mandatory || res.release.versionCode != dismissedVc
+                        updateUiState = updateUiState.copy(
+                            isChecking = false,
+                            availableRelease = res.release,
+                            showDialog = shouldShow,
+                            statusMessage = "Update available: v${res.release.versionName} (${res.release.versionCode})",
+                        )
+                    }
+                    is UpdateCheckResult.UpToDate -> {
+                        updateUiState = updateUiState.copy(
+                            isChecking = false,
+                            availableRelease = null,
+                            statusMessage = if (manual) "You are on the latest version (v${BuildConfig.VERSION_NAME})." else updateUiState.statusMessage,
+                        )
+                    }
+                    is UpdateCheckResult.Error -> {
+                        updateUiState = updateUiState.copy(
+                            isChecking = false,
+                            statusMessage = if (manual) res.message else updateUiState.statusMessage,
+                        )
+                    }
+                }
+            }
+        }
+    }
+
+    private fun startUpdateDownload() {
+        val release = updateUiState.availableRelease ?: return
+        if (updateUiState.isDownloading || updateUiState.isVerifying) return
+        updateDownloadJob?.cancel()
+        updateUiState = updateUiState.copy(
+            isDownloading = true,
+            isVerifying = false,
+            downloadedBytes = 0L,
+            totalBytes = release.apkSizeBytes,
+            errorMessage = null,
+            installerLaunched = false,
+            needsInstallPermission = false,
+        )
+        val cacheDir = File(cacheDir, "updates")
+        updateDownloadJob = lifecycleScope.launch(Dispatchers.IO) {
+            val res = updateEngine.downloadAndVerifyApk(
+                release = release,
+                targetDir = cacheDir,
+                onProgress = { dl, total ->
+                    val verifyingNow = total > 0 && dl >= total
+                    launch(Dispatchers.Main) {
+                        updateUiState = updateUiState.copy(
+                            downloadedBytes = dl,
+                            totalBytes = total,
+                            isVerifying = verifyingNow,
+                        )
+                    }
+                },
+                isCancelled = { !isActive },
+            )
+            withContext(Dispatchers.Main) {
+                res.onSuccess { apkFile ->
+                    updateUiState = updateUiState.copy(
+                        isDownloading = false,
+                        isVerifying = false,
+                        verifiedApk = apkFile,
+                    )
+                    installOrRequestPermission(apkFile)
+                }.onFailure { err ->
+                    updateUiState = updateUiState.copy(
+                        isDownloading = false,
+                        isVerifying = false,
+                        verifiedApk = null,
+                        errorMessage = err.message ?: "Download or verification failed.",
+                    )
+                }
+            }
+        }
+    }
+
+    private fun cancelUpdateDownload() {
+        updateDownloadJob?.cancel()
+        updateDownloadJob = null
+        updateUiState = updateUiState.copy(
+            isDownloading = false,
+            isVerifying = false,
+            downloadedBytes = 0L,
+            errorMessage = "Download cancelled.",
+        )
+    }
+
+    private fun installOrRequestPermission(apkFile: File) {
+        if (!AppUpdateInstaller.canInstallPackages(this)) {
+            updateUiState = updateUiState.copy(needsInstallPermission = true)
+            return
+        }
+        val launchRes = AppUpdateInstaller.launchApkInstaller(this, apkFile)
+        launchRes.onSuccess {
+            updateUiState = updateUiState.copy(
+                needsInstallPermission = false,
+                installerLaunched = true,
+                errorMessage = null,
+            )
+        }.onFailure { err ->
+            updateUiState = updateUiState.copy(
+                errorMessage = "Unable to open installer: ${err.message}",
+            )
+        }
+    }
+
+    private fun dismissUpdateDialog() {
+        val release = updateUiState.availableRelease
+        if (release != null && !release.mandatory) {
+            AppUpdatePrefs.setDismissedVersionCode(this, release.versionCode)
+        }
+        updateUiState = updateUiState.copy(showDialog = false)
+    }
 
     private val nativeUploadPicker = registerForActivityResult(
         ActivityResultContracts.OpenMultipleDocuments()
@@ -145,6 +288,23 @@ class MainActivity : ComponentActivity() {
 
         setContent {
             MaterialTheme(colorScheme = darkColors) {
+                LaunchedEffect(Unit) {
+                    checkForAppUpdates(manual = false)
+                }
+
+                AppUpdateDialog(
+                    state = updateUiState,
+                    currentVersionName = BuildConfig.VERSION_NAME,
+                    currentVersionCode = BuildConfig.VERSION_CODE,
+                    onStartDownload = { startUpdateDownload() },
+                    onCancelDownload = { cancelUpdateDownload() },
+                    onInstallVerified = { updateUiState.verifiedApk?.let { installOrRequestPermission(it) } },
+                    onOpenInstallPermission = {
+                        installPermissionLauncher.launch(AppUpdateInstaller.buildInstallPermissionIntent(this@MainActivity))
+                    },
+                    onDismissLater = { dismissUpdateDialog() },
+                )
+
                 var serverUrl by remember { mutableStateOf(prefs.getServerUrl()) }
                 var cookie by remember { mutableStateOf(prefs.getCookie()?.takeIf { it.isNotBlank() }) }
                 var selectedTab by remember { mutableIntStateOf(0) }
@@ -364,6 +524,9 @@ class MainActivity : ComponentActivity() {
                             2 -> ServerSetupTab(
                                 currentUrl = serverUrl,
                                 isSignedIn = cookie != null,
+                                updateState = updateUiState,
+                                onCheckForUpdates = { checkForAppUpdates(manual = true) },
+                                onOpenUpdateDialog = { updateUiState = updateUiState.copy(showDialog = true) },
                                 onSave = { url ->
                                     prefs.setServerUrl(url)
                                     serverUrl = prefs.getServerUrl()
@@ -658,6 +821,9 @@ class MainActivity : ComponentActivity() {
     private fun ServerSetupTab(
         currentUrl: String,
         isSignedIn: Boolean,
+        updateState: UpdateUiState,
+        onCheckForUpdates: () -> Unit,
+        onOpenUpdateDialog: () -> Unit,
         onSave: (String) -> Unit,
         onSignOut: () -> Unit,
     ) {
@@ -707,6 +873,34 @@ class MainActivity : ComponentActivity() {
                         folderVersion++
                     }) {
                         Text("Always Ask")
+                    }
+                }
+            }
+
+            HorizontalDivider(modifier = Modifier.padding(vertical = 8.dp))
+            Text("App Updates", style = MaterialTheme.typography.titleMedium, fontWeight = FontWeight.SemiBold)
+            Text(
+                "Installed version: v${BuildConfig.VERSION_NAME} (${BuildConfig.VERSION_CODE})",
+                style = MaterialTheme.typography.bodySmall,
+                color = MaterialTheme.colorScheme.onSurfaceVariant,
+            )
+            updateState.statusMessage?.let { msg ->
+                Text(
+                    msg,
+                    style = MaterialTheme.typography.bodySmall,
+                    color = MaterialTheme.colorScheme.primary,
+                )
+            }
+            Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                Button(
+                    onClick = onCheckForUpdates,
+                    enabled = !updateState.isChecking,
+                ) {
+                    Text(if (updateState.isChecking) "Checking..." else "Check for Updates")
+                }
+                if (updateState.availableRelease != null && !updateState.showDialog) {
+                    OutlinedButton(onClick = onOpenUpdateDialog) {
+                        Text("View Update")
                     }
                 }
             }

@@ -1,4 +1,4 @@
-name: Build PocketCloud Android APK
+name: Build & Release Cloudora Agent APK
 
 on:
   push:
@@ -7,9 +7,23 @@ on:
       - 'android-agent/**'
       - '.github/workflows/android-apk.yml'
   workflow_dispatch:
+    inputs:
+      mandatory:
+        description: 'Mark this release as a mandatory update'
+        required: false
+        default: 'false'
+        type: boolean
+      release_notes:
+        description: 'Optional custom release notes'
+        required: false
+        default: ''
+        type: string
+
+permissions:
+  contents: write
 
 jobs:
-  build-apk:
+  build-and-release-agent:
     runs-on: ubuntu-latest
     defaults:
       run:
@@ -18,6 +32,8 @@ jobs:
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
+        with:
+          fetch-depth: 2
 
       - name: Set up JDK 17
         uses: actions/setup-java@v4
@@ -42,14 +58,96 @@ jobs:
       - name: Run Android Lint
         run: gradle :app:lintDebug
 
-      - name: Build Debug APK
-        run: gradle :app:assembleDebug
+      - name: Compute version metadata
+        id: ver
+        run: |
+          VC=$((${{ github.run_number }} + 1))
+          VN="1.0.${{ github.run_number }}"
+          TAG="agent-v${VN}"
+          echo "version_code=${VC}" >> "$GITHUB_OUTPUT"
+          echo "version_name=${VN}" >> "$GITHUB_OUTPUT"
+          echo "tag=${TAG}" >> "$GITHUB_OUTPUT"
 
-      - name: Upload Debug APK Artifact
+      - name: Decode signing keystore
+        env:
+          KEYSTORE_B64: ${{ secrets.ANDROID_KEYSTORE_BASE64 }}
+        run: |
+          if [ -z "$KEYSTORE_B64" ]; then
+            echo "::error::Missing ANDROID_KEYSTORE_BASE64 secret. See docs/ANDROID_AUTO_UPDATE_SETUP.md."
+            exit 1
+          fi
+          echo "$KEYSTORE_B64" | base64 -d > /tmp/cloudora-release.jks
+
+      - name: Build signed release APK
+        env:
+          ANDROID_KEYSTORE_PATH: /tmp/cloudora-release.jks
+          ANDROID_KEYSTORE_PASSWORD: ${{ secrets.ANDROID_KEYSTORE_PASSWORD }}
+          ANDROID_KEY_ALIAS: ${{ secrets.ANDROID_KEY_ALIAS }}
+          ANDROID_KEY_PASSWORD: ${{ secrets.ANDROID_KEY_PASSWORD }}
+        run: |
+          gradle :app:assembleRelease \
+            -PversionCode=${{ steps.ver.outputs.version_code }} \
+            -PversionName=${{ steps.ver.outputs.version_name }}
+
+      - name: Prepare release artifacts & SHA-256
+        run: |
+          mkdir -p release-out
+          APK_SRC="app/build/outputs/apk/release/app-release.apk"
+          APK_DST="release-out/cloudora-agent-release.apk"
+          cp "$APK_SRC" "$APK_DST"
+          SHA=$(sha256sum "$APK_DST" | awk '{print $1}')
+          echo "${SHA}  cloudora-agent-release.apk" > "${APK_DST}.sha256"
+
+          COMMIT_MSG=$(git log -1 --pretty=%B | head -n 5 | tr '\r' ' ')
+          CUSTOM_NOTES="${{ inputs.release_notes }}"
+          NOTES="${CUSTOM_NOTES:-$COMMIT_MSG}"
+
+          export SHA NOTES
+          python3 -c '
+          import json, os
+          meta = {
+              "appId": "com.pocketcloud.agent",
+              "tag": os.environ["TAG"],
+              "versionCode": int(os.environ["VC"]),
+              "versionName": os.environ["VN"],
+              "mandatory": os.environ["MANDATORY"] == "true",
+              "apkFileName": "cloudora-agent-release.apk",
+              "sha256": os.environ["SHA"],
+              "releaseNotes": os.environ["NOTES"],
+          }
+          with open("release-out/update-metadata.json", "w") as f:
+              json.dump(meta, f, indent=2)
+          with open("release-out/release-notes.md", "w") as f:
+              f.write(f"### Cloudora Agent v{os.environ[\"VN\"]} (versionCode: {os.environ[\"VC\"]})\n\n")
+              f.write(os.environ["NOTES"] + "\n\n")
+              f.write(f"**SHA-256:** `{os.environ[\"SHA\"]}`\n")
+          '
+        env:
+          TAG: ${{ steps.ver.outputs.tag }}
+          VC: ${{ steps.ver.outputs.version_code }}
+          VN: ${{ steps.ver.outputs.version_name }}
+          MANDATORY: ${{ inputs.mandatory == 'true' && 'true' || 'false' }}
+
+      - name: Clean keystore
+        if: always()
+        run: rm -f /tmp/cloudora-release.jks
+
+      - name: Publish GitHub Release
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: ${{ steps.ver.outputs.tag }}
+          name: Cloudora Agent v${{ steps.ver.outputs.version_name }}
+          body_path: android-agent/release-out/release-notes.md
+          files: |
+            android-agent/release-out/cloudora-agent-release.apk
+            android-agent/release-out/cloudora-agent-release.apk.sha256
+            android-agent/release-out/update-metadata.json
+
+      - name: Upload Agent Release APK Artifact
         uses: actions/upload-artifact@v4
         with:
-          name: pocketcloud-agent-debug-apk
-          path: android-agent/app/build/outputs/apk/debug/app-debug.apk
+          name: pocketcloud-agent-release-apk
+          path: android-agent/release-out/cloudora-agent-release.apk
           if-no-files-found: error
 
       - name: Upload Test & Lint Reports

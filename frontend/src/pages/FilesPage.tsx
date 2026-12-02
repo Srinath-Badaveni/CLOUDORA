@@ -57,6 +57,7 @@ export const FilesPage: React.FC<Props> = ({
   const [previewEntry, setPreviewEntry] = useState<FileEntry | null>(null);
   const [previewText, setPreviewText] = useState<string>('');
   const fileInputRef = useRef<HTMLInputElement>(null);
+  const folderInputRef = useRef<HTMLInputElement>(null);
   const pausedJobsRef = useRef<Set<string>>(new Set());
 
   useEffect(() => {
@@ -229,10 +230,20 @@ export const FilesPage: React.FC<Props> = ({
     }
   };
 
-  const handleUpload = async (files: FileList | null) => {
+  const handleUpload = async (files: FileList | null, skipExisting = false) => {
     if (!files || files.length === 0 || !deviceId || !isOnline) return;
     setError('');
-    const newJobs: UploadJob[] = Array.from(files).map((file) => ({
+    const existingMap = new Map(entries.filter((e) => !e.isDir).map((e) => [e.name, e.size]));
+    const filtered = Array.from(files).filter((f) => {
+      if (!skipExisting) return true;
+      const existingSize = existingMap.get(f.name);
+      return existingSize === undefined || existingSize !== f.size;
+    });
+    if (filtered.length === 0) {
+      setError('All files in that folder are already backed up here.');
+      return;
+    }
+    const newJobs: UploadJob[] = filtered.map((file) => ({
       id: `${Date.now()}-${Math.random().toString(36).slice(2, 8)}`,
       file,
       transferId: null,
@@ -244,6 +255,7 @@ export const FilesPage: React.FC<Props> = ({
     }));
     setUploadJobs((prev) => [...newJobs, ...prev].slice(0, 20));
     if (fileInputRef.current) fileInputRef.current.value = '';
+    if (folderInputRef.current) folderInputRef.current.value = '';
 
     for (const job of newJobs) {
       await runChunkedUpload(job);
@@ -438,9 +450,21 @@ export const FilesPage: React.FC<Props> = ({
             style={{ display: 'none' }}
             onChange={(e) => handleUpload(e.target.files)}
           />
+          <input
+            type="file"
+            multiple
+            // @ts-expect-error webkitdirectory is supported in Chromium/Android Chrome
+            webkitdirectory=""
+            ref={folderInputRef}
+            style={{ display: 'none' }}
+            onChange={(e) => handleUpload(e.target.files, true)}
+          />
           <button className="btn-primary desktop-inline" disabled={!isOnline} onClick={() => fileInputRef.current?.click()} style={{ alignItems: 'center', gap: 6 }}>
             <Upload size={14} />
             <span>Upload</span>
+          </button>
+          <button className="btn-secondary desktop-inline" disabled={!isOnline} onClick={() => folderInputRef.current?.click()} title="Backup new files from a folder" style={{ alignItems: 'center', gap: 6 }}>
+            <span>Backup Folder</span>
           </button>
           <button className="btn-secondary" disabled={!isOnline} onClick={handleCreateFolder} title="New Folder" style={{ padding: '8px 10px' }}>
             <FolderPlus size={15} />

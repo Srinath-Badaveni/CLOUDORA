@@ -14,6 +14,7 @@ import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.padding
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.Cloud
+import androidx.compose.material.icons.filled.CloudUpload
 import androidx.compose.material.icons.filled.Dashboard
 import androidx.compose.material.icons.filled.Folder
 import androidx.compose.material.icons.filled.PlayArrow
@@ -22,17 +23,27 @@ import androidx.compose.material3.*
 import androidx.compose.runtime.*
 import androidx.compose.ui.Modifier
 import androidx.core.content.ContextCompat
+import androidx.documentfile.provider.DocumentFile
 import androidx.lifecycle.lifecycleScope
+import androidx.work.Constraints
+import androidx.work.ExistingPeriodicWorkPolicy
+import androidx.work.NetworkType
+import androidx.work.OneTimeWorkRequestBuilder
+import androidx.work.PeriodicWorkRequestBuilder
+import androidx.work.WorkManager
 import com.pocketcloud.agent.network.AgentStateStore
 import com.pocketcloud.agent.network.PocketCloudClient
 import com.pocketcloud.agent.security.CredentialStore
 import com.pocketcloud.agent.service.AgentForegroundService
+import com.pocketcloud.agent.service.BackupWorker
+import com.pocketcloud.agent.service.ClientSyncWorker
 import com.pocketcloud.agent.storage.SafStorageAdapter
 import com.pocketcloud.agent.transfer.TransferEngine
 import com.pocketcloud.agent.ui.*
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
+import java.util.concurrent.TimeUnit
 
 class MainActivity : ComponentActivity() {
     private lateinit var credentialStore: CredentialStore
@@ -44,7 +55,21 @@ class MainActivity : ComponentActivity() {
         ActivityResultContracts.OpenDocumentTree()
     ) { uri: Uri? ->
         if (uri != null) {
-            adapters[pendingVolumeKey]?.persistUri(uri)
+            if (pendingVolumeKey == "backup_source") {
+                val flags = Intent.FLAG_GRANT_READ_URI_PERMISSION
+                contentResolver.takePersistableUriPermission(uri, flags)
+                credentialStore.saveBackupConfig(
+                    uri,
+                    credentialStore.getBackupTargetVolume(),
+                    credentialStore.isBackupEnabled(),
+                )
+            } else if (pendingVolumeKey == "client_sync_source") {
+                val flags = Intent.FLAG_GRANT_READ_URI_PERMISSION
+                contentResolver.takePersistableUriPermission(uri, flags)
+                credentialStore.addClientSourceUri(uri)
+            } else {
+                adapters[pendingVolumeKey]?.persistUri(uri)
+            }
             refreshStorageStatuses()
         }
     }
@@ -123,6 +148,12 @@ class MainActivity : ComponentActivity() {
                                 icon = { Icon(Icons.Default.SwapVert, contentDescription = "Transfers") },
                                 label = { Text("Transfers") },
                             )
+                            NavigationBarItem(
+                                selected = selectedTab == 5,
+                                onClick = { selectedTab = 5 },
+                                icon = { Icon(Icons.Default.CloudUpload, contentDescription = "Sync") },
+                                label = { Text("Sync") },
+                            )
                         }
                     },
                 ) { padding ->
@@ -162,14 +193,44 @@ class MainActivity : ComponentActivity() {
                                 },
                             )
                             1 -> DashboardScreen(uiState)
-                            2 -> StorageScreen(
-                                volumes = uiState.volumes,
-                                onPickFolder = { volumeKey ->
-                                    pendingVolumeKey = volumeKey
-                                    folderPickerLauncher.launch(null)
-                                },
-                                onRefresh = { refreshStorageStatuses() },
-                            )
+                            2 -> {
+                                var backupEnabled by remember { mutableStateOf(credentialStore.isBackupEnabled()) }
+                                var backupTarget by remember { mutableStateOf(credentialStore.getBackupTargetVolume()) }
+                                val srcUri = credentialStore.getBackupSourceUri()
+                                val srcName = srcUri?.let { DocumentFile.fromTreeUri(this@MainActivity, it)?.name ?: it.lastPathSegment }
+                                StorageScreen(
+                                    volumes = uiState.volumes,
+                                    backupSourceName = srcName,
+                                    backupTargetVolume = backupTarget,
+                                    backupEnabled = backupEnabled,
+                                    backupSummary = credentialStore.getBackupSummary(),
+                                    onPickFolder = { volumeKey ->
+                                        pendingVolumeKey = volumeKey
+                                        folderPickerLauncher.launch(null)
+                                    },
+                                    onPickBackupSource = {
+                                        pendingVolumeKey = "backup_source"
+                                        folderPickerLauncher.launch(null)
+                                    },
+                                    onToggleBackup = { enabled, targetVol ->
+                                        backupEnabled = enabled
+                                        backupTarget = targetVol
+                                        credentialStore.saveBackupConfig(null, targetVol, enabled)
+                                        val wm = WorkManager.getInstance(this@MainActivity)
+                                        if (enabled) {
+                                            val req = PeriodicWorkRequestBuilder<BackupWorker>(15, TimeUnit.MINUTES).build()
+                                            wm.enqueueUniquePeriodicWork("cloudora_autobackup", ExistingPeriodicWorkPolicy.UPDATE, req)
+                                        } else {
+                                            wm.cancelUniqueWork("cloudora_autobackup")
+                                        }
+                                    },
+                                    onRunBackupNow = {
+                                        WorkManager.getInstance(this@MainActivity)
+                                            .enqueue(OneTimeWorkRequestBuilder<BackupWorker>().build())
+                                    },
+                                    onRefresh = { refreshStorageStatuses() },
+                                )
+                            }
                             3 -> ServiceScreen(
                                 state = uiState,
                                 onStartService = { AgentForegroundService.start(this@MainActivity) },
@@ -187,6 +248,70 @@ class MainActivity : ComponentActivity() {
                                     AgentForegroundService.sharedClient?.transferEngine?.cancelTransfer(tid)
                                 },
                             )
+                            5 -> {
+                                var clientVersion by remember { mutableIntStateOf(0) }
+                                val sourceNames = remember(clientVersion) {
+                                    credentialStore.getClientSourceUris().map { u ->
+                                        DocumentFile.fromTreeUri(this@MainActivity, u)?.name ?: u.lastPathSegment ?: "Folder"
+                                    }
+                                }
+                                ClientSyncScreen(
+                                    initialServerUrl = credentialStore.getServerUrl(),
+                                    initialEmail = credentialStore.getClientEmail(),
+                                    isLoggedIn = credentialStore.getClientCookie() != null,
+                                    sourceFolderNames = sourceNames,
+                                    targetDeviceId = credentialStore.getClientTargetDevice(),
+                                    targetVolume = credentialStore.getClientTargetVolume(),
+                                    targetDir = credentialStore.getClientTargetDir(),
+                                    syncEnabled = credentialStore.isClientSyncEnabled(),
+                                    syncSummary = credentialStore.getClientSyncSummary(),
+                                    onLogin = { url, email, pass, totp, cb ->
+                                        lifecycleScope.launch(Dispatchers.IO) {
+                                            val res = ClientSyncWorker.loginAndFetchDevices(url, email, pass, totp)
+                                            withContext(Dispatchers.Main) {
+                                                res.onSuccess { (cookie, list) ->
+                                                    credentialStore.saveClientSession(url, email, cookie)
+                                                    clientVersion++
+                                                    cb(Result.success(list))
+                                                }.onFailure { err ->
+                                                    cb(Result.failure(err))
+                                                }
+                                            }
+                                        }
+                                    },
+                                    onPickSourceFolder = {
+                                        pendingVolumeKey = "client_sync_source"
+                                        folderPickerLauncher.launch(null)
+                                        clientVersion++
+                                    },
+                                    onClearSources = {
+                                        credentialStore.clearClientSourceUris()
+                                        clientVersion++
+                                    },
+                                    onSaveConfig = { devId, vol, dir, en ->
+                                        credentialStore.saveClientTarget(devId, vol, dir, en)
+                                        val wm = WorkManager.getInstance(this@MainActivity)
+                                        if (en) {
+                                            val constraints = Constraints.Builder()
+                                                .setRequiredNetworkType(NetworkType.CONNECTED)
+                                                .build()
+                                            val req = PeriodicWorkRequestBuilder<ClientSyncWorker>(15, TimeUnit.MINUTES)
+                                                .setConstraints(constraints)
+                                                .build()
+                                            wm.enqueueUniquePeriodicWork("cloudora_client_sync", ExistingPeriodicWorkPolicy.UPDATE, req)
+                                        } else {
+                                            wm.cancelUniqueWork("cloudora_client_sync")
+                                        }
+                                    },
+                                    onSyncNow = {
+                                        val constraints = Constraints.Builder()
+                                            .setRequiredNetworkType(NetworkType.CONNECTED)
+                                            .build()
+                                        WorkManager.getInstance(this@MainActivity)
+                                            .enqueue(OneTimeWorkRequestBuilder<ClientSyncWorker>().setConstraints(constraints).build())
+                                    },
+                                )
+                            }
                         }
                     }
                 }

@@ -70,6 +70,75 @@ class CredentialStore(context: Context) {
         prefs.edit().remove("volume_uri_$volumeKey").apply()
     }
 
+    fun saveBackupConfig(sourceUri: Uri?, targetVolume: String, enabled: Boolean) {
+        prefs.edit().apply {
+            if (sourceUri != null) putString("backup_source_uri", sourceUri.toString())
+            putString("backup_target_volume", targetVolume)
+            putBoolean("backup_enabled", enabled)
+        }.apply()
+    }
+
+    fun getBackupSourceUri(): Uri? {
+        val raw = prefs.getString("backup_source_uri", null) ?: return null
+        return runCatching { Uri.parse(raw) }.getOrNull()
+    }
+
+    fun getBackupTargetVolume(): String = prefs.getString("backup_target_volume", "microsd") ?: "microsd"
+
+    fun isBackupEnabled(): Boolean = prefs.getBoolean("backup_enabled", false)
+
+    fun saveBackupSummary(summary: String) {
+        prefs.edit().putString("backup_last_summary", summary).apply()
+    }
+
+    fun getBackupSummary(): String = prefs.getString("backup_last_summary", "Not run yet") ?: "Not run yet"
+
+    // Client-to-Redmi backup mode (for secondary phones like Samsung)
+    fun saveClientSession(serverUrl: String, email: String, cookie: String) {
+        prefs.edit()
+            .putString(KEY_SERVER_URL, serverUrl.trim().trimEnd('/'))
+            .putString("client_email", email)
+            .putString("client_cookie", cookie)
+            .apply()
+    }
+
+    fun getClientCookie(): String? = prefs.getString("client_cookie", null)
+    fun getClientEmail(): String = prefs.getString("client_email", "") ?: ""
+
+    fun saveClientTarget(deviceId: String, volumeKey: String, targetDir: String, enabled: Boolean) {
+        prefs.edit()
+            .putString("client_target_device", deviceId)
+            .putString("client_target_volume", volumeKey)
+            .putString("client_target_dir", targetDir)
+            .putBoolean("client_sync_enabled", enabled)
+            .apply()
+    }
+
+    fun getClientTargetDevice(): String = prefs.getString("client_target_device", "") ?: ""
+    fun getClientTargetVolume(): String = prefs.getString("client_target_volume", "microsd") ?: "microsd"
+    fun getClientTargetDir(): String = prefs.getString("client_target_dir", "SamsungBackup") ?: "SamsungBackup"
+    fun isClientSyncEnabled(): Boolean = prefs.getBoolean("client_sync_enabled", false)
+
+    fun addClientSourceUri(uri: Uri) {
+        val set = prefs.getStringSet("client_source_uris", emptySet())?.toMutableSet() ?: mutableSetOf()
+        set.add(uri.toString())
+        prefs.edit().putStringSet("client_source_uris", set).apply()
+    }
+
+    fun clearClientSourceUris() {
+        prefs.edit().remove("client_source_uris").apply()
+    }
+
+    fun getClientSourceUris(): List<Uri> =
+        (prefs.getStringSet("client_source_uris", emptySet()) ?: emptySet())
+            .mapNotNull { runCatching { Uri.parse(it) }.getOrNull() }
+
+    fun saveClientSyncSummary(summary: String) {
+        prefs.edit().putString("client_sync_summary", summary).apply()
+    }
+
+    fun getClientSyncSummary(): String = prefs.getString("client_sync_summary", "Not run yet") ?: "Not run yet"
+
     companion object {
         private const val KEY_SERVER_URL = "server_url"
         private const val KEY_DEVICE_ID = "device_id"

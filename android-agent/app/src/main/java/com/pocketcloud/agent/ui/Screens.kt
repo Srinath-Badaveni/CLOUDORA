@@ -152,7 +152,14 @@ fun DashboardScreen(state: AgentUiState) {
 @Composable
 fun StorageScreen(
     volumes: List<VolumeStatus>,
+    backupSourceName: String?,
+    backupTargetVolume: String,
+    backupEnabled: Boolean,
+    backupSummary: String,
     onPickFolder: (volumeKey: String) -> Unit,
+    onPickBackupSource: () -> Unit,
+    onToggleBackup: (enabled: Boolean, targetVolume: String) -> Unit,
+    onRunBackupNow: () -> Unit,
     onRefresh: () -> Unit,
 ) {
     val internalVol = volumes.firstOrNull { it.volumeKey == "internal" }
@@ -169,7 +176,7 @@ fun StorageScreen(
                 modifier = Modifier.fillMaxWidth(),
                 horizontalArrangement = Arrangement.SpaceBetween,
             ) {
-                Text("Storage Volumes", style = MaterialTheme.typography.headlineSmall, fontWeight = FontWeight.Bold)
+                Text("Storage & Auto-Backup", style = MaterialTheme.typography.headlineSmall, fontWeight = FontWeight.Bold)
                 OutlinedButton(onClick = onRefresh) { Text("Verify") }
             }
         }
@@ -186,6 +193,46 @@ fun StorageScreen(
                 volume = microSdVol,
                 onSelectFolder = { onPickFolder("microsd") },
             )
+        }
+        item {
+            Card(modifier = Modifier.fillMaxWidth()) {
+                Column(modifier = Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                    Text("Auto-Backup Phone Folder", style = MaterialTheme.typography.titleMedium, fontWeight = FontWeight.SemiBold)
+                    Text(
+                        "Automatically copy new photos/files from a device folder (e.g. DCIM/Camera) into Cloudora's AutoBackup folder.",
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    )
+                    Text("Source: ${backupSourceName ?: "Not selected"}")
+                    Text("Last status: $backupSummary", style = MaterialTheme.typography.bodySmall)
+                    Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                        OutlinedButton(onClick = onPickBackupSource) {
+                            Text("Select Source Folder")
+                        }
+                        OutlinedButton(onClick = {
+                            val next = if (backupTargetVolume == "microsd") "internal" else "microsd"
+                            onToggleBackup(backupEnabled, next)
+                        }) {
+                            Text("Target: ${if (backupTargetVolume == "microsd") "SD Card" else "Internal"}")
+                        }
+                    }
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                    ) {
+                        Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                            Switch(
+                                checked = backupEnabled,
+                                onCheckedChange = { onToggleBackup(it, backupTargetVolume) },
+                            )
+                            Text("Auto-backup (15m)", modifier = Modifier.padding(top = 12.dp))
+                        }
+                        Button(onClick = onRunBackupNow, enabled = backupSourceName != null) {
+                            Text("Backup Now")
+                        }
+                    }
+                }
+            }
         }
     }
 }
@@ -339,6 +386,157 @@ fun TransfersScreen(
                             OutlinedButton(onClick = { onCancel(rec.transferId) }) {
                                 Text("Cancel")
                             }
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+@Composable
+fun ClientSyncScreen(
+    initialServerUrl: String,
+    initialEmail: String,
+    isLoggedIn: Boolean,
+    sourceFolderNames: List<String>,
+    targetDeviceId: String,
+    targetVolume: String,
+    targetDir: String,
+    syncEnabled: Boolean,
+    syncSummary: String,
+    onLogin: (serverUrl: String, email: String, password: String, totp: String, cb: (Result<List<Pair<String, String>>>) -> Unit) -> Unit,
+    onPickSourceFolder: () -> Unit,
+    onClearSources: () -> Unit,
+    onSaveConfig: (deviceId: String, volume: String, dir: String, enabled: Boolean) -> Unit,
+    onSyncNow: () -> Unit,
+) {
+    var serverUrl by remember(initialServerUrl) { mutableStateOf(initialServerUrl.ifBlank { "https://" }) }
+    var email by remember(initialEmail) { mutableStateOf(initialEmail) }
+    var password by remember { mutableStateOf("") }
+    var totp by remember { mutableStateOf("") }
+    var devices by remember { mutableStateOf<List<Pair<String, String>>>(emptyList()) }
+    var selectedDevice by remember(targetDeviceId) { mutableStateOf(targetDeviceId) }
+    var volume by remember(targetVolume) { mutableStateOf(targetVolume) }
+    var dirName by remember(targetDir) { mutableStateOf(targetDir) }
+    var enabled by remember(syncEnabled) { mutableStateOf(syncEnabled) }
+    var statusMsg by remember { mutableStateOf<String?>(null) }
+    var loading by remember { mutableStateOf(false) }
+
+    LazyColumn(
+        modifier = Modifier
+            .fillMaxSize()
+            .padding(16.dp),
+        verticalArrangement = Arrangement.spacedBy(12.dp),
+    ) {
+        item {
+            Text("Sync This Phone -> Redmi", style = MaterialTheme.typography.headlineSmall, fontWeight = FontWeight.Bold)
+            Text(
+                "Use this tab on your Samsung phone to automatically upload new photos & files not yet on your Redmi.",
+                style = MaterialTheme.typography.bodySmall,
+                color = MaterialTheme.colorScheme.onSurfaceVariant,
+            )
+        }
+
+        item {
+            Card(modifier = Modifier.fillMaxWidth()) {
+                Column(modifier = Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                    Text(if (isLoggedIn) "1. Cloudora Account (Signed In)" else "1. Sign In to Cloudora", fontWeight = FontWeight.SemiBold)
+                    OutlinedTextField(value = serverUrl, onValueChange = { serverUrl = it }, label = { Text("Render URL") }, singleLine = true, modifier = Modifier.fillMaxWidth())
+                    OutlinedTextField(value = email, onValueChange = { email = it }, label = { Text("Email") }, singleLine = true, modifier = Modifier.fillMaxWidth())
+                    OutlinedTextField(value = password, onValueChange = { password = it }, label = { Text("Password") }, singleLine = true, modifier = Modifier.fillMaxWidth())
+                    OutlinedTextField(value = totp, onValueChange = { totp = it }, label = { Text("2FA Code (if enabled)") }, singleLine = true, modifier = Modifier.fillMaxWidth())
+                    Button(
+                        enabled = !loading && serverUrl.startsWith("http") && email.isNotBlank() && password.isNotBlank(),
+                        onClick = {
+                            loading = true
+                            statusMsg = null
+                            onLogin(serverUrl, email, password, totp) { res ->
+                                loading = false
+                                res.onSuccess { list ->
+                                    devices = list
+                                    if (selectedDevice.isBlank() && list.isNotEmpty()) {
+                                        selectedDevice = list.first().first
+                                        onSaveConfig(selectedDevice, volume, dirName, enabled)
+                                    }
+                                    statusMsg = "Signed in! Found ${list.size} device(s)."
+                                }.onFailure { err ->
+                                    statusMsg = "Error: ${err.message}"
+                                }
+                            }
+                        },
+                        modifier = Modifier.fillMaxWidth(),
+                    ) {
+                        Text(if (loading) "Signing in..." else "Sign In & Load Redmi Devices")
+                    }
+                    statusMsg?.let { Text(it, style = MaterialTheme.typography.bodySmall) }
+                }
+            }
+        }
+
+        item {
+            Card(modifier = Modifier.fillMaxWidth()) {
+                Column(modifier = Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                    Text("2. Folders & Destination on Redmi", fontWeight = FontWeight.SemiBold)
+                    if (devices.isNotEmpty()) {
+                        devices.forEach { (id, label) ->
+                            Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                                RadioButton(selected = selectedDevice == id, onClick = {
+                                    selectedDevice = id
+                                    onSaveConfig(id, volume, dirName, enabled)
+                                })
+                                Text(label, modifier = Modifier.padding(top = 12.dp))
+                            }
+                        }
+                    } else if (selectedDevice.isNotBlank()) {
+                        Text("Target Device ID: $selectedDevice", style = MaterialTheme.typography.bodySmall)
+                    }
+                    OutlinedTextField(
+                        value = dirName,
+                        onValueChange = {
+                            dirName = it
+                            onSaveConfig(selectedDevice, volume, it, enabled)
+                        },
+                        label = { Text("Folder on Redmi") },
+                        singleLine = true,
+                        modifier = Modifier.fillMaxWidth(),
+                    )
+                    Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                        OutlinedButton(onClick = {
+                            val next = if (volume == "microsd") "internal" else "microsd"
+                            volume = next
+                            onSaveConfig(selectedDevice, next, dirName, enabled)
+                        }) {
+                            Text("Volume: ${if (volume == "microsd") "SD Card" else "Internal"}")
+                        }
+                        OutlinedButton(onClick = onPickSourceFolder) {
+                            Text("+ Add Folder")
+                        }
+                        if (sourceFolderNames.isNotEmpty()) {
+                            OutlinedButton(onClick = onClearSources) { Text("Clear") }
+                        }
+                    }
+                    Text(
+                        "Watching folders: ${if (sourceFolderNames.isEmpty()) "None" else sourceFolderNames.joinToString(", ")}",
+                        style = MaterialTheme.typography.bodySmall,
+                    )
+                    Text("Last sync: $syncSummary", style = MaterialTheme.typography.bodySmall)
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                    ) {
+                        Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                            Switch(checked = enabled, onCheckedChange = {
+                                enabled = it
+                                onSaveConfig(selectedDevice, volume, dirName, it)
+                            })
+                            Text("Auto-sync (15m)", modifier = Modifier.padding(top = 12.dp))
+                        }
+                        Button(
+                            onClick = onSyncNow,
+                            enabled = isLoggedIn && selectedDevice.isNotBlank() && sourceFolderNames.isNotEmpty(),
+                        ) {
+                            Text("Sync Now")
                         }
                     }
                 }

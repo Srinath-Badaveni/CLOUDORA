@@ -1,4 +1,5 @@
 import argon2 from 'argon2';
+import compression from 'compression';
 import MongoStore from 'connect-mongo';
 import cors from 'cors';
 import crypto from 'crypto';
@@ -32,6 +33,7 @@ export async function createAppServer() {
 
   const app = express();
   app.set('trust proxy', config.trustProxy);
+  app.use(compression());
 
   app.use(
     helmet({

@@ -74,7 +74,7 @@ export const FilesPage: React.FC<Props> = ({
     }
   }, [activeDevices, deviceId]);
 
-  const loadFiles = useCallback(async () => {
+  const loadFiles = useCallback(async (forceRefresh = false) => {
     if (!deviceId) return;
     setLoading(true);
     setError('');
@@ -89,6 +89,8 @@ export const FilesPage: React.FC<Props> = ({
         sortOrder,
         recursive: isCategoryFiltered ? 'true' : 'false',
         category: activeCategory,
+        pageSize: '200',
+        ...(forceRefresh ? { forceRefresh: 'true' } : {}),
       });
       const data = await apiFetch<{
         entries: FileEntry[];
@@ -480,7 +482,7 @@ export const FilesPage: React.FC<Props> = ({
           >
             {layout === 'list' ? <Grid size={15} /> : <List size={15} />}
           </button>
-          <button className="btn-secondary" onClick={loadFiles} title="Refresh" style={{ padding: '8px 10px' }}>
+          <button className="btn-secondary" onClick={() => loadFiles(true)} title="Refresh" style={{ padding: '8px 10px' }}>
             <RefreshCw size={15} />
           </button>
         </div>
@@ -830,7 +832,7 @@ export const FilesPage: React.FC<Props> = ({
                     <Folder size={44} color="#60a5fa" />
                   ) : e.mimeCategory === 'image' && isOnline ? (
                     <img
-                      src={downloadUrl(e, true)}
+                      src={`/api/files/thumbnail?deviceId=${encodeURIComponent(deviceId)}&volumeKey=${encodeURIComponent(e.volumeKey)}&path=${encodeURIComponent(e.relativePath)}`}
                       alt={e.name}
                       loading="lazy"
                       onError={(ev) => {
@@ -839,7 +841,14 @@ export const FilesPage: React.FC<Props> = ({
                     />
                   ) : e.mimeCategory === 'video' && isOnline ? (
                     <>
-                      <video src={downloadUrl(e, true)} muted preload="metadata" />
+                      <img
+                        src={`/api/files/thumbnail?deviceId=${encodeURIComponent(deviceId)}&volumeKey=${encodeURIComponent(e.volumeKey)}&path=${encodeURIComponent(e.relativePath)}`}
+                        alt={e.name}
+                        loading="lazy"
+                        onError={(ev) => {
+                          (ev.currentTarget as HTMLImageElement).style.display = 'none';
+                        }}
+                      />
                       <div style={{ position: 'absolute', background: 'rgba(6,10,19,0.72)', borderRadius: 999, padding: 10 }}>
                         <Play size={22} color="#fff" />
                       </div>

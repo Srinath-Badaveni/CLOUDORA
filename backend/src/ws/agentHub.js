@@ -21,6 +21,7 @@ const RPC_RESPONSE_TYPES = new Set([
   MSG.UPLOAD_COMPLETE,
   'TRANSFER_RESUME_RESULT',
   'TRANSFER_CANCEL_RESULT',
+  MSG.THUMBNAIL_RESULT,
 ]);
 
 export function decodeBinaryFrame(rawBuffer) {
@@ -69,6 +70,27 @@ export function requestDeviceStorageStatus(deviceId) {
       type: MSG.GET_STORAGE_STATUS,
       requestId: crypto.randomUUID(),
       deviceId,
+      timestamp: new Date().toISOString(),
+    })
+  );
+  return true;
+}
+
+export function requestDeviceIndexSync(deviceId, volumeKey = null) {
+  const entry = activeAgents.get(deviceId);
+  if (!entry || entry.ws.readyState !== 1) return false;
+  const now = Date.now();
+  if (entry.lastIndexSyncReqMs && now - entry.lastIndexSyncReqMs < 15000) {
+    return false;
+  }
+  entry.lastIndexSyncReqMs = now;
+  entry.ws.send(
+    JSON.stringify({
+      protocolVersion: '1.0',
+      type: MSG.SYNC_INDEX,
+      requestId: crypto.randomUUID(),
+      deviceId,
+      ...(volumeKey ? { volumeKey } : {}),
       timestamp: new Date().toISOString(),
     })
   );
@@ -405,6 +427,66 @@ export function createAgentWss() {
           activeDownloads.delete(msg.transferId);
           if (msg.status === 'ok') dl.onComplete(msg);
           else dl.onError(new Error(msg.error || 'Download failed on device'));
+        }
+        return;
+      }
+
+      if (msg.type === MSG.INDEX_SYNC) {
+        const volumeKey = msg.volumeKey;
+        const syncId = typeof msg.syncId === 'string' ? msg.syncId : '';
+        const batch = Array.isArray(msg.entries) ? msg.entries : [];
+        if (['internal', 'microsd'].includes(volumeKey) && batch.length > 0) {
+          const cacheCol = await col('file_metadata_cache');
+          const now = new Date();
+          const ops = batch.map((e) => {
+            const rel = String(e.relativePath || '').replace(/^\/+/, '');
+            const parent = rel.includes('/') ? rel.slice(0, rel.lastIndexOf('/')) : '';
+            const id = `${authedDeviceId}:${volumeKey}:${rel}`;
+            return {
+              updateOne: {
+                filter: { id },
+                update: {
+                  $set: {
+                    id,
+                    device_id: authedDeviceId,
+                    volume_key: volumeKey,
+                    relative_path: rel,
+                    parent_path: parent,
+                    name: String(e.name || ''),
+                    is_dir: Boolean(e.isDir),
+                    size: Number(e.size || 0),
+                    modified_at: e.modifiedAt ? new Date(e.modifiedAt) : now,
+                    mime_category: String(e.mimeCategory || 'file'),
+                    cached_at: now,
+                    sync_id: syncId,
+                  },
+                },
+                upsert: true,
+              },
+            };
+          });
+          if (ops.length > 0) {
+            await cacheCol.bulkWrite(ops, { ordered: false });
+          }
+        }
+        return;
+      }
+
+      if (msg.type === MSG.INDEX_SYNC_COMPLETE) {
+        const volumeKey = msg.volumeKey;
+        const syncId = typeof msg.syncId === 'string' ? msg.syncId : '';
+        if (['internal', 'microsd'].includes(volumeKey) && syncId) {
+          const cacheCol = await col('file_metadata_cache');
+          await cacheCol.deleteMany({
+            device_id: authedDeviceId,
+            volume_key: volumeKey,
+            sync_id: { $ne: syncId },
+          });
+          const devicesCol = await col('devices');
+          await devicesCol.updateOne(
+            { id: authedDeviceId },
+            { $set: { [`last_indexed_at.${volumeKey}`]: new Date() } }
+          );
         }
         return;
       }

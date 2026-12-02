@@ -241,6 +241,7 @@ class PocketCloudClient(
                     }
                     startHeartbeatLoop(ws, creds)
                     sendStorageStatus()
+                    launchIndexSync(ws, creds)
                 } else {
                     AgentStateStore.update {
                         it.copy(connectionState = "Rejected", lastError = msg.optString("error"))
@@ -293,6 +294,7 @@ class PocketCloudClient(
                     val adapter = adapters[msg.optString("volumeKey")]!!
                     adapter.createFolder(msg.optString("parentPath", ""), msg.optString("name"))
                         .apply {
+                            adapter.invalidateCache()
                             put("protocolVersion", Protocol.VERSION)
                             put("type", Protocol.CREATE_FOLDER_RESULT)
                             put("requestId", requestId)
@@ -307,6 +309,7 @@ class PocketCloudClient(
                     val adapter = adapters[msg.optString("volumeKey")]!!
                     adapter.renameEntry(msg.optString("path"), msg.optString("newName"))
                         .apply {
+                            adapter.invalidateCache()
                             put("protocolVersion", Protocol.VERSION)
                             put("type", Protocol.RENAME_FILE_RESULT)
                             put("requestId", requestId)
@@ -321,6 +324,7 @@ class PocketCloudClient(
                     val adapter = adapters[msg.optString("volumeKey")]!!
                     adapter.moveEntry(msg.optString("sourcePath"), msg.optString("targetDirPath", ""))
                         .apply {
+                            adapter.invalidateCache()
                             put("protocolVersion", Protocol.VERSION)
                             put("type", Protocol.MOVE_FILE_RESULT)
                             put("requestId", requestId)
@@ -335,6 +339,7 @@ class PocketCloudClient(
                     val adapter = adapters[msg.optString("volumeKey")]!!
                     adapter.deleteEntry(msg.optString("path"))
                         .apply {
+                            adapter.invalidateCache()
                             put("protocolVersion", Protocol.VERSION)
                             put("type", Protocol.DELETE_FILE_RESULT)
                             put("requestId", requestId)
@@ -342,6 +347,32 @@ class PocketCloudClient(
                         }
                 }.getOrElse { errorReply(Protocol.DELETE_FILE_RESULT, requestId, it) }
                 ws.send(reply.toString())
+            }
+
+            Protocol.GET_THUMBNAIL -> {
+                scope.launch(Dispatchers.IO) {
+                    val reply = runCatching {
+                        val adapter = adapters[msg.optString("volumeKey")]!!
+                        val path = msg.optString("path")
+                        val maxSize = msg.optInt("maxSize", 240).coerceIn(64, 512)
+                        val (mime, b64) = adapter.generateThumbnailBase64(path, maxSize)
+                        JSONObject().apply {
+                            put("protocolVersion", Protocol.VERSION)
+                            put("type", Protocol.THUMBNAIL_RESULT)
+                            put("requestId", requestId)
+                            put("deviceId", creds.deviceId)
+                            put("status", "ok")
+                            put("mimeType", mime)
+                            put("dataBase64", b64)
+                        }
+                    }.getOrElse { errorReply(Protocol.THUMBNAIL_RESULT, requestId, it) }
+                    ws.send(reply.toString())
+                }
+            }
+
+            Protocol.SYNC_INDEX -> {
+                val volKey = msg.optString("volumeKey").takeIf { it.isNotBlank() }
+                launchIndexSync(ws, creds, volKey)
             }
 
             Protocol.UPLOAD_START -> {
@@ -359,6 +390,7 @@ class PocketCloudClient(
             Protocol.UPLOAD_COMPLETE -> {
                 val reply = runCatching {
                     transferEngine.completeUpload(msg.getString("transferId")).apply {
+                        adapters.values.forEach { it.invalidateCache() }
                         put("protocolVersion", Protocol.VERSION)
                         put("type", Protocol.UPLOAD_COMPLETE)
                         put("requestId", requestId)
@@ -461,6 +493,52 @@ class PocketCloudClient(
             }
             delay(delayMs)
             if (!stopped) connect()
+        }
+    }
+
+    private fun launchIndexSync(ws: WebSocket, creds: PairedCredentials, onlyVolumeKey: String? = null) {
+        scope.launch(Dispatchers.IO) {
+            val targets = if (onlyVolumeKey != null) {
+                adapters.filterKeys { it == onlyVolumeKey }
+            } else {
+                adapters
+            }
+            for ((volKey, adapter) in targets) {
+                runCatching {
+                    val entries = adapter.scanAllEntries()
+                    val syncId = UUID.randomUUID().toString()
+                    val batchSize = 350
+                    var idx = 0
+                    while (idx < entries.size) {
+                        val end = (idx + batchSize).coerceAtMost(entries.size)
+                        val arr = JSONArray()
+                        for (item in entries.subList(idx, end)) {
+                            arr.put(item.toJson())
+                        }
+                        ws.send(
+                            JSONObject().apply {
+                                put("protocolVersion", Protocol.VERSION)
+                                put("type", Protocol.INDEX_SYNC)
+                                put("deviceId", creds.deviceId)
+                                put("volumeKey", volKey)
+                                put("syncId", syncId)
+                                put("entries", arr)
+                            }.toString()
+                        )
+                        idx = end
+                    }
+                    ws.send(
+                        JSONObject().apply {
+                            put("protocolVersion", Protocol.VERSION)
+                            put("type", Protocol.INDEX_SYNC_COMPLETE)
+                            put("deviceId", creds.deviceId)
+                            put("volumeKey", volKey)
+                            put("syncId", syncId)
+                            put("totalEntries", entries.size)
+                        }.toString()
+                    )
+                }
+            }
         }
     }
 

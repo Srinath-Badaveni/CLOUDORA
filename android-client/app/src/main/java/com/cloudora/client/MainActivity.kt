@@ -341,7 +341,7 @@ class MainActivity : ComponentActivity() {
                 var previewError by remember { mutableStateOf<String?>(null) }
                 var downloadPrompt by remember { mutableStateOf<RemoteEntryDto?>(null) }
 
-                fun reloadCloud() {
+                fun reloadCloud(forceRefresh: Boolean = false) {
                     val ck = cookie ?: return
                     if (!serverUrl.startsWith("http")) return
                     loadingFiles = true
@@ -363,6 +363,7 @@ class MainActivity : ComponentActivity() {
                                 path = if (isCategoryFiltered) "" else currentPath,
                                 recursive = isCategoryFiltered,
                                 category = activeCategory,
+                                forceRefresh = forceRefresh,
                             )
                         } else {
                             Result.failure(IllegalStateException("No Redmi device paired yet"))
@@ -435,7 +436,7 @@ class MainActivity : ComponentActivity() {
                                     loading = loadingFiles,
                                     error = filesError,
                                     uploadStatus = uploadBannerState,
-                                    onRefresh = { reloadCloud() },
+                                    onRefresh = { reloadCloud(forceRefresh = true) },
                                     onUploadClick = {
                                         pendingUploadTarget = Triple(activeDevId, activeVolume, currentPath)
                                         onUploadCompleteCallback = { reloadCloud() }

@@ -5,10 +5,21 @@ import { col } from "../db/mongo.js";
 import { requireAuth } from "../middleware/auth.js";
 import { logAudit } from "../utils/audit.js";
 import { decryptSecret, encryptSecret } from "../utils/cryptoBox.js";
-import { isDeviceConnected, sendDeviceRpc } from "../ws/agentHub.js";
+import { isDeviceConnected, requestDeviceIndexSync, sendDeviceRpc } from "../ws/agentHub.js";
 import { MSG } from "../ws/protocol.js";
 
 const router = Router();
+const thumbCache = new Map();
+const MAX_THUMB_CACHE = 400;
+
+function putThumbCache(key, buf) {
+  if (thumbCache.has(key)) thumbCache.delete(key);
+  thumbCache.set(key, buf);
+  if (thumbCache.size > MAX_THUMB_CACHE) {
+    const oldest = thumbCache.keys().next().value;
+    if (oldest) thumbCache.delete(oldest);
+  }
+}
 
 async function assertDeviceOwnership(deviceId, userId) {
   const devicesCol = await col("devices");
@@ -180,6 +191,7 @@ router.get("/list", requireAuth, async (req, res) => {
       pageSize = "100",
       recursive = "false",
       category = "all",
+      forceRefresh = "false",
     } = req.query;
     if (!deviceId || !["internal", "microsd"].includes(volumeKey)) {
       return res
@@ -189,12 +201,68 @@ router.get("/list", requireAuth, async (req, res) => {
         });
     }
 
-    await assertDeviceOwnership(deviceId, req.session.userId);
+    const dev = await assertDeviceOwnership(deviceId, req.session.userId);
     const cleanPath = validateRelativePathParam(String(path));
     const isRecursive = String(recursive) === "true";
+    const bypassCache = String(forceRefresh) === "true";
+    const online = isDeviceConnected(deviceId);
+    const pageNum = Math.max(1, Number(page) || 1);
+    const limitNum = Math.min(500, Math.max(1, Number(pageSize) || 100));
+    const cacheCol = await col("file_metadata_cache");
 
     if (isRecursive) {
-      if (isDeviceConnected(deviceId)) {
+      const hasIndexed = Boolean(dev.last_indexed_at?.[volumeKey]) ||
+        (await cacheCol.countDocuments({ device_id: deviceId, volume_key: volumeKey }, { limit: 1 })) > 0;
+
+      if (!bypassCache && (hasIndexed || !online)) {
+        const rows = await cacheCol
+          .find({
+            device_id: deviceId,
+            volume_key: volumeKey,
+            is_dir: false,
+          })
+          .toArray();
+        const searchLower = String(search).trim().toLowerCase();
+        const prefix = cleanPath ? `${cleanPath}/` : "";
+        const allEntries = sortFileEntries(
+          rows
+            .filter((r) => !prefix || String(r.relative_path || "").startsWith(prefix))
+            .filter((r) => !searchLower || String(r.name || "").toLowerCase().includes(searchLower))
+            .map((r) => ({
+              name: r.name,
+              relativePath: r.relative_path,
+              volumeKey: r.volume_key,
+              isDir: false,
+              size: Number(r.size),
+              modifiedAt: r.modified_at,
+              mimeCategory: r.mime_category,
+              available: online,
+            }))
+            .filter((e) => matchesCategory(e, String(category))),
+          String(sortBy),
+          String(sortOrder),
+        );
+        const startIdx = (pageNum - 1) * limitNum;
+        const paged = allEntries.slice(startIdx, startIdx + limitNum);
+        const lastIndexedMs = dev.last_indexed_at?.[volumeKey] ? new Date(dev.last_indexed_at[volumeKey]).getTime() : 0;
+        if (online && Date.now() - lastIndexedMs > 60000) {
+          requestDeviceIndexSync(deviceId, volumeKey);
+        }
+        return res.json({
+          stale: !online,
+          fromCache: true,
+          deviceOnline: online,
+          volumeKey,
+          path: cleanPath,
+          recursive: true,
+          entries: paged,
+          totalCount: allEntries.length,
+          hasMore: startIdx + paged.length < allEntries.length,
+          volumeStatus: online ? "writable" : "offline",
+        });
+      }
+
+      if (online) {
         const rec = await listRecursiveOnline(
           deviceId,
           volumeKey,
@@ -215,59 +283,83 @@ router.get("/list", requireAuth, async (req, res) => {
             recursive: true,
             entries: [],
             totalCount: 0,
+            hasMore: false,
             volumeStatus: rec.volumeStatus,
           });
         }
+        const startIdx = (pageNum - 1) * limitNum;
+        const paged = rec.entries.slice(startIdx, startIdx + limitNum);
+        requestDeviceIndexSync(deviceId, volumeKey);
         return res.json({
           stale: false,
           deviceOnline: true,
           volumeKey,
           path: cleanPath,
           recursive: true,
-          entries: rec.entries,
+          entries: paged,
           totalCount: rec.entries.length,
+          hasMore: startIdx + paged.length < rec.entries.length,
           volumeStatus: rec.volumeStatus,
         });
       }
+    }
 
-      const cacheCol = await col("file_metadata_cache");
-      const rows = await cacheCol
+    // Non-recursive cache-first path
+    if (!bypassCache && !search && pageNum === 1) {
+      const cachedRows = await cacheCol
         .find({
           device_id: deviceId,
           volume_key: volumeKey,
-          is_dir: false,
+          parent_path: cleanPath,
         })
         .toArray();
-      const searchLower = String(search).trim().toLowerCase();
-      const prefix = cleanPath ? `${cleanPath}/` : "";
-      const entries = sortFileEntries(
-        rows
-          .filter((r) => !prefix || String(r.relative_path || "").startsWith(prefix))
-          .filter((r) => !searchLower || String(r.name || "").toLowerCase().includes(searchLower))
-          .map((r) => ({
+      if (cachedRows.length > 0) {
+        const entries = sortFileEntries(
+          cachedRows.map((r) => ({
             name: r.name,
             relativePath: r.relative_path,
             volumeKey: r.volume_key,
-            isDir: false,
+            isDir: Boolean(r.is_dir),
             size: Number(r.size),
             modifiedAt: r.modified_at,
             mimeCategory: r.mime_category,
-            available: false,
-          }))
-          .filter((e) => matchesCategory(e, String(category))),
-        String(sortBy),
-        String(sortOrder),
-      );
-      return res.json({
-        stale: true,
-        deviceOnline: false,
-        volumeKey,
-        path: cleanPath,
-        recursive: true,
-        entries,
-        totalCount: entries.length,
-        volumeStatus: "offline",
-      });
+            available: online,
+          })),
+          String(sortBy),
+          String(sortOrder),
+        );
+        const newestCacheMs = Math.max(...cachedRows.map((r) => new Date(r.cached_at || 0).getTime()));
+        if (online && Date.now() - newestCacheMs > 45000) {
+          // Background refresh without blocking the UI
+          sendDeviceRpc(deviceId, {
+            type: MSG.LIST_FILES,
+            volumeKey,
+            path: cleanPath,
+            search: "",
+            sortBy: "name",
+            sortOrder: "asc",
+            page: 1,
+            pageSize: 250,
+          })
+            .then((rpcRes) => {
+              if (rpcRes?.status === "ok") {
+                return updateMetadataCache(deviceId, volumeKey, cleanPath, rpcRes.entries || []);
+              }
+            })
+            .catch(() => {});
+        }
+        return res.json({
+          stale: !online,
+          fromCache: true,
+          deviceOnline: online,
+          volumeKey,
+          path: cleanPath,
+          entries,
+          totalCount: entries.length,
+          hasMore: false,
+          volumeStatus: online ? "writable" : "offline",
+        });
+      }
     }
 
     if (isDeviceConnected(deviceId)) {
@@ -322,7 +414,6 @@ router.get("/list", requireAuth, async (req, res) => {
       });
     }
 
-    const cacheCol = await col("file_metadata_cache");
     const rows = await cacheCol
       .find({
         device_id: deviceId,
@@ -359,6 +450,49 @@ router.get("/list", requireAuth, async (req, res) => {
     return res
       .status(err.status || 500)
       .json({ error: err.message || "Failed to list files" });
+  }
+});
+
+router.get("/thumbnail", requireAuth, async (req, res) => {
+  try {
+    const { deviceId, volumeKey = "internal", path = "" } = req.query;
+    if (!deviceId || !["internal", "microsd"].includes(volumeKey) || !path) {
+      return res.status(400).json({ error: "deviceId, volumeKey, and path are required" });
+    }
+    await assertDeviceOwnership(String(deviceId), req.session.userId);
+    const cleanPath = validateRelativePathParam(String(path));
+    const cacheKey = `${deviceId}:${volumeKey}:${cleanPath}`;
+    const cached = thumbCache.get(cacheKey);
+    if (cached) {
+      res.set("Cache-Control", "private, max-age=3600");
+      return res.type("image/jpeg").send(cached);
+    }
+
+    if (!isDeviceConnected(String(deviceId))) {
+      return res.status(503).json({ error: "Device is offline" });
+    }
+
+    const rpcRes = await sendDeviceRpc(
+      String(deviceId),
+      {
+        type: MSG.GET_THUMBNAIL,
+        volumeKey: String(volumeKey),
+        path: cleanPath,
+        maxSize: 240,
+      },
+      15000,
+    );
+
+    if (rpcRes.status !== "ok" || !rpcRes.dataBase64) {
+      return res.status(404).json({ error: rpcRes.error || "Thumbnail unavailable" });
+    }
+
+    const buf = Buffer.from(rpcRes.dataBase64, "base64");
+    putThumbCache(cacheKey, buf);
+    res.set("Cache-Control", "private, max-age=3600");
+    return res.type(rpcRes.mimeType || "image/jpeg").send(buf);
+  } catch (err) {
+    return res.status(err.status || 500).json({ error: err.message || "Thumbnail failed" });
   }
 });
 

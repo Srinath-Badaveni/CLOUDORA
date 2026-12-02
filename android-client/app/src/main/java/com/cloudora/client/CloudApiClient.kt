@@ -122,11 +122,12 @@ object CloudApiClient {
         sortOrder: String = "asc",
         recursive: Boolean = false,
         category: String = "all",
+        forceRefresh: Boolean = false,
     ): Result<Pair<List<RemoteEntryDto>, Boolean>> {
         val base = serverUrl.trim().trimEnd('/')
         val url = "$base/api/files/list?deviceId=${enc(deviceId)}&volumeKey=${enc(volumeKey)}" +
             "&path=${enc(path)}&search=${enc(search)}&sortBy=${enc(sortBy)}&sortOrder=${enc(sortOrder)}" +
-            "&recursive=$recursive&category=${enc(category)}&pageSize=250"
+            "&recursive=$recursive&category=${enc(category)}&forceRefresh=$forceRefresh&pageSize=200"
         return runCatching {
             val req = Request.Builder().url(url).header("Cookie", cookie).get().build()
             http.newCall(req).execute().use { resp ->
@@ -284,6 +285,24 @@ object CloudApiClient {
                 val body = JSONObject(resp.body?.string() ?: "{}")
                 if (!resp.isSuccessful) throw IllegalStateException(body.optString("error", "Share failed"))
                 Pair("$base/api/share/${body.getString("token")}", body.getString("passcode"))
+            }
+        }
+    }
+
+    fun fetchThumbnailBytes(
+        serverUrl: String,
+        cookie: String,
+        deviceId: String,
+        volumeKey: String,
+        path: String,
+    ): Result<ByteArray> {
+        val base = serverUrl.trim().trimEnd('/')
+        val url = "$base/api/files/thumbnail?deviceId=${enc(deviceId)}&volumeKey=${enc(volumeKey)}&path=${enc(path)}"
+        return runCatching {
+            val req = Request.Builder().url(url).header("Cookie", cookie).get().build()
+            http.newCall(req).execute().use { resp ->
+                if (!resp.isSuccessful) throw IllegalStateException("Thumbnail failed (${resp.code})")
+                resp.body?.bytes() ?: ByteArray(0)
             }
         }
     }

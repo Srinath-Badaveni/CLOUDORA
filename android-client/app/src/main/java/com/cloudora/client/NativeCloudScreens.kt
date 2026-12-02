@@ -381,14 +381,13 @@ fun NativeCloudBrowserScreen(
                     contentPadding = PaddingValues(bottom = 80.dp),
                 ) {
                     items(filtered, key = { it.relativePath }) { item ->
-                        if (item.mimeCategory == "image" && isOnline && !thumbCache.containsKey(item.relativePath)) {
+                        if ((item.mimeCategory == "image" || item.mimeCategory == "video") && isOnline && !thumbCache.containsKey(item.relativePath)) {
                             LaunchedEffect(item.relativePath) {
                                 thumbCache[item.relativePath] = null
                                 withContext(Dispatchers.IO) {
-                                    val bytes = CloudApiClient.fetchPreviewBytes(serverUrl, cookie, activeDevice?.id ?: "", volumeKey, item.relativePath).getOrNull()
-                                    if (bytes != null && bytes.isNotEmpty() && bytes.size < 6 * 1024 * 1024) {
-                                        val opts = BitmapFactory.Options().apply { inSampleSize = 4 }
-                                        val bmp = BitmapFactory.decodeByteArray(bytes, 0, bytes.size, opts)
+                                    val bytes = CloudApiClient.fetchThumbnailBytes(serverUrl, cookie, activeDevice?.id ?: "", volumeKey, item.relativePath).getOrNull()
+                                    if (bytes != null && bytes.isNotEmpty()) {
+                                        val bmp = BitmapFactory.decodeByteArray(bytes, 0, bytes.size)
                                         withContext(Dispatchers.Main) { thumbCache[item.relativePath] = bmp }
                                     }
                                 }

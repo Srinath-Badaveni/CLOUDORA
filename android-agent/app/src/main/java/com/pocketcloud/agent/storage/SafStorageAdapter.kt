@@ -2,6 +2,9 @@ package com.pocketcloud.agent.storage
 
 import android.content.Context
 import android.content.Intent
+import android.graphics.Bitmap
+import android.graphics.BitmapFactory
+import android.media.MediaMetadataRetriever
 import android.net.Uri
 import android.provider.DocumentsContract
 import android.system.Os
@@ -9,9 +12,13 @@ import androidx.documentfile.provider.DocumentFile
 import com.pocketcloud.agent.security.CredentialStore
 import com.pocketcloud.agent.security.PathSanitizer
 import org.json.JSONObject
+import java.io.ByteArrayOutputStream
+import java.io.File
 import java.io.InputStream
 import java.io.OutputStream
+import java.security.MessageDigest
 import java.time.Instant
+import java.util.concurrent.ConcurrentHashMap
 
 data class VolumeStatus(
     val volumeKey: String,
@@ -73,6 +80,7 @@ class SafStorageAdapter(
 ) {
     companion object {
         private const val TMP_DIR_NAME = ".pocketcloud-tmp"
+        private const val DIR_CACHE_TTL_MS = 45_000L
         private val EXT_CATEGORY = mapOf(
             "png" to "image", "jpg" to "image", "jpeg" to "image", "gif" to "image", "webp" to "image", "bmp" to "image",
             "mp4" to "video", "mkv" to "video", "mov" to "video", "avi" to "video", "webm" to "video", "3gp" to "video",
@@ -88,6 +96,13 @@ class SafStorageAdapter(
             val ext = name.substringAfterLast('.', "").lowercase()
             return EXT_CATEGORY[ext] ?: "file"
         }
+    }
+
+    private data class CachedDirList(val cachedAtMs: Long, val items: List<FileEntryDto>)
+    private val dirCache = ConcurrentHashMap<String, CachedDirList>()
+
+    fun invalidateCache() {
+        dirCache.clear()
     }
 
     fun persistUri(uri: Uri) {
@@ -243,33 +258,40 @@ class SafStorageAdapter(
         page: Int = 1,
         pageSize: Int = 100,
     ): JSONObject {
-        val dir = resolvePath(relPath)
-        if (!dir.isDirectory) throw IllegalArgumentException("Target path is not a directory")
         val cleanSegments = PathSanitizer.normalizeRelativePath(relPath)
         val cleanPrefix = cleanSegments.joinToString("/")
         val searchLower = search.trim().lowercase()
 
-        val items = mutableListOf<FileEntryDto>()
-        for (child in dir.listFiles()) {
-            val name = child.name ?: continue
-            if (name == TMP_DIR_NAME || name.startsWith(".pocketcloud_probe_")) continue
-            if (searchLower.isNotEmpty() && !name.lowercase().contains(searchLower)) continue
-
-            val isDir = child.isDirectory
-            val entryRel = if (cleanPrefix.isEmpty()) name else "$cleanPrefix/$name"
-            val modIso = Instant.ofEpochMilli(child.lastModified()).toString()
-            items.add(
-                FileEntryDto(
-                    name = name,
-                    relativePath = entryRel,
-                    volumeKey = volumeKey,
-                    isDir = isDir,
-                    size = if (isDir) 0L else child.length(),
-                    modifiedAt = modIso,
-                    mimeCategory = categoryFor(name, isDir),
+        val cached = dirCache[cleanPrefix]
+        val rawItems = if (cached != null && System.currentTimeMillis() - cached.cachedAtMs < DIR_CACHE_TTL_MS) {
+            cached.items
+        } else {
+            val dir = resolvePath(relPath)
+            if (!dir.isDirectory) throw IllegalArgumentException("Target path is not a directory")
+            val fresh = mutableListOf<FileEntryDto>()
+            for (child in dir.listFiles()) {
+                val name = child.name ?: continue
+                if (name == TMP_DIR_NAME || name.startsWith(".pocketcloud_probe_")) continue
+                val isDir = child.isDirectory
+                val entryRel = if (cleanPrefix.isEmpty()) name else "$cleanPrefix/$name"
+                val modIso = Instant.ofEpochMilli(child.lastModified()).toString()
+                fresh.add(
+                    FileEntryDto(
+                        name = name,
+                        relativePath = entryRel,
+                        volumeKey = volumeKey,
+                        isDir = isDir,
+                        size = if (isDir) 0L else child.length(),
+                        modifiedAt = modIso,
+                        mimeCategory = categoryFor(name, isDir),
+                    )
                 )
-            )
+            }
+            dirCache[cleanPrefix] = CachedDirList(System.currentTimeMillis(), fresh)
+            fresh
         }
+
+        val items = rawItems.filter { searchLower.isEmpty() || it.name.lowercase().contains(searchLower) }.toMutableList()
 
         val mult = if (sortOrder == "desc") -1 else 1
         items.sortWith { a, b ->
@@ -392,5 +414,110 @@ class SafStorageAdapter(
         val mode = if (append) "wa" else "w"
         return context.contentResolver.openOutputStream(doc.uri, mode)
             ?: throw IllegalStateException("Cannot open output stream")
+    }
+
+    fun scanAllEntries(maxDirs: Int = 300, maxFiles: Int = 10_000): List<FileEntryDto> {
+        val root = resolveRootDoc() ?: return emptyList()
+        val results = mutableListOf<FileEntryDto>()
+        val queue = ArrayDeque<Pair<String, DocumentFile>>()
+        queue.add("" to root)
+        var dirsVisited = 0
+
+        while (queue.isNotEmpty() && dirsVisited < maxDirs && results.size < maxFiles) {
+            val (prefix, dir) = queue.removeFirst()
+            dirsVisited++
+            val dirItems = mutableListOf<FileEntryDto>()
+
+            for (child in dir.listFiles()) {
+                val name = child.name ?: continue
+                if (name == TMP_DIR_NAME || name.startsWith(".pocketcloud_probe_")) continue
+                val isDir = child.isDirectory
+                val rel = if (prefix.isEmpty()) name else "$prefix/$name"
+                val modIso = Instant.ofEpochMilli(child.lastModified()).toString()
+                val dto = FileEntryDto(
+                    name = name,
+                    relativePath = rel,
+                    volumeKey = volumeKey,
+                    isDir = isDir,
+                    size = if (isDir) 0L else child.length(),
+                    modifiedAt = modIso,
+                    mimeCategory = categoryFor(name, isDir),
+                )
+                dirItems.add(dto)
+                results.add(dto)
+                if (isDir && dirsVisited + queue.size < maxDirs) {
+                    queue.add(rel to child)
+                }
+                if (results.size >= maxFiles) break
+            }
+            dirCache[prefix] = CachedDirList(System.currentTimeMillis(), dirItems)
+        }
+        return results
+    }
+
+    fun generateThumbnailBase64(relPath: String, maxSize: Int = 240): Pair<String, String> {
+        val doc = resolvePath(relPath)
+        if (doc.isDirectory) throw IllegalArgumentException("Cannot thumbnail a directory")
+        val name = doc.name ?: relPath.substringAfterLast('/')
+        val cat = categoryFor(name, false)
+        if (cat != "image" && cat != "video") {
+            throw IllegalArgumentException("Unsupported thumbnail category: $cat")
+        }
+
+        val cacheDir = File(context.cacheDir, "thumbs").apply { if (!exists()) mkdirs() }
+        val keyHash = MessageDigest.getInstance("SHA-256")
+            .digest("$volumeKey:$relPath:${doc.lastModified()}:${maxSize}".toByteArray())
+            .joinToString("") { "%02x".format(it) }
+        val thumbFile = File(cacheDir, "$keyHash.jpg")
+
+        if (thumbFile.exists() && thumbFile.length() > 0) {
+            val b64 = android.util.Base64.encodeToString(thumbFile.readBytes(), android.util.Base64.NO_WRAP)
+            return "image/jpeg" to b64
+        }
+
+        val bitmap: Bitmap = if (cat == "image") {
+            val opts = BitmapFactory.Options().apply { inJustDecodeBounds = true }
+            context.contentResolver.openInputStream(doc.uri)?.use { BitmapFactory.decodeStream(it, null, opts) }
+            var inSample = 1
+            while (opts.outWidth / inSample > maxSize * 2 || opts.outHeight / inSample > maxSize * 2) {
+                inSample *= 2
+            }
+            val decodeOpts = BitmapFactory.Options().apply { inSampleSize = inSample }
+            val raw = context.contentResolver.openInputStream(doc.uri)?.use {
+                BitmapFactory.decodeStream(it, null, decodeOpts)
+            } ?: throw IllegalStateException("Failed to decode image")
+            scaleBitmap(raw, maxSize)
+        } else {
+            val retriever = MediaMetadataRetriever()
+            try {
+                retriever.setDataSource(context, doc.uri)
+                val frame = retriever.getFrameAtTime(1_000_000, MediaMetadataRetriever.OPTION_CLOSEST_SYNC)
+                    ?: retriever.frameAtTime
+                    ?: throw IllegalStateException("Failed to extract video frame")
+                scaleBitmap(frame, maxSize)
+            } finally {
+                runCatching { retriever.release() }
+            }
+        }
+
+        val baos = ByteArrayOutputStream()
+        bitmap.compress(Bitmap.CompressFormat.JPEG, 72, baos)
+        bitmap.recycle()
+        val bytes = baos.toByteArray()
+        runCatching { thumbFile.writeBytes(bytes) }
+        val b64 = android.util.Base64.encodeToString(bytes, android.util.Base64.NO_WRAP)
+        return "image/jpeg" to b64
+    }
+
+    private fun scaleBitmap(src: Bitmap, maxSize: Int): Bitmap {
+        val w = src.width
+        val h = src.height
+        if (w <= maxSize && h <= maxSize) return src
+        val ratio = minOf(maxSize.toFloat() / w, maxSize.toFloat() / h)
+        val nw = (w * ratio).toInt().coerceAtLeast(1)
+        val nh = (h * ratio).toInt().coerceAtLeast(1)
+        val scaled = Bitmap.createScaledBitmap(src, nw, nh, true)
+        if (scaled != src) src.recycle()
+        return scaled
     }
 }

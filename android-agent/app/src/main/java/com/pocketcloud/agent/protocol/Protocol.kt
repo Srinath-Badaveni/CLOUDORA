@@ -24,6 +24,11 @@ object Protocol {
     const val MOVE_FILE_RESULT = "MOVE_FILE_RESULT"
     const val DELETE_FILE = "DELETE_FILE"
     const val DELETE_FILE_RESULT = "DELETE_FILE_RESULT"
+    const val GET_THUMBNAIL = "GET_THUMBNAIL"
+    const val THUMBNAIL_RESULT = "THUMBNAIL_RESULT"
+    const val SYNC_INDEX = "SYNC_INDEX"
+    const val INDEX_SYNC = "INDEX_SYNC"
+    const val INDEX_SYNC_COMPLETE = "INDEX_SYNC_COMPLETE"
 
     const val UPLOAD_START = "UPLOAD_START"
     const val UPLOAD_START_ACK = "UPLOAD_START_ACK"

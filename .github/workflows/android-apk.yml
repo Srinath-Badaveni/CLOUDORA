@@ -68,17 +68,30 @@ jobs:
           echo "version_name=${VN}" >> "$GITHUB_OUTPUT"
           echo "tag=${TAG}" >> "$GITHUB_OUTPUT"
 
+      - name: Check release signing configuration
+        id: signing
+        env:
+          KEYSTORE_B64: ${{ secrets.ANDROID_KEYSTORE_BASE64 }}
+          KEYSTORE_PASSWORD: ${{ secrets.ANDROID_KEYSTORE_PASSWORD }}
+          KEY_ALIAS: ${{ secrets.ANDROID_KEY_ALIAS }}
+          KEY_PASSWORD: ${{ secrets.ANDROID_KEY_PASSWORD }}
+        run: |
+          if [[ -z "$KEYSTORE_B64" || -z "$KEYSTORE_PASSWORD" || -z "$KEY_ALIAS" || -z "$KEY_PASSWORD" ]]; then
+            echo "enabled=false" >> "$GITHUB_OUTPUT"
+            echo "::warning::Skipping signed release because Android signing secrets are incomplete. See docs/ANDROID_AUTO_UPDATE_SETUP.md."
+          else
+            echo "enabled=true" >> "$GITHUB_OUTPUT"
+          fi
+
       - name: Decode signing keystore
+        if: steps.signing.outputs.enabled == 'true'
         env:
           KEYSTORE_B64: ${{ secrets.ANDROID_KEYSTORE_BASE64 }}
         run: |
-          if [ -z "$KEYSTORE_B64" ]; then
-            echo "::error::Missing ANDROID_KEYSTORE_BASE64 secret. See docs/ANDROID_AUTO_UPDATE_SETUP.md."
-            exit 1
-          fi
           echo "$KEYSTORE_B64" | base64 -d > /tmp/cloudora-release.jks
 
       - name: Build signed release APK
+        if: steps.signing.outputs.enabled == 'true'
         env:
           ANDROID_KEYSTORE_PATH: /tmp/cloudora-release.jks
           ANDROID_KEYSTORE_PASSWORD: ${{ secrets.ANDROID_KEYSTORE_PASSWORD }}
@@ -90,6 +103,7 @@ jobs:
             -PversionName=${{ steps.ver.outputs.version_name }}
 
       - name: Prepare release artifacts & SHA-256
+        if: steps.signing.outputs.enabled == 'true'
         run: |
           mkdir -p release-out
           APK_SRC="app/build/outputs/apk/release/app-release.apk"
@@ -133,6 +147,7 @@ jobs:
         run: rm -f /tmp/cloudora-release.jks
 
       - name: Publish GitHub Release
+        if: steps.signing.outputs.enabled == 'true'
         uses: softprops/action-gh-release@v2
         with:
           tag_name: ${{ steps.ver.outputs.tag }}
@@ -144,6 +159,7 @@ jobs:
             android-agent/release-out/update-metadata.json
 
       - name: Upload Agent Release APK Artifact
+        if: steps.signing.outputs.enabled == 'true'
         uses: actions/upload-artifact@v4
         with:
           name: pocketcloud-agent-release-apk

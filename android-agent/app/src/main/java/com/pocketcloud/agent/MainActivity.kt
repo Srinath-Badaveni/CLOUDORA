@@ -7,7 +7,6 @@ import android.net.Uri
 import android.os.Build
 import android.os.Bundle
 import android.provider.Settings
-import android.webkit.ValueCallback
 import androidx.activity.ComponentActivity
 import androidx.activity.compose.setContent
 import androidx.activity.result.contract.ActivityResultContracts
@@ -15,10 +14,8 @@ import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.padding
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.Cloud
-import androidx.compose.material.icons.filled.CloudUpload
 import androidx.compose.material.icons.filled.Dashboard
 import androidx.compose.material.icons.filled.Folder
-import androidx.compose.material.icons.filled.Language
 import androidx.compose.material.icons.filled.PlayArrow
 import androidx.compose.material.icons.filled.SwapVert
 import androidx.compose.material3.*
@@ -27,9 +24,7 @@ import androidx.compose.ui.Modifier
 import androidx.core.content.ContextCompat
 import androidx.documentfile.provider.DocumentFile
 import androidx.lifecycle.lifecycleScope
-import androidx.work.Constraints
 import androidx.work.ExistingPeriodicWorkPolicy
-import androidx.work.NetworkType
 import androidx.work.OneTimeWorkRequestBuilder
 import androidx.work.PeriodicWorkRequestBuilder
 import androidx.work.WorkManager
@@ -38,8 +33,6 @@ import com.pocketcloud.agent.network.PocketCloudClient
 import com.pocketcloud.agent.security.CredentialStore
 import com.pocketcloud.agent.service.AgentForegroundService
 import com.pocketcloud.agent.service.BackupWorker
-import com.pocketcloud.agent.service.ClientSyncWorker
-import com.pocketcloud.agent.service.RemoteFileItem
 import com.pocketcloud.agent.storage.SafStorageAdapter
 import com.pocketcloud.agent.transfer.TransferEngine
 import com.pocketcloud.agent.ui.*
@@ -53,37 +46,6 @@ class MainActivity : ComponentActivity() {
     private lateinit var adapters: Map<String, SafStorageAdapter>
     private lateinit var pairingClient: PocketCloudClient
     private var pendingVolumeKey: String = "internal"
-    private var pendingDownload: Triple<String, String, RemoteFileItem>? = null
-    private var webFileCallback: ValueCallback<Array<Uri>>? = null
-
-    private val webFilePickerLauncher = registerForActivityResult(
-        ActivityResultContracts.OpenMultipleDocuments()
-    ) { uris: List<Uri> ->
-        webFileCallback?.onReceiveValue(uris.toTypedArray())
-        webFileCallback = null
-    }
-
-    private val saveFileLauncher = registerForActivityResult(
-        ActivityResultContracts.CreateDocument("*/*")
-    ) { destUri: Uri? ->
-        val dl = pendingDownload ?: return@registerForActivityResult
-        pendingDownload = null
-        if (destUri != null) {
-            val cookie = credentialStore.getClientCookie() ?: return@registerForActivityResult
-            val serverUrl = credentialStore.getServerUrl()
-            lifecycleScope.launch(Dispatchers.IO) {
-                ClientSyncWorker.downloadRemoteFile(
-                    this@MainActivity,
-                    serverUrl,
-                    cookie,
-                    dl.first,
-                    dl.second,
-                    dl.third.relativePath,
-                    destUri,
-                )
-            }
-        }
-    }
 
     private val folderPickerLauncher = registerForActivityResult(
         ActivityResultContracts.OpenDocumentTree()
@@ -182,18 +144,6 @@ class MainActivity : ComponentActivity() {
                                 icon = { Icon(Icons.Default.SwapVert, contentDescription = "Transfers") },
                                 label = { Text("Transfers") },
                             )
-                            NavigationBarItem(
-                                selected = selectedTab == 5,
-                                onClick = { selectedTab = 5 },
-                                icon = { Icon(Icons.Default.CloudUpload, contentDescription = "Sync") },
-                                label = { Text("Sync") },
-                            )
-                            NavigationBarItem(
-                                selected = selectedTab == 6,
-                                onClick = { selectedTab = 6 },
-                                icon = { Icon(Icons.Default.Language, contentDescription = "Cloud") },
-                                label = { Text("Cloud") },
-                            )
                         }
                     },
                 ) { padding ->
@@ -286,99 +236,6 @@ class MainActivity : ComponentActivity() {
                                 records = transfers,
                                 onCancel = { tid ->
                                     AgentForegroundService.sharedClient?.transferEngine?.cancelTransfer(tid)
-                                },
-                            )
-                            5 -> {
-                                var clientVersion by remember { mutableIntStateOf(0) }
-                                val sourceNames = remember(clientVersion) {
-                                    credentialStore.getClientSourceUris().map { u ->
-                                        DocumentFile.fromTreeUri(this@MainActivity, u)?.name ?: u.lastPathSegment ?: "Folder"
-                                    }
-                                }
-                                ClientSyncScreen(
-                                    initialServerUrl = credentialStore.getServerUrl(),
-                                    initialEmail = credentialStore.getClientEmail(),
-                                    isLoggedIn = credentialStore.getClientCookie() != null,
-                                    sourceFolderNames = sourceNames,
-                                    targetDeviceId = credentialStore.getClientTargetDevice(),
-                                    targetVolume = credentialStore.getClientTargetVolume(),
-                                    targetDir = credentialStore.getClientTargetDir(),
-                                    syncEnabled = credentialStore.isClientSyncEnabled(),
-                                    syncSummary = credentialStore.getClientSyncSummary(),
-                                    onLogin = { url, email, pass, totp, cb ->
-                                        lifecycleScope.launch(Dispatchers.IO) {
-                                            val res = ClientSyncWorker.loginAndFetchDevices(url, email, pass, totp)
-                                            withContext(Dispatchers.Main) {
-                                                res.onSuccess { (cookie, list) ->
-                                                    credentialStore.saveClientSession(url, email, cookie)
-                                                    clientVersion++
-                                                    cb(Result.success(list))
-                                                }.onFailure { err ->
-                                                    cb(Result.failure(err))
-                                                }
-                                            }
-                                        }
-                                    },
-                                    onPickSourceFolder = {
-                                        pendingVolumeKey = "client_sync_source"
-                                        folderPickerLauncher.launch(null)
-                                        clientVersion++
-                                    },
-                                    onClearSources = {
-                                        credentialStore.clearClientSourceUris()
-                                        clientVersion++
-                                    },
-                                    onSaveConfig = { devId, vol, dir, en ->
-                                        credentialStore.saveClientTarget(devId, vol, dir, en)
-                                        val wm = WorkManager.getInstance(this@MainActivity)
-                                        if (en) {
-                                            val constraints = Constraints.Builder()
-                                                .setRequiredNetworkType(NetworkType.CONNECTED)
-                                                .build()
-                                            val req = PeriodicWorkRequestBuilder<ClientSyncWorker>(15, TimeUnit.MINUTES)
-                                                .setConstraints(constraints)
-                                                .build()
-                                            wm.enqueueUniquePeriodicWork("cloudora_client_sync", ExistingPeriodicWorkPolicy.UPDATE, req)
-                                        } else {
-                                            wm.cancelUniqueWork("cloudora_client_sync")
-                                        }
-                                    },
-                                    onSyncNow = {
-                                        val constraints = Constraints.Builder()
-                                            .setRequiredNetworkType(NetworkType.CONNECTED)
-                                            .build()
-                                        WorkManager.getInstance(this@MainActivity)
-                                            .enqueue(OneTimeWorkRequestBuilder<ClientSyncWorker>().setConstraints(constraints).build())
-                                    },
-                                    onBrowseFiles = { devId, vol, path, cb ->
-                                        val cookie = credentialStore.getClientCookie()
-                                        if (cookie == null) {
-                                            cb(Result.failure(IllegalStateException("Sign in first")))
-                                        } else {
-                                            lifecycleScope.launch(Dispatchers.IO) {
-                                                val res = ClientSyncWorker.listRemoteFiles(
-                                                    credentialStore.getServerUrl(),
-                                                    cookie,
-                                                    devId,
-                                                    vol,
-                                                    path,
-                                                )
-                                                withContext(Dispatchers.Main) { cb(res) }
-                                            }
-                                        }
-                                    },
-                                    onDownloadFile = { devId, vol, item ->
-                                        pendingDownload = Triple(devId, vol, item)
-                                        saveFileLauncher.launch(item.name)
-                                    },
-                                )
-                            }
-                            6 -> CloudWebScreen(
-                                serverUrl = credentialStore.getServerUrl(),
-                                onOpenFileChooser = { cb ->
-                                    webFileCallback?.onReceiveValue(null)
-                                    webFileCallback = cb
-                                    webFilePickerLauncher.launch(arrayOf("*/*"))
                                 },
                             )
                         }

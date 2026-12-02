@@ -339,8 +339,13 @@ input:focus, select:focus {
 
 .mobile-topbar,
 .mobile-bottom-nav,
-.fab {
+.fab,
+.mobile-only {
   display: none;
+}
+
+.desktop-only {
+  display: block;
 }
 
 .drop-active {
@@ -349,6 +354,14 @@ input:focus, select:focus {
 }
 
 @media (max-width: 820px) {
+  .desktop-only {
+    display: none;
+  }
+  .mobile-only {
+    display: flex;
+    flex-direction: column;
+    gap: 10px;
+  }
   .layout {
     flex-direction: column;
   }

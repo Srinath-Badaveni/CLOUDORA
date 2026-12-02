@@ -282,23 +282,55 @@ fun TransfersScreen(
         }
         if (records.isEmpty()) {
             item {
-                Text("No file transfers yet.", color = MaterialTheme.colorScheme.onSurfaceVariant)
+                Card(modifier = Modifier.fillMaxWidth()) {
+                    Text(
+                        "No file transfers yet.",
+                        modifier = Modifier.padding(16.dp),
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    )
+                }
             }
         } else {
             items(records, key = { it.transferId }) { rec ->
-                Card(modifier = Modifier.fillMaxWidth()) {
-                    Column(modifier = Modifier.padding(14.dp), verticalArrangement = Arrangement.spacedBy(4.dp)) {
-                        Text("${rec.fileName} (${rec.direction})", fontWeight = FontWeight.SemiBold)
-                        Text("Volume: ${rec.volumeKey} | Status: ${rec.status}")
-                        Text("${formatBytes(rec.bytesTransferred)} / ${formatBytes(rec.totalSize)}")
+                val pct = if (rec.totalSize > 0) ((rec.bytesTransferred * 100) / rec.totalSize).toInt().coerceIn(0, 100) else 0
+                val isFailed = rec.status == "failed" || rec.status == "cancelled"
+                val isDone = rec.status == "completed"
+                ElevatedCard(modifier = Modifier.fillMaxWidth()) {
+                    Column(modifier = Modifier.padding(14.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            horizontalArrangement = Arrangement.SpaceBetween,
+                        ) {
+                            Text(
+                                rec.fileName,
+                                fontWeight = FontWeight.SemiBold,
+                                modifier = Modifier.weight(1f),
+                            )
+                            AssistChip(
+                                onClick = {},
+                                label = { Text(rec.status.uppercase()) },
+                                colors = AssistChipDefaults.assistChipColors(
+                                    labelColor = when {
+                                        isDone -> MaterialTheme.colorScheme.primary
+                                        isFailed -> MaterialTheme.colorScheme.error
+                                        else -> MaterialTheme.colorScheme.tertiary
+                                    }
+                                ),
+                            )
+                        }
+                        Text(
+                            "${rec.direction.uppercase()} • ${if (rec.volumeKey == "microsd") "SD Card" else "Internal"} • ${formatBytes(rec.bytesTransferred)} / ${formatBytes(rec.totalSize)}",
+                            style = MaterialTheme.typography.bodySmall,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        )
                         if (rec.totalSize > 0 && rec.status == "transferring") {
                             LinearProgressIndicator(
-                                progress = { (rec.bytesTransferred.toFloat() / rec.totalSize.toFloat()).coerceIn(0f, 1f) },
+                                progress = { (pct / 100f).coerceIn(0f, 1f) },
                                 modifier = Modifier.fillMaxWidth(),
                             )
                         }
                         rec.sha256?.let {
-                            Text("SHA-256: ${it.take(16)}...", style = MaterialTheme.typography.bodySmall)
+                            Text("SHA-256: ${it.take(16)}…", style = MaterialTheme.typography.bodySmall)
                         }
                         rec.error?.let {
                             Text("Error: $it", color = MaterialTheme.colorScheme.error, style = MaterialTheme.typography.bodySmall)

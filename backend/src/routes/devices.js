@@ -136,10 +136,7 @@ router.post('/complete-pairing', pairingLimiter, async (req, res) => {
       parallelism: 1,
     });
 
-    const finalName =
-      typeof deviceName === 'string' && deviceName.trim()
-        ? deviceName.trim().slice(0, 80)
-        : pairing.device_name;
+    const finalName = pairing.device_name;
 
     await pairingCodes.updateOne({ code: normalizedCode }, { $set: { used_at: new Date() } });
 

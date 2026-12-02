@@ -282,10 +282,7 @@ export function createAgentWss() {
           authedUserId = device.user_id;
 
           const now = new Date();
-          const safeName =
-            typeof deviceName === 'string' && deviceName.trim()
-              ? deviceName.trim().slice(0, 80)
-              : device.device_name;
+          const safeName = device.device_name;
           const safeVersion =
             typeof agentVersion === 'string' ? agentVersion.slice(0, 32) : '1.0.0';
 

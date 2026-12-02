@@ -1,0 +1,458 @@
+package com.pocketcloud.agent.network
+
+import android.content.Context
+import android.content.Intent
+import android.content.IntentFilter
+import android.os.BatteryManager
+import com.pocketcloud.agent.BuildConfig
+import com.pocketcloud.agent.protocol.Protocol
+import com.pocketcloud.agent.security.CredentialStore
+import com.pocketcloud.agent.security.PairedCredentials
+import com.pocketcloud.agent.storage.SafStorageAdapter
+import com.pocketcloud.agent.transfer.TransferEngine
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.isActive
+import kotlinx.coroutines.launch
+import okhttp3.MediaType.Companion.toMediaType
+import okhttp3.OkHttpClient
+import okhttp3.Request
+import okhttp3.RequestBody.Companion.toRequestBody
+import okhttp3.Response
+import okhttp3.WebSocket
+import okhttp3.WebSocketListener
+import okio.ByteString
+import org.json.JSONArray
+import org.json.JSONObject
+import java.time.Instant
+import java.util.UUID
+import java.util.concurrent.TimeUnit
+import kotlin.math.min
+import kotlin.math.pow
+import kotlin.random.Random
+
+class PocketCloudClient(
+    private val context: Context,
+    private val credentialStore: CredentialStore,
+    val adapters: Map<String, SafStorageAdapter>,
+    val transferEngine: TransferEngine,
+    private val scope: CoroutineScope,
+) {
+    private val httpClient = OkHttpClient.Builder()
+        .connectTimeout(15, TimeUnit.SECONDS)
+        .readTimeout(0, TimeUnit.MILLISECONDS) // required for persistent WebSocket
+        .pingInterval(25, TimeUnit.SECONDS)
+        .build()
+
+    @Volatile
+    private var webSocket: WebSocket? = null
+    private var heartbeatJob: Job? = null
+    private var reconnectJob: Job? = null
+    private var reconnectAttempt = 0
+    @Volatile
+    private var stopped = false
+
+    fun pairDevice(serverUrl: String, code: String, deviceName: String): Result<PairedCredentials> {
+        val cleanUrl = serverUrl.trim().trimEnd('/')
+        val bodyJson = JSONObject().apply {
+            put("code", code.trim().uppercase())
+            put("deviceName", deviceName.trim().ifEmpty { "Redmi 9 Power" })
+        }
+
+        val req = Request.Builder()
+            .url("$cleanUrl/api/devices/complete-pairing")
+            .post(bodyJson.toString().toRequestBody("application/json".toMediaType()))
+            .build()
+
+        return runCatching {
+            httpClient.newCall(req).execute().use { resp ->
+                val raw = resp.body?.string() ?: "{}"
+                val json = JSONObject(raw)
+                if (!resp.isSuccessful) {
+                    throw IllegalStateException(json.optString("error", "Pairing failed (${resp.code})"))
+                }
+                val deviceId = json.getString("deviceId")
+                val deviceToken = json.getString("deviceToken")
+                val finalName = json.optString("deviceName", deviceName)
+                credentialStore.savePairing(cleanUrl, deviceId, deviceToken, finalName)
+                PairedCredentials(cleanUrl, deviceId, deviceToken, finalName)
+            }
+        }
+    }
+
+    fun connect() {
+        val creds = credentialStore.getCredentials() ?: run {
+            AgentStateStore.update { it.copy(isPaired = false, connectionState = "Not Paired") }
+            return
+        }
+        stopped = false
+        reconnectJob?.cancel()
+        openSocket(creds)
+    }
+
+    fun reconnectNow() {
+        if (stopped) return
+        webSocket?.close(1000, "Network changed")
+        webSocket = null
+        reconnectAttempt = 0
+        connect()
+    }
+
+    fun disconnect() {
+        stopped = true
+        heartbeatJob?.cancel()
+        reconnectJob?.cancel()
+        webSocket?.close(1000, "Agent stopped")
+        webSocket = null
+        AgentStateStore.update { it.copy(connectionState = "Disconnected", reconnectAttempt = 0) }
+    }
+
+    fun sendStorageStatus() {
+        val creds = credentialStore.getCredentials() ?: return
+        val ws = webSocket ?: return
+        val statuses = adapters.values.map { it.probeStatus() }
+        AgentStateStore.update { it.copy(volumes = statuses) }
+
+        val arr = JSONArray()
+        statuses.forEach { arr.put(it.toJson()) }
+
+        ws.send(
+            JSONObject().apply {
+                put("protocolVersion", Protocol.VERSION)
+                put("type", Protocol.STORAGE_STATUS)
+                put("requestId", UUID.randomUUID().toString())
+                put("deviceId", creds.deviceId)
+                put("volumes", arr)
+                put("timestamp", Instant.now().toString())
+            }.toString()
+        )
+    }
+
+    private fun openSocket(creds: PairedCredentials) {
+        val wsUrl = creds.serverUrl
+            .replace(Regex("^http://", RegexOption.IGNORE_CASE), "ws://")
+            .replace(Regex("^https://", RegexOption.IGNORE_CASE), "wss://") + "/ws/agent"
+
+        AgentStateStore.update {
+            it.copy(
+                isPaired = true,
+                serverUrl = creds.serverUrl,
+                deviceId = creds.deviceId,
+                deviceName = creds.deviceName,
+                connectionState = "Connecting...",
+                lastError = null,
+            )
+        }
+
+        val request = Request.Builder().url(wsUrl).build()
+        webSocket = httpClient.newWebSocket(request, object : WebSocketListener() {
+            override fun onOpen(webSocket: WebSocket, response: Response) {
+                val statuses = adapters.values.map { it.probeStatus() }
+                AgentStateStore.update { it.copy(volumes = statuses, connectionState = "Authenticating...") }
+                val arr = JSONArray().apply { statuses.forEach { put(it.toJson()) } }
+
+                webSocket.send(
+                    JSONObject().apply {
+                        put("protocolVersion", Protocol.VERSION)
+                        put("type", Protocol.DEVICE_REGISTER)
+                        put("requestId", UUID.randomUUID().toString())
+                        put("deviceId", creds.deviceId)
+                        put("deviceToken", creds.deviceToken)
+                        put("deviceName", creds.deviceName)
+                        put("agentVersion", BuildConfig.VERSION_NAME)
+                        put("volumes", arr)
+                        put("timestamp", Instant.now().toString())
+                    }.toString()
+                )
+            }
+
+            override fun onMessage(webSocket: WebSocket, text: String) {
+                scope.launch(Dispatchers.IO) {
+                    handleTextMessage(webSocket, creds, text)
+                }
+            }
+
+            override fun onMessage(webSocket: WebSocket, bytes: ByteString) {
+                scope.launch(Dispatchers.IO) {
+                    runCatching {
+                        val frame = Protocol.decodeBinaryFrame(bytes.toByteArray())
+                        if (frame.header.optString("type") == Protocol.UPLOAD_CHUNK) {
+                            transferEngine.handleUploadChunk(frame.header, frame.payload, webSocket)
+                        }
+                    }.onFailure { err ->
+                        AgentStateStore.update { s -> s.copy(lastError = err.message) }
+                    }
+                }
+            }
+
+            override fun onClosing(webSocket: WebSocket, code: Int, reason: String) {
+                webSocket.close(code, reason)
+            }
+
+            override fun onClosed(webSocket: WebSocket, code: Int, reason: String) {
+                heartbeatJob?.cancel()
+                if (code == 4003) {
+                    AgentStateStore.update {
+                        it.copy(connectionState = "Revoked / Auth Failed", lastError = reason)
+                    }
+                    return
+                }
+                scheduleReconnect()
+            }
+
+            override fun onFailure(webSocket: WebSocket, t: Throwable, response: Response?) {
+                heartbeatJob?.cancel()
+                AgentStateStore.update {
+                    it.copy(connectionState = "Disconnected", lastError = t.message ?: "Connection failed")
+                }
+                scheduleReconnect()
+            }
+        })
+    }
+
+    private fun handleTextMessage(ws: WebSocket, creds: PairedCredentials, raw: String) {
+        val msg = JSONObject(raw)
+        val type = msg.optString("type")
+        val requestId = msg.optString("requestId", UUID.randomUUID().toString())
+
+        when (type) {
+            Protocol.DEVICE_REGISTER_ACK -> {
+                if (msg.optString("status") == "ok") {
+                    reconnectAttempt = 0
+                    AgentStateStore.update {
+                        it.copy(connectionState = "Online", reconnectAttempt = 0, lastError = null)
+                    }
+                    startHeartbeatLoop(ws, creds)
+                    sendStorageStatus()
+                } else {
+                    AgentStateStore.update {
+                        it.copy(connectionState = "Rejected", lastError = msg.optString("error"))
+                    }
+                }
+            }
+
+            Protocol.HEARTBEAT_ACK -> {
+                AgentStateStore.update { it.copy(lastHeartbeat = Instant.now().toString()) }
+            }
+
+            Protocol.GET_STORAGE_STATUS -> {
+                sendStorageStatus()
+            }
+
+            Protocol.LIST_FILES -> {
+                val volumeKey = msg.optString("volumeKey", "internal")
+                val reply = runCatching {
+                    val adapter = adapters[volumeKey] ?: throw IllegalArgumentException("Unknown volume: $volumeKey")
+                    adapter.listFiles(
+                        relPath = msg.optString("path", ""),
+                        search = msg.optString("search", ""),
+                        sortBy = msg.optString("sortBy", "name"),
+                        sortOrder = msg.optString("sortOrder", "asc"),
+                        page = msg.optInt("page", 1),
+                        pageSize = msg.optInt("pageSize", 100),
+                    ).apply {
+                        put("protocolVersion", Protocol.VERSION)
+                        put("type", Protocol.FILE_LIST_RESULT)
+                        put("requestId", requestId)
+                        put("deviceId", creds.deviceId)
+                        put("status", "ok")
+                    }
+                }.getOrElse { err ->
+                    JSONObject().apply {
+                        put("protocolVersion", Protocol.VERSION)
+                        put("type", Protocol.FILE_LIST_RESULT)
+                        put("requestId", requestId)
+                        put("deviceId", creds.deviceId)
+                        put("status", "error")
+                        put("volumeKey", volumeKey)
+                        put("error", err.message ?: "List failed")
+                    }
+                }
+                ws.send(reply.toString())
+            }
+
+            Protocol.CREATE_FOLDER -> {
+                val reply = runCatching {
+                    val adapter = adapters[msg.optString("volumeKey")]!!
+                    adapter.createFolder(msg.optString("parentPath", ""), msg.optString("name"))
+                        .apply {
+                            put("protocolVersion", Protocol.VERSION)
+                            put("type", Protocol.CREATE_FOLDER_RESULT)
+                            put("requestId", requestId)
+                            put("status", "ok")
+                        }
+                }.getOrElse { errorReply(Protocol.CREATE_FOLDER_RESULT, requestId, it) }
+                ws.send(reply.toString())
+            }
+
+            Protocol.RENAME_FILE -> {
+                val reply = runCatching {
+                    val adapter = adapters[msg.optString("volumeKey")]!!
+                    adapter.renameEntry(msg.optString("path"), msg.optString("newName"))
+                        .apply {
+                            put("protocolVersion", Protocol.VERSION)
+                            put("type", Protocol.RENAME_FILE_RESULT)
+                            put("requestId", requestId)
+                            put("status", "ok")
+                        }
+                }.getOrElse { errorReply(Protocol.RENAME_FILE_RESULT, requestId, it) }
+                ws.send(reply.toString())
+            }
+
+            Protocol.MOVE_FILE -> {
+                val reply = runCatching {
+                    val adapter = adapters[msg.optString("volumeKey")]!!
+                    adapter.moveEntry(msg.optString("sourcePath"), msg.optString("targetDirPath", ""))
+                        .apply {
+                            put("protocolVersion", Protocol.VERSION)
+                            put("type", Protocol.MOVE_FILE_RESULT)
+                            put("requestId", requestId)
+                            put("status", "ok")
+                        }
+                }.getOrElse { errorReply(Protocol.MOVE_FILE_RESULT, requestId, it) }
+                ws.send(reply.toString())
+            }
+
+            Protocol.DELETE_FILE -> {
+                val reply = runCatching {
+                    val adapter = adapters[msg.optString("volumeKey")]!!
+                    adapter.deleteEntry(msg.optString("path"))
+                        .apply {
+                            put("protocolVersion", Protocol.VERSION)
+                            put("type", Protocol.DELETE_FILE_RESULT)
+                            put("requestId", requestId)
+                            put("status", "ok")
+                        }
+                }.getOrElse { errorReply(Protocol.DELETE_FILE_RESULT, requestId, it) }
+                ws.send(reply.toString())
+            }
+
+            Protocol.UPLOAD_START -> {
+                val reply = runCatching {
+                    transferEngine.startUpload(msg).apply {
+                        put("protocolVersion", Protocol.VERSION)
+                        put("type", Protocol.UPLOAD_START_ACK)
+                        put("requestId", requestId)
+                        put("status", "ok")
+                    }
+                }.getOrElse { errorReply(Protocol.UPLOAD_START_ACK, requestId, it) }
+                ws.send(reply.toString())
+            }
+
+            Protocol.UPLOAD_COMPLETE -> {
+                val reply = runCatching {
+                    transferEngine.completeUpload(msg.getString("transferId")).apply {
+                        put("protocolVersion", Protocol.VERSION)
+                        put("type", Protocol.UPLOAD_COMPLETE)
+                        put("requestId", requestId)
+                        put("status", "ok")
+                    }
+                }.getOrElse { errorReply(Protocol.UPLOAD_COMPLETE, requestId, it) }
+                ws.send(reply.toString())
+            }
+
+            Protocol.TRANSFER_CANCEL -> {
+                val tid = msg.optString("transferId")
+                val cancelled = transferEngine.cancelTransfer(tid)
+                ws.send(
+                    JSONObject().apply {
+                        put("protocolVersion", Protocol.VERSION)
+                        put("type", Protocol.TRANSFER_CANCEL_RESULT)
+                        put("requestId", requestId)
+                        put("transferId", tid)
+                        put("cancelled", cancelled)
+                    }.toString()
+                )
+            }
+
+            Protocol.DOWNLOAD_REQUEST -> {
+                val tid = msg.getString("transferId")
+                runCatching {
+                    transferEngine.streamDownload(
+                        transferId = tid,
+                        requestId = requestId,
+                        deviceId = creds.deviceId,
+                        volumeKey = msg.getString("volumeKey"),
+                        relPath = msg.getString("path"),
+                        chunkSize = msg.optInt("chunkSize", 4 * 1024 * 1024),
+                        ws = ws,
+                    )
+                }.onFailure { err ->
+                    ws.send(
+                        JSONObject().apply {
+                            put("protocolVersion", Protocol.VERSION)
+                            put("type", Protocol.DOWNLOAD_COMPLETE)
+                            put("requestId", requestId)
+                            put("transferId", tid)
+                            put("deviceId", creds.deviceId)
+                            put("status", "error")
+                            put("error", err.message ?: "Download failed")
+                        }.toString()
+                    )
+                }
+            }
+        }
+    }
+
+    private fun startHeartbeatLoop(ws: WebSocket, creds: PairedCredentials) {
+        heartbeatJob?.cancel()
+        heartbeatJob = scope.launch(Dispatchers.IO) {
+            while (isActive && !stopped) {
+                val (pct, temp) = readBatteryTelemetry()
+                AgentStateStore.update { it.copy(batteryPercent = pct, batteryTempC = temp) }
+                val batteryJson = JSONObject().apply {
+                    if (pct != null) put("percentage", pct)
+                    if (temp != null) put("temperature", temp)
+                }
+                ws.send(
+                    JSONObject().apply {
+                        put("protocolVersion", Protocol.VERSION)
+                        put("type", Protocol.HEARTBEAT)
+                        put("requestId", UUID.randomUUID().toString())
+                        put("deviceId", creds.deviceId)
+                        put("battery", batteryJson)
+                        put("timestamp", Instant.now().toString())
+                    }.toString()
+                )
+                delay(30_000L)
+            }
+        }
+    }
+
+    private fun readBatteryTelemetry(): Pair<Int?, Float?> {
+        val intent = context.registerReceiver(null, IntentFilter(Intent.ACTION_BATTERY_CHANGED))
+            ?: return Pair(null, null)
+        val level = intent.getIntExtra(BatteryManager.EXTRA_LEVEL, -1)
+        val scale = intent.getIntExtra(BatteryManager.EXTRA_SCALE, 100)
+        val tempTenths = intent.getIntExtra(BatteryManager.EXTRA_TEMPERATURE, -1)
+        val pct = if (level >= 0 && scale > 0) (level * 100) / scale else null
+        val temp = if (tempTenths > 0) tempTenths / 10.0f else null
+        return Pair(pct, temp)
+    }
+
+    private fun scheduleReconnect() {
+        if (stopped) return
+        if (reconnectJob?.isActive == true) return
+        reconnectJob = scope.launch(Dispatchers.IO) {
+            val exp = min(6, reconnectAttempt)
+            val delayMs = min(60_000L, (1000.0 * 2.0.pow(exp)).toLong()) + Random.nextLong(0, 1000)
+            reconnectAttempt++
+            AgentStateStore.update {
+                it.copy(connectionState = "Reconnecting in ${delayMs / 1000}s...", reconnectAttempt = reconnectAttempt)
+            }
+            delay(delayMs)
+            if (!stopped) connect()
+        }
+    }
+
+    private fun errorReply(type: String, requestId: String, err: Throwable): JSONObject =
+        JSONObject().apply {
+            put("protocolVersion", Protocol.VERSION)
+            put("type", type)
+            put("requestId", requestId)
+            put("status", "error")
+            put("error", err.message ?: "Operation failed")
+        }
+}

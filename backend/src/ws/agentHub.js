@@ -1,0 +1,461 @@
+import crypto from 'crypto';
+import argon2 from 'argon2';
+import { WebSocketServer } from 'ws';
+import { col } from '../db/mongo.js';
+import { config } from '../config.js';
+import { logAudit } from '../utils/audit.js';
+import { MSG, validateStorageVolumes } from './protocol.js';
+import { broadcastToUser } from './clientHub.js';
+
+const activeAgents = new Map();
+const pendingRpcs = new Map();
+const activeDownloads = new Map();
+
+const RPC_RESPONSE_TYPES = new Set([
+  MSG.FILE_LIST_RESULT,
+  'CREATE_FOLDER_RESULT',
+  'RENAME_FILE_RESULT',
+  'MOVE_FILE_RESULT',
+  'DELETE_FILE_RESULT',
+  'UPLOAD_START_ACK',
+  MSG.UPLOAD_COMPLETE,
+  'TRANSFER_RESUME_RESULT',
+  'TRANSFER_CANCEL_RESULT',
+]);
+
+export function decodeBinaryFrame(rawBuffer) {
+  if (!Buffer.isBuffer(rawBuffer) || rawBuffer.length < 4) {
+    throw new Error('Malformed binary frame');
+  }
+  const headerLen = rawBuffer.readUInt32BE(0);
+  if (headerLen <= 0 || 4 + headerLen > rawBuffer.length) {
+    throw new Error('Invalid binary frame header length');
+  }
+  const header = JSON.parse(rawBuffer.subarray(4, 4 + headerLen).toString('utf8'));
+  const payload = rawBuffer.subarray(4 + headerLen);
+  return { header, payload };
+}
+
+export function encodeBinaryFrame(headerObj, chunkBuffer) {
+  const headerBuf = Buffer.from(JSON.stringify(headerObj), 'utf8');
+  const lenBuf = Buffer.allocUnsafe(4);
+  lenBuf.writeUInt32BE(headerBuf.length, 0);
+  return Buffer.concat([lenBuf, headerBuf, chunkBuffer]);
+}
+
+export function getConnectedDeviceCount() {
+  return activeAgents.size;
+}
+
+export function isDeviceConnected(deviceId) {
+  const entry = activeAgents.get(deviceId);
+  return Boolean(entry && entry.ws.readyState === 1);
+}
+
+export function disconnectDevice(deviceId, reason = 'Device revoked') {
+  const entry = activeAgents.get(deviceId);
+  if (entry) {
+    try { entry.ws.close(4003, reason); } catch { entry.ws.terminate(); }
+    activeAgents.delete(deviceId);
+  }
+}
+
+export function requestDeviceStorageStatus(deviceId) {
+  const entry = activeAgents.get(deviceId);
+  if (!entry || entry.ws.readyState !== 1) return false;
+  entry.ws.send(
+    JSON.stringify({
+      protocolVersion: '1.0',
+      type: MSG.GET_STORAGE_STATUS,
+      requestId: crypto.randomUUID(),
+      deviceId,
+      timestamp: new Date().toISOString(),
+    })
+  );
+  return true;
+}
+
+export function sendDeviceRpc(deviceId, payload, timeoutMs = 20000) {
+  const entry = activeAgents.get(deviceId);
+  if (!entry || entry.ws.readyState !== 1) {
+    return Promise.reject(Object.assign(new Error('Device is offline'), { code: 'DEVICE_OFFLINE', status: 503 }));
+  }
+
+  const requestId = payload.requestId || crypto.randomUUID();
+  const message = {
+    protocolVersion: '1.0',
+    ...payload,
+    requestId,
+    deviceId,
+    timestamp: new Date().toISOString(),
+  };
+
+  return new Promise((resolve, reject) => {
+    const timer = setTimeout(() => {
+      pendingRpcs.delete(requestId);
+      reject(Object.assign(new Error(`Device request timed out (${payload.type})`), { code: 'RPC_TIMEOUT', status: 504 }));
+    }, timeoutMs);
+
+    pendingRpcs.set(requestId, { resolve, reject, timer, deviceId });
+    entry.ws.send(JSON.stringify(message));
+  });
+}
+
+export async function sendBinaryToDevice(deviceId, frameBuffer) {
+  const entry = activeAgents.get(deviceId);
+  if (!entry || entry.ws.readyState !== 1) {
+    throw Object.assign(new Error('Device is offline'), { code: 'DEVICE_OFFLINE', status: 503 });
+  }
+  while (entry.ws.bufferedAmount > 16 * 1024 * 1024 && entry.ws.readyState === 1) {
+    await new Promise((r) => setTimeout(r, 25));
+  }
+  if (entry.ws.readyState !== 1) {
+    throw Object.assign(new Error('Device disconnected during transfer'), { code: 'DEVICE_OFFLINE', status: 503 });
+  }
+  entry.ws.send(frameBuffer, { binary: true });
+}
+
+export function registerDownloadStream(transferId, deviceId, handlers) {
+  activeDownloads.set(transferId, { ...handlers, deviceId });
+}
+
+export function unregisterDownloadStream(transferId) {
+  activeDownloads.delete(transferId);
+}
+
+async function persistStorageVolumes(deviceId, volumes) {
+  const now = new Date();
+  const volumesCol = await col('storage_volumes');
+  const devicesCol = await col('devices');
+
+  for (const vol of volumes) {
+    const id = `${deviceId}:${vol.volumeKey}`;
+    await volumesCol.updateOne(
+      { id },
+      {
+        $set: {
+          id,
+          device_id: deviceId,
+          volume_key: vol.volumeKey,
+          label: vol.label,
+          mount_path: vol.mountPath,
+          status: vol.status,
+          writable: vol.writable,
+          readable: vol.readable,
+          total_bytes: vol.totalBytes,
+          used_bytes: vol.usedBytes,
+          available_bytes: vol.availableBytes,
+          adapter_type: vol.adapterType,
+          details: vol.details || null,
+          updated_at: now,
+        },
+      },
+      { upsert: true }
+    );
+  }
+
+  await devicesCol.updateOne({ id: deviceId }, { $set: { last_sync_at: now, last_seen_at: now } });
+  return now;
+}
+
+async function markDeviceOffline(deviceId, userId, reason) {
+  const now = new Date();
+  for (const [reqId, pending] of pendingRpcs.entries()) {
+    if (pending.deviceId === deviceId) {
+      clearTimeout(pending.timer);
+      pendingRpcs.delete(reqId);
+      pending.reject(Object.assign(new Error(`Device went offline: ${reason}`), { code: 'DEVICE_OFFLINE', status: 503 }));
+    }
+  }
+  for (const [tId, dl] of activeDownloads.entries()) {
+    if (dl.deviceId === deviceId) {
+      activeDownloads.delete(tId);
+      dl.onError(new Error(`Device went offline: ${reason}`));
+    }
+  }
+
+  try {
+    const devicesCol = await col('devices');
+    await devicesCol.updateOne(
+      { id: deviceId, status: { $ne: 'revoked' } },
+      { $set: { status: 'offline', last_seen_at: now } }
+    );
+    if (userId) {
+      broadcastToUser(userId, {
+        type: MSG.DEVICE_OFFLINE,
+        deviceId,
+        reason,
+        lastSeenAt: now.toISOString(),
+      });
+    }
+    await logAudit({ userId, deviceId, eventType: 'DEVICE_OFFLINE', details: { reason } });
+  } catch (err) {
+    console.error('[AgentHub] Failed to mark device offline:', err.message);
+  }
+}
+
+export function createAgentWss() {
+  const wss = new WebSocketServer({ noServer: true, maxPayload: 16 * 1024 * 1024 });
+
+  wss.on('connection', (ws, req) => {
+    let authedDeviceId = null;
+    let authedUserId = null;
+
+    const authTimer = setTimeout(() => {
+      if (!authedDeviceId) ws.close(4001, 'Registration timeout');
+    }, 15000);
+
+    ws.on('message', async (raw, isBinary) => {
+      if (isBinary) {
+        if (!authedDeviceId) {
+          ws.close(4001, 'Not registered');
+          return;
+        }
+        try {
+          const { header, payload } = decodeBinaryFrame(Buffer.isBuffer(raw) ? raw : Buffer.from(raw));
+          if (header.type === MSG.DOWNLOAD_CHUNK) {
+            const dl = activeDownloads.get(header.transferId);
+            if (dl) dl.onChunk(header, payload);
+          }
+        } catch (err) {
+          console.error('[AgentHub] Binary frame error:', err.message);
+        }
+        return;
+      }
+
+      let msg;
+      try {
+        msg = JSON.parse(raw.toString('utf8'));
+      } catch {
+        ws.send(JSON.stringify({ type: MSG.ERROR, error: 'Invalid JSON payload' }));
+        return;
+      }
+
+      if (!msg || typeof msg.type !== 'string') {
+        ws.send(JSON.stringify({ type: MSG.ERROR, error: 'Missing message type' }));
+        return;
+      }
+
+      if (msg.type === MSG.DEVICE_REGISTER) {
+        const { requestId, deviceId, deviceToken, deviceName, agentVersion, volumes } = msg;
+        if (!deviceId || !deviceToken || typeof deviceId !== 'string' || typeof deviceToken !== 'string') {
+          ws.send(JSON.stringify({ type: MSG.DEVICE_REGISTER_ACK, requestId, status: 'error', error: 'Missing deviceId or deviceToken' }));
+          ws.close(4002, 'Invalid registration payload');
+          return;
+        }
+
+        try {
+          const devicesCol = await col('devices');
+          const device = await devicesCol.findOne({ id: deviceId });
+
+          if (!device) {
+            await logAudit({ deviceId, eventType: 'DEVICE_AUTH_FAILED', ipAddress: req.socket?.remoteAddress, details: { reason: 'unknown_device' } });
+            ws.send(JSON.stringify({ type: MSG.DEVICE_REGISTER_ACK, requestId, status: 'error', error: 'Unknown device' }));
+            ws.close(4003, 'Unknown device');
+            return;
+          }
+
+          if (device.status === 'revoked') {
+            await logAudit({ userId: device.user_id, deviceId, eventType: 'DEVICE_AUTH_FAILED', ipAddress: req.socket?.remoteAddress, details: { reason: 'device_revoked' } });
+            ws.send(JSON.stringify({ type: MSG.DEVICE_REGISTER_ACK, requestId, status: 'error', error: 'Device has been revoked' }));
+            ws.close(4003, 'Device revoked');
+            return;
+          }
+
+          const tokenValid = await argon2.verify(device.token_hash, deviceToken);
+          if (!tokenValid) {
+            await logAudit({ userId: device.user_id, deviceId, eventType: 'DEVICE_AUTH_FAILED', ipAddress: req.socket?.remoteAddress, details: { reason: 'invalid_token' } });
+            ws.send(JSON.stringify({ type: MSG.DEVICE_REGISTER_ACK, requestId, status: 'error', error: 'Invalid device token' }));
+            ws.close(4003, 'Invalid device token');
+            return;
+          }
+
+          clearTimeout(authTimer);
+
+          const existing = activeAgents.get(deviceId);
+          if (existing && existing.ws !== ws) {
+            existing.ws.close(4000, 'Replaced by new agent connection');
+            activeAgents.delete(deviceId);
+          }
+
+          authedDeviceId = deviceId;
+          authedUserId = device.user_id;
+
+          const now = new Date();
+          const safeName =
+            typeof deviceName === 'string' && deviceName.trim()
+              ? deviceName.trim().slice(0, 80)
+              : device.device_name;
+          const safeVersion =
+            typeof agentVersion === 'string' ? agentVersion.slice(0, 32) : '1.0.0';
+
+          await devicesCol.updateOne(
+            { id: deviceId },
+            { $set: { status: 'online', device_name: safeName, agent_version: safeVersion, last_seen_at: now } }
+          );
+
+          activeAgents.set(deviceId, {
+            ws,
+            userId: device.user_id,
+            deviceName: safeName,
+            agentVersion: safeVersion,
+            lastHeartbeatMs: Date.now(),
+            telemetry: null,
+          });
+
+          await logAudit({ userId: device.user_id, deviceId, eventType: 'DEVICE_ONLINE', ipAddress: req.socket?.remoteAddress, details: { agentVersion: safeVersion } });
+
+          ws.send(
+            JSON.stringify({
+              protocolVersion: '1.0',
+              type: MSG.DEVICE_REGISTER_ACK,
+              requestId,
+              status: 'ok',
+              deviceId,
+              deviceName: safeName,
+              heartbeatIntervalMs: 30000,
+              serverTime: now.toISOString(),
+            })
+          );
+
+          broadcastToUser(device.user_id, {
+            type: MSG.DEVICE_ONLINE,
+            deviceId,
+            deviceName: safeName,
+            agentVersion: safeVersion,
+            lastSeenAt: now.toISOString(),
+          });
+
+          if (Array.isArray(volumes)) {
+            const check = validateStorageVolumes(volumes);
+            if (check.valid) {
+              const syncAt = await persistStorageVolumes(deviceId, check.volumes);
+              broadcastToUser(device.user_id, {
+                type: MSG.STORAGE_STATUS_UPDATE,
+                deviceId,
+                volumes: check.volumes,
+                lastSyncAt: syncAt.toISOString(),
+              });
+            }
+          }
+        } catch (err) {
+          console.error('[AgentHub] DEVICE_REGISTER error:', err);
+          ws.close(1011, 'Internal server error');
+        }
+        return;
+      }
+
+      if (!authedDeviceId) {
+        ws.close(4001, 'Not registered');
+        return;
+      }
+
+      const entry = activeAgents.get(authedDeviceId);
+      if (entry) entry.lastHeartbeatMs = Date.now();
+
+      if (msg.type === MSG.HEARTBEAT) {
+        const now = new Date();
+        if (entry) {
+          entry.telemetry = {
+            uptimeSec: msg.uptimeSec ?? null,
+            battery: msg.battery ?? null,
+          };
+        }
+        const devicesCol = await col('devices');
+        await devicesCol.updateOne({ id: authedDeviceId }, { $set: { last_seen_at: now } });
+        ws.send(
+          JSON.stringify({
+            protocolVersion: '1.0',
+            type: MSG.HEARTBEAT_ACK,
+            requestId: msg.requestId,
+            serverTime: now.toISOString(),
+          })
+        );
+        return;
+      }
+
+      if (msg.type === MSG.STORAGE_STATUS) {
+        const check = validateStorageVolumes(msg.volumes);
+        if (!check.valid) {
+          ws.send(JSON.stringify({ type: MSG.ERROR, requestId: msg.requestId, error: check.error }));
+          return;
+        }
+        const syncAt = await persistStorageVolumes(authedDeviceId, check.volumes);
+        broadcastToUser(authedUserId, {
+          type: MSG.STORAGE_STATUS_UPDATE,
+          deviceId: authedDeviceId,
+          volumes: check.volumes,
+          lastSyncAt: syncAt.toISOString(),
+        });
+        return;
+      }
+
+      if (msg.type === MSG.UPLOAD_PROGRESS) {
+        broadcastToUser(authedUserId, {
+          type: MSG.UPLOAD_PROGRESS,
+          deviceId: authedDeviceId,
+          transferId: msg.transferId,
+          bytesReceived: msg.bytesReceived,
+          totalSize: msg.totalSize,
+          status: msg.status,
+        });
+        return;
+      }
+
+      if (msg.type === MSG.DOWNLOAD_COMPLETE) {
+        const dl = activeDownloads.get(msg.transferId);
+        if (dl) {
+          activeDownloads.delete(msg.transferId);
+          if (msg.status === 'ok') dl.onComplete(msg);
+          else dl.onError(new Error(msg.error || 'Download failed on device'));
+        }
+        return;
+      }
+
+      if (RPC_RESPONSE_TYPES.has(msg.type) && msg.requestId) {
+        const pending = pendingRpcs.get(msg.requestId);
+        if (pending) {
+          clearTimeout(pending.timer);
+          pendingRpcs.delete(msg.requestId);
+          pending.resolve(msg);
+        }
+      }
+    });
+
+    ws.on('close', async (_code, reasonBuf) => {
+      clearTimeout(authTimer);
+      if (authedDeviceId) {
+        const current = activeAgents.get(authedDeviceId);
+        if (current && current.ws === ws) {
+          activeAgents.delete(authedDeviceId);
+          const reason = reasonBuf?.toString('utf8') || 'Connection closed';
+          await markDeviceOffline(authedDeviceId, authedUserId, reason);
+        }
+      }
+    });
+
+    ws.on('error', () => ws.terminate());
+  });
+
+  const watchdog = setInterval(async () => {
+    const nowMs = Date.now();
+    for (const [deviceId, entry] of activeAgents.entries()) {
+      if (nowMs - entry.lastHeartbeatMs > config.heartbeatTimeoutMs) {
+        console.warn(`[AgentHub] Heartbeat timeout for device ${deviceId}`);
+        activeAgents.delete(deviceId);
+        try { entry.ws.terminate(); } catch { /* ignore */ }
+        await markDeviceOffline(deviceId, entry.userId, 'Heartbeat timeout');
+      }
+    }
+  }, 15000);
+
+  wss.on('close', () => clearInterval(watchdog));
+  return wss;
+}
+
+export function closeAllAgents() {
+  for (const entry of activeAgents.values()) {
+    try { entry.ws.close(1001, 'Server restarting'); } catch { entry.ws.terminate(); }
+  }
+  activeAgents.clear();
+}

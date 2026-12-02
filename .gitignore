@@ -1,0 +1,9 @@
+node_modules/
+dist/
+.env
+.env.local
+android-storage-agent/.env
+android-storage-agent/device-credentials.json
+android-storage-agent/.agent.pid
+*.log
+.DS_Store

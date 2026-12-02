@@ -1,0 +1,17 @@
+{
+  "name": "pocketcloud",
+  "version": "1.0.0",
+  "private": true,
+  "description": "PocketCloud - Render Cloud Relay + Redmi 9 Power Storage Agent",
+  "scripts": {
+    "install:all": "npm --prefix backend install && npm --prefix frontend install && npm --prefix android-storage-agent install",
+    "build": "npm --prefix frontend run build",
+    "start": "node backend/src/index.js",
+    "dev:backend": "npm --prefix backend run dev",
+    "dev:frontend": "npm --prefix frontend run dev",
+    "test:milestone1": "node backend/tests/milestone1.test.js"
+  },
+  "engines": {
+    "node": ">=20.0.0"
+  }
+}

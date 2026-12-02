@@ -1,0 +1,192 @@
+import { MongoClient } from 'mongodb';
+import { config } from '../config.js';
+
+let clientInstance = null;
+let dbInstance = null;
+
+function createInMemoryDb() {
+  const stores = new Map();
+  const matchFilter = (doc, filter = {}) =>
+    Object.entries(filter).every(([k, v]) => {
+      if (v && typeof v === 'object' && !Array.isArray(v) && !(v instanceof Date)) {
+        if ('$ne' in v) return doc[k] !== v.$ne;
+        if ('$or' in v) return false;
+      }
+      return doc[k] === v;
+    });
+
+  const matchComplex = (doc, filter = {}) => {
+    if (filter.$or) {
+      return filter.$or.some((sub) => matchComplex(doc, sub)) &&
+        matchFilter(doc, Object.fromEntries(Object.entries(filter).filter(([k]) => k !== '$or')));
+    }
+    return Object.entries(filter).every(([k, v]) => {
+      if (v && typeof v === 'object' && !(v instanceof Date) && '$regex' in v) {
+        return new RegExp(v.$regex).test(String(doc[k] ?? ''));
+      }
+      if (v && typeof v === 'object' && !(v instanceof Date) && '$ne' in v) {
+        return doc[k] !== v.$ne;
+      }
+      return doc[k] === v;
+    });
+  };
+
+  const getStore = (name) => {
+    if (!stores.has(name)) stores.set(name, []);
+    return stores.get(name);
+  };
+
+  return {
+    command: async () => ({ ok: 1 }),
+    collection(name) {
+      const arr = getStore(name);
+      return {
+        createIndex: async () => name,
+        countDocuments: async (filter = {}) => arr.filter((d) => matchComplex(d, filter)).length,
+        findOne: async (filter = {}) => {
+          const found = arr.find((d) => matchComplex(d, filter));
+          return found ? structuredClone(found) : null;
+        },
+        find: (filter = {}) => {
+          let rows = arr.filter((d) => matchComplex(d, filter)).map((d) => structuredClone(d));
+          const cursor = {
+            sort(spec = {}) {
+              const entries = Object.entries(spec);
+              rows.sort((a, b) => {
+                for (const [k, dir] of entries) {
+                  const av = a[k] ?? '';
+                  const bv = b[k] ?? '';
+                  if (av < bv) return -1 * dir;
+                  if (av > bv) return 1 * dir;
+                }
+                return 0;
+              });
+              return cursor;
+            },
+            limit(n) {
+              rows = rows.slice(0, n);
+              return cursor;
+            },
+            toArray: async () => rows,
+          };
+          return cursor;
+        },
+        insertOne: async (doc) => {
+          arr.push(structuredClone(doc));
+          return { acknowledged: true, insertedId: doc._id || doc.id };
+        },
+        updateOne: async (filter, update, opts = {}) => {
+          const idx = arr.findIndex((d) => matchComplex(d, filter));
+          if (idx === -1) {
+            if (opts.upsert) {
+              const created = { ...(update.$setOnInsert || {}), ...(update.$set || {}) };
+              arr.push(structuredClone(created));
+              return { matchedCount: 0, modifiedCount: 0, upsertedCount: 1 };
+            }
+            return { matchedCount: 0, modifiedCount: 0 };
+          }
+          if (update.$set) Object.assign(arr[idx], structuredClone(update.$set));
+          return { matchedCount: 1, modifiedCount: 1 };
+        },
+        updateMany: async (filter, update) => {
+          let count = 0;
+          for (const d of arr) {
+            if (matchComplex(d, filter)) {
+              if (update.$set) Object.assign(d, structuredClone(update.$set));
+              count++;
+            }
+          }
+          return { matchedCount: count, modifiedCount: count };
+        },
+        deleteOne: async (filter) => {
+          const idx = arr.findIndex((d) => matchComplex(d, filter));
+          if (idx === -1) return { deletedCount: 0 };
+          arr.splice(idx, 1);
+          return { deletedCount: 1 };
+        },
+        deleteMany: async (filter) => {
+          let deleted = 0;
+          for (let i = arr.length - 1; i >= 0; i--) {
+            if (matchComplex(arr[i], filter)) {
+              arr.splice(i, 1);
+              deleted++;
+            }
+          }
+          return { deletedCount: deleted };
+        },
+      };
+    },
+  };
+}
+
+export async function getDb() {
+  if (dbInstance) return dbInstance;
+
+  if (config.useInMemoryDb) {
+    dbInstance = createInMemoryDb();
+    return dbInstance;
+  }
+
+  if (!config.mongodbUri) {
+    throw new Error('MONGODB_URI is not set. Configure MongoDB connection string.');
+  }
+
+  clientInstance = new MongoClient(config.mongodbUri, {
+    maxPoolSize: 10,
+    serverSelectionTimeoutMS: 10000,
+  });
+  await clientInstance.connect();
+  dbInstance = clientInstance.db(config.mongodbDbName);
+  return dbInstance;
+}
+
+export function getMongoClient() {
+  return clientInstance;
+}
+
+export async function col(name) {
+  const db = await getDb();
+  return db.collection(name);
+}
+
+export async function pingDb() {
+  const db = await getDb();
+  await db.command({ ping: 1 });
+}
+
+export async function initSchema() {
+  const db = await getDb();
+
+  await db.collection('users').createIndex({ email: 1 }, { unique: true });
+  await db.collection('users').createIndex({ id: 1 }, { unique: true });
+
+  await db.collection('devices').createIndex({ id: 1 }, { unique: true });
+  await db.collection('devices').createIndex({ user_id: 1 });
+
+  await db.collection('storage_volumes').createIndex({ id: 1 }, { unique: true });
+  await db.collection('storage_volumes').createIndex({ device_id: 1 });
+
+  await db.collection('pairing_codes').createIndex({ code: 1 }, { unique: true });
+
+  await db.collection('file_metadata_cache').createIndex({ id: 1 }, { unique: true });
+  await db.collection('file_metadata_cache').createIndex({ device_id: 1, volume_key: 1, parent_path: 1 });
+
+  await db.collection('transfers').createIndex({ id: 1 }, { unique: true });
+  await db.collection('transfers').createIndex({ user_id: 1, created_at: -1 });
+
+  await db.collection('shared_links').createIndex({ token: 1 }, { unique: true });
+  await db.collection('shared_links').createIndex({ user_id: 1 });
+
+  await db.collection('audit_logs').createIndex({ created_at: -1 });
+
+  // Reset any stale online devices to offline on server boot
+  await db.collection('devices').updateMany({ status: 'online' }, { $set: { status: 'offline' } });
+}
+
+export async function closeDb() {
+  if (clientInstance) {
+    await clientInstance.close();
+    clientInstance = null;
+  }
+  dbInstance = null;
+}

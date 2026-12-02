@@ -1,0 +1,18 @@
+{
+  "name": "pocketcloud-android-agent",
+  "version": "1.0.0",
+  "private": true,
+  "type": "module",
+  "description": "PocketCloud lightweight Termux/Node.js storage agent for Redmi 9 Power",
+  "scripts": {
+    "start": "node src/index.js",
+    "pair": "node scripts/pair-device.js"
+  },
+  "dependencies": {
+    "dotenv": "^16.4.7",
+    "ws": "^8.18.0"
+  },
+  "engines": {
+    "node": ">=18.16.0"
+  }
+}

@@ -36,6 +36,8 @@ In your GitHub repository (`Srinath-Badaveni/CLOUDORA`), go to **Settings -> Sec
 | `ANDROID_KEY_ALIAS` | Key alias (e.g., `cloudora`) |
 | `ANDROID_KEY_PASSWORD` | Key password (usually same as keystore password) |
 
+The client workflow still builds when these secrets are absent, but skips release publishing until signing is configured.
+
 ---
 
 ## 3. Release Tag & Asset Naming

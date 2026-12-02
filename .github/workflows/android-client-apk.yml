@@ -156,3 +156,15 @@ jobs:
           name: cloudora-client-release-apk
           path: android-client/release-out/cloudora-client-release.apk
           if-no-files-found: error
+
+      - name: Build Debug APK (fallback when signing secrets not set)
+        if: steps.signing.outputs.configured != 'true'
+        run: gradle :app:assembleDebug
+
+      - name: Upload Cloudora Client Debug APK Artifact (fallback)
+        if: steps.signing.outputs.configured != 'true'
+        uses: actions/upload-artifact@v4
+        with:
+          name: cloudora-client-debug-apk
+          path: android-client/app/build/outputs/apk/debug/app-debug.apk
+          if-no-files-found: error

@@ -166,6 +166,18 @@ jobs:
           path: android-agent/release-out/cloudora-agent-release.apk
           if-no-files-found: error
 
+      - name: Build Debug APK (fallback when signing secrets not set)
+        if: steps.signing.outputs.enabled != 'true'
+        run: gradle :app:assembleDebug
+
+      - name: Upload Debug APK Artifact (fallback)
+        if: steps.signing.outputs.enabled != 'true'
+        uses: actions/upload-artifact@v4
+        with:
+          name: pocketcloud-agent-debug-apk
+          path: android-agent/app/build/outputs/apk/debug/app-debug.apk
+          if-no-files-found: error
+
       - name: Upload Test & Lint Reports
         if: always()
         uses: actions/upload-artifact@v4

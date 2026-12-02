@@ -545,6 +545,41 @@ export const FilesPage: React.FC<Props> = ({
     return rows;
   }, [entries, gridCols]);
 
+  const dateSections = useMemo(() => {
+    if (sortBy !== 'modifiedAt') return null;
+    const today = new Date();
+    const yest = new Date(today);
+    yest.setDate(today.getDate() - 1);
+    const fmtYmd = (d: Date) =>
+      `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, '0')}-${String(d.getDate()).padStart(2, '0')}`;
+    const todayYmd = fmtYmd(today);
+    const yestYmd = fmtYmd(yest);
+
+    const groups = new Map<string, { key: string; label: string; items: FileEntry[] }>();
+    for (const e of entries) {
+      if (e.isDir) {
+        const g = groups.get('__folders__') || { key: '__folders__', label: 'Folders', items: [] };
+        g.items.push(e);
+        groups.set('__folders__', g);
+        continue;
+      }
+      const d = e.modifiedAt ? new Date(e.modifiedAt) : null;
+      const valid = d && !Number.isNaN(d.getTime());
+      const key = valid ? fmtYmd(d!) : 'unknown';
+      const label = !valid
+        ? 'Unknown Date'
+        : key === todayYmd
+          ? 'Today'
+          : key === yestYmd
+            ? 'Yesterday'
+            : d!.toLocaleDateString(undefined, { weekday: 'short', month: 'short', day: 'numeric', year: 'numeric' });
+      const g = groups.get(key) || { key, label, items: [] };
+      g.items.push(e);
+      groups.set(key, g);
+    }
+    return Array.from(groups.values());
+  }, [entries, sortBy]);
+
   const breadcrumbs = currentPath ? currentPath.split('/') : [];
 
   return (
@@ -994,63 +1029,153 @@ export const FilesPage: React.FC<Props> = ({
               <div className="c-file-row__date">Modified</div>
               <div style={{ textAlign: 'right' }}>Actions</div>
             </div>
-            <VirtualList
-              items={entries}
-              itemHeight={52}
-              getKey={(e) => e.relativePath}
-              renderItem={(e) => (
-                <FileRow
-                  entry={e}
-                  isOnline={isOnline}
-                  selected={selected.has(e.relativePath)}
-                  downloadUrl={downloadUrl(e)}
-                  onToggleSelect={handleToggleSelect}
-                  onOpen={handleOpenEntry}
-                  onShare={handleShareEntry}
-                  onRename={handleRenameEntry}
-                  onMove={handleMoveEntry}
-                  onDelete={handleDeleteEntry}
-                  onOpenMenu={setSheetEntry}
-                />
-              )}
-            />
+            {dateSections ? (
+              <div style={{ display: 'flex', flexDirection: 'column' }}>
+                {dateSections.map((sec) => (
+                  <React.Fragment key={sec.key}>
+                    <div
+                      style={{
+                        padding: '10px 12px 6px',
+                        fontSize: '0.82rem',
+                        fontWeight: 600,
+                        color: 'var(--text)',
+                        borderBottom: '1px solid var(--border-subtle)',
+                        display: 'flex',
+                        justifyContent: 'space-between',
+                        alignItems: 'center',
+                      }}
+                    >
+                      <span>{sec.label}</span>
+                      <span style={{ color: 'var(--muted)', fontSize: '0.75rem', fontWeight: 500 }}>
+                        {sec.items.length} {sec.items.length === 1 ? 'item' : 'items'}
+                      </span>
+                    </div>
+                    {sec.items.map((e) => (
+                      <FileRow
+                        key={e.relativePath}
+                        entry={e}
+                        isOnline={isOnline}
+                        selected={selected.has(e.relativePath)}
+                        downloadUrl={downloadUrl(e)}
+                        onToggleSelect={handleToggleSelect}
+                        onOpen={handleOpenEntry}
+                        onShare={handleShareEntry}
+                        onRename={handleRenameEntry}
+                        onMove={handleMoveEntry}
+                        onDelete={handleDeleteEntry}
+                        onOpenMenu={setSheetEntry}
+                      />
+                    ))}
+                  </React.Fragment>
+                ))}
+              </div>
+            ) : (
+              <VirtualList
+                items={entries}
+                itemHeight={52}
+                getKey={(e) => e.relativePath}
+                renderItem={(e) => (
+                  <FileRow
+                    entry={e}
+                    isOnline={isOnline}
+                    selected={selected.has(e.relativePath)}
+                    downloadUrl={downloadUrl(e)}
+                    onToggleSelect={handleToggleSelect}
+                    onOpen={handleOpenEntry}
+                    onShare={handleShareEntry}
+                    onRename={handleRenameEntry}
+                    onMove={handleMoveEntry}
+                    onDelete={handleDeleteEntry}
+                    onOpenMenu={setSheetEntry}
+                  />
+                )}
+              />
+            )}
           </div>
         ) : (
           <div ref={gridContainerRef}>
-            <VirtualList
-              items={gridRows}
-              itemHeight={gridRowHeight}
-              getKey={(row) => row.map((r) => r.relativePath).join('|')}
-              renderItem={(row) => (
-                <div
-                  style={{
-                    display: 'grid',
-                    gridTemplateColumns: `repeat(${gridCols}, minmax(0, 1fr))`,
-                    gap: 16,
-                    marginBottom: 16,
-                  }}
-                >
-                  {row.map((e) => (
-                    <FileCard
-                      key={e.relativePath}
-                      entry={e}
-                      deviceId={deviceId}
-                      isOnline={isOnline}
-                      selected={selected.has(e.relativePath)}
-                      downloadUrl={downloadUrl(e)}
-                      previewUrl={downloadUrl(e, true)}
-                      onToggleSelect={handleToggleSelect}
-                      onOpen={handleOpenEntry}
-                      onShare={handleShareEntry}
-                      onRename={handleRenameEntry}
-                      onMove={handleMoveEntry}
-                      onDelete={handleDeleteEntry}
-                      onOpenMenu={setSheetEntry}
-                    />
-                  ))}
-                </div>
-              )}
-            />
+            {dateSections ? (
+              <div style={{ display: 'flex', flexDirection: 'column', gap: 18 }}>
+                {dateSections.map((sec) => (
+                  <section key={sec.key} style={{ display: 'flex', flexDirection: 'column', gap: 10 }}>
+                    <div
+                      style={{
+                        display: 'flex',
+                        justifyContent: 'space-between',
+                        alignItems: 'center',
+                        padding: '2px 2px',
+                      }}
+                    >
+                      <span style={{ fontSize: '0.9rem', fontWeight: 600, color: 'var(--text)' }}>{sec.label}</span>
+                      <span style={{ fontSize: '0.76rem', color: 'var(--muted)' }}>
+                        {sec.items.length} {sec.items.length === 1 ? 'item' : 'items'}
+                      </span>
+                    </div>
+                    <div
+                      style={{
+                        display: 'grid',
+                        gridTemplateColumns: `repeat(${gridCols}, minmax(0, 1fr))`,
+                        gap: 16,
+                      }}
+                    >
+                      {sec.items.map((e) => (
+                        <FileCard
+                          key={e.relativePath}
+                          entry={e}
+                          deviceId={deviceId}
+                          isOnline={isOnline}
+                          selected={selected.has(e.relativePath)}
+                          downloadUrl={downloadUrl(e)}
+                          previewUrl={downloadUrl(e, true)}
+                          onToggleSelect={handleToggleSelect}
+                          onOpen={handleOpenEntry}
+                          onShare={handleShareEntry}
+                          onRename={handleRenameEntry}
+                          onMove={handleMoveEntry}
+                          onDelete={handleDeleteEntry}
+                          onOpenMenu={setSheetEntry}
+                        />
+                      ))}
+                    </div>
+                  </section>
+                ))}
+              </div>
+            ) : (
+              <VirtualList
+                items={gridRows}
+                itemHeight={gridRowHeight}
+                getKey={(row) => row.map((r) => r.relativePath).join('|')}
+                renderItem={(row) => (
+                  <div
+                    style={{
+                      display: 'grid',
+                      gridTemplateColumns: `repeat(${gridCols}, minmax(0, 1fr))`,
+                      gap: 16,
+                      marginBottom: 16,
+                    }}
+                  >
+                    {row.map((e) => (
+                      <FileCard
+                        key={e.relativePath}
+                        entry={e}
+                        deviceId={deviceId}
+                        isOnline={isOnline}
+                        selected={selected.has(e.relativePath)}
+                        downloadUrl={downloadUrl(e)}
+                        previewUrl={downloadUrl(e, true)}
+                        onToggleSelect={handleToggleSelect}
+                        onOpen={handleOpenEntry}
+                        onShare={handleShareEntry}
+                        onRename={handleRenameEntry}
+                        onMove={handleMoveEntry}
+                        onDelete={handleDeleteEntry}
+                        onOpenMenu={setSheetEntry}
+                      />
+                    ))}
+                  </div>
+                )}
+              />
+            )}
           </div>
         )}
       </Card>

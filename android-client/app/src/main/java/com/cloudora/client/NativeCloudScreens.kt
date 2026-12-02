@@ -12,6 +12,7 @@ import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.grid.GridCells
+import androidx.compose.foundation.lazy.grid.GridItemSpan
 import androidx.compose.foundation.lazy.grid.LazyVerticalGrid
 import androidx.compose.foundation.lazy.grid.items
 import androidx.compose.foundation.lazy.grid.rememberLazyGridState
@@ -47,6 +48,8 @@ import java.time.Instant
 import java.time.LocalDate
 import java.time.ZoneId
 import java.time.ZoneOffset
+import java.time.format.DateTimeFormatter
+import java.util.Locale
 import androidx.compose.ui.text.TextStyle
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.input.ImeAction
@@ -414,6 +417,36 @@ fun NativeCloudBrowserScreen(
     }
 
     val selectionMode = selectedPaths.isNotEmpty()
+    val dateSections by remember(filtered, sortBy) {
+        derivedStateOf {
+            if (sortBy != "date") return@derivedStateOf null
+            val zone = ZoneId.systemDefault()
+            val today = LocalDate.now(zone)
+            val yesterday = today.minusDays(1)
+            val fmt = DateTimeFormatter.ofPattern("EEE, MMM d, yyyy", Locale.getDefault())
+            val map = LinkedHashMap<String, MutableList<RemoteEntryDto>>()
+            val labels = mutableMapOf<String, String>()
+            for (e in filtered) {
+                if (e.isDir) {
+                    labels["__folders__"] = "Folders"
+                    map.getOrPut("__folders__") { mutableListOf() }.add(e)
+                    continue
+                }
+                val date = runCatching { Instant.parse(e.modifiedAt).atZone(zone).toLocalDate() }.getOrNull()
+                val key = date?.toString() ?: "unknown"
+                if (!labels.containsKey(key)) {
+                    labels[key] = when (date) {
+                        null -> "Unknown Date"
+                        today -> "Today"
+                        yesterday -> "Yesterday"
+                        else -> date.format(fmt)
+                    }
+                }
+                map.getOrPut(key) { mutableListOf() }.add(e)
+            }
+            map.entries.map { (k, v) -> Triple(k, labels[k] ?: k, v.toList()) }
+        }
+    }
 
     val callbacks = remember(selectionMode, currentPath, isOnline) {
         FileActionCallbacks(
@@ -513,58 +546,6 @@ fun NativeCloudBrowserScreen(
                     }
                 }
             } else {
-                // Collapsing Device & Storage Card
-                AnimatedVisibility(visible = !isScrolled) {
-                    CloudoraCard(contentPadding = PaddingValues(CloudoraSpacing.md)) {
-                        Row(
-                            modifier = Modifier.fillMaxWidth(),
-                            verticalAlignment = Alignment.CenterVertically,
-                            horizontalArrangement = Arrangement.spacedBy(CloudoraSpacing.md),
-                        ) {
-                            StorageRing(
-                                percent = usedPct,
-                                size = 64.dp,
-                                strokeWidth = 6.dp,
-                                label = "Storage used $usedPct%",
-                            )
-                            Column(modifier = Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(4.dp)) {
-                                Row(
-                                    verticalAlignment = Alignment.CenterVertically,
-                                    horizontalArrangement = Arrangement.spacedBy(CloudoraSpacing.xs),
-                                ) {
-                                    Text(
-                                        text = activeDevice?.deviceName ?: "No Redmi Paired",
-                                        style = MaterialTheme.typography.titleMedium,
-                                        color = palette.text,
-                                        maxLines = 1,
-                                        overflow = TextOverflow.Ellipsis,
-                                        modifier = Modifier.weight(1f, fill = false),
-                                    )
-                                    StatusPill(
-                                        text = if (isOnline) "Online" else "Offline",
-                                        tone = if (isOnline) StatusTone.Ok else StatusTone.Danger,
-                                        showDot = true,
-                                    )
-                                }
-                                Text(
-                                    text = if (activeVol != null && activeVol.totalBytes > 0) {
-                                        "${fmtBytes(activeVol.availableBytes)} free of ${fmtBytes(activeVol.totalBytes)}"
-                                    } else {
-                                        "Tap refresh to sync storage"
-                                    },
-                                    style = MaterialTheme.typography.bodySmall.merge(TabularStyle),
-                                    color = palette.muted,
-                                )
-                            }
-                            CloudoraIconButton(
-                                icon = Icons.Rounded.Refresh,
-                                contentDescription = "Refresh storage",
-                                onClick = onRefresh,
-                            )
-                        }
-                    }
-                }
-
                 // Sticky Search + Action Buttons
                 Row(
                     modifier = Modifier.fillMaxWidth(),
@@ -588,6 +569,11 @@ fun NativeCloudBrowserScreen(
                         contentDescription = if (isGrid) "List view" else "Grid view",
                         tinted = isGrid,
                         onClick = { isGrid = !isGrid },
+                    )
+                    CloudoraIconButton(
+                        icon = Icons.Rounded.Refresh,
+                        contentDescription = "Refresh files",
+                        onClick = onRefresh,
                     )
                 }
 
@@ -714,27 +700,69 @@ fun NativeCloudBrowserScreen(
                     horizontalArrangement = Arrangement.spacedBy(CloudoraSpacing.sm),
                     contentPadding = PaddingValues(bottom = 88.dp),
                 ) {
-                    items(
-                        items = filtered,
-                        key = { it.relativePath },
-                        contentType = { if (it.isDir) "dir" else it.mimeCategory },
-                    ) { item ->
-                        val encPath = remember(item.relativePath) { Uri.encode(item.relativePath) }
-                        val encDev = remember(activeDevice?.id) { Uri.encode(activeDevice?.id ?: "") }
-                        val encVol = remember(volumeKey) { Uri.encode(volumeKey) }
-                        val thumbUrl = "$baseUrl/api/files/thumbnail?deviceId=$encDev&volumeKey=$encVol&path=$encPath"
-                        val previewUrl = "$baseUrl/api/transfers/download?deviceId=$encDev&volumeKey=$encVol&path=$encPath&preview=1"
+                    val sections = dateSections
+                    if (sections != null) {
+                        for ((secKey, secLabel, secItems) in sections) {
+                            item(key = "hdr_$secKey", span = { GridItemSpan(maxLineSpan) }) {
+                                Row(
+                                    modifier = Modifier.fillMaxWidth().padding(top = 8.dp, bottom = 2.dp),
+                                    horizontalArrangement = Arrangement.SpaceBetween,
+                                    verticalAlignment = Alignment.CenterVertically,
+                                ) {
+                                    Text(secLabel, style = MaterialTheme.typography.titleSmall, color = palette.text, fontWeight = FontWeight.SemiBold)
+                                    Text(
+                                        "${secItems.size} ${if (secItems.size == 1) "item" else "items"}",
+                                        style = MaterialTheme.typography.labelSmall,
+                                        color = palette.muted,
+                                    )
+                                }
+                            }
+                            items(
+                                items = secItems,
+                                key = { it.relativePath },
+                                contentType = { if (it.isDir) "dir" else it.mimeCategory },
+                            ) { item ->
+                                val encPath = remember(item.relativePath) { Uri.encode(item.relativePath) }
+                                val encDev = remember(activeDevice?.id) { Uri.encode(activeDevice?.id ?: "") }
+                                val encVol = remember(volumeKey) { Uri.encode(volumeKey) }
+                                val thumbUrl = "$baseUrl/api/files/thumbnail?deviceId=$encDev&volumeKey=$encVol&path=$encPath"
+                                val previewUrl = "$baseUrl/api/transfers/download?deviceId=$encDev&volumeKey=$encVol&path=$encPath&preview=1"
 
-                        FileGridCard(
-                            item = item,
-                            thumbnailUrl = thumbUrl,
-                            previewUrl = previewUrl,
-                            imageLoader = imageLoader,
-                            isSelected = item.relativePath in selectedPaths,
-                            selectionMode = selectionMode,
-                            isOnline = isOnline,
-                            callbacks = callbacks,
-                        )
+                                FileGridCard(
+                                    item = item,
+                                    thumbnailUrl = thumbUrl,
+                                    previewUrl = previewUrl,
+                                    imageLoader = imageLoader,
+                                    isSelected = item.relativePath in selectedPaths,
+                                    selectionMode = selectionMode,
+                                    isOnline = isOnline,
+                                    callbacks = callbacks,
+                                )
+                            }
+                        }
+                    } else {
+                        items(
+                            items = filtered,
+                            key = { it.relativePath },
+                            contentType = { if (it.isDir) "dir" else it.mimeCategory },
+                        ) { item ->
+                            val encPath = remember(item.relativePath) { Uri.encode(item.relativePath) }
+                            val encDev = remember(activeDevice?.id) { Uri.encode(activeDevice?.id ?: "") }
+                            val encVol = remember(volumeKey) { Uri.encode(volumeKey) }
+                            val thumbUrl = "$baseUrl/api/files/thumbnail?deviceId=$encDev&volumeKey=$encVol&path=$encPath"
+                            val previewUrl = "$baseUrl/api/transfers/download?deviceId=$encDev&volumeKey=$encVol&path=$encPath&preview=1"
+
+                            FileGridCard(
+                                item = item,
+                                thumbnailUrl = thumbUrl,
+                                previewUrl = previewUrl,
+                                imageLoader = imageLoader,
+                                isSelected = item.relativePath in selectedPaths,
+                                selectionMode = selectionMode,
+                                isOnline = isOnline,
+                                callbacks = callbacks,
+                            )
+                        }
                     }
                 }
             } else {
@@ -743,18 +771,51 @@ fun NativeCloudBrowserScreen(
                     verticalArrangement = Arrangement.spacedBy(CloudoraSpacing.xs),
                     contentPadding = PaddingValues(bottom = 88.dp),
                 ) {
-                    items(
-                        items = filtered,
-                        key = { it.relativePath },
-                        contentType = { if (it.isDir) "dir" else it.mimeCategory },
-                    ) { item ->
-                        FileListRow(
-                            item = item,
-                            isSelected = item.relativePath in selectedPaths,
-                            selectionMode = selectionMode,
-                            isOnline = isOnline,
-                            callbacks = callbacks,
-                        )
+                    val sections = dateSections
+                    if (sections != null) {
+                        for ((secKey, secLabel, secItems) in sections) {
+                            item(key = "hdr_$secKey") {
+                                Row(
+                                    modifier = Modifier.fillMaxWidth().padding(top = 8.dp, bottom = 2.dp),
+                                    horizontalArrangement = Arrangement.SpaceBetween,
+                                    verticalAlignment = Alignment.CenterVertically,
+                                ) {
+                                    Text(secLabel, style = MaterialTheme.typography.titleSmall, color = palette.text, fontWeight = FontWeight.SemiBold)
+                                    Text(
+                                        "${secItems.size} ${if (secItems.size == 1) "item" else "items"}",
+                                        style = MaterialTheme.typography.labelSmall,
+                                        color = palette.muted,
+                                    )
+                                }
+                            }
+                            items(
+                                items = secItems,
+                                key = { it.relativePath },
+                                contentType = { if (it.isDir) "dir" else it.mimeCategory },
+                            ) { item ->
+                                FileListRow(
+                                    item = item,
+                                    isSelected = item.relativePath in selectedPaths,
+                                    selectionMode = selectionMode,
+                                    isOnline = isOnline,
+                                    callbacks = callbacks,
+                                )
+                            }
+                        }
+                    } else {
+                        items(
+                            items = filtered,
+                            key = { it.relativePath },
+                            contentType = { if (it.isDir) "dir" else it.mimeCategory },
+                        ) { item ->
+                            FileListRow(
+                                item = item,
+                                isSelected = item.relativePath in selectedPaths,
+                                selectionMode = selectionMode,
+                                isOnline = isOnline,
+                                callbacks = callbacks,
+                            )
+                        }
                     }
                 }
             }

@@ -524,6 +524,15 @@ class MainActivity : ComponentActivity() {
                             2 -> ServerSetupTab(
                                 currentUrl = serverUrl,
                                 isSignedIn = cookie != null,
+                                devices = cloudState.devices,
+                                selectedDeviceId = cloudState.activeDevId,
+                                volumeKey = cloudState.activeVolume,
+                                onRefreshStatus = {
+                                    val ck = cookie
+                                    if (ck != null && serverUrl.startsWith("http")) {
+                                        cloudViewModel.reloadCloud(serverUrl, ck, prefs, forceRefresh = true)
+                                    }
+                                },
                                 updateState = updateUiState,
                                 themePref = themePref,
                                 onSelectTheme = { next ->
@@ -924,6 +933,10 @@ class MainActivity : ComponentActivity() {
     private fun ServerSetupTab(
         currentUrl: String,
         isSignedIn: Boolean,
+        devices: List<DeviceDto>,
+        selectedDeviceId: String,
+        volumeKey: String,
+        onRefreshStatus: () -> Unit,
         updateState: UpdateUiState,
         themePref: ThemePreference,
         onSelectTheme: (ThemePreference) -> Unit,
@@ -946,6 +959,66 @@ class MainActivity : ComponentActivity() {
         ) {
             item {
                 Text("Server & Settings", style = MaterialTheme.typography.headlineSmall, color = palette.text)
+            }
+
+            item {
+                val activeDevice = devices.firstOrNull { it.id == selectedDeviceId } ?: devices.firstOrNull()
+                val isOnline = activeDevice?.status == "online"
+                val activeVol = activeDevice?.volumes?.firstOrNull { it.volumeKey == volumeKey }
+                val usedPct = if (activeVol != null && activeVol.totalBytes > 0) {
+                    ((activeVol.usedBytes * 100) / activeVol.totalBytes).toInt().coerceIn(0, 100)
+                } else 0
+
+                Text("AGENT STATUS", style = MaterialTheme.typography.labelSmall, color = palette.muted)
+                Spacer(Modifier.height(CloudoraSpacing.xs))
+                CloudoraCard(contentPadding = PaddingValues(CloudoraSpacing.md)) {
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(CloudoraSpacing.md),
+                    ) {
+                        StorageRing(
+                            percent = usedPct,
+                            size = 64.dp,
+                            strokeWidth = 6.dp,
+                            label = "Storage used $usedPct%",
+                        )
+                        Column(modifier = Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(4.dp)) {
+                            Row(
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.spacedBy(CloudoraSpacing.xs),
+                            ) {
+                                Text(
+                                    text = activeDevice?.deviceName ?: "No Redmi Paired",
+                                    style = MaterialTheme.typography.titleMedium,
+                                    color = palette.text,
+                                    maxLines = 1,
+                                    overflow = TextOverflow.Ellipsis,
+                                    modifier = Modifier.weight(1f, fill = false),
+                                )
+                                StatusPill(
+                                    text = if (isOnline) "Online" else "Offline",
+                                    tone = if (isOnline) StatusTone.Ok else StatusTone.Danger,
+                                    showDot = true,
+                                )
+                            }
+                            Text(
+                                text = if (activeVol != null && activeVol.totalBytes > 0) {
+                                    "${fmtBytes(activeVol.availableBytes)} free of ${fmtBytes(activeVol.totalBytes)}"
+                                } else {
+                                    "Tap refresh to sync storage"
+                                },
+                                style = MaterialTheme.typography.bodySmall.merge(TabularStyle),
+                                color = palette.muted,
+                            )
+                        }
+                        CloudoraIconButton(
+                            icon = Icons.Rounded.Refresh,
+                            contentDescription = "Refresh status",
+                            onClick = onRefreshStatus,
+                        )
+                    }
+                }
             }
 
             item {

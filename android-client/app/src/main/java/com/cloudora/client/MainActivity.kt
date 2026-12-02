@@ -329,6 +329,7 @@ class MainActivity : ComponentActivity() {
                 var activeDevId by remember { mutableStateOf(prefs.getTargetDevice()) }
                 var activeVolume by remember { mutableStateOf("internal") }
                 var currentPath by remember { mutableStateOf("") }
+                var activeCategory by remember { mutableStateOf("all") }
                 var entries by remember { mutableStateOf<List<RemoteEntryDto>>(emptyList()) }
                 var stale by remember { mutableStateOf(false) }
                 var loadingFiles by remember { mutableStateOf(false) }
@@ -352,8 +353,17 @@ class MainActivity : ComponentActivity() {
                         } else {
                             devs.firstOrNull { it.status == "online" }?.id ?: devs.firstOrNull()?.id ?: ""
                         }
+                        val isCategoryFiltered = activeCategory != "all"
                         val listRes = if (devId.isNotBlank()) {
-                            CloudApiClient.listFiles(serverUrl, ck, devId, activeVolume, currentPath)
+                            CloudApiClient.listFiles(
+                                serverUrl = serverUrl,
+                                cookie = ck,
+                                deviceId = devId,
+                                volumeKey = activeVolume,
+                                path = if (isCategoryFiltered) "" else currentPath,
+                                recursive = isCategoryFiltered,
+                                category = activeCategory,
+                            )
                         } else {
                             Result.failure(IllegalStateException("No Redmi device paired yet"))
                         }
@@ -375,7 +385,7 @@ class MainActivity : ComponentActivity() {
                     }
                 }
 
-                LaunchedEffect(cookie, serverUrl, activeVolume, currentPath) {
+                LaunchedEffect(cookie, serverUrl, activeVolume, currentPath, activeCategory) {
                     if (cookie != null && serverUrl.startsWith("http")) {
                         reloadCloud()
                     }
@@ -418,6 +428,8 @@ class MainActivity : ComponentActivity() {
                                     onSelectVolume = { activeVolume = it; currentPath = "" },
                                     currentPath = currentPath,
                                     onNavigatePath = { currentPath = it },
+                                    category = activeCategory,
+                                    onSelectCategory = { activeCategory = it },
                                     entries = entries,
                                     stale = stale,
                                     loading = loadingFiles,

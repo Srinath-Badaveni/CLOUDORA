@@ -186,6 +186,8 @@ fun NativeCloudBrowserScreen(
     onSelectVolume: (String) -> Unit,
     currentPath: String,
     onNavigatePath: (String) -> Unit,
+    category: String,
+    onSelectCategory: (String) -> Unit,
     entries: List<RemoteEntryDto>,
     stale: Boolean,
     loading: Boolean,
@@ -201,7 +203,6 @@ fun NativeCloudBrowserScreen(
     onDelete: (RemoteEntryDto) -> Unit,
 ) {
     var search by remember { mutableStateOf("") }
-    var category by remember { mutableStateOf("all") }
     var sortBy by remember { mutableStateOf("name") }
     var sortAsc by remember { mutableStateOf(true) }
     var isGrid by remember { mutableStateOf(false) }
@@ -219,9 +220,9 @@ fun NativeCloudBrowserScreen(
             val matchSearch = search.isBlank() || e.name.contains(search.trim(), ignoreCase = true)
             val matchCat = when (category) {
                 "all" -> true
-                "image" -> e.isDir || e.mimeCategory == "image"
-                "video" -> e.isDir || e.mimeCategory == "video"
-                "document" -> e.isDir || e.mimeCategory in setOf("pdf", "text", "document")
+                "image" -> !e.isDir && e.mimeCategory == "image"
+                "video" -> !e.isDir && e.mimeCategory == "video"
+                "document" -> !e.isDir && e.mimeCategory in setOf("pdf", "text", "document")
                 else -> true
             }
             matchSearch && matchCat
@@ -321,10 +322,10 @@ fun NativeCloudBrowserScreen(
             ) {
                 FilterChip(selected = volumeKey == "internal", onClick = { onSelectVolume("internal") }, label = { Text("Internal") })
                 FilterChip(selected = volumeKey == "microsd", onClick = { onSelectVolume("microsd") }, label = { Text("SD Card") })
-                FilterChip(selected = category == "all", onClick = { category = "all" }, label = { Text("All") })
-                FilterChip(selected = category == "image", onClick = { category = "image"; isGrid = true }, label = { Text("Photos") })
-                FilterChip(selected = category == "video", onClick = { category = "video"; isGrid = true }, label = { Text("Videos") })
-                FilterChip(selected = category == "document", onClick = { category = "document"; isGrid = false }, label = { Text("Docs") })
+                FilterChip(selected = category == "all", onClick = { onSelectCategory("all") }, label = { Text("All") })
+                FilterChip(selected = category == "image", onClick = { onSelectCategory("image"); isGrid = true }, label = { Text("Photos") })
+                FilterChip(selected = category == "video", onClick = { onSelectCategory("video"); isGrid = true }, label = { Text("Videos") })
+                FilterChip(selected = category == "document", onClick = { onSelectCategory("document"); isGrid = false }, label = { Text("Docs") })
                 AssistChip(
                     onClick = {
                         if (sortBy == "name") sortBy = "size"

@@ -73,6 +73,100 @@ async function updateMetadataCache(deviceId, volumeKey, parentPath, entries) {
   }
 }
 
+function matchesCategory(entry, category = "all") {
+  if (!category || category === "all") return true;
+  if (entry.isDir) return false;
+  if (category === "document") {
+    return ["pdf", "text", "document"].includes(entry.mimeCategory);
+  }
+  return entry.mimeCategory === category;
+}
+
+function sortFileEntries(entries, sortBy = "name", sortOrder = "asc") {
+  const mult = sortOrder === "desc" ? -1 : 1;
+  return [...entries].sort((a, b) => {
+    const dirDiff = (a.isDir ? 0 : 1) - (b.isDir ? 0 : 1);
+    if (dirDiff !== 0) return dirDiff;
+    if (sortBy === "size") return (Number(a.size || 0) - Number(b.size || 0)) * mult;
+    if (sortBy === "modifiedAt" || sortBy === "date") {
+      return (new Date(a.modifiedAt || 0).getTime() - new Date(b.modifiedAt || 0).getTime()) * mult;
+    }
+    if (sortBy === "type") {
+      return String(a.mimeCategory || "").localeCompare(String(b.mimeCategory || "")) * mult;
+    }
+    return String(a.name || "").localeCompare(String(b.name || ""), undefined, { sensitivity: "base" }) * mult;
+  });
+}
+
+async function listRecursiveOnline(deviceId, volumeKey, rootPath, search, category, sortBy, sortOrder) {
+  const queue = [rootPath];
+  const visited = new Set();
+  const collected = [];
+  let volumeStatus = "unknown";
+  const MAX_DIRS = 250;
+  const MAX_FILES = 10000;
+  const searchLower = String(search || "").trim().toLowerCase();
+
+  while (queue.length > 0 && visited.size < MAX_DIRS && collected.length < MAX_FILES) {
+    const batch = [];
+    while (batch.length < 3 && queue.length > 0 && visited.size + batch.length < MAX_DIRS) {
+      const next = queue.shift();
+      if (!visited.has(next)) {
+        visited.add(next);
+        batch.push(next);
+      }
+    }
+    if (batch.length === 0) break;
+
+    const results = await Promise.all(
+      batch.map((dirPath) =>
+        sendDeviceRpc(deviceId, {
+          type: MSG.LIST_FILES,
+          volumeKey,
+          path: dirPath,
+          search: "",
+          sortBy: "name",
+          sortOrder: "asc",
+          page: 1,
+          pageSize: 500,
+        }).then((rpcRes) => ({ dirPath, rpcRes })),
+      ),
+    );
+
+    for (const { dirPath, rpcRes } of results) {
+      if (rpcRes.status !== "ok") {
+        const errMsg = rpcRes.error || "Failed to list files";
+        if (dirPath === rootPath && /not mounted|not accessible|permission/i.test(errMsg)) {
+          return { volumeUnavailable: true, volumeError: errMsg, entries: [], volumeStatus: "permission_required" };
+        }
+        continue;
+      }
+      if (rpcRes.volumeStatus) volumeStatus = rpcRes.volumeStatus;
+      const dirEntries = rpcRes.entries || [];
+      await updateMetadataCache(deviceId, volumeKey, dirPath, dirEntries);
+
+      for (const e of dirEntries) {
+        if (e.isDir) {
+          if (e.relativePath && !visited.has(e.relativePath)) {
+            queue.push(e.relativePath);
+          }
+        } else if (matchesCategory(e, category)) {
+          if (!searchLower || String(e.name || "").toLowerCase().includes(searchLower)) {
+            collected.push(e);
+            if (collected.length >= MAX_FILES) break;
+          }
+        }
+      }
+    }
+  }
+
+  return {
+    volumeUnavailable: false,
+    entries: sortFileEntries(collected, sortBy, sortOrder),
+    volumeStatus,
+  };
+}
+
 router.get("/list", requireAuth, async (req, res) => {
   try {
     const {
@@ -84,6 +178,8 @@ router.get("/list", requireAuth, async (req, res) => {
       sortOrder = "asc",
       page = "1",
       pageSize = "100",
+      recursive = "false",
+      category = "all",
     } = req.query;
     if (!deviceId || !["internal", "microsd"].includes(volumeKey)) {
       return res
@@ -95,6 +191,84 @@ router.get("/list", requireAuth, async (req, res) => {
 
     await assertDeviceOwnership(deviceId, req.session.userId);
     const cleanPath = validateRelativePathParam(String(path));
+    const isRecursive = String(recursive) === "true";
+
+    if (isRecursive) {
+      if (isDeviceConnected(deviceId)) {
+        const rec = await listRecursiveOnline(
+          deviceId,
+          volumeKey,
+          cleanPath,
+          String(search),
+          String(category),
+          String(sortBy),
+          String(sortOrder),
+        );
+        if (rec.volumeUnavailable) {
+          return res.json({
+            stale: false,
+            deviceOnline: true,
+            volumeUnavailable: true,
+            volumeError: rec.volumeError,
+            volumeKey,
+            path: cleanPath,
+            recursive: true,
+            entries: [],
+            totalCount: 0,
+            volumeStatus: rec.volumeStatus,
+          });
+        }
+        return res.json({
+          stale: false,
+          deviceOnline: true,
+          volumeKey,
+          path: cleanPath,
+          recursive: true,
+          entries: rec.entries,
+          totalCount: rec.entries.length,
+          volumeStatus: rec.volumeStatus,
+        });
+      }
+
+      const cacheCol = await col("file_metadata_cache");
+      const rows = await cacheCol
+        .find({
+          device_id: deviceId,
+          volume_key: volumeKey,
+          is_dir: false,
+        })
+        .toArray();
+      const searchLower = String(search).trim().toLowerCase();
+      const prefix = cleanPath ? `${cleanPath}/` : "";
+      const entries = sortFileEntries(
+        rows
+          .filter((r) => !prefix || String(r.relative_path || "").startsWith(prefix))
+          .filter((r) => !searchLower || String(r.name || "").toLowerCase().includes(searchLower))
+          .map((r) => ({
+            name: r.name,
+            relativePath: r.relative_path,
+            volumeKey: r.volume_key,
+            isDir: false,
+            size: Number(r.size),
+            modifiedAt: r.modified_at,
+            mimeCategory: r.mime_category,
+            available: false,
+          }))
+          .filter((e) => matchesCategory(e, String(category))),
+        String(sortBy),
+        String(sortOrder),
+      );
+      return res.json({
+        stale: true,
+        deviceOnline: false,
+        volumeKey,
+        path: cleanPath,
+        recursive: true,
+        entries,
+        totalCount: entries.length,
+        volumeStatus: "offline",
+      });
+    }
 
     if (isDeviceConnected(deviceId)) {
       const rpcRes = await sendDeviceRpc(deviceId, {

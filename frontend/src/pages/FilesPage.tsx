@@ -79,13 +79,16 @@ export const FilesPage: React.FC<Props> = ({
     setLoading(true);
     setError('');
     try {
+      const isCategoryFiltered = activeCategory !== 'all';
       const qs = new URLSearchParams({
         deviceId,
         volumeKey,
-        path: currentPath,
+        path: isCategoryFiltered ? '' : currentPath,
         search,
         sortBy,
         sortOrder,
+        recursive: isCategoryFiltered ? 'true' : 'false',
+        category: activeCategory,
       });
       const data = await apiFetch<{
         entries: FileEntry[];
@@ -97,9 +100,9 @@ export const FilesPage: React.FC<Props> = ({
         setError(data.volumeError);
       }
       let list = data.entries || [];
-      if (activeCategory !== 'all') {
+      if (isCategoryFiltered) {
         list = list.filter((e) => {
-          if (e.isDir) return true;
+          if (e.isDir) return false;
           if (activeCategory === 'document') {
             return ['pdf', 'text', 'document'].includes(e.mimeCategory);
           }

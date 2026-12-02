@@ -120,10 +120,13 @@ object CloudApiClient {
         search: String = "",
         sortBy: String = "name",
         sortOrder: String = "asc",
+        recursive: Boolean = false,
+        category: String = "all",
     ): Result<Pair<List<RemoteEntryDto>, Boolean>> {
         val base = serverUrl.trim().trimEnd('/')
         val url = "$base/api/files/list?deviceId=${enc(deviceId)}&volumeKey=${enc(volumeKey)}" +
-            "&path=${enc(path)}&search=${enc(search)}&sortBy=${enc(sortBy)}&sortOrder=${enc(sortOrder)}&pageSize=250"
+            "&path=${enc(path)}&search=${enc(search)}&sortBy=${enc(sortBy)}&sortOrder=${enc(sortOrder)}" +
+            "&recursive=$recursive&category=${enc(category)}&pageSize=250"
         return runCatching {
             val req = Request.Builder().url(url).header("Cookie", cookie).get().build()
             http.newCall(req).execute().use { resp ->

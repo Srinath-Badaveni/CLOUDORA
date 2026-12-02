@@ -1,4 +1,4 @@
-import React, { useEffect, useRef, useState } from 'react';
+import React, { useEffect, useState } from 'react';
 import {
   Download, Eye, File, FileText, Folder, Image as ImageIcon,
   MoreHorizontal, Move, Pencil, Play, Share2, Trash2, Video,
@@ -6,10 +6,21 @@ import {
 import { formatBytes } from '../api/client';
 import { FileEntry } from '../types';
 
+const IMAGE_EXTS = /\.(jpe?g|png|gif|webp|bmp|svg|avif|heic|heif)$/i;
+const VIDEO_EXTS = /\.(mp4|mkv|webm|mov|avi|m4v|3gp)$/i;
+
+export function isImageEntry(entry: FileEntry): boolean {
+  return !entry.isDir && (entry.mimeCategory === 'image' || IMAGE_EXTS.test(entry.name));
+}
+
+export function isVideoEntry(entry: FileEntry): boolean {
+  return !entry.isDir && (entry.mimeCategory === 'video' || VIDEO_EXTS.test(entry.name));
+}
+
 export function EntryTypeIcon({ entry, size = 20 }: { entry: FileEntry; size?: number }) {
   if (entry.isDir) return <Folder size={size} strokeWidth={1.75} color="var(--accent)" />;
-  if (entry.mimeCategory === 'image') return <ImageIcon size={size} strokeWidth={1.75} color="var(--ok)" />;
-  if (entry.mimeCategory === 'video') return <Video size={size} strokeWidth={1.75} color="var(--accent-2)" />;
+  if (isImageEntry(entry)) return <ImageIcon size={size} strokeWidth={1.75} color="var(--ok)" />;
+  if (isVideoEntry(entry)) return <Video size={size} strokeWidth={1.75} color="var(--accent-2)" />;
   if (entry.mimeCategory === 'pdf') return <FileText size={size} strokeWidth={1.75} color="var(--danger)" />;
   if (entry.mimeCategory === 'text' || entry.mimeCategory === 'document') {
     return <FileText size={size} strokeWidth={1.75} color="var(--warn)" />;
@@ -23,6 +34,7 @@ interface FileCardProps {
   isOnline: boolean;
   selected: boolean;
   downloadUrl: string;
+  previewUrl: string;
   onToggleSelect: (path: string, checked: boolean) => void;
   onOpen: (entry: FileEntry) => void;
   onShare: (entry: FileEntry) => void;
@@ -39,6 +51,7 @@ export const FileCard: React.FC<FileCardProps> = React.memo(
     isOnline,
     selected,
     downloadUrl,
+    previewUrl,
     onToggleSelect,
     onOpen,
     onShare,
@@ -47,36 +60,22 @@ export const FileCard: React.FC<FileCardProps> = React.memo(
     onDelete,
     onOpenMenu,
   }) => {
-    const thumbRef = useRef<HTMLDivElement>(null);
-    const [inView, setInView] = useState(false);
-    const [thumbFailed, setThumbFailed] = useState(false);
+    const isImage = isImageEntry(entry);
+    const isVideo = isVideoEntry(entry);
+    const isMedia = isImage || isVideo;
+
+    const thumbSrc = `/api/files/thumbnail?deviceId=${encodeURIComponent(deviceId)}&volumeKey=${encodeURIComponent(entry.volumeKey)}&path=${encodeURIComponent(entry.relativePath)}`;
+    const [imgStage, setImgStage] = useState<'thumb' | 'preview' | 'failed'>('thumb');
 
     useEffect(() => {
-      const el = thumbRef.current;
-      if (!el || typeof IntersectionObserver === 'undefined') {
-        setInView(true);
-        return;
-      }
-      const obs = new IntersectionObserver(
-        (items) => {
-          if (items.some((i) => i.isIntersecting)) {
-            setInView(true);
-            obs.disconnect();
-          }
-        },
-        { rootMargin: '160px' }
-      );
-      obs.observe(el);
-      return () => obs.disconnect();
-    }, []);
+      setImgStage('thumb');
+    }, [thumbSrc, isOnline]);
 
-    const isMedia = !entry.isDir && (entry.mimeCategory === 'image' || entry.mimeCategory === 'video');
-    const thumbSrc = `/api/files/thumbnail?deviceId=${encodeURIComponent(deviceId)}&volumeKey=${encodeURIComponent(entry.volumeKey)}&path=${encodeURIComponent(entry.relativePath)}`;
+    const activeSrc = imgStage === 'thumb' ? thumbSrc : previewUrl;
 
     return (
       <article className={`c-file-card ${selected ? 'is-selected' : ''}`}>
         <div
-          ref={thumbRef}
           className="c-file-card__thumb"
           onClick={() => onOpen(entry)}
           role="button"
@@ -107,22 +106,28 @@ export const FileCard: React.FC<FileCardProps> = React.memo(
             }}
           />
 
-          {isMedia && isOnline && inView && !thumbFailed ? (
+          {isMedia && isOnline && imgStage !== 'failed' ? (
             <img
-              src={thumbSrc}
+              src={activeSrc}
               alt={entry.name}
               width={240}
               height={180}
               loading="lazy"
               decoding="async"
               sizes="(max-width: 600px) 160px, 240px"
-              onError={() => setThumbFailed(true)}
+              onError={() => {
+                if (imgStage === 'thumb' && isImage) {
+                  setImgStage('preview');
+                } else {
+                  setImgStage('failed');
+                }
+              }}
             />
           ) : (
             <EntryTypeIcon entry={entry} size={42} />
           )}
 
-          {entry.mimeCategory === 'video' && (
+          {isVideo && (
             <>
               <div
                 style={{

@@ -63,12 +63,12 @@ export const FilesPage: React.FC<Props> = ({
   const [error, setError] = useState('');
   const [search, setSearch] = useState('');
   const [debouncedSearch, setDebouncedSearch] = useState('');
-  const [sortBy, setSortBy] = useState<SortBy>('name');
-  const [sortOrder, setSortOrder] = useState<'asc' | 'desc'>('asc');
+  const [sortBy, setSortBy] = useState<SortBy>('modifiedAt');
+  const [sortOrder, setSortOrder] = useState<'asc' | 'desc'>('desc');
+  const [gotoDate, setGotoDate] = useState('');
+  const [dateFilterMode, setDateFilterMode] = useState<'exact' | 'upto'>('exact');
   const [sortMenuOpen, setSortMenuOpen] = useState(false);
-  const [layout, setLayout] = useState<'list' | 'grid'>(
-    categoryFilter === 'image' || categoryFilter === 'video' ? 'grid' : 'list'
-  );
+  const [layout, setLayout] = useState<'list' | 'grid'>('grid');
   const [selected, setSelected] = useState<Set<string>>(new Set());
   const [uploadJobs, setUploadJobs] = useState<UploadJob[]>([]);
   const [autoRetry, setAutoRetry] = useState<boolean>(() => localStorage.getItem('cloudora_auto_retry') !== 'false');
@@ -88,6 +88,7 @@ export const FilesPage: React.FC<Props> = ({
   const [sharePasscode, setSharePasscode] = useState('');
   const [deleteTargets, setDeleteTargets] = useState<string[] | null>(null);
   const [gridCols, setGridCols] = useState(4);
+  const [gridRowHeight, setGridRowHeight] = useState(252);
 
   const fileInputRef = useRef<HTMLInputElement>(null);
   const folderInputRef = useRef<HTMLInputElement>(null);
@@ -104,10 +105,6 @@ export const FilesPage: React.FC<Props> = ({
   useEffect(() => {
     setActiveCategory(categoryFilter || 'all');
   }, [categoryFilter]);
-
-  useEffect(() => {
-    setLayout(activeCategory === 'image' || activeCategory === 'video' ? 'grid' : 'list');
-  }, [activeCategory]);
 
   useEffect(() => {
     if (!deviceId && activeDevices[0]?.id) {
@@ -130,8 +127,13 @@ export const FilesPage: React.FC<Props> = ({
     const el = gridContainerRef.current;
     if (!el || typeof ResizeObserver === 'undefined') return;
     const updateCols = (width: number) => {
-      const minCard = width < 640 ? 160 : 210;
-      setGridCols(Math.max(2, Math.floor((width + 16) / (minCard + 16))));
+      if (width <= 0) return;
+      const minCard = width < 640 ? 156 : 204;
+      const cols = Math.max(2, Math.floor((width + 16) / (minCard + 16)));
+      const cardW = (width - (cols - 1) * 16) / cols;
+      const cardH = Math.round(cardW * 0.75) + 64 + 16;
+      setGridCols(cols);
+      setGridRowHeight(Math.max(190, cardH));
     };
     updateCols(el.clientWidth);
     const obs = new ResizeObserver((items) => {
@@ -139,7 +141,7 @@ export const FilesPage: React.FC<Props> = ({
     });
     obs.observe(el);
     return () => obs.disconnect();
-  }, [layout]);
+  }, [layout, loading, entries.length]);
 
   const loadFiles = useCallback(async (forceRefresh = false) => {
     if (!deviceId) return;
@@ -178,6 +180,15 @@ export const FilesPage: React.FC<Props> = ({
           return e.mimeCategory === activeCategory;
         });
       }
+      if (gotoDate) {
+        list = list.filter((e) => {
+          if (e.isDir || !e.modifiedAt) return false;
+          const d = new Date(e.modifiedAt);
+          if (Number.isNaN(d.getTime())) return false;
+          const localYmd = `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, '0')}-${String(d.getDate()).padStart(2, '0')}`;
+          return dateFilterMode === 'exact' ? localYmd === gotoDate : localYmd <= gotoDate;
+        });
+      }
       setEntries(list);
       setStale(Boolean(data.stale));
       setSelected(new Set());
@@ -186,7 +197,7 @@ export const FilesPage: React.FC<Props> = ({
     } finally {
       setLoading(false);
     }
-  }, [deviceId, volumeKey, currentPath, debouncedSearch, sortBy, sortOrder, activeCategory]);
+  }, [deviceId, volumeKey, currentPath, debouncedSearch, sortBy, sortOrder, activeCategory, gotoDate, dateFilterMode]);
 
   useEffect(() => {
     loadFiles();
@@ -644,6 +655,37 @@ export const FilesPage: React.FC<Props> = ({
                 ]}
               />
 
+              <div style={{ display: 'flex', alignItems: 'center', gap: 6 }}>
+                <input
+                  type="date"
+                  value={gotoDate}
+                  onChange={(e) => setGotoDate(e.target.value)}
+                  aria-label="Go to date"
+                  title="Go to date"
+                  style={{ padding: '5px 8px', fontSize: '0.8rem', height: 32 }}
+                />
+                {gotoDate && (
+                  <>
+                    <Button
+                      variant="secondary"
+                      size="sm"
+                      onClick={() => setDateFilterMode((m) => (m === 'exact' ? 'upto' : 'exact'))}
+                      title="Toggle between exact date and jump to date & older"
+                    >
+                      {dateFilterMode === 'exact' ? 'On date' : '≤ Date'}
+                    </Button>
+                    <Button
+                      variant="ghost"
+                      size="sm"
+                      onClick={() => setGotoDate('')}
+                      aria-label="Clear date filter"
+                    >
+                      ×
+                    </Button>
+                  </>
+                )}
+              </div>
+
               <div style={{ position: 'relative' }}>
                 <Button
                   variant="secondary"
@@ -977,7 +1019,7 @@ export const FilesPage: React.FC<Props> = ({
           <div ref={gridContainerRef}>
             <VirtualList
               items={gridRows}
-              itemHeight={240}
+              itemHeight={gridRowHeight}
               getKey={(row) => row.map((r) => r.relativePath).join('|')}
               renderItem={(row) => (
                 <div
@@ -996,6 +1038,7 @@ export const FilesPage: React.FC<Props> = ({
                       isOnline={isOnline}
                       selected={selected.has(e.relativePath)}
                       downloadUrl={downloadUrl(e)}
+                      previewUrl={downloadUrl(e, true)}
                       onToggleSelect={handleToggleSelect}
                       onOpen={handleOpenEntry}
                       onShare={handleShareEntry}

@@ -13,6 +13,11 @@ import androidx.compose.material.icons.rounded.*
 import androidx.compose.material3.*
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.Immutable
+import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.remember
+import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
@@ -63,11 +68,27 @@ fun CategoryIconBadge(isDir: Boolean, category: String, large: Boolean) {
     }
 }
 
+private val IMAGE_EXTENSIONS = setOf("jpg", "jpeg", "png", "gif", "webp", "bmp", "heic", "heif", "svg", "avif")
+private val VIDEO_EXTENSIONS = setOf("mp4", "mkv", "webm", "mov", "avi", "m4v", "3gp")
+
+private fun RemoteEntryDto.isImageFile(): Boolean {
+    if (isDir) return false
+    val ext = name.substringAfterLast('.', "").lowercase()
+    return mimeCategory == "image" || ext in IMAGE_EXTENSIONS
+}
+
+private fun RemoteEntryDto.isVideoFile(): Boolean {
+    if (isDir) return false
+    val ext = name.substringAfterLast('.', "").lowercase()
+    return mimeCategory == "video" || ext in VIDEO_EXTENSIONS
+}
+
 @OptIn(ExperimentalFoundationApi::class)
 @Composable
 fun FileGridCard(
     item: RemoteEntryDto,
     thumbnailUrl: String?,
+    previewUrl: String?,
     imageLoader: ImageLoader,
     isSelected: Boolean,
     selectionMode: Boolean,
@@ -76,9 +97,13 @@ fun FileGridCard(
     modifier: Modifier = Modifier,
 ) {
     val palette = CloudoraTheme.palette
-    val isMedia = !item.isDir && (item.mimeCategory == "image" || item.mimeCategory == "video")
+    val isImage = item.isImageFile()
+    val isVideo = item.isVideoFile()
+    val isMedia = isImage || isVideo
     val borderColor = if (isSelected) palette.accent else palette.border
     val bgColor = if (isSelected) palette.surface3 else palette.surface
+    var usePreviewFallback by remember(thumbnailUrl, isOnline) { mutableStateOf(false) }
+    val activeUrl = if (usePreviewFallback && isImage && !previewUrl.isNullOrBlank()) previewUrl else thumbnailUrl
 
     Surface(
         shape = CardShape,
@@ -100,10 +125,10 @@ fun FileGridCard(
                     .background(palette.surface2),
                 contentAlignment = Alignment.Center,
             ) {
-                if (isMedia && isOnline && thumbnailUrl != null) {
+                if (isMedia && isOnline && activeUrl != null) {
                     SubcomposeAsyncImage(
                         model = ImageRequest.Builder(LocalContext.current)
-                            .data(thumbnailUrl)
+                            .data(activeUrl)
                             .size(Size(360, 270))
                             .crossfade(150)
                             .build(),
@@ -115,14 +140,21 @@ fun FileGridCard(
                             ShimmerBox(modifier = Modifier.fillMaxSize(), shape = RoundedCornerShape(0.dp))
                         },
                         error = {
-                            CategoryIconBadge(item.isDir, item.mimeCategory, large = true)
+                            if (!usePreviewFallback && isImage && !previewUrl.isNullOrBlank()) {
+                                LaunchedEffect(thumbnailUrl) {
+                                    usePreviewFallback = true
+                                }
+                                ShimmerBox(modifier = Modifier.fillMaxSize(), shape = RoundedCornerShape(0.dp))
+                            } else {
+                                CategoryIconBadge(item.isDir, item.mimeCategory, large = true)
+                            }
                         },
                     )
                 } else {
                     CategoryIconBadge(item.isDir, item.mimeCategory, large = true)
                 }
 
-                if (item.mimeCategory == "video") {
+                if (isVideo) {
                     Box(
                         modifier = Modifier
                             .size(40.dp)

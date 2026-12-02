@@ -1,6 +1,7 @@
 package com.cloudora.client
 
 import android.graphics.BitmapFactory
+import android.net.Uri
 import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.Image
@@ -42,6 +43,10 @@ import androidx.compose.ui.input.key.type
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.res.painterResource
+import java.time.Instant
+import java.time.LocalDate
+import java.time.ZoneId
+import java.time.ZoneOffset
 import androidx.compose.ui.text.TextStyle
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.input.ImeAction
@@ -62,7 +67,6 @@ import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
-import java.net.URLEncoder
 
 fun fmtBytes(bytes: Long): String {
     if (bytes <= 0L) return "0 B"
@@ -295,6 +299,7 @@ fun SingleSignInScreen(
     }
 }
 
+@OptIn(ExperimentalMaterial3Api::class)
 @Composable
 fun NativeCloudBrowserScreen(
     serverUrl: String,
@@ -327,9 +332,12 @@ fun NativeCloudBrowserScreen(
     val imageLoader = remember(cookie) { buildCloudoraImageLoader(context) { cookie } }
 
     var search by remember { mutableStateOf("") }
-    var sortBy by remember { mutableStateOf("name") }
-    var sortAsc by remember { mutableStateOf(true) }
-    var isGrid by remember { mutableStateOf(false) }
+    var sortBy by remember { mutableStateOf("date") }
+    var sortAsc by remember { mutableStateOf(false) }
+    var gotoDate by remember { mutableStateOf<String?>(null) }
+    var dateExactMode by remember { mutableStateOf(true) }
+    var showDatePicker by remember { mutableStateOf(false) }
+    var isGrid by remember { mutableStateOf(true) }
     var showNewFolder by remember { mutableStateOf(false) }
     var newFolderName by remember { mutableStateOf("") }
     var renameTarget by remember { mutableStateOf<RemoteEntryDto?>(null) }
@@ -362,10 +370,18 @@ fun NativeCloudBrowserScreen(
         }
     }
 
-    val filtered by remember(entries, search, category, sortBy, sortAsc) {
+    val filtered by remember(entries, search, category, sortBy, sortAsc, gotoDate, dateExactMode) {
         derivedStateOf {
+            fun localYmd(modifiedAt: String): String = runCatching {
+                LocalDate.ofInstant(Instant.parse(modifiedAt), ZoneId.systemDefault()).toString()
+            }.getOrElse { modifiedAt.take(10) }
+
+            val q = search.trim()
             val base = entries.filter { e ->
-                val matchSearch = search.isBlank() || e.name.contains(search.trim(), ignoreCase = true)
+                val ymd = localYmd(e.modifiedAt)
+                val matchSearch = q.isBlank() ||
+                    e.name.contains(q, ignoreCase = true) ||
+                    (ymd.isNotEmpty() && ymd.startsWith(q))
                 val matchCat = when (category) {
                     "all" -> true
                     "image" -> !e.isDir && e.mimeCategory == "image"
@@ -373,7 +389,12 @@ fun NativeCloudBrowserScreen(
                     "document" -> !e.isDir && e.mimeCategory in setOf("pdf", "text", "document")
                     else -> true
                 }
-                matchSearch && matchCat
+                val matchDate = if (gotoDate == null) {
+                    true
+                } else {
+                    !e.isDir && ymd.isNotEmpty() && if (dateExactMode) ymd == gotoDate else ymd <= gotoDate!!
+                }
+                matchSearch && matchCat && matchDate
             }
             val mult = if (sortAsc) 1 else -1
             base.sortedWith { a, b ->
@@ -381,7 +402,11 @@ fun NativeCloudBrowserScreen(
                 if (d != 0) d
                 else when (sortBy) {
                     "size" -> a.size.compareTo(b.size) * mult
-                    "date" -> a.modifiedAt.compareTo(b.modifiedAt) * mult
+                    "date" -> {
+                        val ta = runCatching { Instant.parse(a.modifiedAt).toEpochMilli() }.getOrDefault(0L)
+                        val tb = runCatching { Instant.parse(b.modifiedAt).toEpochMilli() }.getOrDefault(0L)
+                        ta.compareTo(tb) * mult
+                    }
                     else -> a.name.compareTo(b.name, ignoreCase = true) * mult
                 }
             }
@@ -548,7 +573,7 @@ fun NativeCloudBrowserScreen(
                 ) {
                     SearchField(
                         value = search,
-                        onChange = { search = it },
+                        onValueChange = { search = it },
                         placeholder = "Search files & folders...",
                         modifier = Modifier.weight(1f),
                     )
@@ -577,7 +602,7 @@ fun NativeCloudBrowserScreen(
                     CloudoraChip("All", selected = category == "all", onClick = { onSelectCategory("all") })
                     CloudoraChip("Photos", selected = category == "image", onClick = { onSelectCategory("image"); isGrid = true })
                     CloudoraChip("Videos", selected = category == "video", onClick = { onSelectCategory("video"); isGrid = true })
-                    CloudoraChip("Docs", selected = category == "document", onClick = { onSelectCategory("document"); isGrid = false })
+                    CloudoraChip("Docs", selected = category == "document", onClick = { onSelectCategory("document") })
                     CloudoraChip(
                         label = "Sort: ${sortBy.replaceFirstChar { it.uppercase() }}",
                         selected = false,
@@ -594,6 +619,23 @@ fun NativeCloudBrowserScreen(
                         selected = false,
                         onClick = { sortAsc = !sortAsc },
                     )
+                    CloudoraChip(
+                        label = if (gotoDate != null) "Date: $gotoDate" else "Go to Date",
+                        selected = gotoDate != null,
+                        onClick = { showDatePicker = true },
+                    )
+                    if (gotoDate != null) {
+                        CloudoraChip(
+                            label = if (dateExactMode) "On date" else "≤ Date",
+                            selected = true,
+                            onClick = { dateExactMode = !dateExactMode },
+                        )
+                        CloudoraChip(
+                            label = "Clear Date",
+                            selected = false,
+                            onClick = { gotoDate = null },
+                        )
+                    }
                 }
             }
 
@@ -677,14 +719,16 @@ fun NativeCloudBrowserScreen(
                         key = { it.relativePath },
                         contentType = { if (it.isDir) "dir" else it.mimeCategory },
                     ) { item ->
-                        val encPath = remember(item.relativePath) { URLEncoder.encode(item.relativePath, "UTF-8") }
-                        val encDev = remember(activeDevice?.id) { URLEncoder.encode(activeDevice?.id ?: "", "UTF-8") }
-                        val encVol = remember(volumeKey) { URLEncoder.encode(volumeKey, "UTF-8") }
+                        val encPath = remember(item.relativePath) { Uri.encode(item.relativePath) }
+                        val encDev = remember(activeDevice?.id) { Uri.encode(activeDevice?.id ?: "") }
+                        val encVol = remember(volumeKey) { Uri.encode(volumeKey) }
                         val thumbUrl = "$baseUrl/api/files/thumbnail?deviceId=$encDev&volumeKey=$encVol&path=$encPath"
+                        val previewUrl = "$baseUrl/api/transfers/download?deviceId=$encDev&volumeKey=$encVol&path=$encPath&preview=1"
 
                         FileGridCard(
                             item = item,
                             thumbnailUrl = thumbUrl,
+                            previewUrl = previewUrl,
                             imageLoader = imageLoader,
                             isSelected = item.relativePath in selectedPaths,
                             selectionMode = selectionMode,
@@ -769,6 +813,37 @@ fun NativeCloudBrowserScreen(
                 CloudoraButton(text = "Cancel", variant = ButtonVariant.Ghost, onClick = { deleteConfirmTarget = null })
             },
         )
+    }
+
+    if (showDatePicker) {
+        val pickerState = rememberDatePickerState()
+        DatePickerDialog(
+            onDismissRequest = { showDatePicker = false },
+            confirmButton = {
+                TextButton(
+                    onClick = {
+                        pickerState.selectedDateMillis?.let { millis ->
+                            gotoDate = Instant.ofEpochMilli(millis).atZone(ZoneOffset.UTC).toLocalDate().toString()
+                        }
+                        showDatePicker = false
+                    },
+                ) {
+                    Text("Go")
+                }
+            },
+            dismissButton = {
+                TextButton(
+                    onClick = {
+                        gotoDate = null
+                        showDatePicker = false
+                    },
+                ) {
+                    Text("Clear")
+                }
+            },
+        ) {
+            DatePicker(state = pickerState)
+        }
     }
 
     if (showNewFolder) {

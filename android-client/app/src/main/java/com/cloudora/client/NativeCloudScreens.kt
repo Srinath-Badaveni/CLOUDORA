@@ -1,9 +1,11 @@
 package com.cloudora.client
 
-import android.graphics.Bitmap
 import android.graphics.BitmapFactory
+import androidx.compose.animation.AnimatedVisibility
+import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
+import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.*
@@ -11,13 +13,17 @@ import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.grid.GridCells
 import androidx.compose.foundation.lazy.grid.LazyVerticalGrid
 import androidx.compose.foundation.lazy.grid.items
+import androidx.compose.foundation.lazy.grid.rememberLazyGridState
 import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.text.BasicTextField
 import androidx.compose.foundation.text.KeyboardActions
 import androidx.compose.foundation.text.KeyboardOptions
+import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
-import androidx.compose.material.icons.filled.*
+import androidx.compose.material.icons.rounded.*
 import androidx.compose.material3.*
 import androidx.compose.runtime.*
 import androidx.compose.ui.Alignment
@@ -26,18 +32,37 @@ import androidx.compose.ui.draw.clip
 import androidx.compose.ui.focus.FocusRequester
 import androidx.compose.ui.focus.focusRequester
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.SolidColor
 import androidx.compose.ui.graphics.asImageBitmap
+import androidx.compose.ui.input.key.Key
+import androidx.compose.ui.input.key.KeyEventType
+import androidx.compose.ui.input.key.key
+import androidx.compose.ui.input.key.onKeyEvent
+import androidx.compose.ui.input.key.type
 import androidx.compose.ui.layout.ContentScale
+import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.res.painterResource
+import androidx.compose.ui.text.TextStyle
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.input.ImeAction
 import androidx.compose.ui.text.input.KeyboardType
 import androidx.compose.ui.text.input.PasswordVisualTransformation
+import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
+import androidx.compose.ui.unit.sp
+import com.cloudora.client.ui.buildCloudoraImageLoader
+import com.cloudora.client.ui.components.*
+import com.cloudora.client.ui.theme.CloudoraSpacing
+import com.cloudora.client.ui.theme.CloudoraTheme
+import com.cloudora.client.ui.theme.ControlShape
+import com.cloudora.client.ui.theme.PillShape
+import com.cloudora.client.ui.theme.TabularStyle
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
+import java.net.URLEncoder
 
 fun fmtBytes(bytes: Long): String {
     if (bytes <= 0L) return "0 B"
@@ -57,19 +82,21 @@ fun SingleSignInScreen(
     initialEmail: String,
     onSignedIn: (serverUrl: String, cookie: String, email: String) -> Unit,
 ) {
+    val palette = CloudoraTheme.palette
     var serverUrl by remember(initialServerUrl) { mutableStateOf(initialServerUrl.ifBlank { "https://" }) }
     var email by remember(initialEmail) { mutableStateOf(initialEmail) }
     var password by remember { mutableStateOf("") }
-    var totp by remember { mutableStateOf("") }
+    val otpDigits = remember { mutableStateListOf("", "", "", "", "", "") }
     var needs2fa by remember { mutableStateOf(false) }
     var loading by remember { mutableStateOf(false) }
     var error by remember { mutableStateOf<String?>(null) }
     val scope = rememberCoroutineScope()
-    val totpFocusRequester = remember { FocusRequester() }
+    val otpRequesters = remember { List(6) { FocusRequester() } }
+    val totp = otpDigits.joinToString("")
 
     LaunchedEffect(needs2fa) {
         if (needs2fa) {
-            totpFocusRequester.requestFocus()
+            otpRequesters[0].requestFocus()
         }
     }
 
@@ -95,82 +122,175 @@ fun SingleSignInScreen(
         )
     }
 
-    Column(
-        modifier = Modifier.fillMaxSize().padding(24.dp),
-        verticalArrangement = Arrangement.Center,
+    Box(
+        modifier = Modifier
+            .fillMaxSize()
+            .background(palette.bg)
+            .imePadding()
+            .verticalScroll(rememberScrollState())
+            .padding(CloudoraSpacing.xl),
+        contentAlignment = Alignment.Center,
     ) {
-        Text("Cloudora", style = MaterialTheme.typography.headlineLarge, fontWeight = FontWeight.Bold)
-        Spacer(Modifier.height(4.dp))
-        Text(
-            "Sign in once to browse your Redmi cloud, preview media, download files, and run Auto-Backup.",
-            style = MaterialTheme.typography.bodyMedium,
-            color = MaterialTheme.colorScheme.onSurfaceVariant,
-        )
-        Spacer(Modifier.height(20.dp))
-
-        OutlinedTextField(
-            value = serverUrl,
-            onValueChange = { serverUrl = it },
-            label = { Text("Render Server URL") },
-            placeholder = { Text("https://your-app.onrender.com") },
-            singleLine = true,
-            shape = RoundedCornerShape(12.dp),
-            modifier = Modifier.fillMaxWidth(),
-        )
-        Spacer(Modifier.height(10.dp))
-        OutlinedTextField(
-            value = email,
-            onValueChange = { email = it },
-            label = { Text("Email") },
-            singleLine = true,
-            keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Email, imeAction = ImeAction.Next),
-            shape = RoundedCornerShape(12.dp),
-            modifier = Modifier.fillMaxWidth(),
-        )
-        Spacer(Modifier.height(10.dp))
-        OutlinedTextField(
-            value = password,
-            onValueChange = { password = it },
-            label = { Text("Password") },
-            visualTransformation = PasswordVisualTransformation(),
-            singleLine = true,
-            keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Password, imeAction = if (needs2fa) ImeAction.Next else ImeAction.Done),
-            keyboardActions = KeyboardActions(
-                onDone = { submitSignIn() },
-                onNext = { if (needs2fa) totpFocusRequester.requestFocus() },
-            ),
-            shape = RoundedCornerShape(12.dp),
-            modifier = Modifier.fillMaxWidth(),
-        )
-        if (needs2fa) {
-            Spacer(Modifier.height(10.dp))
-            OutlinedTextField(
-                value = totp,
-                onValueChange = { totp = it },
-                label = { Text("2FA Code (6 digits)") },
-                singleLine = true,
-                keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Number, imeAction = ImeAction.Done),
-                keyboardActions = KeyboardActions(onDone = { submitSignIn() }),
-                shape = RoundedCornerShape(12.dp),
-                modifier = Modifier.fillMaxWidth().focusRequester(totpFocusRequester),
-            )
-        }
-
-        error?.let {
-            Spacer(Modifier.height(12.dp))
-            Card(colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.errorContainer)) {
-                Text(it, modifier = Modifier.padding(12.dp), style = MaterialTheme.typography.bodySmall)
+        CloudoraCard(modifier = Modifier.fillMaxWidth()) {
+            Row(
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(CloudoraSpacing.sm),
+            ) {
+                Image(
+                    painter = painterResource(id = R.drawable.ic_cloudora_logo),
+                    contentDescription = "Cloudora logo",
+                    modifier = Modifier.size(40.dp).clip(RoundedCornerShape(10.dp)),
+                )
+                Text(
+                    text = "Cloudora",
+                    style = MaterialTheme.typography.headlineLarge.copy(brush = palette.accentGradient),
+                )
             }
-        }
+            Spacer(Modifier.height(CloudoraSpacing.xs))
+            Text(
+                text = "Sign in once to browse your Redmi cloud, preview media, download files, and run Auto-Backup.",
+                style = MaterialTheme.typography.bodySmall,
+                color = palette.muted,
+            )
 
-        Spacer(Modifier.height(18.dp))
-        Button(
-            enabled = !loading && serverUrl.startsWith("http") && email.isNotBlank() && password.isNotBlank(),
-            shape = RoundedCornerShape(12.dp),
-            onClick = { submitSignIn() },
-            modifier = Modifier.fillMaxWidth().height(50.dp),
-        ) {
-            Text(if (loading) "Signing in..." else "Sign In to Cloudora")
+            Spacer(Modifier.height(CloudoraSpacing.lg))
+
+            OutlinedTextField(
+                value = serverUrl,
+                onValueChange = { serverUrl = it },
+                label = { Text("Render Server URL") },
+                placeholder = { Text("https://your-app.onrender.com") },
+                singleLine = true,
+                shape = ControlShape,
+                keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Uri, imeAction = ImeAction.Next),
+                modifier = Modifier.fillMaxWidth(),
+            )
+            Spacer(Modifier.height(CloudoraSpacing.sm))
+            OutlinedTextField(
+                value = email,
+                onValueChange = { email = it },
+                label = { Text("Email") },
+                singleLine = true,
+                keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Email, imeAction = ImeAction.Next),
+                shape = ControlShape,
+                modifier = Modifier.fillMaxWidth(),
+            )
+            Spacer(Modifier.height(CloudoraSpacing.sm))
+            OutlinedTextField(
+                value = password,
+                onValueChange = { password = it },
+                label = { Text("Password") },
+                visualTransformation = PasswordVisualTransformation(),
+                singleLine = true,
+                keyboardOptions = KeyboardOptions(
+                    keyboardType = KeyboardType.Password,
+                    imeAction = if (needs2fa) ImeAction.Next else ImeAction.Done,
+                ),
+                keyboardActions = KeyboardActions(
+                    onDone = { submitSignIn() },
+                    onNext = { if (needs2fa) otpRequesters[0].requestFocus() },
+                ),
+                shape = ControlShape,
+                modifier = Modifier.fillMaxWidth(),
+            )
+
+            if (needs2fa) {
+                Spacer(Modifier.height(CloudoraSpacing.md))
+                Row(
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(6.dp),
+                ) {
+                    Icon(Icons.Rounded.VerifiedUser, contentDescription = null, tint = palette.accent2, modifier = Modifier.size(16.dp))
+                    Text("2FA Authenticator Code", style = MaterialTheme.typography.labelMedium, color = palette.accent2)
+                }
+                Spacer(Modifier.height(CloudoraSpacing.xs))
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                ) {
+                    for (idx in 0 until 6) {
+                        val digit = otpDigits[idx]
+                        Box(
+                            modifier = Modifier
+                                .weight(1f)
+                                .height(52.dp)
+                                .clip(ControlShape)
+                                .background(palette.surface2)
+                                .border(
+                                    width = if (digit.isNotEmpty()) 1.5.dp else 1.dp,
+                                    color = if (digit.isNotEmpty()) palette.accent else palette.border,
+                                    shape = ControlShape,
+                                ),
+                            contentAlignment = Alignment.Center,
+                        ) {
+                            BasicTextField(
+                                value = digit,
+                                onValueChange = { raw ->
+                                    val digits = raw.filter { it.isDigit() }
+                                    if (digits.length > 1) {
+                                        for (i in 0 until 6) {
+                                            otpDigits[i] = digits.getOrNull(i)?.toString() ?: ""
+                                        }
+                                        otpRequesters[digits.length.coerceAtMost(5)].requestFocus()
+                                    } else {
+                                        otpDigits[idx] = digits
+                                        if (digits.isNotEmpty() && idx < 5) {
+                                            otpRequesters[idx + 1].requestFocus()
+                                        }
+                                    }
+                                },
+                                singleLine = true,
+                                cursorBrush = SolidColor(palette.accent2),
+                                textStyle = TextStyle(
+                                    color = palette.text,
+                                    fontSize = 18.sp,
+                                    fontWeight = FontWeight.SemiBold,
+                                    textAlign = TextAlign.Center,
+                                    fontFeatureSettings = "tnum",
+                                ),
+                                keyboardOptions = KeyboardOptions(
+                                    keyboardType = KeyboardType.Number,
+                                    imeAction = if (idx == 5) ImeAction.Done else ImeAction.Next,
+                                ),
+                                keyboardActions = KeyboardActions(onDone = { submitSignIn() }),
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .focusRequester(otpRequesters[idx])
+                                    .onKeyEvent { ev ->
+                                        if (ev.type == KeyEventType.KeyDown && ev.key == Key.Backspace && otpDigits[idx].isEmpty() && idx > 0) {
+                                            otpRequesters[idx - 1].requestFocus()
+                                            true
+                                        } else {
+                                            false
+                                        }
+                                    },
+                            )
+                        }
+                    }
+                }
+            }
+
+            error?.let { err ->
+                Spacer(Modifier.height(CloudoraSpacing.sm))
+                Surface(
+                    shape = ControlShape,
+                    color = palette.dangerSoft,
+                    border = BorderStroke(1.dp, palette.danger.copy(alpha = 0.4f)),
+                    modifier = Modifier.fillMaxWidth(),
+                ) {
+                    Text(err, color = palette.danger, modifier = Modifier.padding(CloudoraSpacing.sm), style = MaterialTheme.typography.bodySmall)
+                }
+            }
+
+            Spacer(Modifier.height(CloudoraSpacing.lg))
+            CloudoraButton(
+                text = if (loading) "Signing in..." else "Sign In to Cloudora",
+                onClick = { submitSignIn() },
+                enabled = !loading && serverUrl.startsWith("http") && email.isNotBlank() && password.isNotBlank() && (!needs2fa || totp.length == 6),
+                leadingIcon = Icons.Rounded.Lock,
+                height = 52.dp,
+                modifier = Modifier.fillMaxWidth(),
+            )
         }
     }
 }
@@ -202,6 +322,10 @@ fun NativeCloudBrowserScreen(
     onRename: (RemoteEntryDto, String) -> Unit,
     onDelete: (RemoteEntryDto) -> Unit,
 ) {
+    val palette = CloudoraTheme.palette
+    val context = LocalContext.current
+    val imageLoader = remember(cookie) { buildCloudoraImageLoader(context) { cookie } }
+
     var search by remember { mutableStateOf("") }
     var sortBy by remember { mutableStateOf("name") }
     var sortAsc by remember { mutableStateOf(true) }
@@ -210,361 +334,531 @@ fun NativeCloudBrowserScreen(
     var newFolderName by remember { mutableStateOf("") }
     var renameTarget by remember { mutableStateOf<RemoteEntryDto?>(null) }
     var renameText by remember { mutableStateOf("") }
-    val thumbCache = remember { mutableStateMapOf<String, Bitmap?>() }
+    var sheetTarget by remember { mutableStateOf<RemoteEntryDto?>(null) }
+    var deleteConfirmTarget by remember { mutableStateOf<RemoteEntryDto?>(null) }
+    var selectedPaths by remember { mutableStateOf<Set<String>>(emptySet()) }
 
-    val activeDevice = devices.firstOrNull { it.id == selectedDeviceId } ?: devices.firstOrNull()
-    val isOnline = activeDevice?.status == "online"
-
-    val filtered = remember(entries, search, category, sortBy, sortAsc) {
-        val base = entries.filter { e ->
-            val matchSearch = search.isBlank() || e.name.contains(search.trim(), ignoreCase = true)
-            val matchCat = when (category) {
-                "all" -> true
-                "image" -> !e.isDir && e.mimeCategory == "image"
-                "video" -> !e.isDir && e.mimeCategory == "video"
-                "document" -> !e.isDir && e.mimeCategory in setOf("pdf", "text", "document")
-                else -> true
-            }
-            matchSearch && matchCat
+    val listState = rememberLazyListState()
+    val gridState = rememberLazyGridState()
+    val isScrolled by remember(isGrid) {
+        derivedStateOf {
+            if (isGrid) gridState.firstVisibleItemIndex > 0 || gridState.firstVisibleItemScrollOffset > 32
+            else listState.firstVisibleItemIndex > 0 || listState.firstVisibleItemScrollOffset > 32
         }
-        val mult = if (sortAsc) 1 else -1
-        base.sortedWith { a, b ->
-            val d = (if (a.isDir) 0 else 1) - (if (b.isDir) 0 else 1)
-            if (d != 0) d
-            else when (sortBy) {
-                "size" -> a.size.compareTo(b.size) * mult
-                "date" -> a.modifiedAt.compareTo(b.modifiedAt) * mult
-                else -> a.name.compareTo(b.name, ignoreCase = true) * mult
+    }
+
+    val activeDevice = remember(devices, selectedDeviceId) {
+        devices.firstOrNull { it.id == selectedDeviceId } ?: devices.firstOrNull()
+    }
+    val isOnline = activeDevice?.status == "online"
+    val activeVol = remember(activeDevice, volumeKey) {
+        activeDevice?.volumes?.firstOrNull { it.volumeKey == volumeKey }
+    }
+    val usedPct = remember(activeVol) {
+        if (activeVol != null && activeVol.totalBytes > 0) {
+            ((activeVol.usedBytes * 100) / activeVol.totalBytes).toInt().coerceIn(0, 100)
+        } else {
+            0
+        }
+    }
+
+    val filtered by remember(entries, search, category, sortBy, sortAsc) {
+        derivedStateOf {
+            val base = entries.filter { e ->
+                val matchSearch = search.isBlank() || e.name.contains(search.trim(), ignoreCase = true)
+                val matchCat = when (category) {
+                    "all" -> true
+                    "image" -> !e.isDir && e.mimeCategory == "image"
+                    "video" -> !e.isDir && e.mimeCategory == "video"
+                    "document" -> !e.isDir && e.mimeCategory in setOf("pdf", "text", "document")
+                    else -> true
+                }
+                matchSearch && matchCat
+            }
+            val mult = if (sortAsc) 1 else -1
+            base.sortedWith { a, b ->
+                val d = (if (a.isDir) 0 else 1) - (if (b.isDir) 0 else 1)
+                if (d != 0) d
+                else when (sortBy) {
+                    "size" -> a.size.compareTo(b.size) * mult
+                    "date" -> a.modifiedAt.compareTo(b.modifiedAt) * mult
+                    else -> a.name.compareTo(b.name, ignoreCase = true) * mult
+                }
             }
         }
     }
 
-    Scaffold(
-        floatingActionButton = {
-            if (isOnline) {
-                FloatingActionButton(
-                    onClick = onUploadClick,
-                    containerColor = MaterialTheme.colorScheme.primary,
-                    contentColor = Color.White,
-                ) {
-                    Icon(Icons.Default.Upload, contentDescription = "Upload")
+    val selectionMode = selectedPaths.isNotEmpty()
+
+    val callbacks = remember(selectionMode, currentPath, isOnline) {
+        FileActionCallbacks(
+            onOpen = { item ->
+                if (selectionMode) {
+                    selectedPaths = if (item.relativePath in selectedPaths) {
+                        selectedPaths - item.relativePath
+                    } else {
+                        selectedPaths + item.relativePath
+                    }
+                } else if (item.isDir) {
+                    onNavigatePath(item.relativePath)
+                } else {
+                    onPreview(item)
                 }
+            },
+            onLongPress = { item ->
+                selectedPaths = if (item.relativePath in selectedPaths) {
+                    selectedPaths - item.relativePath
+                } else {
+                    selectedPaths + item.relativePath
+                }
+            },
+            onOpenSheet = { item -> sheetTarget = item },
+        )
+    }
+
+    val baseUrl = remember(serverUrl) { serverUrl.trim().trimEnd('/') }
+
+    Scaffold(
+        containerColor = palette.bg,
+        floatingActionButton = {
+            if (isOnline && !selectionMode) {
+                ExtendedFloatingActionButton(
+                    onClick = onUploadClick,
+                    expanded = !isScrolled,
+                    icon = { Icon(Icons.Rounded.CloudUpload, contentDescription = "Upload") },
+                    text = { Text("Upload") },
+                    containerColor = palette.accent,
+                    contentColor = Color.White,
+                    shape = PillShape,
+                )
             }
         },
     ) { innerPad ->
         Column(
-            modifier = Modifier.padding(innerPad).fillMaxSize().padding(horizontal = 14.dp, vertical = 10.dp),
-            verticalArrangement = Arrangement.spacedBy(10.dp),
+            modifier = Modifier
+                .padding(innerPad)
+                .fillMaxSize()
+                .padding(horizontal = CloudoraSpacing.md, vertical = CloudoraSpacing.xs),
+            verticalArrangement = Arrangement.spacedBy(CloudoraSpacing.sm),
         ) {
-            // Compact Device & Storage Header
-            ElevatedCard(shape = RoundedCornerShape(14.dp), modifier = Modifier.fillMaxWidth()) {
-                Row(
-                    modifier = Modifier.fillMaxWidth().padding(horizontal = 14.dp, vertical = 10.dp),
-                    horizontalArrangement = Arrangement.SpaceBetween,
-                    verticalAlignment = Alignment.CenterVertically,
-                ) {
-                    Column(modifier = Modifier.weight(1f)) {
+            if (selectionMode) {
+                // Contextual Multi-select Bar
+                CloudoraCard(elevated = true, contentPadding = PaddingValues(horizontal = CloudoraSpacing.sm, vertical = CloudoraSpacing.xs)) {
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                    ) {
                         Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                            Text(activeDevice?.deviceName ?: "No Redmi Paired", fontWeight = FontWeight.SemiBold)
-                            Surface(
-                                color = if (isOnline) Color(0x263FB950) else Color(0x26F85149),
-                                shape = RoundedCornerShape(999.dp),
+                            IconButton(onClick = { selectedPaths = emptySet() }) {
+                                Icon(Icons.Rounded.Close, contentDescription = "Clear selection", tint = palette.text)
+                            }
+                            Text(
+                                "${selectedPaths.size} selected",
+                                style = MaterialTheme.typography.titleMedium.merge(TabularStyle),
+                                color = palette.text,
+                            )
+                        }
+                        Row(horizontalArrangement = Arrangement.spacedBy(4.dp)) {
+                            IconButton(onClick = {
+                                selectedPaths = if (selectedPaths.size == filtered.size) emptySet()
+                                else filtered.map { it.relativePath }.toSet()
+                            }) {
+                                Icon(Icons.Rounded.SelectAll, contentDescription = "Select all", tint = palette.text)
+                            }
+                            val firstSelected = filtered.firstOrNull { it.relativePath in selectedPaths }
+                            if (selectedPaths.size == 1 && firstSelected != null && !firstSelected.isDir) {
+                                IconButton(onClick = {
+                                    onShare(firstSelected)
+                                    selectedPaths = emptySet()
+                                }) {
+                                    Icon(Icons.Rounded.Share, contentDescription = "Share", tint = palette.accent2)
+                                }
+                            }
+                            IconButton(
+                                enabled = isOnline,
+                                onClick = {
+                                    filtered.filter { it.relativePath in selectedPaths }.forEach(onDelete)
+                                    selectedPaths = emptySet()
+                                },
                             ) {
-                                Text(
-                                    if (isOnline) "Online" else "Offline",
-                                    color = if (isOnline) Color(0xFF56D364) else Color(0xFFFF7B72),
-                                    style = MaterialTheme.typography.labelSmall,
-                                    modifier = Modifier.padding(horizontal = 8.dp, vertical = 2.dp),
-                                )
-                            }
-                        }
-                        val vol = activeDevice?.volumes?.firstOrNull { it.volumeKey == volumeKey }
-                        Text(
-                            if (vol != null && vol.totalBytes > 0) "${fmtBytes(vol.availableBytes)} free of ${fmtBytes(vol.totalBytes)}"
-                            else "Tap Refresh to sync storage",
-                            style = MaterialTheme.typography.bodySmall,
-                            color = MaterialTheme.colorScheme.onSurfaceVariant,
-                        )
-                    }
-                    IconButton(onClick = onRefresh) { Icon(Icons.Default.Refresh, contentDescription = "Refresh") }
-                }
-            }
-
-            // Polished Search Bar + Actions
-            Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(6.dp), verticalAlignment = Alignment.CenterVertically) {
-                OutlinedTextField(
-                    value = search,
-                    onValueChange = { search = it },
-                    placeholder = { Text("Search files & folders...") },
-                    leadingIcon = { Icon(Icons.Default.Search, contentDescription = null) },
-                    trailingIcon = {
-                        if (search.isNotEmpty()) {
-                            IconButton(onClick = { search = "" }) { Icon(Icons.Default.Close, contentDescription = "Clear") }
-                        }
-                    },
-                    singleLine = true,
-                    shape = RoundedCornerShape(12.dp),
-                    modifier = Modifier.weight(1f),
-                )
-                FilledTonalIconButton(onClick = { showNewFolder = true }, enabled = isOnline) {
-                    Icon(Icons.Default.CreateNewFolder, contentDescription = "New Folder")
-                }
-                FilledTonalIconButton(onClick = { isGrid = !isGrid }) {
-                    Icon(if (isGrid) Icons.Default.List else Icons.Default.GridView, contentDescription = "Layout")
-                }
-            }
-
-            // Single-line Scrollable Volume, Category & Sort Chips
-            Row(
-                modifier = Modifier.fillMaxWidth().horizontalScroll(rememberScrollState()),
-                horizontalArrangement = Arrangement.spacedBy(6.dp),
-                verticalAlignment = Alignment.CenterVertically,
-            ) {
-                FilterChip(selected = volumeKey == "internal", onClick = { onSelectVolume("internal") }, label = { Text("Internal") })
-                FilterChip(selected = volumeKey == "microsd", onClick = { onSelectVolume("microsd") }, label = { Text("SD Card") })
-                FilterChip(selected = category == "all", onClick = { onSelectCategory("all") }, label = { Text("All") })
-                FilterChip(selected = category == "image", onClick = { onSelectCategory("image"); isGrid = true }, label = { Text("Photos") })
-                FilterChip(selected = category == "video", onClick = { onSelectCategory("video"); isGrid = true }, label = { Text("Videos") })
-                FilterChip(selected = category == "document", onClick = { onSelectCategory("document"); isGrid = false }, label = { Text("Docs") })
-                AssistChip(
-                    onClick = {
-                        if (sortBy == "name") sortBy = "size"
-                        else if (sortBy == "size") sortBy = "date"
-                        else sortBy = "name"
-                    },
-                    label = { Text("Sort: ${sortBy.replaceFirstChar { it.uppercase() }}") },
-                )
-                AssistChip(
-                    onClick = { sortAsc = !sortAsc },
-                    label = { Text(if (sortAsc) "↑ Asc" else "↓ Desc") },
-                )
-            }
-
-            if (currentPath.isNotEmpty()) {
-                Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                    OutlinedButton(onClick = { onNavigatePath(currentPath.substringBeforeLast('/', "")) }, contentPadding = PaddingValues(horizontal = 10.dp, vertical = 4.dp)) {
-                        Icon(Icons.Default.ArrowBack, contentDescription = null, modifier = Modifier.size(16.dp))
-                        Spacer(Modifier.width(4.dp))
-                        Text("Back")
-                    }
-                    Text("/$currentPath", style = MaterialTheme.typography.bodySmall, maxLines = 1, overflow = TextOverflow.Ellipsis)
-                }
-            }
-
-            uploadStatus?.let {
-                Card(colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.primaryContainer)) {
-                    Text(it, modifier = Modifier.padding(10.dp), style = MaterialTheme.typography.bodySmall)
-                }
-            }
-            if (stale) {
-                Card(colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.tertiaryContainer)) {
-                    Text("Redmi is offline — showing cached file list.", modifier = Modifier.padding(10.dp), style = MaterialTheme.typography.bodySmall)
-                }
-            }
-            error?.let {
-                Card(colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.errorContainer)) {
-                    Text(it, modifier = Modifier.padding(10.dp), style = MaterialTheme.typography.bodySmall)
-                }
-            }
-
-            if (loading) {
-                Box(modifier = Modifier.fillMaxSize(), contentAlignment = Alignment.Center) { CircularProgressIndicator() }
-            } else if (filtered.isEmpty()) {
-                Box(modifier = Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
-                    Text("No files found", color = MaterialTheme.colorScheme.onSurfaceVariant)
-                }
-            } else if (isGrid) {
-                LazyVerticalGrid(
-                    columns = GridCells.Adaptive(minSize = 156.dp),
-                    verticalArrangement = Arrangement.spacedBy(10.dp),
-                    horizontalArrangement = Arrangement.spacedBy(10.dp),
-                    contentPadding = PaddingValues(bottom = 80.dp),
-                ) {
-                    items(filtered, key = { it.relativePath }) { item ->
-                        if ((item.mimeCategory == "image" || item.mimeCategory == "video") && isOnline && !thumbCache.containsKey(item.relativePath)) {
-                            LaunchedEffect(item.relativePath) {
-                                thumbCache[item.relativePath] = null
-                                withContext(Dispatchers.IO) {
-                                    val bytes = CloudApiClient.fetchThumbnailBytes(serverUrl, cookie, activeDevice?.id ?: "", volumeKey, item.relativePath).getOrNull()
-                                    if (bytes != null && bytes.isNotEmpty()) {
-                                        val bmp = BitmapFactory.decodeByteArray(bytes, 0, bytes.size)
-                                        withContext(Dispatchers.Main) { thumbCache[item.relativePath] = bmp }
-                                    }
-                                }
-                            }
-                        }
-
-                        var menuOpen by remember { mutableStateOf(false) }
-                        ElevatedCard(
-                            shape = RoundedCornerShape(14.dp),
-                            modifier = Modifier.fillMaxWidth().clickable { if (item.isDir) onNavigatePath(item.relativePath) else onPreview(item) },
-                        ) {
-                            Column {
-                                Box(
-                                    modifier = Modifier.fillMaxWidth().height(118.dp).background(Color(0xFF0D1117)),
-                                    contentAlignment = Alignment.Center,
-                                ) {
-                                    val bmp = thumbCache[item.relativePath]
-                                    if (bmp != null) {
-                                        Image(
-                                            bitmap = bmp.asImageBitmap(),
-                                            contentDescription = item.name,
-                                            contentScale = ContentScale.Crop,
-                                            modifier = Modifier.fillMaxSize(),
-                                        )
-                                    } else {
-                                        CategoryIconBadge(item.isDir, item.mimeCategory, large = true)
-                                    }
-                                }
-                                Row(
-                                    modifier = Modifier.fillMaxWidth().padding(start = 10.dp, end = 4.dp, top = 8.dp, bottom = 8.dp),
-                                    verticalAlignment = Alignment.CenterVertically,
-                                ) {
-                                    Column(modifier = Modifier.weight(1f)) {
-                                        Text(item.name, maxLines = 1, overflow = TextOverflow.Ellipsis, fontWeight = FontWeight.Medium, style = MaterialTheme.typography.bodyMedium)
-                                        Text(if (item.isDir) "Folder" else fmtBytes(item.size), style = MaterialTheme.typography.labelSmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
-                                    }
-                                    if (!item.isDir && isOnline) {
-                                        Box {
-                                            IconButton(onClick = { menuOpen = true }, modifier = Modifier.size(32.dp)) {
-                                                Icon(Icons.Default.MoreVert, contentDescription = "Options")
-                                            }
-                                            EntryActionMenu(
-                                                expanded = menuOpen,
-                                                onDismiss = { menuOpen = false },
-                                                onPreview = { menuOpen = false; onPreview(item) },
-                                                onDownload = { menuOpen = false; onDownload(item) },
-                                                onShare = { menuOpen = false; onShare(item) },
-                                                onRename = { menuOpen = false; renameTarget = item; renameText = item.name },
-                                                onDelete = { menuOpen = false; onDelete(item) },
-                                            )
-                                        }
-                                    }
-                                }
+                                Icon(Icons.Rounded.Delete, contentDescription = "Delete selected", tint = palette.danger)
                             }
                         }
                     }
                 }
             } else {
-                LazyColumn(verticalArrangement = Arrangement.spacedBy(8.dp), contentPadding = PaddingValues(bottom = 80.dp)) {
-                    items(filtered, key = { it.relativePath }) { item ->
-                        var menuOpen by remember { mutableStateOf(false) }
-                        ElevatedCard(
-                            shape = RoundedCornerShape(12.dp),
-                            modifier = Modifier.fillMaxWidth().clickable { if (item.isDir) onNavigatePath(item.relativePath) else onPreview(item) },
+                // Collapsing Device & Storage Card
+                AnimatedVisibility(visible = !isScrolled) {
+                    CloudoraCard(contentPadding = PaddingValues(CloudoraSpacing.md)) {
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(CloudoraSpacing.md),
                         ) {
-                            Row(
-                                modifier = Modifier.fillMaxWidth().padding(horizontal = 12.dp, vertical = 10.dp),
-                                verticalAlignment = Alignment.CenterVertically,
-                            ) {
-                                CategoryIconBadge(item.isDir, item.mimeCategory, large = false)
-                                Spacer(Modifier.width(12.dp))
-                                Column(modifier = Modifier.weight(1f)) {
-                                    Text(item.name, maxLines = 1, overflow = TextOverflow.Ellipsis, fontWeight = FontWeight.Medium)
+                            StorageRing(
+                                percent = usedPct,
+                                size = 64.dp,
+                                strokeWidth = 6.dp,
+                                label = "Storage used $usedPct%",
+                            )
+                            Column(modifier = Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(4.dp)) {
+                                Row(
+                                    verticalAlignment = Alignment.CenterVertically,
+                                    horizontalArrangement = Arrangement.spacedBy(CloudoraSpacing.xs),
+                                ) {
                                     Text(
-                                        if (item.isDir) "Folder" else "${fmtBytes(item.size)} • ${item.mimeCategory}",
-                                        style = MaterialTheme.typography.bodySmall,
-                                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                        text = activeDevice?.deviceName ?: "No Redmi Paired",
+                                        style = MaterialTheme.typography.titleMedium,
+                                        color = palette.text,
+                                        maxLines = 1,
+                                        overflow = TextOverflow.Ellipsis,
+                                        modifier = Modifier.weight(1f, fill = false),
+                                    )
+                                    StatusPill(
+                                        text = if (isOnline) "Online" else "Offline",
+                                        tone = if (isOnline) StatusTone.Ok else StatusTone.Danger,
+                                        showDot = true,
                                     )
                                 }
-                                if (isOnline) {
-                                    Box {
-                                        IconButton(onClick = { menuOpen = true }) {
-                                            Icon(Icons.Default.MoreVert, contentDescription = "Actions")
-                                        }
-                                        EntryActionMenu(
-                                            expanded = menuOpen,
-                                            isDir = item.isDir,
-                                            onDismiss = { menuOpen = false },
-                                            onPreview = { menuOpen = false; onPreview(item) },
-                                            onDownload = { menuOpen = false; onDownload(item) },
-                                            onShare = { menuOpen = false; onShare(item) },
-                                            onRename = { menuOpen = false; renameTarget = item; renameText = item.name },
-                                            onDelete = { menuOpen = false; onDelete(item) },
-                                        )
-                                    }
-                                }
+                                Text(
+                                    text = if (activeVol != null && activeVol.totalBytes > 0) {
+                                        "${fmtBytes(activeVol.availableBytes)} free of ${fmtBytes(activeVol.totalBytes)}"
+                                    } else {
+                                        "Tap refresh to sync storage"
+                                    },
+                                    style = MaterialTheme.typography.bodySmall.merge(TabularStyle),
+                                    color = palette.muted,
+                                )
                             }
+                            CloudoraIconButton(
+                                icon = Icons.Rounded.Refresh,
+                                contentDescription = "Refresh storage",
+                                onClick = onRefresh,
+                            )
                         }
+                    }
+                }
+
+                // Sticky Search + Action Buttons
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.spacedBy(CloudoraSpacing.xs),
+                    verticalAlignment = Alignment.CenterVertically,
+                ) {
+                    SearchField(
+                        value = search,
+                        onChange = { search = it },
+                        placeholder = "Search files & folders...",
+                        modifier = Modifier.weight(1f),
+                    )
+                    CloudoraIconButton(
+                        icon = Icons.Rounded.CreateNewFolder,
+                        contentDescription = "New Folder",
+                        enabled = isOnline,
+                        onClick = { showNewFolder = true },
+                    )
+                    CloudoraIconButton(
+                        icon = if (isGrid) Icons.Rounded.ViewList else Icons.Rounded.GridView,
+                        contentDescription = if (isGrid) "List view" else "Grid view",
+                        tinted = isGrid,
+                        onClick = { isGrid = !isGrid },
+                    )
+                }
+
+                // Sticky Volume, Category & Sort Chips
+                Row(
+                    modifier = Modifier.fillMaxWidth().horizontalScroll(rememberScrollState()),
+                    horizontalArrangement = Arrangement.spacedBy(CloudoraSpacing.xs),
+                    verticalAlignment = Alignment.CenterVertically,
+                ) {
+                    CloudoraChip("Internal", selected = volumeKey == "internal", onClick = { onSelectVolume("internal") })
+                    CloudoraChip("SD Card", selected = volumeKey == "microsd", onClick = { onSelectVolume("microsd") })
+                    CloudoraChip("All", selected = category == "all", onClick = { onSelectCategory("all") })
+                    CloudoraChip("Photos", selected = category == "image", onClick = { onSelectCategory("image"); isGrid = true })
+                    CloudoraChip("Videos", selected = category == "video", onClick = { onSelectCategory("video"); isGrid = true })
+                    CloudoraChip("Docs", selected = category == "document", onClick = { onSelectCategory("document"); isGrid = false })
+                    CloudoraChip(
+                        label = "Sort: ${sortBy.replaceFirstChar { it.uppercase() }}",
+                        selected = false,
+                        onClick = {
+                            sortBy = when (sortBy) {
+                                "name" -> "size"
+                                "size" -> "date"
+                                else -> "name"
+                            }
+                        },
+                    )
+                    CloudoraChip(
+                        label = if (sortAsc) "↑ Asc" else "↓ Desc",
+                        selected = false,
+                        onClick = { sortAsc = !sortAsc },
+                    )
+                }
+            }
+
+            if (currentPath.isNotEmpty()) {
+                Row(
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(CloudoraSpacing.xs),
+                ) {
+                    CloudoraButton(
+                        text = "Back",
+                        onClick = { onNavigatePath(currentPath.substringBeforeLast('/', "")) },
+                        variant = ButtonVariant.Secondary,
+                        leadingIcon = Icons.Rounded.ArrowBack,
+                        height = 40.dp,
+                    )
+                    Text(
+                        text = "/$currentPath",
+                        style = MaterialTheme.typography.bodySmall,
+                        color = palette.muted,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis,
+                    )
+                }
+            }
+
+            CloudoraToastBanner(message = uploadStatus, tone = StatusTone.Accent)
+
+            if (stale) {
+                CloudoraToastBanner(
+                    message = "Redmi is offline — showing cached file list.",
+                    tone = StatusTone.Warn,
+                )
+            }
+
+            error?.let { err ->
+                CloudoraCard(elevated = true, contentPadding = PaddingValues(CloudoraSpacing.sm)) {
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                    ) {
+                        Text(err, color = palette.danger, style = MaterialTheme.typography.bodySmall, modifier = Modifier.weight(1f))
+                        Spacer(Modifier.width(CloudoraSpacing.xs))
+                        CloudoraButton(text = "Retry", onClick = onRefresh, variant = ButtonVariant.Secondary, height = 38.dp)
+                    }
+                }
+            }
+
+            // Content Area: Skeleton / Empty / Grid / List
+            if (loading) {
+                LazyColumn(verticalArrangement = Arrangement.spacedBy(CloudoraSpacing.xs)) {
+                    items(7) {
+                        ShimmerBox(modifier = Modifier.fillMaxWidth().height(60.dp))
+                    }
+                }
+            } else if (filtered.isEmpty()) {
+                EmptyState(
+                    icon = Icons.Rounded.FolderOpen,
+                    title = "No files found",
+                    description = if (search.isNotBlank()) "Try clearing your search filter." else "Upload photos, videos, or documents to store them on your Redmi.",
+                    action = if (isOnline) {
+                        {
+                            CloudoraButton(
+                                text = "Upload Files",
+                                onClick = onUploadClick,
+                                leadingIcon = Icons.Rounded.CloudUpload,
+                            )
+                        }
+                    } else null,
+                )
+            } else if (isGrid) {
+                LazyVerticalGrid(
+                    state = gridState,
+                    columns = GridCells.Adaptive(minSize = 156.dp),
+                    verticalArrangement = Arrangement.spacedBy(CloudoraSpacing.sm),
+                    horizontalArrangement = Arrangement.spacedBy(CloudoraSpacing.sm),
+                    contentPadding = PaddingValues(bottom = 88.dp),
+                ) {
+                    items(
+                        items = filtered,
+                        key = { it.relativePath },
+                        contentType = { if (it.isDir) "dir" else it.mimeCategory },
+                    ) { item ->
+                        val encPath = remember(item.relativePath) { URLEncoder.encode(item.relativePath, "UTF-8") }
+                        val encDev = remember(activeDevice?.id) { URLEncoder.encode(activeDevice?.id ?: "", "UTF-8") }
+                        val encVol = remember(volumeKey) { URLEncoder.encode(volumeKey, "UTF-8") }
+                        val thumbUrl = "$baseUrl/api/files/thumbnail?deviceId=$encDev&volumeKey=$encVol&path=$encPath"
+
+                        FileGridCard(
+                            item = item,
+                            thumbnailUrl = thumbUrl,
+                            imageLoader = imageLoader,
+                            isSelected = item.relativePath in selectedPaths,
+                            selectionMode = selectionMode,
+                            isOnline = isOnline,
+                            callbacks = callbacks,
+                        )
+                    }
+                }
+            } else {
+                LazyColumn(
+                    state = listState,
+                    verticalArrangement = Arrangement.spacedBy(CloudoraSpacing.xs),
+                    contentPadding = PaddingValues(bottom = 88.dp),
+                ) {
+                    items(
+                        items = filtered,
+                        key = { it.relativePath },
+                        contentType = { if (it.isDir) "dir" else it.mimeCategory },
+                    ) { item ->
+                        FileListRow(
+                            item = item,
+                            isSelected = item.relativePath in selectedPaths,
+                            selectionMode = selectionMode,
+                            isOnline = isOnline,
+                            callbacks = callbacks,
+                        )
                     }
                 }
             }
         }
     }
 
+    // Bottom sheet for file actions (replaces cramped dropdowns)
+    sheetTarget?.let { target ->
+        CloudoraBottomSheet(
+            onDismiss = { sheetTarget = null },
+            title = target.name,
+        ) {
+            if (!target.isDir) {
+                SheetActionRow(icon = Icons.Rounded.Visibility, label = "Preview") {
+                    sheetTarget = null
+                    onPreview(target)
+                }
+                SheetActionRow(icon = Icons.Rounded.Download, label = "Save to Phone") {
+                    sheetTarget = null
+                    onDownload(target)
+                }
+                SheetActionRow(icon = Icons.Rounded.Share, label = "Encrypted Share") {
+                    sheetTarget = null
+                    onShare(target)
+                }
+            }
+            SheetActionRow(icon = Icons.Rounded.Edit, label = "Rename") {
+                sheetTarget = null
+                renameText = target.name
+                renameTarget = target
+            }
+            SheetActionRow(icon = Icons.Rounded.Delete, label = "Delete", danger = true) {
+                sheetTarget = null
+                deleteConfirmTarget = target
+            }
+        }
+    }
+
+    deleteConfirmTarget?.let { target ->
+        AlertDialog(
+            onDismissRequest = { deleteConfirmTarget = null },
+            containerColor = palette.surface,
+            title = { Text("Delete Permanently?") },
+            text = { Text("Delete \"${target.name}\" permanently from Redmi?") },
+            confirmButton = {
+                CloudoraButton(
+                    text = "Delete",
+                    variant = ButtonVariant.Danger,
+                    onClick = {
+                        deleteConfirmTarget = null
+                        onDelete(target)
+                    },
+                )
+            },
+            dismissButton = {
+                CloudoraButton(text = "Cancel", variant = ButtonVariant.Ghost, onClick = { deleteConfirmTarget = null })
+            },
+        )
+    }
+
     if (showNewFolder) {
         AlertDialog(
             onDismissRequest = { showNewFolder = false },
+            containerColor = palette.surface,
             title = { Text("Create Folder") },
-            text = { OutlinedTextField(value = newFolderName, onValueChange = { newFolderName = it }, label = { Text("Folder Name") }, singleLine = true) },
-            confirmButton = {
-                Button(onClick = {
-                    val name = newFolderName.trim()
-                    showNewFolder = false
-                    newFolderName = ""
-                    if (name.isNotEmpty()) onCreateFolder(name)
-                }) { Text("Create") }
+            text = {
+                OutlinedTextField(
+                    value = newFolderName,
+                    onValueChange = { newFolderName = it },
+                    label = { Text("Folder Name") },
+                    singleLine = true,
+                    shape = ControlShape,
+                )
             },
-            dismissButton = { TextButton(onClick = { showNewFolder = false }) { Text("Cancel") } },
+            confirmButton = {
+                CloudoraButton(
+                    text = "Create",
+                    onClick = {
+                        val name = newFolderName.trim()
+                        showNewFolder = false
+                        newFolderName = ""
+                        if (name.isNotEmpty()) onCreateFolder(name)
+                    },
+                )
+            },
+            dismissButton = {
+                CloudoraButton(text = "Cancel", variant = ButtonVariant.Ghost, onClick = { showNewFolder = false })
+            },
         )
     }
 
     renameTarget?.let { target ->
         AlertDialog(
             onDismissRequest = { renameTarget = null },
+            containerColor = palette.surface,
             title = { Text("Rename") },
-            text = { OutlinedTextField(value = renameText, onValueChange = { renameText = it }, label = { Text("New Name") }, singleLine = true) },
-            confirmButton = {
-                Button(onClick = {
-                    val n = renameText.trim()
-                    renameTarget = null
-                    if (n.isNotEmpty()) onRename(target, n)
-                }) { Text("Rename") }
+            text = {
+                OutlinedTextField(
+                    value = renameText,
+                    onValueChange = { renameText = it },
+                    label = { Text("New Name") },
+                    singleLine = true,
+                    shape = ControlShape,
+                )
             },
-            dismissButton = { TextButton(onClick = { renameTarget = null }) { Text("Cancel") } },
+            confirmButton = {
+                CloudoraButton(
+                    text = "Rename",
+                    onClick = {
+                        val n = renameText.trim()
+                        renameTarget = null
+                        if (n.isNotEmpty()) onRename(target, n)
+                    },
+                )
+            },
+            dismissButton = {
+                CloudoraButton(text = "Cancel", variant = ButtonVariant.Ghost, onClick = { renameTarget = null })
+            },
         )
     }
 }
 
 @Composable
-private fun CategoryIconBadge(isDir: Boolean, category: String, large: Boolean) {
-    val (icon, tint, bg) = when {
-        isDir -> Triple(Icons.Default.Folder, Color(0xFF58A6FF), Color(0x262F81F7))
-        category == "image" -> Triple(Icons.Default.Image, Color(0xFF56D364), Color(0x263FB950))
-        category == "video" -> Triple(Icons.Default.Videocam, Color(0xFFD2A8FF), Color(0x26A371F7))
-        category == "pdf" -> Triple(Icons.Default.PictureAsPdf, Color(0xFFFF7B72), Color(0x26F85149))
-        else -> Triple(Icons.Default.InsertDriveFile, Color(0xFF8B949E), Color(0x268B949E))
-    }
-    Box(
-        modifier = Modifier
-            .size(if (large) 56.dp else 40.dp)
-            .clip(RoundedCornerShape(10.dp))
-            .background(bg),
-        contentAlignment = Alignment.Center,
-    ) {
-        Icon(icon, contentDescription = null, tint = tint, modifier = Modifier.size(if (large) 30.dp else 22.dp))
-    }
-}
-
-@Composable
-private fun EntryActionMenu(
-    expanded: Boolean,
-    isDir: Boolean = false,
-    onDismiss: () -> Unit,
-    onPreview: () -> Unit,
-    onDownload: () -> Unit,
-    onShare: () -> Unit,
-    onRename: () -> Unit,
-    onDelete: () -> Unit,
+private fun SheetActionRow(
+    icon: androidx.compose.ui.graphics.vector.ImageVector,
+    label: String,
+    danger: Boolean = false,
+    onClick: () -> Unit,
 ) {
-    DropdownMenu(expanded = expanded, onDismissRequest = onDismiss) {
-        if (!isDir) {
-            DropdownMenuItem(text = { Text("Preview") }, leadingIcon = { Icon(Icons.Default.Visibility, null) }, onClick = onPreview)
-            DropdownMenuItem(text = { Text("Save to Phone") }, leadingIcon = { Icon(Icons.Default.Download, null) }, onClick = onDownload)
-            DropdownMenuItem(text = { Text("Encrypted Share") }, leadingIcon = { Icon(Icons.Default.Share, null) }, onClick = onShare)
+    val palette = CloudoraTheme.palette
+    Surface(
+        onClick = onClick,
+        shape = ControlShape,
+        color = if (danger) palette.dangerSoft else palette.surface2,
+        modifier = Modifier.fillMaxWidth().defaultMinSize(minHeight = 50.dp),
+    ) {
+        Row(
+            modifier = Modifier.padding(horizontal = CloudoraSpacing.md, vertical = CloudoraSpacing.sm),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(CloudoraSpacing.sm),
+        ) {
+            Icon(icon, contentDescription = null, tint = if (danger) palette.danger else palette.accent)
+            Text(
+                text = label,
+                style = MaterialTheme.typography.bodyMedium,
+                color = if (danger) palette.danger else palette.text,
+            )
         }
-        DropdownMenuItem(text = { Text("Rename") }, leadingIcon = { Icon(Icons.Default.Edit, null) }, onClick = onRename)
-        DropdownMenuItem(text = { Text("Delete") }, leadingIcon = { Icon(Icons.Default.Delete, null) }, onClick = onDelete)
     }
 }
 
@@ -577,36 +871,52 @@ fun NativePreviewDialog(
     onDownload: () -> Unit,
     onDismiss: () -> Unit,
 ) {
+    val palette = CloudoraTheme.palette
     AlertDialog(
         onDismissRequest = onDismiss,
+        containerColor = palette.surface,
         title = { Text(entry.name, maxLines = 1, overflow = TextOverflow.Ellipsis) },
         text = {
             Column(modifier = Modifier.fillMaxWidth(), horizontalAlignment = Alignment.CenterHorizontally) {
                 if (loading) {
-                    CircularProgressIndicator()
+                    CircularProgressIndicator(color = palette.accent)
                 } else if (error != null) {
-                    Text(error, color = MaterialTheme.colorScheme.error)
+                    Text(error, color = palette.danger)
                 } else if (bytes != null && entry.mimeCategory == "image") {
                     val bmp = remember(bytes) { BitmapFactory.decodeByteArray(bytes, 0, bytes.size) }
                     if (bmp != null) {
                         Image(
                             bitmap = bmp.asImageBitmap(),
                             contentDescription = entry.name,
-                            modifier = Modifier.fillMaxWidth().heightIn(max = 360.dp),
+                            modifier = Modifier.fillMaxWidth().heightIn(max = 360.dp).clip(ControlShape),
                             contentScale = ContentScale.Fit,
                         )
                     } else {
-                        Text("Could not decode image preview.")
+                        Text("Could not decode image preview.", color = palette.muted)
                     }
                 } else if (bytes != null && entry.mimeCategory == "text") {
-                    Text(String(bytes.take(4000).toByteArray(), Charsets.UTF_8), style = MaterialTheme.typography.bodySmall)
+                    Box(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .heightIn(max = 320.dp)
+                            .clip(ControlShape)
+                            .background(palette.bg)
+                            .verticalScroll(rememberScrollState())
+                            .padding(CloudoraSpacing.sm),
+                    ) {
+                        Text(
+                            String(bytes.take(4000).toByteArray(), Charsets.UTF_8),
+                            style = MaterialTheme.typography.bodySmall,
+                            color = palette.text,
+                        )
+                    }
                 } else {
-                    Text("Tap Save to download ${entry.name} (${fmtBytes(entry.size)}).")
+                    Text("Tap Save to download ${entry.name} (${fmtBytes(entry.size)}).", color = palette.muted)
                 }
             }
         },
-        confirmButton = { Button(onClick = onDownload) { Text("Save") } },
-        dismissButton = { TextButton(onClick = onDismiss) { Text("Close") } },
+        confirmButton = { CloudoraButton(text = "Save", onClick = onDownload, height = 42.dp) },
+        dismissButton = { CloudoraButton(text = "Close", variant = ButtonVariant.Ghost, onClick = onDismiss, height = 42.dp) },
     )
 }
 

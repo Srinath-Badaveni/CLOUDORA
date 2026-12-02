@@ -1,9 +1,22 @@
-import React, { useCallback, useEffect, useRef, useState } from 'react';
+import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
-  AlertTriangle, Download, Eye, File, FileText, Folder, FolderPlus, Grid, List,
-  Move, Pause, Pencil, Play, RefreshCw, RotateCcw, Search, Share2, Trash2, Upload, X, XCircle,
+  AlertTriangle, ArrowUpDown, Download, Eye, FolderOpen, FolderPlus,
+  Grid, List, Move, Pause, Pencil, RefreshCw, RotateCcw, Share2,
+  SlidersHorizontal, Trash2, Upload, XCircle,
 } from 'lucide-react';
-import { apiFetch, formatBytes, formatTime } from '../api/client';
+import { apiFetch, formatBytes } from '../api/client';
+import { BottomSheet } from '../components/BottomSheet';
+import { Button, IconButton } from '../components/Button';
+import { Card, StatusPill } from '../components/Card';
+import { SegmentedControl } from '../components/Chip';
+import { EmptyState } from '../components/EmptyState';
+import { FileCard } from '../components/FileCard';
+import { FileRow } from '../components/FileRow';
+import { SearchField } from '../components/SearchField';
+import { FileGridSkeleton, FileListSkeleton } from '../components/Skeleton';
+import { ProgressBar } from '../components/StorageRing';
+import { useToast } from '../components/Toast';
+import { VirtualList } from '../components/VirtualList';
 import { Device, FileEntry } from '../types';
 
 interface Props {
@@ -12,6 +25,7 @@ interface Props {
   initialVolume?: 'internal' | 'microsd';
   categoryFilter?: 'image' | 'video' | 'document' | null;
   title?: string;
+  pendingCommandAction?: { type: 'upload' | 'new-folder'; nonce: number } | null;
 }
 
 interface UploadJob {
@@ -26,14 +40,17 @@ interface UploadJob {
   error?: string;
 }
 
+type SortBy = 'name' | 'size' | 'modifiedAt' | 'type';
+
 export const FilesPage: React.FC<Props> = ({
   devices,
   initialDeviceId,
   initialVolume = 'internal',
   categoryFilter = null,
   title = 'My Files',
+  pendingCommandAction = null,
 }) => {
-  const activeDevices = devices.filter((d) => d.status !== 'revoked');
+  const activeDevices = useMemo(() => devices.filter((d) => d.status !== 'revoked'), [devices]);
   const [deviceId, setDeviceId] = useState(initialDeviceId || activeDevices[0]?.id || '');
   const [volumeKey, setVolumeKey] = useState<'internal' | 'microsd'>(initialVolume);
   const [activeCategory, setActiveCategory] = useState<'all' | 'image' | 'video' | 'document'>(
@@ -45,8 +62,10 @@ export const FilesPage: React.FC<Props> = ({
   const [loading, setLoading] = useState(false);
   const [error, setError] = useState('');
   const [search, setSearch] = useState('');
-  const [sortBy, setSortBy] = useState<'name' | 'size' | 'modifiedAt' | 'type'>('name');
+  const [debouncedSearch, setDebouncedSearch] = useState('');
+  const [sortBy, setSortBy] = useState<SortBy>('name');
   const [sortOrder, setSortOrder] = useState<'asc' | 'desc'>('asc');
+  const [sortMenuOpen, setSortMenuOpen] = useState(false);
   const [layout, setLayout] = useState<'list' | 'grid'>(
     categoryFilter === 'image' || categoryFilter === 'video' ? 'grid' : 'list'
   );
@@ -56,9 +75,31 @@ export const FilesPage: React.FC<Props> = ({
   const [isDragging, setIsDragging] = useState(false);
   const [previewEntry, setPreviewEntry] = useState<FileEntry | null>(null);
   const [previewText, setPreviewText] = useState<string>('');
+  const [sheetEntry, setSheetEntry] = useState<FileEntry | null>(null);
+
+  // Dialog states replacing browser prompt/confirm/alert
+  const [newFolderOpen, setNewFolderOpen] = useState(false);
+  const [newFolderName, setNewFolderName] = useState('');
+  const [renameTarget, setRenameTarget] = useState<FileEntry | null>(null);
+  const [renameValue, setRenameValue] = useState('');
+  const [moveTarget, setMoveTarget] = useState<FileEntry | null>(null);
+  const [moveValue, setMoveValue] = useState('');
+  const [shareTargets, setShareTargets] = useState<FileEntry[] | null>(null);
+  const [sharePasscode, setSharePasscode] = useState('');
+  const [deleteTargets, setDeleteTargets] = useState<string[] | null>(null);
+  const [gridCols, setGridCols] = useState(4);
+
   const fileInputRef = useRef<HTMLInputElement>(null);
   const folderInputRef = useRef<HTMLInputElement>(null);
+  const gridContainerRef = useRef<HTMLDivElement>(null);
   const pausedJobsRef = useRef<Set<string>>(new Set());
+  const { showToast } = useToast();
+
+  // Debounce search by 250ms
+  useEffect(() => {
+    const id = window.setTimeout(() => setDebouncedSearch(search), 250);
+    return () => window.clearTimeout(id);
+  }, [search]);
 
   useEffect(() => {
     setActiveCategory(categoryFilter || 'all');
@@ -74,6 +115,32 @@ export const FilesPage: React.FC<Props> = ({
     }
   }, [activeDevices, deviceId]);
 
+  useEffect(() => {
+    if (!pendingCommandAction) return;
+    if (pendingCommandAction.type === 'upload') {
+      fileInputRef.current?.click();
+    } else if (pendingCommandAction.type === 'new-folder') {
+      setNewFolderName('');
+      setNewFolderOpen(true);
+    }
+  }, [pendingCommandAction]);
+
+  // Measure grid width for virtualized grid rows
+  useEffect(() => {
+    const el = gridContainerRef.current;
+    if (!el || typeof ResizeObserver === 'undefined') return;
+    const updateCols = (width: number) => {
+      const minCard = width < 640 ? 160 : 210;
+      setGridCols(Math.max(2, Math.floor((width + 16) / (minCard + 16))));
+    };
+    updateCols(el.clientWidth);
+    const obs = new ResizeObserver((items) => {
+      for (const item of items) updateCols(item.contentRect.width);
+    });
+    obs.observe(el);
+    return () => obs.disconnect();
+  }, [layout]);
+
   const loadFiles = useCallback(async (forceRefresh = false) => {
     if (!deviceId) return;
     setLoading(true);
@@ -84,7 +151,7 @@ export const FilesPage: React.FC<Props> = ({
         deviceId,
         volumeKey,
         path: isCategoryFiltered ? '' : currentPath,
-        search,
+        search: debouncedSearch,
         sortBy,
         sortOrder,
         recursive: isCategoryFiltered ? 'true' : 'false',
@@ -119,7 +186,7 @@ export const FilesPage: React.FC<Props> = ({
     } finally {
       setLoading(false);
     }
-  }, [deviceId, volumeKey, currentPath, search, sortBy, sortOrder, activeCategory]);
+  }, [deviceId, volumeKey, currentPath, debouncedSearch, sortBy, sortOrder, activeCategory]);
 
   useEffect(() => {
     loadFiles();
@@ -222,6 +289,7 @@ export const FilesPage: React.FC<Props> = ({
       });
 
       updateJob(job.id, { status: 'completed', offset: job.file.size, speedBps: 0 });
+      showToast(`Uploaded ${job.file.name}`, 'ok');
       loadFiles();
     } catch (err) {
       updateJob(job.id, {
@@ -245,7 +313,7 @@ export const FilesPage: React.FC<Props> = ({
       return existingSize === undefined || existingSize !== f.size;
     });
     if (filtered.length === 0) {
-      setError('All files in that folder are already backed up here.');
+      showToast('All files in that folder are already backed up here.', 'info');
       return;
     }
     const newJobs: UploadJob[] = filtered.map((file) => ({
@@ -267,76 +335,118 @@ export const FilesPage: React.FC<Props> = ({
     }
   };
 
-  const handleCreateFolder = async () => {
-    const name = prompt('New folder name:');
+  const submitCreateFolder = async (e: React.FormEvent) => {
+    e.preventDefault();
+    const name = newFolderName.trim();
     if (!name) return;
+    setNewFolderOpen(false);
     await apiFetch('/api/files/folder', {
       method: 'POST',
       body: JSON.stringify({ deviceId, volumeKey, parentPath: currentPath, name }),
     });
+    showToast(`Created folder "${name}"`, 'ok');
     loadFiles();
   };
 
-  const handleRename = async (entry: FileEntry) => {
-    const newName = prompt('Rename to:', entry.name);
-    if (!newName || newName === entry.name) return;
+  const submitRename = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!renameTarget) return;
+    const newName = renameValue.trim();
+    const target = renameTarget;
+    setRenameTarget(null);
+    if (!newName || newName === target.name) return;
     await apiFetch('/api/files/rename', {
       method: 'POST',
-      body: JSON.stringify({ deviceId, volumeKey, path: entry.relativePath, newName }),
+      body: JSON.stringify({ deviceId, volumeKey, path: target.relativePath, newName }),
     });
+    showToast(`Renamed to "${newName}"`, 'ok');
     loadFiles();
   };
 
-  const handleMove = async (entry: FileEntry) => {
-    const targetDirPath = prompt('Target folder relative path (empty for volume root):', currentPath);
-    if (targetDirPath === null) return;
+  const submitMove = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!moveTarget) return;
+    const target = moveTarget;
+    setMoveTarget(null);
     await apiFetch('/api/files/move', {
       method: 'POST',
-      body: JSON.stringify({ deviceId, volumeKey, sourcePath: entry.relativePath, targetDirPath }),
+      body: JSON.stringify({ deviceId, volumeKey, sourcePath: target.relativePath, targetDirPath: moveValue.trim() }),
     });
+    showToast(`Moved "${target.name}"`, 'ok');
     loadFiles();
   };
 
-  const handleDelete = async (paths: string[]) => {
-    if (paths.length === 0) return;
-    if (!confirm(`Delete ${paths.length} item(s) permanently from Redmi?`)) return;
+  const confirmDelete = async () => {
+    if (!deleteTargets || deleteTargets.length === 0) return;
+    const paths = deleteTargets;
+    setDeleteTargets(null);
     for (const p of paths) {
       await apiFetch('/api/files', {
         method: 'DELETE',
         body: JSON.stringify({ deviceId, volumeKey, path: p }),
       });
     }
+    showToast(`Deleted ${paths.length} item(s)`, 'info');
     loadFiles();
   };
 
-  const handleShare = async (entry: FileEntry) => {
-    const customPass = prompt('Enter a Share Passcode (leave blank to auto-generate a secure passcode):') ?? '';
-    const res = await apiFetch<{ token: string; passcode: string }>('/api/files/share', {
-      method: 'POST',
-      body: JSON.stringify({
-        deviceId,
-        volumeKey,
-        path: entry.relativePath,
-        fileName: entry.name,
-        expiresInHours: 24,
-        ...(customPass.trim() ? { passcode: customPass.trim() } : {}),
-      }),
-    });
-    const url = `${window.location.origin}/api/share/${res.token}`;
-    const shareText = `Cloudora Encrypted Share\nFile: ${entry.name}\nLink: ${url}\nPasscode: ${res.passcode}`;
+  const submitShare = async (e: React.FormEvent) => {
+    e.preventDefault();
+    const targets = shareTargets;
+    const customPass = sharePasscode.trim();
+    setShareTargets(null);
+    setSharePasscode('');
+    if (!targets || targets.length === 0) return;
+
+    const links: string[] = [];
+    for (const f of targets) {
+      const res = await apiFetch<{ token: string; passcode: string }>('/api/files/share', {
+        method: 'POST',
+        body: JSON.stringify({
+          deviceId,
+          volumeKey,
+          path: f.relativePath,
+          fileName: f.name,
+          expiresInHours: 24,
+          ...(customPass ? { passcode: customPass } : {}),
+        }),
+      });
+      links.push(`Cloudora Encrypted Share\nFile: ${f.name}\nLink: ${window.location.origin}/api/share/${res.token}\nPasscode: ${res.passcode}`);
+    }
+    const text = links.join('\n\n');
     if (navigator.share) {
       try {
-        await navigator.share({ title: entry.name, text: shareText });
+        await navigator.share({ title: targets.length === 1 ? targets[0].name : `${targets.length} Cloudora encrypted files`, text });
         return;
       } catch {
         // fallback to clipboard
       }
     }
-    await navigator.clipboard.writeText(shareText);
-    alert(`Encrypted share link + passcode copied to clipboard:\n\n${shareText}`);
+    await navigator.clipboard.writeText(text);
+    showToast(`Encrypted share link${targets.length > 1 ? 's' : ''} + passcode copied to clipboard`, 'ok');
   };
 
-  const selectedFiles = entries.filter((e) => selected.has(e.relativePath) && !e.isDir);
+  const downloadUrl = useCallback(
+    (entry: FileEntry, preview = false) => {
+      const qs = new URLSearchParams({
+        deviceId,
+        volumeKey,
+        path: entry.relativePath,
+        ...(preview ? { preview: '1' } : {}),
+      });
+      return `/api/transfers/download?${qs.toString()}`;
+    },
+    [deviceId, volumeKey]
+  );
+
+  const selectedEntries = useMemo(
+    () => entries.filter((e) => selected.has(e.relativePath)),
+    [entries, selected]
+  );
+  const selectedFiles = useMemo(
+    () => selectedEntries.filter((e) => !e.isDir),
+    [selectedEntries]
+  );
 
   const handleBulkDownload = async () => {
     for (let i = 0; i < selectedFiles.length; i += 1) {
@@ -353,302 +463,387 @@ export const FilesPage: React.FC<Props> = ({
     }
   };
 
-  const handleBulkShare = async () => {
-    if (selectedFiles.length === 0) return;
-    const customPass = prompt('Enter a Passcode for these shared files (leave blank to auto-generate):') ?? '';
-    const links: string[] = [];
-    for (const f of selectedFiles) {
-      const res = await apiFetch<{ token: string; passcode: string }>('/api/files/share', {
-        method: 'POST',
-        body: JSON.stringify({
-          deviceId,
-          volumeKey,
-          path: f.relativePath,
-          fileName: f.name,
-          expiresInHours: 24,
-          ...(customPass.trim() ? { passcode: customPass.trim() } : {}),
-        }),
-      });
-      links.push(`${f.name}\nLink: ${window.location.origin}/api/share/${res.token}\nPasscode: ${res.passcode}`);
-    }
-    const text = links.join('\n\n');
-    if (navigator.share) {
-      try {
-        await navigator.share({ title: `${selectedFiles.length} Cloudora encrypted files`, text });
-        return;
-      } catch {
-        // fallback to clipboard
-      }
-    }
-    await navigator.clipboard.writeText(text);
-    alert(`${selectedFiles.length} encrypted share link(s) + passcode(s) copied to clipboard.`);
-  };
-
-  const toggleSelectAll = () => {
-    if (selected.size === entries.length && entries.length > 0) {
-      setSelected(new Set());
-    } else {
-      setSelected(new Set(entries.map((e) => e.relativePath)));
-    }
-  };
-
-  const openPreview = async (entry: FileEntry) => {
-    setPreviewEntry(entry);
-    setPreviewText('');
-    if (entry.mimeCategory === 'text') {
-      const qs = new URLSearchParams({ deviceId, volumeKey, path: entry.relativePath, preview: '1' });
-      const res = await fetch(`/api/transfers/download?${qs.toString()}`, { credentials: 'include' });
-      const txt = await res.text();
-      setPreviewText(txt.slice(0, 50000));
-    }
-  };
-
-  const downloadUrl = (entry: FileEntry, preview = false) => {
-    const qs = new URLSearchParams({
-      deviceId,
-      volumeKey,
-      path: entry.relativePath,
-      ...(preview ? { preview: '1' } : {}),
+  const toggleSelectAll = useCallback(() => {
+    setSelected((prev) => {
+      if (prev.size === entries.length && entries.length > 0) return new Set();
+      return new Set(entries.map((e) => e.relativePath));
     });
-    return `/api/transfers/download?${qs.toString()}`;
-  };
+  }, [entries]);
+
+  const handleToggleSelect = useCallback((path: string, checked: boolean) => {
+    setSelected((prev) => {
+      const next = new Set(prev);
+      if (checked) next.add(path);
+      else next.delete(path);
+      return next;
+    });
+  }, []);
+
+  const openPreview = useCallback(
+    async (entry: FileEntry) => {
+      setPreviewEntry(entry);
+      setPreviewText('');
+      if (entry.mimeCategory === 'text') {
+        const qs = new URLSearchParams({ deviceId, volumeKey, path: entry.relativePath, preview: '1' });
+        const res = await fetch(`/api/transfers/download?${qs.toString()}`, { credentials: 'include' });
+        const txt = await res.text();
+        setPreviewText(txt.slice(0, 50000));
+      }
+    },
+    [deviceId, volumeKey]
+  );
+
+  const handleOpenEntry = useCallback(
+    (entry: FileEntry) => {
+      if (entry.isDir) {
+        setCurrentPath(entry.relativePath);
+      } else {
+        openPreview(entry);
+      }
+    },
+    [openPreview]
+  );
+
+  const handleShareEntry = useCallback((entry: FileEntry) => {
+    setSharePasscode('');
+    setShareTargets([entry]);
+  }, []);
+
+  const handleRenameEntry = useCallback((entry: FileEntry) => {
+    setRenameValue(entry.name);
+    setRenameTarget(entry);
+  }, []);
+
+  const handleMoveEntry = useCallback(
+    (entry: FileEntry) => {
+      setMoveValue(currentPath);
+      setMoveTarget(entry);
+    },
+    [currentPath]
+  );
+
+  const handleDeleteEntry = useCallback((entry: FileEntry) => {
+    setDeleteTargets([entry.relativePath]);
+  }, []);
+
+  const gridRows = useMemo(() => {
+    const rows: FileEntry[][] = [];
+    for (let i = 0; i < entries.length; i += gridCols) {
+      rows.push(entries.slice(i, i + gridCols));
+    }
+    return rows;
+  }, [entries, gridCols]);
 
   const breadcrumbs = currentPath ? currentPath.split('/') : [];
 
   return (
     <div style={{ display: 'flex', flexDirection: 'column', gap: 14 }}>
-      <div className="card" style={{ display: 'flex', flexDirection: 'column', gap: 10, padding: '12px 14px' }}>
-        <div style={{ display: 'flex', gap: 8, alignItems: 'center' }}>
-          <div style={{ position: 'relative', flex: 1, minWidth: 0 }}>
-            <Search size={15} style={{ position: 'absolute', left: 11, top: '50%', transform: 'translateY(-50%)', color: 'var(--muted)' }} />
-            <input
-              type="text"
-              placeholder="Search files..."
+      <input
+        type="file"
+        multiple
+        ref={fileInputRef}
+        style={{ display: 'none' }}
+        onChange={(e) => handleUpload(e.target.files)}
+      />
+      <input
+        type="file"
+        multiple
+        // @ts-expect-error webkitdirectory is supported in Chromium/Android Chrome
+        webkitdirectory=""
+        ref={folderInputRef}
+        style={{ display: 'none' }}
+        onChange={(e) => handleUpload(e.target.files, true)}
+      />
+
+      {/* Toolbar or Morphed Selection Bar */}
+      {selected.size > 0 ? (
+        <div className="c-selection-bar" role="region" aria-label="Selection actions">
+          <div style={{ display: 'flex', alignItems: 'center', gap: 10 }}>
+            <StatusPill tone="accent" dot>
+              <span className="tabular-nums">{selected.size}</span> selected
+            </StatusPill>
+            <Button variant="ghost" size="sm" onClick={toggleSelectAll}>
+              {selected.size === entries.length ? 'Deselect All' : 'Select All'}
+            </Button>
+          </div>
+          <div style={{ display: 'flex', flexWrap: 'wrap', gap: 8 }}>
+            {selectedFiles.length > 0 && (
+              <>
+                <Button variant="secondary" size="sm" disabled={!isOnline} onClick={handleBulkDownload}>
+                  <Download size={14} strokeWidth={1.75} />
+                  Download ({selectedFiles.length})
+                </Button>
+                <Button
+                  variant="secondary"
+                  size="sm"
+                  disabled={!isOnline}
+                  onClick={() => {
+                    setSharePasscode('');
+                    setShareTargets(selectedFiles);
+                  }}
+                >
+                  <Share2 size={14} strokeWidth={1.75} />
+                  Share ({selectedFiles.length})
+                </Button>
+              </>
+            )}
+            {selectedEntries.length === 1 && (
+              <>
+                <Button variant="secondary" size="sm" disabled={!isOnline} onClick={() => handleRenameEntry(selectedEntries[0])}>
+                  <Pencil size={14} strokeWidth={1.75} />
+                  Rename
+                </Button>
+                <Button variant="secondary" size="sm" disabled={!isOnline} onClick={() => handleMoveEntry(selectedEntries[0])}>
+                  <Move size={14} strokeWidth={1.75} />
+                  Move
+                </Button>
+              </>
+            )}
+            <Button variant="danger" size="sm" disabled={!isOnline} onClick={() => setDeleteTargets(Array.from(selected))}>
+              <Trash2 size={14} strokeWidth={1.75} />
+              Delete ({selected.size})
+            </Button>
+            <Button variant="ghost" size="sm" onClick={() => setSelected(new Set())}>
+              Clear
+            </Button>
+          </div>
+        </div>
+      ) : (
+        <Card variant="compact" style={{ display: 'flex', flexDirection: 'column', gap: 10 }}>
+          <div style={{ display: 'flex', flexWrap: 'wrap', alignItems: 'center', gap: 8 }}>
+            <SearchField
               value={search}
-              onChange={(e) => setSearch(e.target.value)}
-              style={{ width: '100%', paddingLeft: 34, paddingRight: search ? 30 : 10, paddingTop: 8, paddingBottom: 8, fontSize: '0.88rem' }}
+              onChange={setSearch}
+              placeholder={`Search ${title.toLowerCase()}...`}
+              ariaLabel="Search files"
             />
-            {search && (
-              <button
-                type="button"
-                aria-label="Clear search"
-                onClick={() => setSearch('')}
-                style={{
-                  position: 'absolute',
-                  right: 4,
-                  top: '50%',
-                  transform: 'translateY(-50%)',
-                  background: 'transparent',
-                  color: 'var(--muted)',
-                  padding: 4,
+
+            <div className="c-scroll-row" style={{ gap: 8 }}>
+              <SegmentedControl
+                ariaLabel="Storage volume"
+                value={volumeKey}
+                onChange={(v) => {
+                  setVolumeKey(v);
+                  setCurrentPath('');
+                }}
+                options={[
+                  { value: 'internal', label: 'Internal' },
+                  { value: 'microsd', label: 'SD Card' },
+                ]}
+              />
+
+              <SegmentedControl
+                ariaLabel="Category filter"
+                value={activeCategory}
+                onChange={setActiveCategory}
+                options={[
+                  { value: 'all', label: 'All' },
+                  { value: 'image', label: 'Photos' },
+                  { value: 'video', label: 'Videos' },
+                  { value: 'document', label: 'Docs' },
+                ]}
+              />
+
+              <div style={{ position: 'relative' }}>
+                <Button
+                  variant="secondary"
+                  size="sm"
+                  onClick={() => setSortMenuOpen((o) => !o)}
+                  aria-expanded={sortMenuOpen}
+                >
+                  <SlidersHorizontal size={14} strokeWidth={1.75} />
+                  Sort: {sortBy === 'modifiedAt' ? 'Date' : sortBy} {sortOrder === 'asc' ? '↑' : '↓'}
+                </Button>
+
+                {sortMenuOpen && (
+                  <Card
+                    variant="compact"
+                    elevated
+                    style={{
+                      position: 'absolute',
+                      right: 0,
+                      top: 'calc(100% + 6px)',
+                      width: 220,
+                      zIndex: 35,
+                      display: 'flex',
+                      flexDirection: 'column',
+                      gap: 10,
+                    }}
+                  >
+                    <div style={{ fontSize: 11, fontWeight: 600, color: 'var(--muted)', textTransform: 'uppercase' }}>
+                      Sort By
+                    </div>
+                    <select
+                      className="c-select"
+                      value={sortBy}
+                      onChange={(e) => setSortBy(e.target.value as SortBy)}
+                      aria-label="Sort field"
+                    >
+                      <option value="name">Name</option>
+                      <option value="size">Size</option>
+                      <option value="modifiedAt">Modified</option>
+                      <option value="type">Type</option>
+                    </select>
+                    <Button
+                      variant="secondary"
+                      size="sm"
+                      onClick={() => setSortOrder((o) => (o === 'asc' ? 'desc' : 'asc'))}
+                    >
+                      <ArrowUpDown size={14} strokeWidth={1.75} />
+                      {sortOrder === 'asc' ? 'Ascending' : 'Descending'}
+                    </Button>
+                    <label
+                      style={{
+                        display: 'flex',
+                        alignItems: 'center',
+                        gap: 8,
+                        fontSize: 'var(--text-xs)',
+                        color: 'var(--text)',
+                        cursor: 'pointer',
+                      }}
+                    >
+                      <input
+                        type="checkbox"
+                        checked={autoRetry}
+                        onChange={(e) => {
+                          setAutoRetry(e.target.checked);
+                          localStorage.setItem('cloudora_auto_retry', String(e.target.checked));
+                        }}
+                      />
+                      Auto-retry failed chunks
+                    </label>
+                    <Button variant="ghost" size="sm" onClick={() => setSortMenuOpen(false)}>
+                      Done
+                    </Button>
+                  </Card>
+                )}
+              </div>
+
+              <SegmentedControl
+                ariaLabel="View layout"
+                value={layout}
+                onChange={setLayout}
+                options={[
+                  { value: 'list', label: <List size={14} strokeWidth={1.75} />, ariaLabel: 'List view' },
+                  { value: 'grid', label: <Grid size={14} strokeWidth={1.75} />, ariaLabel: 'Grid view' },
+                ]}
+              />
+
+              <IconButton
+                aria-label="Refresh files"
+                title="Refresh"
+                onClick={() => loadFiles(true)}
+              >
+                <RefreshCw size={15} strokeWidth={1.75} />
+              </IconButton>
+
+              <IconButton
+                aria-label="New Folder"
+                title="New Folder"
+                disabled={!isOnline}
+                onClick={() => {
+                  setNewFolderName('');
+                  setNewFolderOpen(true);
                 }}
               >
-                <X size={14} />
-              </button>
-            )}
-          </div>
+                <FolderPlus size={15} strokeWidth={1.75} />
+              </IconButton>
 
-          <input
-            type="file"
-            multiple
-            ref={fileInputRef}
-            style={{ display: 'none' }}
-            onChange={(e) => handleUpload(e.target.files)}
-          />
-          <input
-            type="file"
-            multiple
-            // @ts-expect-error webkitdirectory is supported in Chromium/Android Chrome
-            webkitdirectory=""
-            ref={folderInputRef}
-            style={{ display: 'none' }}
-            onChange={(e) => handleUpload(e.target.files, true)}
-          />
-          <button className="btn-primary desktop-inline" disabled={!isOnline} onClick={() => fileInputRef.current?.click()} style={{ alignItems: 'center', gap: 6 }}>
-            <Upload size={14} />
-            <span>Upload</span>
-          </button>
-          <button className="btn-secondary desktop-inline" disabled={!isOnline} onClick={() => folderInputRef.current?.click()} title="Backup new files from a folder" style={{ alignItems: 'center', gap: 6 }}>
-            <span>Backup Folder</span>
-          </button>
-          <button className="btn-secondary" disabled={!isOnline} onClick={handleCreateFolder} title="New Folder" style={{ padding: '8px 10px' }}>
-            <FolderPlus size={15} />
-          </button>
-          <button
-            className="btn-secondary"
-            onClick={() => setLayout((l) => (l === 'list' ? 'grid' : 'list'))}
-            title={layout === 'list' ? 'Grid View' : 'List View'}
-            style={{ padding: '8px 10px' }}
-          >
-            {layout === 'list' ? <Grid size={15} /> : <List size={15} />}
-          </button>
-          <button className="btn-secondary" onClick={() => loadFiles(true)} title="Refresh" style={{ padding: '8px 10px' }}>
-            <RefreshCw size={15} />
-          </button>
-        </div>
-
-        <div className="h-scroll-row">
-          <div className="pill-group" style={{ flexShrink: 0 }}>
-            <button
-              className={`pill-btn ${volumeKey === 'internal' ? 'active' : ''}`}
-              onClick={() => { setVolumeKey('internal'); setCurrentPath(''); }}
-            >
-              Internal
-            </button>
-            <button
-              className={`pill-btn ${volumeKey === 'microsd' ? 'active' : ''}`}
-              onClick={() => { setVolumeKey('microsd'); setCurrentPath(''); }}
-            >
-              SD Card
-            </button>
-          </div>
-
-          <div className="pill-group" style={{ flexShrink: 0 }}>
-            {(
-              [
-                ['all', 'All'],
-                ['image', 'Photos'],
-                ['video', 'Videos'],
-                ['document', 'Docs'],
-              ] as const
-            ).map(([cat, label]) => (
-              <button
-                key={cat}
-                className={`pill-btn ${activeCategory === cat ? 'active' : ''}`}
-                onClick={() => setActiveCategory(cat)}
+              <Button
+                variant="secondary"
+                size="sm"
+                className="c-desktop-flex"
+                disabled={!isOnline}
+                onClick={() => folderInputRef.current?.click()}
+                title="Backup new files from a folder"
               >
-                {label}
-              </button>
-            ))}
+                Backup Folder
+              </Button>
+
+              <Button
+                variant="primary"
+                size="sm"
+                className="c-desktop-flex"
+                disabled={!isOnline}
+                onClick={() => fileInputRef.current?.click()}
+              >
+                <Upload size={14} strokeWidth={1.75} />
+                Upload
+              </Button>
+            </div>
           </div>
 
-          <select
-            value={sortBy}
-            onChange={(e) => setSortBy(e.target.value as typeof sortBy)}
-            style={{ padding: '6px 8px', fontSize: '0.8rem', flexShrink: 0 }}
-          >
-            <option value="name">Name</option>
-            <option value="size">Size</option>
-            <option value="modifiedAt">Modified</option>
-            <option value="type">Type</option>
-          </select>
-
-          <button
-            className="btn-secondary"
-            onClick={() => setSortOrder((o) => (o === 'asc' ? 'desc' : 'asc'))}
-            style={{ padding: '6px 9px', fontSize: '0.78rem', flexShrink: 0 }}
-          >
-            {sortOrder === 'asc' ? '↑' : '↓'}
-          </button>
-
-          <label className="desktop-inline" style={{ alignItems: 'center', gap: 5, fontSize: '0.78rem', color: 'var(--muted)', cursor: 'pointer', flexShrink: 0 }}>
-            <input
-              type="checkbox"
-              checked={autoRetry}
-              onChange={(e) => {
-                setAutoRetry(e.target.checked);
-                localStorage.setItem('cloudora_auto_retry', String(e.target.checked));
-              }}
-            />
-            Auto-retry
-          </label>
-        </div>
-
-        {(breadcrumbs.length > 0 || selected.size > 0) && (
-          <div style={{ display: 'flex', flexWrap: 'wrap', alignItems: 'center', justifyContent: 'space-between', gap: 8, borderTop: '1px solid var(--border)', paddingTop: 8 }}>
-            <div style={{ display: 'flex', alignItems: 'center', gap: 4, flexWrap: 'wrap', fontSize: '0.82rem' }}>
-              <button className="btn-secondary" style={{ padding: '3px 8px', fontSize: '0.78rem' }} onClick={() => setCurrentPath('')}>
+          {breadcrumbs.length > 0 && (
+            <div style={{ display: 'flex', alignItems: 'center', gap: 6, flexWrap: 'wrap', paddingTop: 6, borderTop: '1px solid var(--border-subtle)' }}>
+              <Button variant="ghost" size="sm" onClick={() => setCurrentPath('')}>
                 {volumeKey === 'internal' ? 'Internal' : 'SD Card'}
-              </button>
+              </Button>
               {breadcrumbs.map((part, idx) => {
                 const pathUpTo = breadcrumbs.slice(0, idx + 1).join('/');
                 return (
                   <React.Fragment key={pathUpTo}>
                     <span style={{ color: 'var(--muted)' }}>/</span>
-                    <button className="btn-secondary" style={{ padding: '3px 8px', fontSize: '0.78rem' }} onClick={() => setCurrentPath(pathUpTo)}>
+                    <Button variant="ghost" size="sm" onClick={() => setCurrentPath(pathUpTo)}>
                       {part}
-                    </button>
+                    </Button>
                   </React.Fragment>
                 );
               })}
             </div>
+          )}
+        </Card>
+      )}
 
-            {selected.size > 0 && (
-              <div style={{ display: 'flex', gap: 6, flexWrap: 'wrap' }}>
-                {selectedFiles.length > 0 && (
-                  <>
-                    <button className="btn-secondary" style={{ padding: '5px 9px', fontSize: '0.78rem' }} disabled={!isOnline} onClick={handleBulkDownload}>
-                      <Download size={13} style={{ verticalAlign: 'middle', marginRight: 4 }} />
-                      Download ({selectedFiles.length})
-                    </button>
-                    <button className="btn-secondary" style={{ padding: '5px 9px', fontSize: '0.78rem' }} disabled={!isOnline} onClick={handleBulkShare}>
-                      <Share2 size={13} style={{ verticalAlign: 'middle', marginRight: 4 }} />
-                      Share ({selectedFiles.length})
-                    </button>
-                  </>
-                )}
-                <button className="btn-danger" style={{ padding: '5px 9px', fontSize: '0.78rem' }} disabled={!isOnline} onClick={() => handleDelete(Array.from(selected))}>
-                  <Trash2 size={13} style={{ verticalAlign: 'middle', marginRight: 4 }} />
-                  Delete ({selected.size})
-                </button>
-                <button className="btn-secondary" style={{ padding: '5px 9px', fontSize: '0.78rem' }} onClick={() => setSelected(new Set())}>
-                  Clear
-                </button>
-              </div>
-            )}
-          </div>
-        )}
-      </div>
-
+      {/* Upload Queue */}
       {uploadJobs.length > 0 && (
-        <div className="card" style={{ display: 'flex', flexDirection: 'column', gap: 10 }}>
+        <Card variant="compact" style={{ display: 'flex', flexDirection: 'column', gap: 10 }}>
           <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center' }}>
-            <strong style={{ fontSize: '0.9rem' }}>Upload Queue & Resume Tracker</strong>
-            <button
-              className="btn-secondary"
-              style={{ padding: '4px 10px', fontSize: '0.75rem' }}
+            <strong style={{ fontSize: 'var(--text-sm)' }}>Upload Queue &amp; Resume Tracker</strong>
+            <Button
+              variant="ghost"
+              size="sm"
               onClick={() => setUploadJobs((prev) => prev.filter((j) => j.status === 'uploading' || j.status === 'paused'))}
             >
               Clear Finished
-            </button>
+            </Button>
           </div>
           {uploadJobs.map((job) => {
             const pct = job.file.size > 0 ? Math.min(100, Math.round((job.offset / job.file.size) * 100)) : 100;
             return (
-              <div key={job.id} style={{ background: 'var(--surface-2)', padding: 10, borderRadius: 10, border: '1px solid var(--border)' }}>
-                <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', gap: 8, fontSize: '0.84rem' }}>
+              <div
+                key={job.id}
+                style={{
+                  background: 'var(--surface-2)',
+                  padding: 12,
+                  borderRadius: 'var(--radius-control)',
+                  border: '1px solid var(--border)',
+                  display: 'flex',
+                  flexDirection: 'column',
+                  gap: 8,
+                }}
+              >
+                <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', gap: 8 }}>
                   <span style={{ overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap', fontWeight: 500 }}>
                     {job.file.name}
                   </span>
                   <div style={{ display: 'flex', alignItems: 'center', gap: 6 }}>
-                    <span className={`badge ${job.status === 'completed' ? 'badge-ok' : job.status === 'failed' ? 'badge-danger' : 'badge-warn'}`}>
-                      {job.status} {pct}%
-                    </span>
+                    <StatusPill tone={job.status === 'completed' ? 'ok' : job.status === 'failed' ? 'danger' : 'warn'}>
+                      <span className="tabular-nums">{job.status} {pct}%</span>
+                    </StatusPill>
                     {job.status === 'uploading' && (
-                      <button
-                        className="btn-secondary"
-                        style={{ padding: '4px 8px' }}
-                        title="Pause"
-                        onClick={() => pausedJobsRef.current.add(job.id)}
-                      >
-                        <Pause size={12} />
-                      </button>
+                      <IconButton aria-label="Pause upload" onClick={() => pausedJobsRef.current.add(job.id)} style={{ width: 32, height: 32 }}>
+                        <Pause size={13} strokeWidth={1.75} />
+                      </IconButton>
                     )}
                     {(job.status === 'paused' || job.status === 'failed') && (
-                      <button
-                        className="btn-primary"
-                        style={{ padding: '4px 8px' }}
-                        title="Resume"
-                        onClick={() => runChunkedUpload(job)}
-                      >
-                        <RotateCcw size={12} />
-                      </button>
+                      <IconButton aria-label="Resume upload" onClick={() => runChunkedUpload(job)} style={{ width: 32, height: 32 }}>
+                        <RotateCcw size={13} strokeWidth={1.75} />
+                      </IconButton>
                     )}
                     {job.status !== 'completed' && (
-                      <button
-                        className="btn-danger"
-                        style={{ padding: '4px 8px' }}
-                        title="Cancel"
+                      <IconButton
+                        variant="danger"
+                        aria-label="Cancel upload"
                         onClick={async () => {
                           pausedJobsRef.current.add(job.id);
                           if (job.transferId) {
@@ -656,43 +851,51 @@ export const FilesPage: React.FC<Props> = ({
                           }
                           setUploadJobs((prev) => prev.filter((x) => x.id !== job.id));
                         }}
+                        style={{ width: 32, height: 32 }}
                       >
-                        <XCircle size={12} />
-                      </button>
+                        <XCircle size={13} strokeWidth={1.75} />
+                      </IconButton>
                     )}
                   </div>
                 </div>
-                <div className="progress-track" style={{ margin: '6px 0' }}>
-                  <div className="progress-fill" style={{ width: `${pct}%` }} />
-                </div>
-                <div style={{ fontSize: '0.75rem', color: 'var(--muted)', display: 'flex', justifyContent: 'space-between' }}>
+                <ProgressBar
+                  percent={pct}
+                  tone={job.status === 'completed' ? 'ok' : job.status === 'failed' ? 'danger' : 'accent'}
+                />
+                <div className="tabular-nums" style={{ fontSize: 'var(--text-xs)', color: 'var(--muted)', display: 'flex', justifyContent: 'space-between' }}>
                   <span>{formatBytes(job.offset)} / {formatBytes(job.file.size)}</span>
                   <span>{job.speedBps > 0 ? `${formatBytes(job.speedBps)}/s` : job.error || ''}</span>
                 </div>
               </div>
             );
           })}
-        </div>
+        </Card>
       )}
 
       {stale && (
-        <div className="card" style={{ borderColor: 'rgba(245,158,11,0.5)', background: 'rgba(245,158,11,0.1)', display: 'flex', alignItems: 'center', gap: 10 }}>
-          <AlertTriangle size={18} color="#fcd34d" />
-          <span style={{ fontSize: '0.88rem', color: '#fcd34d' }}>
-            Redmi is offline — showing cached metadata (stale). Uploads, downloads, and file mutations are disabled until the device reconnects.
-          </span>
-        </div>
+        <Card variant="compact" style={{ borderColor: 'var(--warn)', background: 'var(--warn-soft)' }}>
+          <div style={{ display: 'flex', alignItems: 'center', gap: 10, color: 'var(--warn)', fontSize: 'var(--text-xs)' }}>
+            <AlertTriangle size={18} strokeWidth={1.75} />
+            <span>
+              Redmi is offline — showing cached metadata (stale). Uploads, downloads, and file mutations are disabled until it reconnects.
+            </span>
+          </div>
+        </Card>
       )}
 
       {error && (
-        <div className="card" style={{ borderColor: 'rgba(220,38,38,0.4)', color: 'var(--danger)' }}>
-          {error}
-        </div>
+        <Card variant="compact" style={{ borderColor: 'var(--danger)', background: 'var(--danger-soft)' }}>
+          <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 12 }}>
+            <span style={{ color: 'var(--danger)', fontSize: 'var(--text-sm)' }}>{error}</span>
+            <Button variant="secondary" size="sm" onClick={() => loadFiles(true)}>Retry</Button>
+          </div>
+        </Card>
       )}
 
-      <div
-        className={`card ${isDragging ? 'drop-active' : ''}`}
-        style={{ padding: layout === 'list' ? 0 : 16, overflowX: 'auto' }}
+      {/* Main File Browser Dropzone */}
+      <Card
+        className="c-dropzone"
+        style={{ padding: layout === 'list' ? 0 : 16, overflow: 'hidden' }}
         onDragOver={(e) => {
           e.preventDefault();
           if (isOnline) setIsDragging(true);
@@ -706,239 +909,321 @@ export const FilesPage: React.FC<Props> = ({
           }
         }}
       >
-        {loading ? (
-          <div style={{ padding: 24, color: 'var(--muted)' }}>Loading from Redmi...</div>
-        ) : entries.length === 0 ? (
-          <div style={{ padding: 28, color: 'var(--muted)', textAlign: 'center' }}>
-            This folder is empty. Drag &amp; drop files here or tap Upload Files.
-          </div>
-        ) : layout === 'list' ? (
-          <table className="table">
-            <thead>
-              <tr>
-                <th style={{ width: 32 }}>
-                  <input
-                    type="checkbox"
-                    checked={entries.length > 0 && selected.size === entries.length}
-                    onChange={toggleSelectAll}
-                    title="Select all"
-                  />
-                </th>
-                <th>Name</th>
-                <th>Size</th>
-                <th>Modified</th>
-                <th style={{ textAlign: 'right' }}>Actions</th>
-              </tr>
-            </thead>
-            <tbody>
-              {entries.map((e) => (
-                <tr key={e.relativePath}>
-                  <td>
-                    <input
-                      type="checkbox"
-                      checked={selected.has(e.relativePath)}
-                      onChange={(ev) => {
-                        const next = new Set(selected);
-                        if (ev.target.checked) next.add(e.relativePath);
-                        else next.delete(e.relativePath);
-                        setSelected(next);
-                      }}
-                    />
-                  </td>
-                  <td>
-                    <button
-                      style={{ background: 'transparent', color: 'var(--text)', padding: 0, display: 'flex', alignItems: 'center', gap: 8 }}
-                      onClick={() => (e.isDir ? setCurrentPath(e.relativePath) : openPreview(e))}
-                    >
-                      {e.isDir ? <Folder size={16} color="#60a5fa" /> : <File size={16} color="#94a3b8" />}
-                      <span>{e.name}</span>
-                    </button>
-                  </td>
-                  <td>{e.isDir ? '—' : formatBytes(e.size)}</td>
-                  <td style={{ color: 'var(--muted)' }}>{formatTime(e.modifiedAt)}</td>
-                  <td style={{ textAlign: 'right', whiteSpace: 'nowrap' }}>
-                    {!e.isDir && isOnline && (
-                      <>
-                        {['image', 'video', 'pdf', 'text'].includes(e.mimeCategory) && (
-                          <button className="btn-secondary" style={{ padding: '4px 8px', marginRight: 4 }} onClick={() => openPreview(e)} title="Preview">
-                            <Eye size={13} />
-                          </button>
-                        )}
-                        <a href={downloadUrl(e)} className="btn-secondary" style={{ padding: '5px 8px', marginRight: 4, display: 'inline-block' }} title="Download">
-                          <Download size={13} />
-                        </a>
-                        <button className="btn-secondary" style={{ padding: '4px 8px', marginRight: 4 }} onClick={() => handleShare(e)} title="Share">
-                          <Share2 size={13} />
-                        </button>
-                      </>
-                    )}
-                    <button className="btn-secondary" disabled={!isOnline} style={{ padding: '4px 8px', marginRight: 4 }} onClick={() => handleRename(e)} title="Rename">
-                      <Pencil size={13} />
-                    </button>
-                    <button className="btn-secondary" disabled={!isOnline} style={{ padding: '4px 8px', marginRight: 4 }} onClick={() => handleMove(e)} title="Move">
-                      <Move size={13} />
-                    </button>
-                    <button className="btn-danger" disabled={!isOnline} style={{ padding: '4px 8px' }} onClick={() => handleDelete([e.relativePath])} title="Delete">
-                      <Trash2 size={13} />
-                    </button>
-                  </td>
-                </tr>
-              ))}
-            </tbody>
-          </table>
-        ) : (
-          <div>
-            {entries.length > 0 && (
-              <div style={{ marginBottom: 10, display: 'flex', alignItems: 'center', gap: 10 }}>
-                <button className="btn-secondary" style={{ padding: '5px 10px', fontSize: '0.78rem' }} onClick={toggleSelectAll}>
-                  {selected.size === entries.length ? 'Deselect All' : 'Select All'}
-                </button>
-              </div>
-            )}
-            <div className="grid-3">
-              {entries.map((e) => {
-                const isSel = selected.has(e.relativePath);
-                return (
-                  <div
-                    key={e.relativePath}
-                    className="media-card"
-                    style={isSel ? { borderColor: 'var(--accent)', boxShadow: '0 0 0 2px rgba(37,99,235,0.2)' } : undefined}
-                  >
-                    <div
-                      className="media-thumb"
-                      onClick={() => (e.isDir ? setCurrentPath(e.relativePath) : openPreview(e))}
-                    >
-                      <input
-                        type="checkbox"
-                        checked={isSel}
-                        onClick={(ev) => ev.stopPropagation()}
-                        onChange={(ev) => {
-                          const next = new Set(selected);
-                          if (ev.target.checked) next.add(e.relativePath);
-                          else next.delete(e.relativePath);
-                          setSelected(next);
-                        }}
-                        style={{
-                          position: 'absolute',
-                          top: 8,
-                          left: 8,
-                          zIndex: 5,
-                          width: 18,
-                          height: 18,
-                          cursor: 'pointer',
-                        }}
-                      />
-                  {e.isDir ? (
-                    <Folder size={44} color="#60a5fa" />
-                  ) : e.mimeCategory === 'image' && isOnline ? (
-                    <img
-                      src={`/api/files/thumbnail?deviceId=${encodeURIComponent(deviceId)}&volumeKey=${encodeURIComponent(e.volumeKey)}&path=${encodeURIComponent(e.relativePath)}`}
-                      alt={e.name}
-                      loading="lazy"
-                      onError={(ev) => {
-                        (ev.currentTarget as HTMLImageElement).style.display = 'none';
-                      }}
-                    />
-                  ) : e.mimeCategory === 'video' && isOnline ? (
-                    <>
-                      <img
-                        src={`/api/files/thumbnail?deviceId=${encodeURIComponent(deviceId)}&volumeKey=${encodeURIComponent(e.volumeKey)}&path=${encodeURIComponent(e.relativePath)}`}
-                        alt={e.name}
-                        loading="lazy"
-                        onError={(ev) => {
-                          (ev.currentTarget as HTMLImageElement).style.display = 'none';
-                        }}
-                      />
-                      <div style={{ position: 'absolute', background: 'rgba(6,10,19,0.72)', borderRadius: 999, padding: 10 }}>
-                        <Play size={22} color="#fff" />
-                      </div>
-                    </>
-                  ) : e.mimeCategory === 'pdf' ? (
-                    <FileText size={40} color="#f87171" />
-                  ) : (
-                    <File size={40} color="#94a3b8" />
-                  )}
-                </div>
-
-                <div className="media-body">
-                  <strong
-                    style={{ overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap', fontSize: '0.85rem', cursor: 'pointer' }}
-                    onClick={() => (e.isDir ? setCurrentPath(e.relativePath) : openPreview(e))}
-                  >
-                    {e.name}
-                  </strong>
-                  <div style={{ fontSize: '0.75rem', color: 'var(--muted)' }}>
-                    {e.isDir ? 'Folder' : formatBytes(e.size)}
-                  </div>
-                  {!e.isDir && isOnline && (
-                    <div style={{ display: 'flex', gap: 6, marginTop: 4 }}>
-                      <button className="btn-secondary" style={{ padding: '4px 8px', flex: 1 }} onClick={() => openPreview(e)} title="Preview">
-                        <Eye size={13} />
-                      </button>
-                      <a href={downloadUrl(e)} className="btn-secondary" style={{ padding: '4px 8px', flex: 1, textAlign: 'center' }} title="Download">
-                        <Download size={13} />
-                      </a>
-                      <button className="btn-secondary" style={{ padding: '4px 8px', flex: 1 }} onClick={() => handleShare(e)} title="Share">
-                        <Share2 size={13} />
-                      </button>
-                      <button className="btn-danger" style={{ padding: '4px 8px' }} onClick={() => handleDelete([e.relativePath])} title="Delete">
-                        <Trash2 size={13} />
-                      </button>
-                    </div>
-                  )}
-                </div>
-              </div>
-                );
-              })}
+        {isDragging && (
+          <div className="c-drop-overlay">
+            <Upload size={32} strokeWidth={1.75} color="var(--accent-2)" />
+            <div style={{ fontSize: 'var(--text-base)', fontWeight: 600 }}>Drop files to upload</div>
+            <div style={{ fontSize: 'var(--text-xs)', color: 'var(--muted)' }}>
+              Uploading to {volumeKey === 'internal' ? 'Internal' : 'SD Card'} {currentPath ? `/${currentPath}` : ''}
             </div>
           </div>
         )}
-      </div>
 
-      {previewEntry && (
-        <div className="modal-backdrop" onClick={() => setPreviewEntry(null)}>
-          <div className="modal" onClick={(e) => e.stopPropagation()} style={{ maxWidth: 860 }}>
-            <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', gap: 10, marginBottom: 14 }}>
-              <h4 style={{ margin: 0, overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}>{previewEntry.name}</h4>
-              <div style={{ display: 'flex', gap: 8 }}>
-                <a href={downloadUrl(previewEntry)} className="btn-primary" style={{ padding: '7px 12px', fontSize: '0.82rem' }}>
-                  <Download size={13} style={{ verticalAlign: 'middle', marginRight: 4 }} />
+        {loading ? (
+          layout === 'list' ? <FileListSkeleton /> : <FileGridSkeleton />
+        ) : entries.length === 0 ? (
+          <EmptyState
+            icon={<FolderOpen size={26} strokeWidth={1.75} />}
+            title="This folder is empty"
+            description="Drag and drop files here or click Upload to store files directly on your Redmi."
+            action={
+              isOnline ? (
+                <Button variant="primary" onClick={() => fileInputRef.current?.click()}>
+                  <Upload size={15} strokeWidth={1.75} />
+                  Upload Files
+                </Button>
+              ) : undefined
+            }
+          />
+        ) : layout === 'list' ? (
+          <div role="table" aria-label="Files list">
+            <div className="c-file-row c-file-row--header" role="row">
+              <div>
+                <input
+                  type="checkbox"
+                  checked={entries.length > 0 && selected.size === entries.length}
+                  onChange={toggleSelectAll}
+                  aria-label="Select all files"
+                  style={{ width: 16, height: 16, accentColor: 'var(--accent)', cursor: 'pointer' }}
+                />
+              </div>
+              <div>Name</div>
+              <div>Size</div>
+              <div className="c-file-row__date">Modified</div>
+              <div style={{ textAlign: 'right' }}>Actions</div>
+            </div>
+            <VirtualList
+              items={entries}
+              itemHeight={52}
+              getKey={(e) => e.relativePath}
+              renderItem={(e) => (
+                <FileRow
+                  entry={e}
+                  isOnline={isOnline}
+                  selected={selected.has(e.relativePath)}
+                  downloadUrl={downloadUrl(e)}
+                  onToggleSelect={handleToggleSelect}
+                  onOpen={handleOpenEntry}
+                  onShare={handleShareEntry}
+                  onRename={handleRenameEntry}
+                  onMove={handleMoveEntry}
+                  onDelete={handleDeleteEntry}
+                  onOpenMenu={setSheetEntry}
+                />
+              )}
+            />
+          </div>
+        ) : (
+          <div ref={gridContainerRef}>
+            <VirtualList
+              items={gridRows}
+              itemHeight={240}
+              getKey={(row) => row.map((r) => r.relativePath).join('|')}
+              renderItem={(row) => (
+                <div
+                  style={{
+                    display: 'grid',
+                    gridTemplateColumns: `repeat(${gridCols}, minmax(0, 1fr))`,
+                    gap: 16,
+                    marginBottom: 16,
+                  }}
+                >
+                  {row.map((e) => (
+                    <FileCard
+                      key={e.relativePath}
+                      entry={e}
+                      deviceId={deviceId}
+                      isOnline={isOnline}
+                      selected={selected.has(e.relativePath)}
+                      downloadUrl={downloadUrl(e)}
+                      onToggleSelect={handleToggleSelect}
+                      onOpen={handleOpenEntry}
+                      onShare={handleShareEntry}
+                      onRename={handleRenameEntry}
+                      onMove={handleMoveEntry}
+                      onDelete={handleDeleteEntry}
+                      onOpenMenu={setSheetEntry}
+                    />
+                  ))}
+                </div>
+              )}
+            />
+          </div>
+        )}
+      </Card>
+
+      {/* Preview Sheet / Modal */}
+      <BottomSheet
+        open={Boolean(previewEntry)}
+        onClose={() => setPreviewEntry(null)}
+        maxWidth={860}
+        title={previewEntry?.name || ''}
+        headerActions={
+          previewEntry && (
+            <a href={downloadUrl(previewEntry)} className="c-btn c-btn--primary c-btn--sm">
+              <Download size={14} strokeWidth={1.75} />
+              Download
+            </a>
+          )
+        }
+      >
+        {previewEntry?.mimeCategory === 'image' && (
+          <img
+            src={downloadUrl(previewEntry, true)}
+            alt={previewEntry.name}
+            style={{ maxWidth: '100%', maxHeight: '72vh', borderRadius: 14, display: 'block', margin: '0 auto' }}
+          />
+        )}
+        {previewEntry?.mimeCategory === 'video' && (
+          <video
+            src={downloadUrl(previewEntry, true)}
+            controls
+            autoPlay
+            style={{ width: '100%', maxHeight: '72vh', borderRadius: 14 }}
+          />
+        )}
+        {previewEntry?.mimeCategory === 'pdf' && (
+          <iframe
+            src={downloadUrl(previewEntry, true)}
+            title={previewEntry.name}
+            style={{ width: '100%', height: '72vh', border: 'none', borderRadius: 14 }}
+          />
+        )}
+        {previewEntry?.mimeCategory === 'text' && (
+          <pre
+            style={{
+              background: 'var(--bg)',
+              padding: 14,
+              borderRadius: 14,
+              border: '1px solid var(--border)',
+              overflow: 'auto',
+              maxHeight: '65vh',
+              fontSize: 'var(--text-xs)',
+              margin: 0,
+            }}
+          >
+            {previewText || 'Loading text...'}
+          </pre>
+        )}
+        {previewEntry && !['image', 'video', 'pdf', 'text'].includes(previewEntry.mimeCategory) && (
+          <p style={{ color: 'var(--muted)', margin: 0 }}>
+            Preview not available for this file type. Use Download above.
+          </p>
+        )}
+      </BottomSheet>
+
+      {/* File Overflow / Mobile Actions Sheet */}
+      <BottomSheet
+        open={Boolean(sheetEntry)}
+        onClose={() => setSheetEntry(null)}
+        maxWidth={420}
+        title={sheetEntry?.name || ''}
+      >
+        {sheetEntry && (
+          <div style={{ display: 'flex', flexDirection: 'column', gap: 8 }}>
+            {!sheetEntry.isDir && (
+              <>
+                <Button variant="secondary" onClick={() => { const e = sheetEntry; setSheetEntry(null); openPreview(e); }} style={{ justifyContent: 'flex-start' }}>
+                  <Eye size={16} strokeWidth={1.75} />
+                  Preview
+                </Button>
+                <a
+                  href={downloadUrl(sheetEntry)}
+                  className="c-btn c-btn--secondary"
+                  style={{ justifyContent: 'flex-start' }}
+                  onClick={() => setSheetEntry(null)}
+                >
+                  <Download size={16} strokeWidth={1.75} />
                   Download
                 </a>
-                <button className="btn-secondary" onClick={() => setPreviewEntry(null)}>Close</button>
-              </div>
-            </div>
-
-            {previewEntry.mimeCategory === 'image' && (
-              <img src={downloadUrl(previewEntry, true)} alt={previewEntry.name} style={{ maxWidth: '100%', maxHeight: '72vh', borderRadius: 10, display: 'block', margin: '0 auto' }} />
+                <Button variant="secondary" onClick={() => { const e = sheetEntry; setSheetEntry(null); handleShareEntry(e); }} style={{ justifyContent: 'flex-start' }}>
+                  <Share2 size={16} strokeWidth={1.75} />
+                  Encrypted Share
+                </Button>
+              </>
             )}
-            {previewEntry.mimeCategory === 'video' && (
-              <video src={downloadUrl(previewEntry, true)} controls autoPlay style={{ width: '100%', maxHeight: '72vh', borderRadius: 10 }} />
-            )}
-            {previewEntry.mimeCategory === 'pdf' && (
-              <iframe src={downloadUrl(previewEntry, true)} title={previewEntry.name} style={{ width: '100%', height: '72vh', border: 'none', borderRadius: 10 }} />
-            )}
-            {previewEntry.mimeCategory === 'text' && (
-              <pre style={{ background: 'var(--bg)', padding: 14, borderRadius: 10, overflow: 'auto', maxHeight: '65vh', fontSize: '0.82rem' }}>
-                {previewText || 'Loading text...'}
-              </pre>
-            )}
-            {!['image', 'video', 'pdf', 'text'].includes(previewEntry.mimeCategory) && (
-              <p style={{ color: 'var(--muted)' }}>
-                Preview not available for this file type. Use Download above.
-              </p>
-            )}
+            <Button variant="secondary" onClick={() => { const e = sheetEntry; setSheetEntry(null); handleRenameEntry(e); }} style={{ justifyContent: 'flex-start' }}>
+              <Pencil size={16} strokeWidth={1.75} />
+              Rename
+            </Button>
+            <Button variant="secondary" onClick={() => { const e = sheetEntry; setSheetEntry(null); handleMoveEntry(e); }} style={{ justifyContent: 'flex-start' }}>
+              <Move size={16} strokeWidth={1.75} />
+              Move
+            </Button>
+            <Button variant="danger" onClick={() => { const e = sheetEntry; setSheetEntry(null); handleDeleteEntry(e); }} style={{ justifyContent: 'flex-start' }}>
+              <Trash2 size={16} strokeWidth={1.75} />
+              Delete
+            </Button>
           </div>
-        </div>
-      )}
+        )}
+      </BottomSheet>
 
+      {/* New Folder Sheet */}
+      <BottomSheet open={newFolderOpen} onClose={() => setNewFolderOpen(false)} maxWidth={420} title="Create New Folder">
+        <form onSubmit={submitCreateFolder} style={{ display: 'flex', flexDirection: 'column', gap: 14 }}>
+          <input
+            type="text"
+            className="c-input"
+            autoFocus
+            required
+            placeholder="Folder name"
+            value={newFolderName}
+            onChange={(e) => setNewFolderName(e.target.value)}
+          />
+          <div style={{ display: 'flex', justifyContent: 'flex-end', gap: 8 }}>
+            <Button variant="ghost" onClick={() => setNewFolderOpen(false)}>Cancel</Button>
+            <Button type="submit" variant="primary">Create Folder</Button>
+          </div>
+        </form>
+      </BottomSheet>
+
+      {/* Rename Sheet */}
+      <BottomSheet open={Boolean(renameTarget)} onClose={() => setRenameTarget(null)} maxWidth={420} title="Rename Item">
+        <form onSubmit={submitRename} style={{ display: 'flex', flexDirection: 'column', gap: 14 }}>
+          <input
+            type="text"
+            className="c-input"
+            autoFocus
+            required
+            value={renameValue}
+            onChange={(e) => setRenameValue(e.target.value)}
+          />
+          <div style={{ display: 'flex', justifyContent: 'flex-end', gap: 8 }}>
+            <Button variant="ghost" onClick={() => setRenameTarget(null)}>Cancel</Button>
+            <Button type="submit" variant="primary">Rename</Button>
+          </div>
+        </form>
+      </BottomSheet>
+
+      {/* Move Sheet */}
+      <BottomSheet open={Boolean(moveTarget)} onClose={() => setMoveTarget(null)} maxWidth={420} title="Move Item">
+        <form onSubmit={submitMove} style={{ display: 'flex', flexDirection: 'column', gap: 14 }}>
+          <label style={{ display: 'flex', flexDirection: 'column', gap: 6 }}>
+            <span style={{ fontSize: 'var(--text-xs)', color: 'var(--muted)' }}>
+              Target folder relative path (leave blank for volume root)
+            </span>
+            <input
+              type="text"
+              className="c-input"
+              autoFocus
+              value={moveValue}
+              onChange={(e) => setMoveValue(e.target.value)}
+              placeholder="e.g. Photos/2026"
+            />
+          </label>
+          <div style={{ display: 'flex', justifyContent: 'flex-end', gap: 8 }}>
+            <Button variant="ghost" onClick={() => setMoveTarget(null)}>Cancel</Button>
+            <Button type="submit" variant="primary">Move Here</Button>
+          </div>
+        </form>
+      </BottomSheet>
+
+      {/* Share Passcode Sheet */}
+      <BottomSheet open={Boolean(shareTargets)} onClose={() => setShareTargets(null)} maxWidth={440} title="Create Encrypted Share">
+        <form onSubmit={submitShare} style={{ display: 'flex', flexDirection: 'column', gap: 14 }}>
+          <p style={{ margin: 0, fontSize: 'var(--text-xs)', color: 'var(--muted)' }}>
+            Sharing {shareTargets?.length === 1 ? `"${shareTargets[0].name}"` : `${shareTargets?.length ?? 0} files`}. Expires in 24 hours.
+          </p>
+          <label style={{ display: 'flex', flexDirection: 'column', gap: 6 }}>
+            <span style={{ fontSize: 'var(--text-xs)', color: 'var(--muted)' }}>
+              Share Passcode (optional — leave blank to auto-generate)
+            </span>
+            <input
+              type="text"
+              className="c-input"
+              autoFocus
+              value={sharePasscode}
+              onChange={(e) => setSharePasscode(e.target.value)}
+              placeholder="Auto-generate secure passcode"
+            />
+          </label>
+          <div style={{ display: 'flex', justifyContent: 'flex-end', gap: 8 }}>
+            <Button variant="ghost" onClick={() => setShareTargets(null)}>Cancel</Button>
+            <Button type="submit" variant="primary">Create &amp; Share</Button>
+          </div>
+        </form>
+      </BottomSheet>
+
+      {/* Delete Confirmation Sheet */}
+      <BottomSheet open={Boolean(deleteTargets)} onClose={() => setDeleteTargets(null)} maxWidth={420} title="Delete Permanently?">
+        <p style={{ margin: '0 0 16px', fontSize: 'var(--text-sm)', color: 'var(--muted)' }}>
+          Delete {deleteTargets?.length ?? 0} item(s) permanently from Redmi? This cannot be undone.
+        </p>
+        <div style={{ display: 'flex', justifyContent: 'flex-end', gap: 8 }}>
+          <Button variant="ghost" onClick={() => setDeleteTargets(null)}>Cancel</Button>
+          <Button variant="danger" onClick={confirmDelete}>Delete Permanently</Button>
+        </div>
+      </BottomSheet>
+
+      {/* Mobile Upload FAB */}
       {isOnline && (
         <button
-          className="fab"
+          type="button"
+          className="c-fab"
           aria-label="Upload files"
           onClick={() => fileInputRef.current?.click()}
         >
-          <Upload size={22} />
+          <Upload size={22} strokeWidth={1.75} />
         </button>
       )}
     </div>

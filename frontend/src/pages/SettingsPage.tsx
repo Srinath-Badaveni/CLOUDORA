@@ -1,11 +1,19 @@
 import React, { useEffect, useState } from 'react';
-import { Shield, ShieldCheck, LogOut } from 'lucide-react';
+import { LogOut, Palette, Shield, ShieldCheck } from 'lucide-react';
 import { apiFetch, formatTime } from '../api/client';
+import { BottomSheet } from '../components/BottomSheet';
+import { Button } from '../components/Button';
+import { Card, StatusPill } from '../components/Card';
+import { SegmentedControl } from '../components/Chip';
+import { useToast } from '../components/Toast';
+import { applyThemeMode, getInitialThemeMode, ThemeMode } from '../tokens';
 import { User } from '../types';
 
 interface Props {
   user: User;
   onLogout: () => void;
+  themeMode?: ThemeMode;
+  onChangeTheme?: (mode: ThemeMode) => void;
 }
 
 interface AuditEntry {
@@ -15,7 +23,7 @@ interface AuditEntry {
   created_at: string;
 }
 
-export const SettingsPage: React.FC<Props> = ({ user, onLogout }) => {
+export const SettingsPage: React.FC<Props> = ({ user, onLogout, themeMode, onChangeTheme }) => {
   const [totpEnabled, setTotpEnabled] = useState(Boolean(user.totpEnabled));
   const [setupSecret, setSetupSecret] = useState<string | null>(null);
   const [setupUri, setSetupUri] = useState<string | null>(null);
@@ -24,6 +32,17 @@ export const SettingsPage: React.FC<Props> = ({ user, onLogout }) => {
   const [msg, setMsg] = useState('');
   const [err, setErr] = useState('');
   const [logs, setLogs] = useState<AuditEntry[]>([]);
+  const [confirmLogoutAll, setConfirmLogoutAll] = useState(false);
+  const [localTheme, setLocalTheme] = useState<ThemeMode>(() => themeMode ?? getInitialThemeMode());
+  const { showToast } = useToast();
+
+  const activeTheme = themeMode ?? localTheme;
+
+  const setTheme = (next: ThemeMode) => {
+    setLocalTheme(next);
+    applyThemeMode(next);
+    onChangeTheme?.(next);
+  };
 
   useEffect(() => {
     apiFetch<{ logs: AuditEntry[] }>('/api/auth/audit-logs')
@@ -52,6 +71,7 @@ export const SettingsPage: React.FC<Props> = ({ user, onLogout }) => {
       setSetupUri(null);
       setCode('');
       setMsg('Two-factor authentication is now enabled.');
+      showToast('2FA enabled', 'ok');
     } catch (error) {
       setErr(error instanceof Error ? error.message : 'Verification failed');
     }
@@ -69,80 +89,119 @@ export const SettingsPage: React.FC<Props> = ({ user, onLogout }) => {
       setDisablePass('');
       setCode('');
       setMsg('Two-factor authentication disabled.');
+      showToast('2FA disabled', 'info');
     } catch (error) {
       setErr(error instanceof Error ? error.message : 'Failed to disable 2FA');
     }
   };
 
   const logoutAll = async () => {
-    if (!confirm('Sign out of ALL browsers and devices?')) return;
+    setConfirmLogoutAll(false);
     await apiFetch('/api/auth/logout-all', { method: 'POST' });
     onLogout();
   };
 
   return (
     <div style={{ display: 'flex', flexDirection: 'column', gap: 16 }}>
-      <div className="card">
-        <h3 style={{ marginTop: 0 }}>Account &amp; Active Sessions</h3>
-        <p style={{ fontSize: '0.9rem' }}>
-          Signed in as <strong>{user.displayName}</strong> ({user.email}) — Role: <code>{user.role}</code>
+      <Card>
+        <div style={{ display: 'flex', flexWrap: 'wrap', justifyContent: 'space-between', alignItems: 'center', gap: 12 }}>
+          <div style={{ display: 'flex', alignItems: 'center', gap: 10 }}>
+            <Palette size={18} strokeWidth={1.75} color="var(--accent)" />
+            <div>
+              <h3 style={{ margin: 0, fontSize: 'var(--text-base)', fontWeight: 600 }}>Appearance</h3>
+              <div style={{ fontSize: 'var(--text-xs)', color: 'var(--muted)' }}>
+                Ink Violet + Aurora theme follows system setting or your override
+              </div>
+            </div>
+          </div>
+          <SegmentedControl
+            ariaLabel="Theme preference"
+            value={activeTheme}
+            onChange={setTheme}
+            options={[
+              { value: 'system', label: 'System' },
+              { value: 'dark', label: 'Dark' },
+              { value: 'light', label: 'Light' },
+            ]}
+          />
+        </div>
+      </Card>
+
+      <Card>
+        <h3 style={{ marginTop: 0, marginBottom: 8, fontSize: 'var(--text-base)', fontWeight: 600 }}>
+          Account &amp; Active Sessions
+        </h3>
+        <p style={{ fontSize: 'var(--text-sm)', marginTop: 0, marginBottom: 14 }}>
+          Signed in as <strong>{user.displayName}</strong> ({user.email}) · Role <code>{user.role}</code>
         </p>
         <div style={{ display: 'flex', gap: 10, flexWrap: 'wrap' }}>
-          <button className="btn-secondary" onClick={onLogout}>
-            <LogOut size={14} style={{ verticalAlign: 'middle', marginRight: 6 }} />
+          <Button variant="secondary" onClick={onLogout}>
+            <LogOut size={15} strokeWidth={1.75} />
             Sign Out This Browser
-          </button>
-          <button className="btn-danger" onClick={logoutAll}>
+          </Button>
+          <Button variant="danger" onClick={() => setConfirmLogoutAll(true)}>
             Sign Out All Sessions
-          </button>
+          </Button>
         </div>
-      </div>
+      </Card>
 
-      <div className="card">
-        <div style={{ display: 'flex', alignItems: 'center', gap: 8, marginBottom: 8 }}>
-          {totpEnabled ? <ShieldCheck size={20} color="#059669" /> : <Shield size={20} color="#2563eb" />}
-          <h3 style={{ margin: 0 }}>Two-Factor Authentication (2FA)</h3>
-          <span className={`badge ${totpEnabled ? 'badge-ok' : 'badge-warn'}`}>
-            {totpEnabled ? 'Enabled' : 'Disabled'}
-          </span>
+      <Card>
+        <div style={{ display: 'flex', alignItems: 'center', gap: 10, marginBottom: 10, flexWrap: 'wrap' }}>
+          {totpEnabled ? (
+            <ShieldCheck size={20} strokeWidth={1.75} color="var(--ok)" />
+          ) : (
+            <Shield size={20} strokeWidth={1.75} color="var(--accent)" />
+          )}
+          <h3 style={{ margin: 0, fontSize: 'var(--text-base)', fontWeight: 600 }}>Two-Factor Authentication (2FA)</h3>
+          <StatusPill tone={totpEnabled ? 'ok' : 'warn'}>{totpEnabled ? 'Enabled' : 'Disabled'}</StatusPill>
         </div>
 
-        {msg && <p style={{ color: 'var(--ok)', fontSize: '0.85rem' }}>{msg}</p>}
-        {err && <p style={{ color: 'var(--danger)', fontSize: '0.85rem' }}>{err}</p>}
+        {msg && <p style={{ color: 'var(--ok)', fontSize: 'var(--text-xs)' }}>{msg}</p>}
+        {err && <p style={{ color: 'var(--danger)', fontSize: 'var(--text-xs)' }}>{err}</p>}
 
         {!totpEnabled && !setupSecret && (
           <div>
-            <p style={{ color: 'var(--muted)', fontSize: '0.86rem' }}>
+            <p style={{ color: 'var(--muted)', fontSize: 'var(--text-sm)', marginTop: 0 }}>
               Protect your account with Google Authenticator, 2FAS, or Authy.
             </p>
-            <button className="btn-primary" onClick={start2faSetup}>
+            <Button variant="primary" onClick={start2faSetup}>
               Enable 2FA Authenticator
-            </button>
+            </Button>
           </div>
         )}
 
         {!totpEnabled && setupSecret && (
           <form onSubmit={verify2fa} style={{ display: 'flex', flexDirection: 'column', gap: 10, maxWidth: 420 }}>
-            <div style={{ fontSize: '0.84rem', color: 'var(--muted)' }}>
+            <div style={{ fontSize: 'var(--text-xs)', color: 'var(--muted)' }}>
               Add this setup key to your Authenticator app:
             </div>
-            <code style={{ padding: 10, background: 'var(--surface-2)', borderRadius: 8, fontSize: '0.9rem', wordBreak: 'break-all' }}>
+            <code
+              style={{
+                padding: 12,
+                background: 'var(--surface-2)',
+                border: '1px solid var(--border)',
+                borderRadius: 'var(--radius-control)',
+                fontSize: 'var(--text-sm)',
+                wordBreak: 'break-all',
+              }}
+            >
               {setupSecret}
             </code>
             {setupUri && (
-              <div style={{ fontSize: '0.75rem', color: 'var(--muted)', wordBreak: 'break-all' }}>
+              <div style={{ fontSize: 'var(--text-xs)', color: 'var(--muted)', wordBreak: 'break-all' }}>
                 URI: {setupUri}
               </div>
             )}
             <input
               type="text"
               inputMode="numeric"
+              className="c-input tabular-nums"
               required
               placeholder="Enter 6-digit code from app"
               value={code}
               onChange={(e) => setCode(e.target.value)}
             />
-            <button type="submit" className="btn-primary">Verify &amp; Activate 2FA</button>
+            <Button type="submit" variant="primary">Verify &amp; Activate 2FA</Button>
           </form>
         )}
 
@@ -150,6 +209,7 @@ export const SettingsPage: React.FC<Props> = ({ user, onLogout }) => {
           <form onSubmit={disable2fa} style={{ display: 'flex', flexDirection: 'column', gap: 10, maxWidth: 360 }}>
             <input
               type="password"
+              className="c-input"
               required
               placeholder="Current password"
               value={disablePass}
@@ -158,43 +218,63 @@ export const SettingsPage: React.FC<Props> = ({ user, onLogout }) => {
             <input
               type="text"
               inputMode="numeric"
+              className="c-input tabular-nums"
               required
               placeholder="6-digit 2FA code"
               value={code}
               onChange={(e) => setCode(e.target.value)}
             />
-            <button type="submit" className="btn-danger">Disable 2FA</button>
+            <Button type="submit" variant="danger">Disable 2FA</Button>
           </form>
         )}
-      </div>
+      </Card>
 
-      <div className="card">
-        <h3 style={{ marginTop: 0 }}>Recent Security Audit Log</h3>
+      <Card style={{ padding: logs.length === 0 ? 20 : 0, overflowX: 'auto' }}>
+        <div style={{ padding: logs.length === 0 ? 0 : '18px 20px 12px' }}>
+          <h3 style={{ margin: 0, fontSize: 'var(--text-base)', fontWeight: 600 }}>Recent Security Audit Log</h3>
+        </div>
         {logs.length === 0 ? (
-          <p style={{ color: 'var(--muted)', fontSize: '0.85rem' }}>No audit events recorded yet.</p>
+          <p style={{ color: 'var(--muted)', fontSize: 'var(--text-sm)', margin: '8px 0 0' }}>
+            No audit events recorded yet.
+          </p>
         ) : (
-          <div style={{ overflowX: 'auto' }}>
-            <table className="table">
-              <thead>
-                <tr>
-                  <th>Event</th>
-                  <th>IP</th>
-                  <th>Time</th>
+          <table className="c-table">
+            <thead>
+              <tr>
+                <th>Event</th>
+                <th>IP</th>
+                <th>Time</th>
+              </tr>
+            </thead>
+            <tbody>
+              {logs.map((l) => (
+                <tr key={l.id}>
+                  <td><code>{l.event_type}</code></td>
+                  <td style={{ color: 'var(--muted)' }}>{l.ip_address || '—'}</td>
+                  <td className="tabular-nums" style={{ color: 'var(--muted)', fontSize: 'var(--text-xs)' }}>
+                    {formatTime(l.created_at)}
+                  </td>
                 </tr>
-              </thead>
-              <tbody>
-                {logs.map((l) => (
-                  <tr key={l.id}>
-                    <td><code>{l.event_type}</code></td>
-                    <td style={{ color: 'var(--muted)' }}>{l.ip_address || '—'}</td>
-                    <td style={{ color: 'var(--muted)' }}>{formatTime(l.created_at)}</td>
-                  </tr>
-                ))}
-              </tbody>
-            </table>
-          </div>
+              ))}
+            </tbody>
+          </table>
         )}
-      </div>
+      </Card>
+
+      <BottomSheet
+        open={confirmLogoutAll}
+        onClose={() => setConfirmLogoutAll(false)}
+        maxWidth={440}
+        title="Sign Out All Sessions?"
+      >
+        <p style={{ margin: '0 0 16px', color: 'var(--muted)', fontSize: 'var(--text-sm)' }}>
+          This will immediately sign out all browsers and Android clients connected to your account.
+        </p>
+        <div style={{ display: 'flex', justifyContent: 'flex-end', gap: 10 }}>
+          <Button variant="ghost" onClick={() => setConfirmLogoutAll(false)}>Cancel</Button>
+          <Button variant="danger" onClick={logoutAll}>Sign Out All</Button>
+        </div>
+      </BottomSheet>
     </div>
   );
 };

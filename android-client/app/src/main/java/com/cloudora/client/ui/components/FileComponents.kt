@@ -1,0 +1,270 @@
+package com.cloudora.client.ui.components
+
+import androidx.compose.foundation.BorderStroke
+import androidx.compose.foundation.ExperimentalFoundationApi
+import androidx.compose.foundation.background
+import androidx.compose.foundation.border
+import androidx.compose.foundation.combinedClickable
+import androidx.compose.foundation.layout.*
+import androidx.compose.foundation.shape.CircleShape
+import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.rounded.*
+import androidx.compose.material3.*
+import androidx.compose.runtime.Composable
+import androidx.compose.runtime.Immutable
+import androidx.compose.ui.Alignment
+import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.clip
+import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.layout.ContentScale
+import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.style.TextOverflow
+import androidx.compose.ui.unit.dp
+import coil.ImageLoader
+import coil.compose.SubcomposeAsyncImage
+import coil.request.ImageRequest
+import coil.size.Size
+import com.cloudora.client.RemoteEntryDto
+import com.cloudora.client.fmtBytes
+import com.cloudora.client.ui.theme.CardShape
+import com.cloudora.client.ui.theme.CloudoraSpacing
+import com.cloudora.client.ui.theme.CloudoraTheme
+import com.cloudora.client.ui.theme.PillShape
+import com.cloudora.client.ui.theme.TabularStyle
+
+@Immutable
+data class FileActionCallbacks(
+    val onOpen: (RemoteEntryDto) -> Unit,
+    val onLongPress: (RemoteEntryDto) -> Unit,
+    val onOpenSheet: (RemoteEntryDto) -> Unit,
+)
+
+@Composable
+fun CategoryIconBadge(isDir: Boolean, category: String, large: Boolean) {
+    val palette = CloudoraTheme.palette
+    val (icon, tint, bg) = when {
+        isDir -> Triple(Icons.Rounded.Folder, palette.accent, palette.accentSoft)
+        category == "image" -> Triple(Icons.Rounded.Image, palette.ok, palette.okSoft)
+        category == "video" -> Triple(Icons.Rounded.Videocam, palette.accent2, palette.accent.copy(alpha = 0.14f))
+        category == "pdf" -> Triple(Icons.Rounded.PictureAsPdf, palette.danger, palette.dangerSoft)
+        category == "text" || category == "document" -> Triple(Icons.Rounded.Description, palette.warn, palette.warnSoft)
+        else -> Triple(Icons.Rounded.InsertDriveFile, palette.muted, palette.surface2)
+    }
+    Box(
+        modifier = Modifier
+            .size(if (large) 56.dp else 42.dp)
+            .clip(RoundedCornerShape(12.dp))
+            .background(bg),
+        contentAlignment = Alignment.Center,
+    ) {
+        Icon(icon, contentDescription = null, tint = tint, modifier = Modifier.size(if (large) 28.dp else 22.dp))
+    }
+}
+
+@OptIn(ExperimentalFoundationApi::class)
+@Composable
+fun FileGridCard(
+    item: RemoteEntryDto,
+    thumbnailUrl: String?,
+    imageLoader: ImageLoader,
+    isSelected: Boolean,
+    selectionMode: Boolean,
+    isOnline: Boolean,
+    callbacks: FileActionCallbacks,
+    modifier: Modifier = Modifier,
+) {
+    val palette = CloudoraTheme.palette
+    val isMedia = !item.isDir && (item.mimeCategory == "image" || item.mimeCategory == "video")
+    val borderColor = if (isSelected) palette.accent else palette.border
+    val bgColor = if (isSelected) palette.surface3 else palette.surface
+
+    Surface(
+        shape = CardShape,
+        color = bgColor,
+        border = BorderStroke(if (isSelected) 2.dp else 1.dp, borderColor),
+        modifier = modifier
+            .fillMaxWidth()
+            .clip(CardShape)
+            .combinedClickable(
+                onClick = { callbacks.onOpen(item) },
+                onLongClick = { callbacks.onLongPress(item) },
+            ),
+    ) {
+        Column {
+            Box(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .aspectRatio(4f / 3f)
+                    .background(palette.surface2),
+                contentAlignment = Alignment.Center,
+            ) {
+                if (isMedia && isOnline && thumbnailUrl != null) {
+                    SubcomposeAsyncImage(
+                        model = ImageRequest.Builder(LocalContext.current)
+                            .data(thumbnailUrl)
+                            .size(Size(360, 270))
+                            .crossfade(150)
+                            .build(),
+                        imageLoader = imageLoader,
+                        contentDescription = item.name,
+                        contentScale = ContentScale.Crop,
+                        modifier = Modifier.fillMaxSize(),
+                        loading = {
+                            ShimmerBox(modifier = Modifier.fillMaxSize(), shape = RoundedCornerShape(0.dp))
+                        },
+                        error = {
+                            CategoryIconBadge(item.isDir, item.mimeCategory, large = true)
+                        },
+                    )
+                } else {
+                    CategoryIconBadge(item.isDir, item.mimeCategory, large = true)
+                }
+
+                if (item.mimeCategory == "video") {
+                    Box(
+                        modifier = Modifier
+                            .size(40.dp)
+                            .clip(CircleShape)
+                            .background(palette.bg.copy(alpha = 0.78f))
+                            .border(1.dp, Color.White.copy(alpha = 0.25f), CircleShape),
+                        contentAlignment = Alignment.Center,
+                    ) {
+                        Icon(Icons.Rounded.PlayArrow, contentDescription = "Video", tint = Color.White, modifier = Modifier.size(22.dp))
+                    }
+                }
+
+                if (selectionMode || isSelected) {
+                    Box(
+                        modifier = Modifier
+                            .align(Alignment.TopStart)
+                            .padding(8.dp)
+                            .size(24.dp)
+                            .clip(CircleShape)
+                            .background(if (isSelected) palette.accent else palette.bg.copy(alpha = 0.72f))
+                            .border(1.5.dp, if (isSelected) palette.accent else Color.White.copy(alpha = 0.7f), CircleShape),
+                        contentAlignment = Alignment.Center,
+                    ) {
+                        if (isSelected) {
+                            Icon(Icons.Rounded.Check, contentDescription = "Selected", tint = Color.White, modifier = Modifier.size(15.dp))
+                        }
+                    }
+                }
+            }
+
+            Row(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .padding(start = CloudoraSpacing.sm, end = 4.dp, top = 8.dp, bottom = 8.dp),
+                verticalAlignment = Alignment.CenterVertically,
+            ) {
+                Column(modifier = Modifier.weight(1f)) {
+                    Text(
+                        text = item.name,
+                        style = MaterialTheme.typography.bodyMedium,
+                        fontWeight = FontWeight.SemiBold,
+                        color = palette.text,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis,
+                    )
+                    Text(
+                        text = if (item.isDir) "Folder" else fmtBytes(item.size),
+                        style = MaterialTheme.typography.bodySmall.merge(TabularStyle),
+                        color = palette.muted,
+                        maxLines = 1,
+                    )
+                }
+                if (isOnline && !selectionMode) {
+                    IconButton(
+                        onClick = { callbacks.onOpenSheet(item) },
+                        modifier = Modifier.size(48.dp),
+                    ) {
+                        Icon(Icons.Rounded.MoreHoriz, contentDescription = "Actions for ${item.name}", tint = palette.muted)
+                    }
+                }
+            }
+        }
+    }
+}
+
+@OptIn(ExperimentalFoundationApi::class)
+@Composable
+fun FileListRow(
+    item: RemoteEntryDto,
+    isSelected: Boolean,
+    selectionMode: Boolean,
+    isOnline: Boolean,
+    callbacks: FileActionCallbacks,
+    modifier: Modifier = Modifier,
+) {
+    val palette = CloudoraTheme.palette
+    val bgColor = if (isSelected) palette.surface3 else palette.surface
+    val borderColor = if (isSelected) palette.accent else palette.border
+
+    Surface(
+        shape = RoundedCornerShape(16.dp),
+        color = bgColor,
+        border = BorderStroke(if (isSelected) 1.5.dp else 1.dp, borderColor),
+        modifier = modifier
+            .fillMaxWidth()
+            .clip(RoundedCornerShape(16.dp))
+            .combinedClickable(
+                onClick = { callbacks.onOpen(item) },
+                onLongClick = { callbacks.onLongPress(item) },
+            ),
+    ) {
+        Row(
+            modifier = Modifier
+                .fillMaxWidth()
+                .defaultMinSize(minHeight = 60.dp)
+                .padding(start = CloudoraSpacing.sm, end = 4.dp, top = 8.dp, bottom = 8.dp),
+            verticalAlignment = Alignment.CenterVertically,
+        ) {
+            if (selectionMode || isSelected) {
+                Box(
+                    modifier = Modifier
+                        .size(24.dp)
+                        .clip(CircleShape)
+                        .background(if (isSelected) palette.accent else palette.surface2)
+                        .border(1.5.dp, if (isSelected) palette.accent else palette.border, CircleShape),
+                    contentAlignment = Alignment.Center,
+                ) {
+                    if (isSelected) {
+                        Icon(Icons.Rounded.Check, contentDescription = "Selected", tint = Color.White, modifier = Modifier.size(15.dp))
+                    }
+                }
+                Spacer(Modifier.width(CloudoraSpacing.sm))
+            }
+
+            CategoryIconBadge(item.isDir, item.mimeCategory, large = false)
+            Spacer(Modifier.width(CloudoraSpacing.sm))
+
+            Column(modifier = Modifier.weight(1f)) {
+                Text(
+                    text = item.name,
+                    style = MaterialTheme.typography.bodyMedium,
+                    fontWeight = FontWeight.Medium,
+                    color = palette.text,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis,
+                )
+                Text(
+                    text = if (item.isDir) "Folder" else "${fmtBytes(item.size)} · ${item.mimeCategory}",
+                    style = MaterialTheme.typography.bodySmall.merge(TabularStyle),
+                    color = palette.muted,
+                    maxLines = 1,
+                )
+            }
+
+            if (isOnline && !selectionMode) {
+                IconButton(
+                    onClick = { callbacks.onOpenSheet(item) },
+                    modifier = Modifier.size(48.dp),
+                ) {
+                    Icon(Icons.Rounded.MoreHoriz, contentDescription = "Actions for ${item.name}", tint = palette.muted)
+                }
+            }
+        }
+    }
+}

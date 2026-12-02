@@ -84,4 +84,10 @@ class ClientPrefs(context: Context) {
         val raw = prefs.getString("download_folder_uri", null) ?: return null
         return runCatching { Uri.parse(raw) }.getOrNull()
     }
+
+    fun setThemePreference(pref: String) {
+        prefs.edit().putString("theme_preference", pref).apply()
+    }
+
+    fun getThemePreference(): String = prefs.getString("theme_preference", "SYSTEM") ?: "SYSTEM"
 }

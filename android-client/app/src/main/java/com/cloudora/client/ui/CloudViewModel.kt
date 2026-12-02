@@ -1,0 +1,171 @@
+package com.cloudora.client.ui
+
+import android.content.Context
+import androidx.compose.runtime.Immutable
+import androidx.lifecycle.ViewModel
+import androidx.lifecycle.viewModelScope
+import coil.ImageLoader
+import coil.disk.DiskCache
+import coil.memory.MemoryCache
+import com.cloudora.client.ClientPrefs
+import com.cloudora.client.CloudApiClient
+import com.cloudora.client.DeviceDto
+import com.cloudora.client.RemoteEntryDto
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.flow.update
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
+import java.io.File
+
+@Immutable
+data class CloudBrowserUiState(
+    val devices: List<DeviceDto> = emptyList(),
+    val activeDeviceId: String = "",
+    val activeVolume: String = "internal",
+    val currentPath: String = "",
+    val activeCategory: String = "all",
+    val entries: List<RemoteEntryDto> = emptyList(),
+    val stale: Boolean = false,
+    val loading: Boolean = false,
+    val error: String? = null,
+)
+
+class CloudViewModel : ViewModel() {
+    private val _uiState = MutableStateFlow(CloudBrowserUiState())
+    val uiState: StateFlow<CloudBrowserUiState> = _uiState.asStateFlow()
+
+    fun initTargetDevice(deviceId: String) {
+        if (_uiState.value.activeDeviceId.isBlank() && deviceId.isNotBlank()) {
+            _uiState.update { it.copy(activeDeviceId = deviceId) }
+        }
+    }
+
+    fun selectDevice(deviceId: String, serverUrl: String, cookie: String, prefs: ClientPrefs) {
+        _uiState.update { it.copy(activeDeviceId = deviceId, currentPath = "") }
+        reloadCloud(serverUrl, cookie, prefs)
+    }
+
+    fun selectVolume(volume: String, serverUrl: String, cookie: String, prefs: ClientPrefs) {
+        _uiState.update { it.copy(activeVolume = volume, currentPath = "") }
+        reloadCloud(serverUrl, cookie, prefs)
+    }
+
+    fun navigatePath(path: String, serverUrl: String, cookie: String, prefs: ClientPrefs) {
+        _uiState.update { it.copy(currentPath = path) }
+        reloadCloud(serverUrl, cookie, prefs)
+    }
+
+    fun selectCategory(category: String, serverUrl: String, cookie: String, prefs: ClientPrefs) {
+        _uiState.update { it.copy(activeCategory = category) }
+        reloadCloud(serverUrl, cookie, prefs)
+    }
+
+    fun updateDevices(devices: List<DeviceDto>) {
+        _uiState.update { state ->
+            val nextId = if (state.activeDeviceId.isBlank() && devices.isNotEmpty()) {
+                devices.first().id
+            } else {
+                state.activeDeviceId
+            }
+            state.copy(devices = devices, activeDeviceId = nextId)
+        }
+    }
+
+    fun reloadCloud(
+        serverUrl: String,
+        cookie: String?,
+        prefs: ClientPrefs,
+        forceRefresh: Boolean = false,
+    ) {
+        val ck = cookie?.takeIf { it.isNotBlank() } ?: return
+        if (!serverUrl.startsWith("http")) return
+
+        val snap = _uiState.value
+        _uiState.update { it.copy(loading = true, error = null) }
+
+        viewModelScope.launch(Dispatchers.IO) {
+            val devs = CloudApiClient.getDevices(serverUrl, ck).getOrElse { emptyList() }
+            val devId = if (devs.any { it.id == snap.activeDeviceId }) {
+                snap.activeDeviceId
+            } else {
+                devs.firstOrNull { it.status == "online" }?.id ?: devs.firstOrNull()?.id ?: ""
+            }
+            val isCategoryFiltered = snap.activeCategory != "all"
+            val listRes = if (devId.isNotBlank()) {
+                CloudApiClient.listFiles(
+                    serverUrl = serverUrl,
+                    cookie = ck,
+                    deviceId = devId,
+                    volumeKey = snap.activeVolume,
+                    path = if (isCategoryFiltered) "" else snap.currentPath,
+                    recursive = isCategoryFiltered,
+                    category = snap.activeCategory,
+                    forceRefresh = forceRefresh,
+                )
+            } else {
+                Result.failure(IllegalStateException("No Redmi device paired yet"))
+            }
+
+            withContext(Dispatchers.Main) {
+                val deviceChanged = devId != snap.activeDeviceId
+                if (deviceChanged && devId.isNotBlank()) {
+                    prefs.saveBackupTarget(
+                        devId,
+                        prefs.getTargetVolume(),
+                        prefs.getTargetDir(),
+                        prefs.isBackupEnabled(),
+                    )
+                }
+                _uiState.update { current ->
+                    val base = current.copy(
+                        loading = false,
+                        devices = devs,
+                        activeDeviceId = devId,
+                        currentPath = if (deviceChanged) "" else current.currentPath,
+                    )
+                    listRes.fold(
+                        onSuccess = { (list, isStale) ->
+                            base.copy(entries = list, stale = isStale, error = null)
+                        },
+                        onFailure = { err ->
+                            base.copy(error = err.message ?: "Failed to load files")
+                        },
+                    )
+                }
+            }
+        }
+    }
+}
+
+fun buildCloudoraImageLoader(context: Context, cookieProvider: () -> String?): ImageLoader {
+    val authedClient = CloudApiClient.http.newBuilder()
+        .addInterceptor { chain ->
+            val ck = cookieProvider()
+            val req = if (!ck.isNullOrBlank()) {
+                chain.request().newBuilder().header("Cookie", ck).build()
+            } else {
+                chain.request()
+            }
+            chain.proceed(req)
+        }
+        .build()
+
+    return ImageLoader.Builder(context.applicationContext)
+        .okHttpClient(authedClient)
+        .memoryCache {
+            MemoryCache.Builder(context.applicationContext)
+                .maxSizePercent(0.20)
+                .build()
+        }
+        .diskCache {
+            DiskCache.Builder()
+                .directory(File(context.applicationContext.cacheDir, "cloudora_thumbs"))
+                .maxSizeBytes(48L * 1024L * 1024L)
+                .build()
+        }
+        .crossfade(150)
+        .build()
+}

@@ -139,6 +139,12 @@ class CredentialStore(context: Context) {
 
     fun getClientSyncSummary(): String = prefs.getString("client_sync_summary", "Not run yet") ?: "Not run yet"
 
+    fun setThemePreference(pref: String) {
+        prefs.edit().putString("theme_preference", pref).apply()
+    }
+
+    fun getThemePreference(): String = prefs.getString("theme_preference", "SYSTEM") ?: "SYSTEM"
+
     companion object {
         private const val KEY_SERVER_URL = "server_url"
         private const val KEY_DEVICE_ID = "device_id"

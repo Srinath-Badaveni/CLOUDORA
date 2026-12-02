@@ -4,27 +4,49 @@ import android.app.DownloadManager
 import android.content.Context
 import android.net.Uri
 import android.os.Environment
+import android.os.PowerManager
 import android.webkit.CookieManager
 import android.webkit.URLUtil
 import android.webkit.ValueCallback
 import android.webkit.WebChromeClient
 import android.webkit.WebView
 import android.webkit.WebViewClient
+import androidx.compose.foundation.BorderStroke
+import androidx.compose.foundation.Image
+import androidx.compose.foundation.background
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.shape.CircleShape
+import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.verticalScroll
+import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.rounded.*
 import androidx.compose.material3.*
 import androidx.compose.runtime.*
+import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.clip
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.res.painterResource
 import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.viewinterop.AndroidView
 import com.pocketcloud.agent.BuildConfig
+import com.pocketcloud.agent.R
 import com.pocketcloud.agent.network.AgentUiState
 import com.pocketcloud.agent.service.RemoteFileItem
 import com.pocketcloud.agent.storage.VolumeStatus
 import com.pocketcloud.agent.transfer.TransferRecordUi
+import com.pocketcloud.agent.ui.components.*
+import com.pocketcloud.agent.ui.theme.CloudoraSpacing
+import com.pocketcloud.agent.ui.theme.CloudoraTheme
+import com.pocketcloud.agent.ui.theme.ControlShape
+import com.pocketcloud.agent.ui.theme.TabularStyle
+import com.pocketcloud.agent.ui.theme.ThemePreference
+import java.util.concurrent.ConcurrentHashMap
 
 fun formatBytes(bytes: Long): String {
     if (bytes <= 0L) return "0 B"
@@ -38,6 +60,13 @@ fun formatBytes(bytes: Long): String {
     return if (i == 0) "${v.toInt()} B" else String.format("%.2f %s", v, units[i])
 }
 
+private fun formatDurationSec(seconds: Long): String {
+    if (seconds <= 0L) return "< 1s"
+    val mins = seconds / 60
+    val secs = seconds % 60
+    return if (mins > 0) "${mins}m ${secs}s" else "${secs}s"
+}
+
 @Composable
 fun PairingScreen(
     initialServerUrl: String,
@@ -45,6 +74,7 @@ fun PairingScreen(
     onPair: (serverUrl: String, code: String, deviceName: String, onResult: (Result<Unit>) -> Unit) -> Unit,
     onResetPairing: () -> Unit,
 ) {
+    val palette = CloudoraTheme.palette
     var serverUrl by remember(initialServerUrl) { mutableStateOf(initialServerUrl.ifBlank { "https://" }) }
     var code by remember { mutableStateOf("") }
     var deviceName by remember { mutableStateOf("Redmi 9 Power") }
@@ -55,77 +85,116 @@ fun PairingScreen(
     Column(
         modifier = Modifier
             .fillMaxSize()
-            .padding(16.dp),
-        verticalArrangement = Arrangement.spacedBy(12.dp),
+            .verticalScroll(rememberScrollState())
+            .padding(CloudoraSpacing.md),
+        verticalArrangement = Arrangement.spacedBy(CloudoraSpacing.md),
     ) {
-        Text("Cloudora Agent", style = MaterialTheme.typography.headlineSmall, fontWeight = FontWeight.Bold)
-        Text(
-            "Connect your Redmi 9 Power to your Render PocketCloud relay using HTTPS/WSS.",
-            style = MaterialTheme.typography.bodyMedium,
-            color = MaterialTheme.colorScheme.onSurfaceVariant,
-        )
-
-        OutlinedTextField(
-            value = serverUrl,
-            onValueChange = { serverUrl = it },
-            label = { Text("Render Server URL") },
-            placeholder = { Text("https://your-app.onrender.com") },
-            singleLine = true,
-            modifier = Modifier.fillMaxWidth(),
-        )
-
-        OutlinedTextField(
-            value = code,
-            onValueChange = { code = it.uppercase() },
-            label = { Text("Pairing Code") },
-            placeholder = { Text("PC-XXXX-YYYY") },
-            singleLine = true,
-            modifier = Modifier.fillMaxWidth(),
-        )
-
-        OutlinedTextField(
-            value = deviceName,
-            onValueChange = { deviceName = it },
-            label = { Text("Device Name") },
-            singleLine = true,
-            modifier = Modifier.fillMaxWidth(),
-        )
-
-        Button(
-            onClick = {
-                loading = true
-                statusMsg = null
-                onPair(serverUrl, code, deviceName) { res ->
-                    loading = false
-                    res.onSuccess {
-                        isError = false
-                        statusMsg = "Paired successfully! Starting background agent..."
-                    }.onFailure { err ->
-                        isError = true
-                        statusMsg = err.message ?: "Pairing failed"
-                    }
+        CloudoraCard {
+            Row(
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(CloudoraSpacing.sm),
+            ) {
+                Image(
+                    painter = painterResource(id = R.drawable.ic_cloudora_logo),
+                    contentDescription = "Cloudora logo",
+                    modifier = Modifier.size(38.dp).clip(RoundedCornerShape(10.dp)),
+                )
+                Column {
+                    Text(
+                        text = "Cloudora Agent",
+                        style = MaterialTheme.typography.headlineSmall.copy(brush = palette.accentGradient),
+                    )
+                    Text(
+                        text = "Turn your Redmi 9 Power into encrypted personal cloud storage.",
+                        style = MaterialTheme.typography.bodySmall,
+                        color = palette.muted,
+                    )
                 }
-            },
-            enabled = !loading && serverUrl.startsWith("http") && code.isNotBlank(),
-            modifier = Modifier.fillMaxWidth(),
-        ) {
-            Text(if (loading) "Connecting..." else "Connect & Pair Device")
-        }
+            }
 
-        if (isPaired) {
-            OutlinedButton(onClick = onResetPairing, modifier = Modifier.fillMaxWidth()) {
-                Text("Clear Saved Device Credentials")
+            Spacer(Modifier.height(CloudoraSpacing.md))
+
+            OutlinedTextField(
+                value = serverUrl,
+                onValueChange = { serverUrl = it },
+                label = { Text("Render Server URL") },
+                placeholder = { Text("https://your-app.onrender.com") },
+                singleLine = true,
+                shape = ControlShape,
+                modifier = Modifier.fillMaxWidth(),
+            )
+            Spacer(Modifier.height(CloudoraSpacing.sm))
+            OutlinedTextField(
+                value = code,
+                onValueChange = { code = it.uppercase() },
+                label = { Text("Pairing Code") },
+                placeholder = { Text("PC-XXXX-YYYY") },
+                singleLine = true,
+                shape = ControlShape,
+                modifier = Modifier.fillMaxWidth(),
+            )
+            Spacer(Modifier.height(CloudoraSpacing.sm))
+            OutlinedTextField(
+                value = deviceName,
+                onValueChange = { deviceName = it },
+                label = { Text("Device Name") },
+                singleLine = true,
+                shape = ControlShape,
+                modifier = Modifier.fillMaxWidth(),
+            )
+
+            Spacer(Modifier.height(CloudoraSpacing.md))
+            CloudoraButton(
+                text = if (loading) "Connecting..." else "Connect & Pair Device",
+                enabled = !loading && serverUrl.startsWith("http") && code.isNotBlank(),
+                leadingIcon = Icons.Rounded.Link,
+                height = 52.dp,
+                onClick = {
+                    loading = true
+                    statusMsg = null
+                    onPair(serverUrl, code, deviceName) { res ->
+                        loading = false
+                        res.onSuccess {
+                            isError = false
+                            statusMsg = "Paired successfully! Starting background agent..."
+                        }.onFailure { err ->
+                            isError = true
+                            statusMsg = err.message ?: "Pairing failed"
+                        }
+                    }
+                },
+                modifier = Modifier.fillMaxWidth(),
+            )
+
+            if (isPaired) {
+                Spacer(Modifier.height(CloudoraSpacing.sm))
+                CloudoraButton(
+                    text = "Clear Saved Device Credentials",
+                    variant = ButtonVariant.Danger,
+                    leadingIcon = Icons.Rounded.LinkOff,
+                    onClick = onResetPairing,
+                    modifier = Modifier.fillMaxWidth(),
+                )
             }
         }
 
         statusMsg?.let { msg ->
-            Card(
-                colors = CardDefaults.cardColors(
-                    containerColor = if (isError) MaterialTheme.colorScheme.errorContainer else MaterialTheme.colorScheme.primaryContainer
-                ),
-                modifier = Modifier.fillMaxWidth(),
-            ) {
-                Text(msg, modifier = Modifier.padding(12.dp))
+            CloudoraCard(elevated = true) {
+                Row(
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(CloudoraSpacing.xs),
+                ) {
+                    Icon(
+                        if (isError) Icons.Rounded.ErrorOutline else Icons.Rounded.CheckCircle,
+                        contentDescription = null,
+                        tint = if (isError) palette.danger else palette.ok,
+                    )
+                    Text(
+                        text = msg,
+                        style = MaterialTheme.typography.bodySmall,
+                        color = if (isError) palette.danger else palette.ok,
+                    )
+                }
             }
         }
     }
@@ -133,30 +202,168 @@ fun PairingScreen(
 
 @Composable
 fun DashboardScreen(state: AgentUiState) {
+    val palette = CloudoraTheme.palette
+    val isConnected = state.connectionState.contains("Connected", ignoreCase = true) ||
+        state.connectionState.contains("Online", ignoreCase = true)
+    val internalVol = state.volumes.firstOrNull { it.volumeKey == "internal" }
+    val microSdVol = state.volumes.firstOrNull { it.volumeKey == "microsd" }
+
     LazyColumn(
-        modifier = Modifier
-            .fillMaxSize()
-            .padding(16.dp),
-        verticalArrangement = Arrangement.spacedBy(12.dp),
+        modifier = Modifier.fillMaxSize().padding(horizontal = CloudoraSpacing.md),
+        contentPadding = PaddingValues(vertical = CloudoraSpacing.md),
+        verticalArrangement = Arrangement.spacedBy(CloudoraSpacing.md),
     ) {
         item {
-            Text("Device Dashboard", style = MaterialTheme.typography.headlineSmall, fontWeight = FontWeight.Bold)
+            Text("Device Dashboard", style = MaterialTheme.typography.headlineSmall, color = palette.text)
         }
+
+        // Hero Connection Card
         item {
-            Card(modifier = Modifier.fillMaxWidth()) {
-                Column(modifier = Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
-                    Text(state.deviceName, style = MaterialTheme.typography.titleMedium, fontWeight = FontWeight.SemiBold)
-                    Text("Connection: ${state.connectionState}")
-                    Text("Service: ${if (state.isServiceRunning) "Running" else "Stopped"}")
-                    Text("Server: ${state.serverUrl.ifBlank { "Not configured" }}")
-                    Text("Device ID: ${state.deviceId.ifBlank { "Not paired" }}")
-                    Text("Last Heartbeat: ${state.lastHeartbeat}")
-                    Text("Agent Version: ${BuildConfig.VERSION_NAME}")
-                    Text("Battery: ${state.batteryPercent?.let { "$it%" } ?: "—"} | Temp: ${state.batteryTempC?.let { "$it °C" } ?: "—"}")
-                    state.lastError?.let {
-                        Text("Last Error: $it", color = MaterialTheme.colorScheme.error)
+            CloudoraCard {
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(CloudoraSpacing.md),
+                ) {
+                    Box(
+                        modifier = Modifier
+                            .size(52.dp)
+                            .clip(CircleShape)
+                            .background(if (isConnected) palette.okSoft else palette.dangerSoft),
+                        contentAlignment = Alignment.Center,
+                    ) {
+                        Box(
+                            modifier = Modifier
+                                .size(18.dp)
+                                .clip(CircleShape)
+                                .background(if (isConnected) palette.ok else palette.danger),
+                        )
+                    }
+                    Column(modifier = Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(4.dp)) {
+                        Text(state.deviceName, style = MaterialTheme.typography.titleMedium, color = palette.text)
+                        Row(horizontalArrangement = Arrangement.spacedBy(CloudoraSpacing.xs)) {
+                            StatusPill(
+                                text = state.connectionState,
+                                tone = if (isConnected) StatusTone.Ok else StatusTone.Danger,
+                                showDot = true,
+                            )
+                            StatusPill(
+                                text = if (state.isServiceRunning) "Service Active" else "Stopped",
+                                tone = if (state.isServiceRunning) StatusTone.Accent else StatusTone.Muted,
+                            )
+                        }
                     }
                 }
+
+                Spacer(Modifier.height(CloudoraSpacing.md))
+                HorizontalDivider(color = palette.border)
+                Spacer(Modifier.height(CloudoraSpacing.sm))
+
+                Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween) {
+                    DashMetric(label = "Heartbeat", value = state.lastHeartbeat, modifier = Modifier.weight(1f))
+                    DashMetric(
+                        label = "Battery",
+                        value = state.batteryPercent?.let { "$it%" } ?: "—",
+                        modifier = Modifier.weight(1f),
+                    )
+                    DashMetric(
+                        label = "Temp",
+                        value = state.batteryTempC?.let { "$it °C" } ?: "—",
+                        modifier = Modifier.weight(1f),
+                    )
+                }
+
+                Spacer(Modifier.height(CloudoraSpacing.sm))
+                Text(
+                    text = "Server: ${state.serverUrl.ifBlank { "Not configured" }}",
+                    style = MaterialTheme.typography.bodySmall,
+                    color = palette.muted,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis,
+                )
+                Text(
+                    text = "Device ID: ${state.deviceId.ifBlank { "Not paired" }} · Agent v${BuildConfig.VERSION_NAME}",
+                    style = MaterialTheme.typography.bodySmall,
+                    color = palette.muted,
+                )
+
+                state.lastError?.let { err ->
+                    Spacer(Modifier.height(CloudoraSpacing.xs))
+                    Surface(
+                        shape = ControlShape,
+                        color = palette.dangerSoft,
+                        border = BorderStroke(1.dp, palette.danger.copy(alpha = 0.4f)),
+                        modifier = Modifier.fillMaxWidth(),
+                    ) {
+                        Text(
+                            text = "Last Error: $err",
+                            color = palette.danger,
+                            style = MaterialTheme.typography.bodySmall,
+                            modifier = Modifier.padding(CloudoraSpacing.sm),
+                        )
+                    }
+                }
+            }
+        }
+
+        // Storage Rings for Internal & microSD
+        item {
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.spacedBy(CloudoraSpacing.sm),
+            ) {
+                VolumeRingMiniCard(title = "Internal", volume = internalVol, modifier = Modifier.weight(1f))
+                VolumeRingMiniCard(title = "microSD", volume = microSdVol, modifier = Modifier.weight(1f))
+            }
+        }
+    }
+}
+
+@Composable
+private fun DashMetric(label: String, value: String, modifier: Modifier = Modifier) {
+    val palette = CloudoraTheme.palette
+    Column(modifier = modifier) {
+        Text(label, style = MaterialTheme.typography.bodySmall, color = palette.muted)
+        Text(
+            value,
+            style = MaterialTheme.typography.bodyMedium.merge(TabularStyle),
+            fontWeight = FontWeight.SemiBold,
+            color = palette.text,
+            maxLines = 1,
+            overflow = TextOverflow.Ellipsis,
+        )
+    }
+}
+
+@Composable
+private fun VolumeRingMiniCard(title: String, volume: VolumeStatus?, modifier: Modifier = Modifier) {
+    val palette = CloudoraTheme.palette
+    val pct = if (volume != null && volume.totalBytes > 0) {
+        ((volume.usedBytes * 100) / volume.totalBytes).toInt().coerceIn(0, 100)
+    } else {
+        0
+    }
+    CloudoraCard(modifier = modifier) {
+        Column(
+            modifier = Modifier.fillMaxWidth(),
+            horizontalAlignment = Alignment.CenterHorizontally,
+            verticalArrangement = Arrangement.spacedBy(CloudoraSpacing.xs),
+        ) {
+            Text(title, style = MaterialTheme.typography.titleMedium, color = palette.text)
+            StorageRing(percent = pct, size = 78.dp, strokeWidth = 7.dp, label = "$title $pct% used")
+            if (volume != null && volume.totalBytes > 0) {
+                Text(
+                    "${formatBytes(volume.availableBytes)} free",
+                    style = MaterialTheme.typography.bodySmall.merge(TabularStyle),
+                    color = palette.ok,
+                )
+                Text(
+                    "of ${formatBytes(volume.totalBytes)}",
+                    style = MaterialTheme.typography.bodySmall.merge(TabularStyle),
+                    color = palette.muted,
+                )
+            } else {
+                Text("Not probed", style = MaterialTheme.typography.bodySmall, color = palette.muted)
             }
         }
     }
@@ -175,22 +382,29 @@ fun StorageScreen(
     onRunBackupNow: () -> Unit,
     onRefresh: () -> Unit,
 ) {
+    val palette = CloudoraTheme.palette
     val internalVol = volumes.firstOrNull { it.volumeKey == "internal" }
     val microSdVol = volumes.firstOrNull { it.volumeKey == "microsd" }
 
     LazyColumn(
-        modifier = Modifier
-            .fillMaxSize()
-            .padding(16.dp),
-        verticalArrangement = Arrangement.spacedBy(12.dp),
+        modifier = Modifier.fillMaxSize().padding(horizontal = CloudoraSpacing.md),
+        contentPadding = PaddingValues(vertical = CloudoraSpacing.md),
+        verticalArrangement = Arrangement.spacedBy(CloudoraSpacing.md),
     ) {
         item {
             Row(
                 modifier = Modifier.fillMaxWidth(),
                 horizontalArrangement = Arrangement.SpaceBetween,
+                verticalAlignment = Alignment.CenterVertically,
             ) {
-                Text("Storage & Auto-Backup", style = MaterialTheme.typography.headlineSmall, fontWeight = FontWeight.Bold)
-                OutlinedButton(onClick = onRefresh) { Text("Verify") }
+                Text("Storage & Auto-Backup", style = MaterialTheme.typography.headlineSmall, color = palette.text)
+                CloudoraButton(
+                    text = "Verify",
+                    onClick = onRefresh,
+                    variant = ButtonVariant.Secondary,
+                    leadingIcon = Icons.Rounded.Refresh,
+                    height = 42.dp,
+                )
             }
         }
         item {
@@ -208,42 +422,62 @@ fun StorageScreen(
             )
         }
         item {
-            Card(modifier = Modifier.fillMaxWidth()) {
-                Column(modifier = Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                    Text("Auto-Backup Phone Folder", style = MaterialTheme.typography.titleMedium, fontWeight = FontWeight.SemiBold)
-                    Text(
-                        "Automatically copy new photos/files from a device folder (e.g. DCIM/Camera) into Cloudora's AutoBackup folder.",
-                        style = MaterialTheme.typography.bodySmall,
-                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+            CloudoraCard {
+                Text("Auto-Backup Phone Folder", style = MaterialTheme.typography.titleMedium, color = palette.text)
+                Spacer(Modifier.height(4.dp))
+                Text(
+                    "Automatically copy new photos or files from a device folder (e.g. DCIM/Camera) into Cloudora's AutoBackup folder.",
+                    style = MaterialTheme.typography.bodySmall,
+                    color = palette.muted,
+                )
+                Spacer(Modifier.height(CloudoraSpacing.sm))
+                Text("Source: ${backupSourceName ?: "Not selected"}", style = MaterialTheme.typography.bodyMedium, color = palette.text)
+                Text("Last status: $backupSummary", style = MaterialTheme.typography.bodySmall, color = palette.muted)
+                Spacer(Modifier.height(CloudoraSpacing.sm))
+
+                Row(horizontalArrangement = Arrangement.spacedBy(CloudoraSpacing.xs)) {
+                    CloudoraButton(
+                        text = "Source Folder",
+                        variant = ButtonVariant.Secondary,
+                        leadingIcon = Icons.Rounded.FolderOpen,
+                        onClick = onPickBackupSource,
+                        height = 44.dp,
+                        modifier = Modifier.weight(1f),
                     )
-                    Text("Source: ${backupSourceName ?: "Not selected"}")
-                    Text("Last status: $backupSummary", style = MaterialTheme.typography.bodySmall)
-                    Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                        OutlinedButton(onClick = onPickBackupSource) {
-                            Text("Select Source Folder")
-                        }
-                        OutlinedButton(onClick = {
+                    CloudoraButton(
+                        text = "Target: ${if (backupTargetVolume == "microsd") "SD Card" else "Internal"}",
+                        variant = ButtonVariant.Secondary,
+                        onClick = {
                             val next = if (backupTargetVolume == "microsd") "internal" else "microsd"
                             onToggleBackup(backupEnabled, next)
-                        }) {
-                            Text("Target: ${if (backupTargetVolume == "microsd") "SD Card" else "Internal"}")
-                        }
-                    }
+                        },
+                        height = 44.dp,
+                        modifier = Modifier.weight(1f),
+                    )
+                }
+
+                Spacer(Modifier.height(CloudoraSpacing.sm))
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                    verticalAlignment = Alignment.CenterVertically,
+                ) {
                     Row(
-                        modifier = Modifier.fillMaxWidth(),
-                        horizontalArrangement = Arrangement.SpaceBetween,
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(CloudoraSpacing.xs),
                     ) {
-                        Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                            Switch(
-                                checked = backupEnabled,
-                                onCheckedChange = { onToggleBackup(it, backupTargetVolume) },
-                            )
-                            Text("Auto-backup (15m)", modifier = Modifier.padding(top = 12.dp))
-                        }
-                        Button(onClick = onRunBackupNow, enabled = backupSourceName != null) {
-                            Text("Backup Now")
-                        }
+                        Switch(
+                            checked = backupEnabled,
+                            onCheckedChange = { onToggleBackup(it, backupTargetVolume) },
+                        )
+                        Text("Auto-backup (15m)", style = MaterialTheme.typography.bodyMedium, color = palette.text)
                     }
+                    CloudoraButton(
+                        text = "Backup Now",
+                        onClick = onRunBackupNow,
+                        enabled = backupSourceName != null,
+                        height = 44.dp,
+                    )
                 }
             }
         }
@@ -256,23 +490,61 @@ private fun VolumeCard(
     volume: VolumeStatus?,
     onSelectFolder: () -> Unit,
 ) {
-    Card(modifier = Modifier.fillMaxWidth()) {
-        Column(modifier = Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
-            Text(title, style = MaterialTheme.typography.titleMedium, fontWeight = FontWeight.SemiBold)
-            if (volume == null) {
-                Text("Not probed yet. Tap Verify or select a folder.")
-            } else {
-                Text("Status: ${volume.status} | Readable: ${volume.readable} | Writable: ${volume.writable}")
-                Text("Folder: ${volume.mountPath ?: "Not selected"}")
-                Text("Total: ${formatBytes(volume.totalBytes)} | Used: ${formatBytes(volume.usedBytes)} | Free: ${formatBytes(volume.availableBytes)}")
-                volume.message?.let {
-                    Text(it, style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
+    val palette = CloudoraTheme.palette
+    val pct = if (volume != null && volume.totalBytes > 0) {
+        ((volume.usedBytes * 100) / volume.totalBytes).toInt().coerceIn(0, 100)
+    } else {
+        0
+    }
+    CloudoraCard {
+        Row(
+            modifier = Modifier.fillMaxWidth(),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(CloudoraSpacing.md),
+        ) {
+            StorageRing(percent = pct, size = 76.dp, strokeWidth = 7.dp)
+            Column(modifier = Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(4.dp)) {
+                Row(
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(CloudoraSpacing.xs),
+                ) {
+                    Text(title, style = MaterialTheme.typography.titleMedium, color = palette.text)
+                    if (volume != null) {
+                        StatusPill(
+                            text = volume.status,
+                            tone = if (volume.writable) StatusTone.Ok else if (volume.readable) StatusTone.Warn else StatusTone.Danger,
+                        )
+                    }
+                }
+                if (volume == null) {
+                    Text("Not probed yet. Tap Verify or select a folder.", style = MaterialTheme.typography.bodySmall, color = palette.muted)
+                } else {
+                    Text(
+                        volume.mountPath ?: "Not selected",
+                        style = MaterialTheme.typography.bodySmall,
+                        color = palette.muted,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis,
+                    )
+                    Text(
+                        "Free ${formatBytes(volume.availableBytes)} of ${formatBytes(volume.totalBytes)}",
+                        style = MaterialTheme.typography.bodySmall.merge(TabularStyle),
+                        color = palette.text,
+                    )
+                    volume.message?.let {
+                        Text(it, style = MaterialTheme.typography.bodySmall, color = palette.warn)
+                    }
                 }
             }
-            Button(onClick = onSelectFolder, modifier = Modifier.padding(top = 4.dp)) {
-                Text("Select $title Folder (SAF)")
-            }
         }
+        Spacer(Modifier.height(CloudoraSpacing.sm))
+        CloudoraButton(
+            text = "Select $title Folder (SAF)",
+            variant = ButtonVariant.Secondary,
+            onClick = onSelectFolder,
+            modifier = Modifier.fillMaxWidth(),
+            height = 44.dp,
+        )
     }
 }
 
@@ -286,73 +558,139 @@ fun ServiceScreen(
     installedVersionText: String = "",
     onCheckForUpdates: () -> Unit = {},
     onOpenUpdateDialog: () -> Unit = {},
+    themePref: ThemePreference = ThemePreference.SYSTEM,
+    onSelectTheme: (ThemePreference) -> Unit = {},
 ) {
-    Column(
-        modifier = Modifier
-            .fillMaxSize()
-            .padding(16.dp),
-        verticalArrangement = Arrangement.spacedBy(12.dp),
+    val palette = CloudoraTheme.palette
+    val context = LocalContext.current
+    val batteryUnrestricted = remember(state.isServiceRunning) {
+        val pm = context.getSystemService(Context.POWER_SERVICE) as? PowerManager
+        pm?.isIgnoringBatteryOptimizations(context.packageName) ?: false
+    }
+
+    LazyColumn(
+        modifier = Modifier.fillMaxSize().padding(horizontal = CloudoraSpacing.md),
+        contentPadding = PaddingValues(vertical = CloudoraSpacing.md),
+        verticalArrangement = Arrangement.spacedBy(CloudoraSpacing.md),
     ) {
-        Text("Agent Service", style = MaterialTheme.typography.headlineSmall, fontWeight = FontWeight.Bold)
-        Card(modifier = Modifier.fillMaxWidth()) {
-            Column(modifier = Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
-                Text("Service State: ${if (state.isServiceRunning) "Running (Foreground)" else "Stopped"}")
-                Text("WebSocket: ${state.connectionState}")
-                Text("Reconnect Attempt: ${state.reconnectAttempt}")
-            }
+        item {
+            Text("Agent Service", style = MaterialTheme.typography.headlineSmall, color = palette.text)
         }
 
-        Row(horizontalArrangement = Arrangement.spacedBy(10.dp), modifier = Modifier.fillMaxWidth()) {
-            Button(onClick = onStartService, enabled = state.isPaired && !state.isServiceRunning, modifier = Modifier.weight(1f)) {
-                Text("Start Service")
-            }
-            OutlinedButton(onClick = onStopService, enabled = state.isServiceRunning, modifier = Modifier.weight(1f)) {
-                Text("Stop Service")
-            }
-        }
-
-        Card(
-            colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.secondaryContainer),
-            modifier = Modifier.fillMaxWidth(),
-        ) {
-            Column(modifier = Modifier.padding(14.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
-                Text("MIUI & Android Background Reliability", fontWeight = FontWeight.SemiBold)
-                Text(
-                    "Android/MIUI may kill background WebSockets when the screen is off. " +
-                        "Set Battery Saver to 'No restrictions' and enable 'Autostart' for PocketCloud Agent.",
-                    style = MaterialTheme.typography.bodySmall,
-                )
-                OutlinedButton(onClick = onOpenBatterySettings) {
-                    Text("Disable Battery Optimization")
-                }
-            }
-        }
-
-        Card(modifier = Modifier.fillMaxWidth()) {
-            Column(modifier = Modifier.padding(14.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
-                Text("App Updates", fontWeight = FontWeight.SemiBold)
-                if (installedVersionText.isNotBlank()) {
-                    Text(
-                        "Installed version: $installedVersionText",
-                        style = MaterialTheme.typography.bodySmall,
-                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+        // Big Start / Stop Toggle Card
+        item {
+            CloudoraCard {
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                    verticalAlignment = Alignment.CenterVertically,
+                ) {
+                    Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
+                        Text(
+                            if (state.isServiceRunning) "Foreground Agent Active" else "Foreground Agent Stopped",
+                            style = MaterialTheme.typography.titleMedium,
+                            color = palette.text,
+                        )
+                        Text(
+                            "WebSocket: ${state.connectionState} · Reconnects: ${state.reconnectAttempt}",
+                            style = MaterialTheme.typography.bodySmall.merge(TabularStyle),
+                            color = palette.muted,
+                        )
+                    }
+                    StatusPill(
+                        text = if (state.isServiceRunning) "Running" else "Stopped",
+                        tone = if (state.isServiceRunning) StatusTone.Ok else StatusTone.Danger,
+                        showDot = true,
                     )
+                }
+
+                Spacer(Modifier.height(CloudoraSpacing.md))
+
+                CloudoraButton(
+                    text = if (state.isServiceRunning) "Stop Service" else "Start Service",
+                    variant = if (state.isServiceRunning) ButtonVariant.Danger else ButtonVariant.Primary,
+                    leadingIcon = if (state.isServiceRunning) Icons.Rounded.Stop else Icons.Rounded.PlayArrow,
+                    enabled = if (state.isServiceRunning) true else state.isPaired,
+                    height = 54.dp,
+                    onClick = { if (state.isServiceRunning) onStopService() else onStartService() },
+                    modifier = Modifier.fillMaxWidth(),
+                )
+            }
+        }
+
+        // MIUI Reliability Checklist with Status Ticks + Single "Fix" Action
+        item {
+            CloudoraCard {
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                    verticalAlignment = Alignment.CenterVertically,
+                ) {
+                    Text("MIUI Reliability Checklist", style = MaterialTheme.typography.titleMedium, color = palette.text)
+                    CloudoraButton(
+                        text = "Fix",
+                        variant = ButtonVariant.Secondary,
+                        onClick = onOpenBatterySettings,
+                        height = 40.dp,
+                    )
+                }
+                Spacer(Modifier.height(CloudoraSpacing.xs))
+                Text(
+                    "Keep WebSocket alive when screen is off by allowing unrestricted battery and MIUI Autostart.",
+                    style = MaterialTheme.typography.bodySmall,
+                    color = palette.muted,
+                )
+                Spacer(Modifier.height(CloudoraSpacing.sm))
+                ChecklistRow(label = "Device paired with relay", ok = state.isPaired)
+                ChecklistRow(label = "Foreground service running", ok = state.isServiceRunning)
+                ChecklistRow(label = "Battery optimization disabled", ok = batteryUnrestricted)
+            }
+        }
+
+        // Appearance
+        item {
+            CloudoraCard {
+                Text("Appearance", style = MaterialTheme.typography.titleMedium, color = palette.text)
+                Spacer(Modifier.height(CloudoraSpacing.xs))
+                SegmentedControl(
+                    selected = themePref,
+                    options = listOf(
+                        SegmentedOption(ThemePreference.SYSTEM, "System"),
+                        SegmentedOption(ThemePreference.DARK, "Dark"),
+                        SegmentedOption(ThemePreference.LIGHT, "Light"),
+                    ),
+                    onSelect = onSelectTheme,
+                )
+            }
+        }
+
+        // App Updates
+        item {
+            CloudoraCard {
+                Text("App Updates", style = MaterialTheme.typography.titleMedium, color = palette.text)
+                if (installedVersionText.isNotBlank()) {
+                    Spacer(Modifier.height(4.dp))
+                    Text("Installed: $installedVersionText", style = MaterialTheme.typography.bodySmall, color = palette.muted)
                 }
                 updateState.statusMessage?.let { msg ->
-                    Text(
-                        msg,
-                        style = MaterialTheme.typography.bodySmall,
-                        color = MaterialTheme.colorScheme.primary,
-                    )
+                    Spacer(Modifier.height(4.dp))
+                    Text(msg, style = MaterialTheme.typography.bodySmall, color = palette.accent2)
                 }
-                Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                    Button(onClick = onCheckForUpdates, enabled = !updateState.isChecking) {
-                        Text(if (updateState.isChecking) "Checking..." else "Check for Updates")
-                    }
+                Spacer(Modifier.height(CloudoraSpacing.sm))
+                Row(horizontalArrangement = Arrangement.spacedBy(CloudoraSpacing.xs)) {
+                    CloudoraButton(
+                        text = if (updateState.isChecking) "Checking..." else "Check for Updates",
+                        variant = ButtonVariant.Secondary,
+                        onClick = onCheckForUpdates,
+                        enabled = !updateState.isChecking,
+                        height = 44.dp,
+                    )
                     if (updateState.availableRelease != null && !updateState.showDialog) {
-                        OutlinedButton(onClick = onOpenUpdateDialog) {
-                            Text("View Update")
-                        }
+                        CloudoraButton(
+                            text = "View Update",
+                            onClick = onOpenUpdateDialog,
+                            height = 44.dp,
+                        )
                     }
                 }
             }
@@ -361,79 +699,160 @@ fun ServiceScreen(
 }
 
 @Composable
+private fun ChecklistRow(label: String, ok: Boolean) {
+    val palette = CloudoraTheme.palette
+    Row(
+        modifier = Modifier.fillMaxWidth().padding(vertical = 4.dp),
+        verticalAlignment = Alignment.CenterVertically,
+        horizontalArrangement = Arrangement.spacedBy(CloudoraSpacing.xs),
+    ) {
+        Icon(
+            imageVector = if (ok) Icons.Rounded.CheckCircle else Icons.Rounded.RadioButtonUnchecked,
+            contentDescription = if (ok) "Complete" else "Needs attention",
+            tint = if (ok) palette.ok else palette.warn,
+            modifier = Modifier.size(18.dp),
+        )
+        Text(label, style = MaterialTheme.typography.bodySmall, color = palette.text)
+    }
+}
+
+@Composable
 fun TransfersScreen(
     records: List<TransferRecordUi>,
     onCancel: (String) -> Unit,
 ) {
+    val palette = CloudoraTheme.palette
+    val speedTrackers = remember { ConcurrentHashMap<String, Triple<Long, Long, Double>>() }
+
     LazyColumn(
-        modifier = Modifier
-            .fillMaxSize()
-            .padding(16.dp),
-        verticalArrangement = Arrangement.spacedBy(10.dp),
+        modifier = Modifier.fillMaxSize().padding(horizontal = CloudoraSpacing.md),
+        contentPadding = PaddingValues(vertical = CloudoraSpacing.md),
+        verticalArrangement = Arrangement.spacedBy(CloudoraSpacing.sm),
     ) {
         item {
-            Text("Transfer Activity", style = MaterialTheme.typography.headlineSmall, fontWeight = FontWeight.Bold)
+            Text("Transfer Activity", style = MaterialTheme.typography.headlineSmall, color = palette.text)
         }
         if (records.isEmpty()) {
             item {
-                Card(modifier = Modifier.fillMaxWidth()) {
-                    Text(
-                        "No file transfers yet.",
-                        modifier = Modifier.padding(16.dp),
-                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                CloudoraCard {
+                    EmptyState(
+                        icon = Icons.Rounded.SwapVert,
+                        title = "No Transfers Yet",
+                        description = "Uploads and downloads between your clients and this device appear here.",
                     )
                 }
             }
         } else {
-            items(records, key = { it.transferId }) { rec ->
+            items(records, key = { it.transferId }, contentType = { it.status }) { rec ->
                 val pct = if (rec.totalSize > 0) ((rec.bytesTransferred * 100) / rec.totalSize).toInt().coerceIn(0, 100) else 0
                 val isFailed = rec.status == "failed" || rec.status == "cancelled"
                 val isDone = rec.status == "completed"
-                ElevatedCard(modifier = Modifier.fillMaxWidth()) {
-                    Column(modifier = Modifier.padding(14.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                val tone = when {
+                    isDone -> StatusTone.Ok
+                    isFailed -> StatusTone.Danger
+                    else -> StatusTone.Accent
+                }
+
+                // Compute smooth instantaneous speed & ETA for active transfers
+                val (speedText, etaText) = remember(rec.transferId, rec.bytesTransferred, rec.status) {
+                    if (rec.status != "transferring") {
+                        "" to ""
+                    } else {
+                        val now = System.currentTimeMillis()
+                        val prev = speedTrackers[rec.transferId]
+                        val bps = if (prev != null && now - prev.first >= 250L) {
+                            val dt = (now - prev.first) / 1000.0
+                            val db = (rec.bytesTransferred - prev.second).coerceAtLeast(0L)
+                            val raw = db / dt
+                            val smoothed = if (prev.third > 0) prev.third * 0.6 + raw * 0.4 else raw
+                            speedTrackers[rec.transferId] = Triple(now, rec.bytesTransferred, smoothed)
+                            smoothed
+                        } else if (prev == null) {
+                            speedTrackers[rec.transferId] = Triple(now, rec.bytesTransferred, 0.0)
+                            0.0
+                        } else {
+                            prev.third
+                        }
+                        if (bps > 1024.0) {
+                            val remaining = (rec.totalSize - rec.bytesTransferred).coerceAtLeast(0L)
+                            val etaSec = if (remaining > 0) (remaining / bps).toLong() else 0L
+                            "${formatBytes(bps.toLong())}/s" to "ETA ${formatDurationSec(etaSec)}"
+                        } else {
+                            "Calculating..." to ""
+                        }
+                    }
+                }
+
+                CloudoraCard {
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                        verticalAlignment = Alignment.CenterVertically,
+                    ) {
+                        Row(
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(CloudoraSpacing.xs),
+                            modifier = Modifier.weight(1f),
+                        ) {
+                            Icon(
+                                if (rec.direction == "upload") Icons.Rounded.ArrowUpward else Icons.Rounded.ArrowDownward,
+                                contentDescription = rec.direction,
+                                tint = if (rec.direction == "upload") palette.accent else palette.ok,
+                                modifier = Modifier.size(18.dp),
+                            )
+                            Text(
+                                rec.fileName,
+                                style = MaterialTheme.typography.titleMedium,
+                                color = palette.text,
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis,
+                            )
+                        }
+                        Spacer(Modifier.width(CloudoraSpacing.xs))
+                        StatusPill(text = rec.status.uppercase(), tone = tone)
+                    }
+
+                    Spacer(Modifier.height(CloudoraSpacing.xs))
+                    Text(
+                        "${if (rec.volumeKey == "microsd") "SD Card" else "Internal"} · ${formatBytes(rec.bytesTransferred)} / ${formatBytes(rec.totalSize)}",
+                        style = MaterialTheme.typography.bodySmall.merge(TabularStyle),
+                        color = palette.muted,
+                    )
+
+                    if (rec.totalSize > 0 && rec.status == "transferring") {
+                        Spacer(Modifier.height(CloudoraSpacing.xs))
+                        CloudoraProgressBar(progress = (pct / 100f).coerceIn(0f, 1f))
+                        Spacer(Modifier.height(4.dp))
                         Row(
                             modifier = Modifier.fillMaxWidth(),
                             horizontalArrangement = Arrangement.SpaceBetween,
                         ) {
-                            Text(
-                                rec.fileName,
-                                fontWeight = FontWeight.SemiBold,
-                                modifier = Modifier.weight(1f),
-                            )
-                            AssistChip(
-                                onClick = {},
-                                label = { Text(rec.status.uppercase()) },
-                                colors = AssistChipDefaults.assistChipColors(
-                                    labelColor = when {
-                                        isDone -> MaterialTheme.colorScheme.primary
-                                        isFailed -> MaterialTheme.colorScheme.error
-                                        else -> MaterialTheme.colorScheme.tertiary
-                                    }
-                                ),
-                            )
-                        }
-                        Text(
-                            "${rec.direction.uppercase()} • ${if (rec.volumeKey == "microsd") "SD Card" else "Internal"} • ${formatBytes(rec.bytesTransferred)} / ${formatBytes(rec.totalSize)}",
-                            style = MaterialTheme.typography.bodySmall,
-                            color = MaterialTheme.colorScheme.onSurfaceVariant,
-                        )
-                        if (rec.totalSize > 0 && rec.status == "transferring") {
-                            LinearProgressIndicator(
-                                progress = { (pct / 100f).coerceIn(0f, 1f) },
-                                modifier = Modifier.fillMaxWidth(),
-                            )
-                        }
-                        rec.sha256?.let {
-                            Text("SHA-256: ${it.take(16)}…", style = MaterialTheme.typography.bodySmall)
-                        }
-                        rec.error?.let {
-                            Text("Error: $it", color = MaterialTheme.colorScheme.error, style = MaterialTheme.typography.bodySmall)
-                        }
-                        if (rec.status == "transferring") {
-                            OutlinedButton(onClick = { onCancel(rec.transferId) }) {
-                                Text("Cancel")
+                            Text(speedText, style = MaterialTheme.typography.bodySmall.merge(TabularStyle), color = palette.accent2)
+                            if (etaText.isNotEmpty()) {
+                                Text(etaText, style = MaterialTheme.typography.bodySmall.merge(TabularStyle), color = palette.muted)
                             }
                         }
+                    }
+
+                    rec.sha256?.let {
+                        Spacer(Modifier.height(4.dp))
+                        Text("SHA-256: ${it.take(16)}…", style = MaterialTheme.typography.bodySmall, color = palette.muted)
+                    }
+
+                    rec.error?.let {
+                        Spacer(Modifier.height(4.dp))
+                        Text("Error: $it", color = palette.danger, style = MaterialTheme.typography.bodySmall)
+                    }
+
+                    if (rec.status == "transferring") {
+                        Spacer(Modifier.height(CloudoraSpacing.sm))
+                        CloudoraButton(
+                            text = "Cancel",
+                            variant = ButtonVariant.Danger,
+                            onClick = { onCancel(rec.transferId) },
+                            height = 42.dp,
+                            modifier = Modifier.align(Alignment.End),
+                        )
                     }
                 }
             }
@@ -460,6 +879,7 @@ fun ClientSyncScreen(
     onBrowseFiles: (deviceId: String, volume: String, path: String, cb: (Result<List<RemoteFileItem>>) -> Unit) -> Unit,
     onDownloadFile: (deviceId: String, volume: String, item: RemoteFileItem) -> Unit,
 ) {
+    val palette = CloudoraTheme.palette
     var serverUrl by remember(initialServerUrl) { mutableStateOf(initialServerUrl.ifBlank { "https://" }) }
     var email by remember(initialEmail) { mutableStateOf(initialEmail) }
     var password by remember { mutableStateOf("") }
@@ -477,152 +897,167 @@ fun ClientSyncScreen(
     var loadingBrowse by remember { mutableStateOf(false) }
 
     LazyColumn(
-        modifier = Modifier
-            .fillMaxSize()
-            .padding(16.dp),
-        verticalArrangement = Arrangement.spacedBy(12.dp),
+        modifier = Modifier.fillMaxSize().padding(horizontal = CloudoraSpacing.md),
+        contentPadding = PaddingValues(vertical = CloudoraSpacing.md),
+        verticalArrangement = Arrangement.spacedBy(CloudoraSpacing.md),
     ) {
         item {
-            Text("Sync This Phone -> Redmi", style = MaterialTheme.typography.headlineSmall, fontWeight = FontWeight.Bold)
+            Text("Sync This Phone -> Redmi", style = MaterialTheme.typography.headlineSmall, color = palette.text)
             Text(
-                "Use this tab on your Samsung phone to automatically upload new photos & files not yet on your Redmi.",
+                "Automatically upload new photos and files not yet on your Redmi.",
                 style = MaterialTheme.typography.bodySmall,
-                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                color = palette.muted,
             )
         }
 
         item {
-            Card(modifier = Modifier.fillMaxWidth()) {
-                Column(modifier = Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                    Text(if (isLoggedIn) "1. Cloudora Account (Signed In)" else "1. Sign In to Cloudora", fontWeight = FontWeight.SemiBold)
-                    OutlinedTextField(value = serverUrl, onValueChange = { serverUrl = it }, label = { Text("Render URL") }, singleLine = true, modifier = Modifier.fillMaxWidth())
-                    OutlinedTextField(value = email, onValueChange = { email = it }, label = { Text("Email") }, singleLine = true, modifier = Modifier.fillMaxWidth())
-                    OutlinedTextField(value = password, onValueChange = { password = it }, label = { Text("Password") }, singleLine = true, modifier = Modifier.fillMaxWidth())
-                    OutlinedTextField(value = totp, onValueChange = { totp = it }, label = { Text("2FA Code (if enabled)") }, singleLine = true, modifier = Modifier.fillMaxWidth())
-                    Button(
-                        enabled = !loading && serverUrl.startsWith("http") && email.isNotBlank() && password.isNotBlank(),
-                        onClick = {
-                            loading = true
-                            statusMsg = null
-                            onLogin(serverUrl, email, password, totp) { res ->
-                                loading = false
-                                res.onSuccess { list ->
-                                    devices = list
-                                    if (selectedDevice.isBlank() && list.isNotEmpty()) {
-                                        selectedDevice = list.first().first
-                                        onSaveConfig(selectedDevice, volume, dirName, enabled)
-                                    }
-                                    statusMsg = "Signed in! Found ${list.size} device(s)."
-                                }.onFailure { err ->
-                                    statusMsg = "Error: ${err.message}"
+            CloudoraCard {
+                Text(if (isLoggedIn) "1. Cloudora Account (Signed In)" else "1. Sign In to Cloudora", style = MaterialTheme.typography.titleMedium, color = palette.text)
+                Spacer(Modifier.height(CloudoraSpacing.xs))
+                OutlinedTextField(value = serverUrl, onValueChange = { serverUrl = it }, label = { Text("Render URL") }, singleLine = true, shape = ControlShape, modifier = Modifier.fillMaxWidth())
+                Spacer(Modifier.height(CloudoraSpacing.xs))
+                OutlinedTextField(value = email, onValueChange = { email = it }, label = { Text("Email") }, singleLine = true, shape = ControlShape, modifier = Modifier.fillMaxWidth())
+                Spacer(Modifier.height(CloudoraSpacing.xs))
+                OutlinedTextField(value = password, onValueChange = { password = it }, label = { Text("Password") }, singleLine = true, shape = ControlShape, modifier = Modifier.fillMaxWidth())
+                Spacer(Modifier.height(CloudoraSpacing.xs))
+                OutlinedTextField(value = totp, onValueChange = { totp = it }, label = { Text("2FA Code (if enabled)") }, singleLine = true, shape = ControlShape, modifier = Modifier.fillMaxWidth())
+                Spacer(Modifier.height(CloudoraSpacing.sm))
+                CloudoraButton(
+                    text = if (loading) "Signing in..." else "Sign In & Load Redmi Devices",
+                    enabled = !loading && serverUrl.startsWith("http") && email.isNotBlank() && password.isNotBlank(),
+                    onClick = {
+                        loading = true
+                        statusMsg = null
+                        onLogin(serverUrl, email, password, totp) { res ->
+                            loading = false
+                            res.onSuccess { list ->
+                                devices = list
+                                if (selectedDevice.isBlank() && list.isNotEmpty()) {
+                                    selectedDevice = list.first().first
+                                    onSaveConfig(selectedDevice, volume, dirName, enabled)
                                 }
+                                statusMsg = "Signed in! Found ${list.size} device(s)."
+                            }.onFailure { err ->
+                                statusMsg = "Error: ${err.message}"
                             }
-                        },
-                        modifier = Modifier.fillMaxWidth(),
-                    ) {
-                        Text(if (loading) "Signing in..." else "Sign In & Load Redmi Devices")
-                    }
-                    statusMsg?.let { Text(it, style = MaterialTheme.typography.bodySmall) }
+                        }
+                    },
+                    modifier = Modifier.fillMaxWidth(),
+                )
+                statusMsg?.let {
+                    Spacer(Modifier.height(CloudoraSpacing.xs))
+                    Text(it, style = MaterialTheme.typography.bodySmall, color = palette.muted)
                 }
             }
         }
 
         item {
-            Card(modifier = Modifier.fillMaxWidth()) {
-                Column(modifier = Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                    Text("2. Folders & Destination on Redmi", fontWeight = FontWeight.SemiBold)
-                    if (devices.isNotEmpty()) {
-                        devices.forEach { (id, label) ->
-                            Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                                RadioButton(selected = selectedDevice == id, onClick = {
-                                    selectedDevice = id
-                                    onSaveConfig(id, volume, dirName, enabled)
-                                })
-                                Text(label, modifier = Modifier.padding(top = 12.dp))
-                            }
+            CloudoraCard {
+                Text("2. Folders & Destination on Redmi", style = MaterialTheme.typography.titleMedium, color = palette.text)
+                Spacer(Modifier.height(CloudoraSpacing.xs))
+                if (devices.isNotEmpty()) {
+                    devices.forEach { (id, label) ->
+                        Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                            RadioButton(selected = selectedDevice == id, onClick = {
+                                selectedDevice = id
+                                onSaveConfig(id, volume, dirName, enabled)
+                            })
+                            Text(label, style = MaterialTheme.typography.bodyMedium, color = palette.text)
                         }
-                    } else if (selectedDevice.isNotBlank()) {
-                        Text("Target Device ID: $selectedDevice", style = MaterialTheme.typography.bodySmall)
                     }
-                    OutlinedTextField(
-                        value = dirName,
-                        onValueChange = {
-                            dirName = it
-                            onSaveConfig(selectedDevice, volume, it, enabled)
-                        },
-                        label = { Text("Folder on Redmi") },
-                        singleLine = true,
-                        modifier = Modifier.fillMaxWidth(),
-                    )
-                    Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                        OutlinedButton(onClick = {
+                } else if (selectedDevice.isNotBlank()) {
+                    Text("Target Device ID: $selectedDevice", style = MaterialTheme.typography.bodySmall, color = palette.muted)
+                }
+                OutlinedTextField(
+                    value = dirName,
+                    onValueChange = {
+                        dirName = it
+                        onSaveConfig(selectedDevice, volume, it, enabled)
+                    },
+                    label = { Text("Folder on Redmi") },
+                    singleLine = true,
+                    shape = ControlShape,
+                    modifier = Modifier.fillMaxWidth(),
+                )
+                Spacer(Modifier.height(CloudoraSpacing.xs))
+                Row(horizontalArrangement = Arrangement.spacedBy(CloudoraSpacing.xs)) {
+                    CloudoraButton(
+                        text = "Volume: ${if (volume == "microsd") "SD Card" else "Internal"}",
+                        variant = ButtonVariant.Secondary,
+                        height = 42.dp,
+                        onClick = {
                             val next = if (volume == "microsd") "internal" else "microsd"
                             volume = next
                             onSaveConfig(selectedDevice, next, dirName, enabled)
-                        }) {
-                            Text("Volume: ${if (volume == "microsd") "SD Card" else "Internal"}")
-                        }
-                        OutlinedButton(onClick = onPickSourceFolder) {
-                            Text("+ Add Folder")
-                        }
-                        if (sourceFolderNames.isNotEmpty()) {
-                            OutlinedButton(onClick = onClearSources) { Text("Clear") }
-                        }
-                    }
-                    Text(
-                        "Watching folders: ${if (sourceFolderNames.isEmpty()) "None" else sourceFolderNames.joinToString(", ")}",
-                        style = MaterialTheme.typography.bodySmall,
+                        },
                     )
-                    Text("Last sync: $syncSummary", style = MaterialTheme.typography.bodySmall)
-                    Row(
-                        modifier = Modifier.fillMaxWidth(),
-                        horizontalArrangement = Arrangement.SpaceBetween,
-                    ) {
-                        Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                            Switch(checked = enabled, onCheckedChange = {
-                                enabled = it
-                                onSaveConfig(selectedDevice, volume, dirName, it)
-                            })
-                            Text("Auto-sync (15m)", modifier = Modifier.padding(top = 12.dp))
-                        }
-                        Button(
-                            onClick = onSyncNow,
-                            enabled = isLoggedIn && selectedDevice.isNotBlank() && sourceFolderNames.isNotEmpty(),
-                        ) {
-                            Text("Sync Now")
-                        }
+                    CloudoraButton(text = "+ Add Folder", variant = ButtonVariant.Secondary, height = 42.dp, onClick = onPickSourceFolder)
+                    if (sourceFolderNames.isNotEmpty()) {
+                        CloudoraButton(text = "Clear", variant = ButtonVariant.Ghost, height = 42.dp, onClick = onClearSources)
                     }
+                }
+                Spacer(Modifier.height(CloudoraSpacing.xs))
+                Text(
+                    "Watching folders: ${if (sourceFolderNames.isEmpty()) "None" else sourceFolderNames.joinToString(", ")}",
+                    style = MaterialTheme.typography.bodySmall,
+                    color = palette.muted,
+                )
+                Text("Last sync: $syncSummary", style = MaterialTheme.typography.bodySmall, color = palette.muted)
+                Spacer(Modifier.height(CloudoraSpacing.xs))
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                    verticalAlignment = Alignment.CenterVertically,
+                ) {
+                    Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                        Switch(checked = enabled, onCheckedChange = {
+                            enabled = it
+                            onSaveConfig(selectedDevice, volume, dirName, it)
+                        })
+                        Text("Auto-sync (15m)", style = MaterialTheme.typography.bodyMedium, color = palette.text)
+                    }
+                    CloudoraButton(
+                        text = "Sync Now",
+                        onClick = onSyncNow,
+                        enabled = isLoggedIn && selectedDevice.isNotBlank() && sourceFolderNames.isNotEmpty(),
+                        height = 44.dp,
+                    )
                 }
             }
         }
 
         if (isLoggedIn && selectedDevice.isNotBlank()) {
             item {
-                Card(modifier = Modifier.fillMaxWidth()) {
-                    Column(modifier = Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                        Row(
-                            modifier = Modifier.fillMaxWidth(),
-                            horizontalArrangement = Arrangement.SpaceBetween,
-                        ) {
-                            Text("3. Browse Redmi Files", fontWeight = FontWeight.SemiBold)
-                            Button(
-                                enabled = !loadingBrowse,
+                CloudoraCard {
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                        verticalAlignment = Alignment.CenterVertically,
+                    ) {
+                        Text("3. Browse Redmi Files", style = MaterialTheme.typography.titleMedium, color = palette.text)
+                        CloudoraButton(
+                            text = if (loadingBrowse) "Loading..." else "Load Files",
+                            enabled = !loadingBrowse,
+                            height = 40.dp,
+                            onClick = {
+                                loadingBrowse = true
+                                browseError = null
+                                onBrowseFiles(selectedDevice, volume, browsePath) { res ->
+                                    loadingBrowse = false
+                                    res.onSuccess { remoteItems = it }
+                                        .onFailure { browseError = it.message }
+                                }
+                            },
+                        )
+                    }
+                    if (browsePath.isNotEmpty()) {
+                        Spacer(Modifier.height(CloudoraSpacing.xs))
+                        Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                            CloudoraButton(
+                                text = "Up",
+                                variant = ButtonVariant.Secondary,
+                                height = 38.dp,
                                 onClick = {
-                                    loadingBrowse = true
-                                    browseError = null
-                                    onBrowseFiles(selectedDevice, volume, browsePath) { res ->
-                                        loadingBrowse = false
-                                        res.onSuccess { remoteItems = it }
-                                            .onFailure { browseError = it.message }
-                                    }
-                                },
-                            ) {
-                                Text(if (loadingBrowse) "Loading..." else "Load Files")
-                            }
-                        }
-                        if (browsePath.isNotEmpty()) {
-                            Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                                OutlinedButton(onClick = {
                                     val parent = browsePath.substringBeforeLast('/', "")
                                     browsePath = parent
                                     loadingBrowse = true
@@ -631,41 +1066,49 @@ fun ClientSyncScreen(
                                         res.onSuccess { remoteItems = it }
                                             .onFailure { browseError = it.message }
                                     }
-                                }) {
-                                    Text("Up")
-                                }
-                                Text("/$browsePath", modifier = Modifier.padding(top = 12.dp), style = MaterialTheme.typography.bodySmall)
-                            }
+                                },
+                            )
+                            Text("/$browsePath", style = MaterialTheme.typography.bodySmall, color = palette.muted)
                         }
-                        browseError?.let {
-                            Text(it, color = MaterialTheme.colorScheme.error, style = MaterialTheme.typography.bodySmall)
-                        }
-                        remoteItems.forEach { item ->
-                            Row(
-                                modifier = Modifier.fillMaxWidth(),
-                                horizontalArrangement = Arrangement.SpaceBetween,
-                            ) {
-                                TextButton(
-                                    onClick = {
-                                        if (item.isDir) {
-                                            browsePath = item.relativePath
-                                            loadingBrowse = true
-                                            onBrowseFiles(selectedDevice, volume, item.relativePath) { res ->
-                                                loadingBrowse = false
-                                                res.onSuccess { remoteItems = it }
-                                                    .onFailure { browseError = it.message }
-                                            }
+                    }
+                    browseError?.let {
+                        Spacer(Modifier.height(CloudoraSpacing.xs))
+                        Text(it, color = palette.danger, style = MaterialTheme.typography.bodySmall)
+                    }
+                    remoteItems.forEach { item ->
+                        Row(
+                            modifier = Modifier.fillMaxWidth().padding(vertical = 4.dp),
+                            horizontalArrangement = Arrangement.SpaceBetween,
+                            verticalAlignment = Alignment.CenterVertically,
+                        ) {
+                            TextButton(
+                                onClick = {
+                                    if (item.isDir) {
+                                        browsePath = item.relativePath
+                                        loadingBrowse = true
+                                        onBrowseFiles(selectedDevice, volume, item.relativePath) { res ->
+                                            loadingBrowse = false
+                                            res.onSuccess { remoteItems = it }
+                                                .onFailure { browseError = it.message }
                                         }
-                                    },
-                                    modifier = Modifier.weight(1f),
-                                ) {
-                                    Text(if (item.isDir) "📁 ${item.name}" else "📄 ${item.name} (${formatBytes(item.size)})")
-                                }
-                                if (!item.isDir) {
-                                    OutlinedButton(onClick = { onDownloadFile(selectedDevice, volume, item) }) {
-                                        Text("Save")
                                     }
-                                }
+                                },
+                                modifier = Modifier.weight(1f),
+                            ) {
+                                Text(
+                                    if (item.isDir) item.name else "${item.name} (${formatBytes(item.size)})",
+                                    color = palette.text,
+                                    maxLines = 1,
+                                    overflow = TextOverflow.Ellipsis,
+                                )
+                            }
+                            if (!item.isDir) {
+                                CloudoraButton(
+                                    text = "Save",
+                                    variant = ButtonVariant.Secondary,
+                                    height = 38.dp,
+                                    onClick = { onDownloadFile(selectedDevice, volume, item) },
+                                )
                             }
                         }
                     }
@@ -680,11 +1123,15 @@ fun CloudWebScreen(
     serverUrl: String,
     onOpenFileChooser: (ValueCallback<Array<Uri>>) -> Unit,
 ) {
-    val context = LocalContext.current
+    val palette = CloudoraTheme.palette
     if (serverUrl.isBlank() || !serverUrl.startsWith("http")) {
-        Column(modifier = Modifier.fillMaxSize().padding(20.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
-            Text("Cloudora Web", style = MaterialTheme.typography.headlineSmall, fontWeight = FontWeight.Bold)
-            Text("Configure your Render URL in the Pair or Sync tab first to open the full Cloudora interface here.")
+        Column(modifier = Modifier.fillMaxSize().padding(CloudoraSpacing.lg), verticalArrangement = Arrangement.spacedBy(8.dp)) {
+            Text("Cloudora Web", style = MaterialTheme.typography.headlineSmall, color = palette.text)
+            Text(
+                "Configure your Render URL in the Pair or Sync tab first to open the full Cloudora interface here.",
+                style = MaterialTheme.typography.bodySmall,
+                color = palette.muted,
+            )
         }
         return
     }

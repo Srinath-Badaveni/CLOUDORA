@@ -1,18 +1,26 @@
-import React, { useCallback, useEffect, useState } from 'react';
+import React, { Suspense, lazy, useCallback, useEffect, useState } from 'react';
 import {
-  ArrowUpDown, Download, FolderOpen, Home,
-  LayoutDashboard, LogOut, RefreshCw, Settings, Share2, Smartphone, User as UserIcon, Wifi, WifiOff,
+  ArrowUpDown, ChevronLeft, ChevronRight, Download, FolderOpen, Home,
+  LayoutDashboard, LogOut, Moon, RefreshCw, Search, Settings, Share2,
+  Smartphone, Sun, User as UserIcon, Wifi, WifiOff,
 } from 'lucide-react';
 import { apiFetch } from './api/client';
+import { Button, IconButton } from './components/Button';
+import { Card, StatusPill } from './components/Card';
+import { CommandPalette } from './components/CommandPalette';
+import { Skeleton } from './components/Skeleton';
 import { usePwa } from './hooks/usePwa';
 import { AuthPage } from './pages/AuthPage';
-import { DashboardPage } from './pages/DashboardPage';
-import { DevicesPage } from './pages/DevicesPage';
-import { FilesPage } from './pages/FilesPage';
-import { SettingsPage } from './pages/SettingsPage';
-import { SharesPage } from './pages/SharesPage';
-import { TransfersPage } from './pages/TransfersPage';
+import { applyThemeMode, getInitialThemeMode, ThemeMode } from './tokens';
 import { Device, FileEntry, TransferRecord, User } from './types';
+
+// Route-level code splitting
+const DashboardPage = lazy(() => import('./pages/DashboardPage').then((m) => ({ default: m.DashboardPage })));
+const FilesPage = lazy(() => import('./pages/FilesPage').then((m) => ({ default: m.FilesPage })));
+const TransfersPage = lazy(() => import('./pages/TransfersPage').then((m) => ({ default: m.TransfersPage })));
+const SharesPage = lazy(() => import('./pages/SharesPage').then((m) => ({ default: m.SharesPage })));
+const DevicesPage = lazy(() => import('./pages/DevicesPage').then((m) => ({ default: m.DevicesPage })));
+const SettingsPage = lazy(() => import('./pages/SettingsPage').then((m) => ({ default: m.SettingsPage })));
 
 type Tab =
   | 'dashboard'
@@ -45,10 +53,26 @@ const TAB_TITLES: Record<Tab, string> = {
   profile: 'Account & Device',
 };
 
+const PageFallback: React.FC = () => (
+  <Card>
+    <div style={{ display: 'flex', flexDirection: 'column', gap: 12 }}>
+      <Skeleton width="35%" height={20} />
+      <Skeleton width="100%" height={80} />
+      <Skeleton width="100%" height={140} />
+    </div>
+  </Card>
+);
+
 export const App: React.FC = () => {
   const [user, setUser] = useState<User | null>(null);
   const [checkingAuth, setCheckingAuth] = useState(true);
   const [tab, setTab] = useState<Tab>('dashboard');
+  const [railCollapsed, setRailCollapsed] = useState(false);
+  const [cmdOpen, setCmdOpen] = useState(false);
+  const [avatarMenuOpen, setAvatarMenuOpen] = useState(false);
+  const [themeMode, setThemeMode] = useState<ThemeMode>(() => getInitialThemeMode());
+  const [pendingCmdAction, setPendingCmdAction] = useState<{ type: 'upload' | 'new-folder'; nonce: number } | null>(null);
+
   const [devices, setDevices] = useState<Device[]>([]);
   const [recentFiles, setRecentFiles] = useState<(FileEntry & { deviceName?: string })[]>([]);
   const [transfers, setTransfers] = useState<TransferRecord[]>([]);
@@ -56,6 +80,30 @@ export const App: React.FC = () => {
     volume: 'internal',
   });
   const pwa = usePwa();
+
+  const cycleTheme = useCallback(() => {
+    setThemeMode((prev) => {
+      const next: ThemeMode = prev === 'system' ? 'dark' : prev === 'dark' ? 'light' : 'system';
+      applyThemeMode(next);
+      return next;
+    });
+  }, []);
+
+  const handleSetTheme = useCallback((next: ThemeMode) => {
+    setThemeMode(next);
+    applyThemeMode(next);
+  }, []);
+
+  useEffect(() => {
+    const onKeyDown = (e: KeyboardEvent) => {
+      if ((e.metaKey || e.ctrlKey) && e.key.toLowerCase() === 'k') {
+        e.preventDefault();
+        setCmdOpen((o) => !o);
+      }
+    };
+    window.addEventListener('keydown', onKeyDown);
+    return () => window.removeEventListener('keydown', onKeyDown);
+  }, []);
 
   const loadData = useCallback(async () => {
     try {
@@ -104,12 +152,23 @@ export const App: React.FC = () => {
   }, [user, loadData]);
 
   const handleLogout = async () => {
+    setAvatarMenuOpen(false);
     await apiFetch('/api/auth/logout', { method: 'POST' });
     setUser(null);
   };
 
   if (checkingAuth) {
-    return <div style={{ padding: 40, color: 'var(--muted)' }}>Loading Cloudora...</div>;
+    return (
+      <div style={{ minHeight: '100vh', display: 'flex', alignItems: 'center', justifyContent: 'center', padding: 24 }}>
+        <Card style={{ width: '100%', maxWidth: 360 }}>
+          <div style={{ display: 'flex', flexDirection: 'column', gap: 12 }}>
+            <Skeleton width="45%" height={22} />
+            <Skeleton width="100%" height={14} />
+            <Skeleton width="80%" height={14} />
+          </div>
+        </Card>
+      </div>
+    );
   }
 
   if (!user) {
@@ -117,194 +176,368 @@ export const App: React.FC = () => {
   }
 
   const navItems: { id: Tab; label: string; icon: React.ReactNode }[] = [
-    { id: 'dashboard', label: 'Dashboard', icon: <LayoutDashboard size={17} /> },
-    { id: 'files', label: 'My Files', icon: <FolderOpen size={17} /> },
-    { id: 'transfers', label: 'Transfers', icon: <ArrowUpDown size={17} /> },
-    { id: 'shares', label: 'Shared', icon: <Share2 size={17} /> },
-    { id: 'devices', label: 'Devices', icon: <Smartphone size={17} /> },
-    { id: 'settings', label: 'Settings', icon: <Settings size={17} /> },
+    { id: 'dashboard', label: 'Dashboard', icon: <LayoutDashboard size={18} strokeWidth={1.75} /> },
+    { id: 'files', label: 'My Files', icon: <FolderOpen size={18} strokeWidth={1.75} /> },
+    { id: 'transfers', label: 'Transfers', icon: <ArrowUpDown size={18} strokeWidth={1.75} /> },
+    { id: 'shares', label: 'Shared', icon: <Share2 size={18} strokeWidth={1.75} /> },
+    { id: 'devices', label: 'Devices', icon: <Smartphone size={18} strokeWidth={1.75} /> },
+    { id: 'settings', label: 'Settings', icon: <Settings size={18} strokeWidth={1.75} /> },
   ];
 
   const primaryDevice = devices.find((d) => d.status !== 'revoked') || devices[0];
+  const themeLabel = themeMode === 'system' ? 'System' : themeMode === 'light' ? 'Light' : 'Dark';
 
   return (
-    <div className="layout">
-      <aside className="sidebar">
-        <div className="brand">
-          <img src="/icons/logo.png" alt="Cloudora" width={28} height={28} style={{ borderRadius: 6 }} />
-          <span>Cloudora</span>
+    <div className="c-shell">
+      {/* Collapsible Icon Rail Sidebar */}
+      <aside className={`c-rail ${railCollapsed ? 'is-collapsed' : ''}`} aria-label="Primary navigation">
+        <div className="c-rail__brand">
+          <div className="c-rail__logo">
+            <img src="/icons/logo.png" alt="Cloudora" width={28} height={28} style={{ borderRadius: 8 }} />
+            {!railCollapsed && <span className="c-rail__wordmark">Cloudora</span>}
+          </div>
+          {!railCollapsed && (
+            <IconButton
+              variant="ghost"
+              aria-label="Collapse sidebar"
+              onClick={() => setRailCollapsed(true)}
+              style={{ width: 32, height: 32 }}
+            >
+              <ChevronLeft size={16} strokeWidth={1.75} />
+            </IconButton>
+          )}
         </div>
+
+        {railCollapsed && (
+          <IconButton
+            variant="ghost"
+            aria-label="Expand sidebar"
+            onClick={() => setRailCollapsed(false)}
+            style={{ width: 40, height: 40, marginBottom: 6 }}
+          >
+            <ChevronRight size={16} strokeWidth={1.75} />
+          </IconButton>
+        )}
 
         {navItems.map((item) => (
           <button
             key={item.id}
-            className={`nav-item ${tab === item.id ? 'active' : ''}`}
+            type="button"
+            title={railCollapsed ? item.label : undefined}
+            aria-label={item.label}
+            aria-current={tab === item.id ? 'page' : undefined}
+            className={`c-rail__item ${tab === item.id ? 'is-active' : ''}`}
             onClick={() => setTab(item.id)}
           >
             {item.icon}
-            <span>{item.label}</span>
+            {!railCollapsed && <span>{item.label}</span>}
           </button>
         ))}
 
         <div style={{ flex: 1 }} />
 
         {pwa.canInstall && (
-          <button className="btn-primary" style={{ marginBottom: 8 }} onClick={pwa.promptInstall}>
-            <Download size={15} style={{ verticalAlign: 'middle', marginRight: 6 }} />
-            Install App
-          </button>
+          <Button
+            variant="primary"
+            size="sm"
+            onClick={pwa.promptInstall}
+            style={{ width: railCollapsed ? 42 : '100%', paddingInline: railCollapsed ? 0 : 12, marginBottom: 6 }}
+            title="Install App"
+          >
+            <Download size={15} strokeWidth={1.75} />
+            {!railCollapsed && <span>Install App</span>}
+          </Button>
         )}
 
-        <button className="nav-item" onClick={handleLogout}>
-          <LogOut size={16} />
-          <span>Sign Out</span>
+        <button
+          type="button"
+          title={railCollapsed ? `Theme: ${themeLabel}` : undefined}
+          aria-label={`Theme: ${themeLabel}`}
+          className="c-rail__item"
+          onClick={cycleTheme}
+        >
+          {themeMode === 'light' ? <Sun size={18} strokeWidth={1.75} /> : <Moon size={18} strokeWidth={1.75} />}
+          {!railCollapsed && <span>Theme: {themeLabel}</span>}
+        </button>
+
+        <button
+          type="button"
+          title={railCollapsed ? 'Sign Out' : undefined}
+          aria-label="Sign Out"
+          className="c-rail__item"
+          onClick={handleLogout}
+        >
+          <LogOut size={18} strokeWidth={1.75} />
+          {!railCollapsed && <span>Sign Out</span>}
         </button>
       </aside>
 
-      <div className="content-shell">
-        <header className="topbar">
-          <h2 style={{ margin: 0, fontSize: '1.1rem', fontWeight: 600 }}>{TAB_TITLES[tab]}</h2>
-          <div style={{ display: 'flex', alignItems: 'center', gap: 12 }}>
+      <div className="c-main-wrap">
+        {/* Desktop Top Bar */}
+        <header className="c-topbar">
+          <div style={{ display: 'flex', alignItems: 'center', gap: 10 }}>
+            <span style={{ fontSize: 'var(--text-xs)', color: 'var(--muted)' }}>Cloudora</span>
+            <span style={{ color: 'var(--muted)' }}>/</span>
+            <h1 style={{ margin: 0, fontSize: 'var(--text-base)', fontWeight: 600 }}>{TAB_TITLES[tab]}</h1>
+          </div>
+
+          <button
+            type="button"
+            className="c-cmd-trigger"
+            onClick={() => setCmdOpen(true)}
+            aria-label="Open global search and command palette"
+          >
+            <span style={{ display: 'inline-flex', alignItems: 'center', gap: 8 }}>
+              <Search size={14} strokeWidth={1.75} />
+              <span>Search files or jump...</span>
+            </span>
+            <span className="c-kbd">Ctrl K</span>
+          </button>
+
+          <div style={{ display: 'flex', alignItems: 'center', gap: 12, position: 'relative' }}>
             {primaryDevice && (
-              <span className={`badge ${primaryDevice.status === 'online' ? 'badge-ok' : 'badge-danger'}`}>
-                {primaryDevice.status === 'online' ? <Wifi size={12} /> : <WifiOff size={12} />}
-                {primaryDevice.deviceName} • {primaryDevice.status}
-              </span>
+              <StatusPill tone={primaryDevice.status === 'online' ? 'ok' : 'danger'} dot>
+                {primaryDevice.status === 'online' ? <Wifi size={12} strokeWidth={1.75} /> : <WifiOff size={12} strokeWidth={1.75} />}
+                {primaryDevice.deviceName} · {primaryDevice.status}
+              </StatusPill>
             )}
-            <span style={{ fontSize: '0.82rem', color: 'var(--muted)' }}>{user.displayName}</span>
+
+            <button
+              type="button"
+              onClick={() => setAvatarMenuOpen((o) => !o)}
+              aria-expanded={avatarMenuOpen}
+              aria-label="Account menu"
+              style={{
+                display: 'inline-flex',
+                alignItems: 'center',
+                gap: 8,
+                padding: '4px 10px 4px 4px',
+                borderRadius: 'var(--radius-pill)',
+                border: '1px solid var(--border)',
+                background: 'var(--surface-2)',
+                color: 'var(--text)',
+                cursor: 'pointer',
+                fontFamily: 'inherit',
+                fontSize: 'var(--text-xs)',
+                fontWeight: 600,
+              }}
+            >
+              <span
+                style={{
+                  width: 28,
+                  height: 28,
+                  borderRadius: 'var(--radius-pill)',
+                  background: 'var(--accent-grad)',
+                  color: 'var(--on-accent)',
+                  display: 'inline-flex',
+                  alignItems: 'center',
+                  justifyContent: 'center',
+                  fontSize: 12,
+                }}
+              >
+                {(user.displayName || user.email || 'U').charAt(0).toUpperCase()}
+              </span>
+              <span>{user.displayName}</span>
+            </button>
+
+            {avatarMenuOpen && (
+              <Card
+                variant="compact"
+                elevated
+                style={{
+                  position: 'absolute',
+                  right: 0,
+                  top: 'calc(100% + 8px)',
+                  width: 210,
+                  zIndex: 40,
+                  display: 'flex',
+                  flexDirection: 'column',
+                  gap: 6,
+                }}
+              >
+                <div style={{ padding: '4px 8px', fontSize: 'var(--text-xs)', color: 'var(--muted)' }}>
+                  {user.email}
+                </div>
+                <Button variant="ghost" size="sm" onClick={() => { setTab('settings'); setAvatarMenuOpen(false); }} style={{ justifyContent: 'flex-start' }}>
+                  <Settings size={14} strokeWidth={1.75} />
+                  Settings
+                </Button>
+                <Button variant="ghost" size="sm" onClick={cycleTheme} style={{ justifyContent: 'flex-start' }}>
+                  {themeMode === 'light' ? <Sun size={14} strokeWidth={1.75} /> : <Moon size={14} strokeWidth={1.75} />}
+                  Theme: {themeLabel}
+                </Button>
+                <Button variant="danger" size="sm" onClick={handleLogout} style={{ justifyContent: 'flex-start' }}>
+                  <LogOut size={14} strokeWidth={1.75} />
+                  Sign Out
+                </Button>
+              </Card>
+            )}
           </div>
         </header>
 
-        <header className="mobile-topbar">
-          <div style={{ display: 'flex', alignItems: 'center', gap: 8, fontWeight: 700 }}>
-            <img src="/icons/logo.png" alt="Cloudora" width={24} height={24} style={{ borderRadius: 6 }} />
-            <span>{TAB_TITLES[tab]}</span>
+        {/* Mobile Top Bar */}
+        <header className="c-mobile-topbar">
+          <div style={{ display: 'flex', alignItems: 'center', gap: 8, fontWeight: 600 }}>
+            <img src="/icons/logo.png" alt="Cloudora" width={26} height={26} style={{ borderRadius: 7 }} />
+            <span style={{ fontSize: 'var(--text-base)' }}>{TAB_TITLES[tab]}</span>
           </div>
           <div style={{ display: 'flex', alignItems: 'center', gap: 8 }}>
+            <IconButton aria-label="Search" onClick={() => setCmdOpen(true)} style={{ width: 36, height: 36 }}>
+              <Search size={16} strokeWidth={1.75} />
+            </IconButton>
             {primaryDevice && (
-              <span className={`badge ${primaryDevice.status === 'online' ? 'badge-ok' : 'badge-danger'}`}>
+              <StatusPill tone={primaryDevice.status === 'online' ? 'ok' : 'danger'} dot>
                 {primaryDevice.status}
-              </span>
+              </StatusPill>
             )}
             {pwa.canInstall && (
-              <button className="btn-primary" style={{ padding: '5px 10px', fontSize: '0.76rem' }} onClick={pwa.promptInstall}>
+              <Button variant="primary" size="sm" onClick={pwa.promptInstall}>
                 Install
-              </button>
+              </Button>
             )}
           </div>
         </header>
 
-        <main className="main">
+        <main className="c-main">
           {pwa.hasUpdate && (
-            <div
-              className="card"
+            <Card
+              variant="compact"
               style={{
-                marginBottom: 14,
+                marginBottom: 16,
                 display: 'flex',
                 justifyContent: 'space-between',
                 alignItems: 'center',
+                gap: 12,
                 borderColor: 'var(--accent)',
               }}
             >
-              <span style={{ fontSize: '0.88rem' }}>A new version of Cloudora is ready.</span>
-              <button className="btn-primary" onClick={pwa.applyUpdate}>
-                <RefreshCw size={13} style={{ verticalAlign: 'middle', marginRight: 6 }} />
+              <span style={{ fontSize: 'var(--text-sm)' }}>A new version of Cloudora is ready.</span>
+              <Button variant="primary" size="sm" onClick={pwa.applyUpdate}>
+                <RefreshCw size={14} strokeWidth={1.75} />
                 Reload
-              </button>
-            </div>
+              </Button>
+            </Card>
           )}
 
-          {tab === 'dashboard' && (
-            <DashboardPage
-              devices={devices}
-              recentFiles={recentFiles}
-              transfers={transfers}
-              onRefreshDevice={async (id) => {
-                await apiFetch(`/api/devices/${id}/refresh-storage`, { method: 'POST' });
-                setTimeout(loadData, 500);
-              }}
-              onOpenVolume={(deviceId, volume) => {
-                setFilesTarget({ deviceId, volume });
-                setTab('files');
-              }}
-              onGoDevices={() => setTab('devices')}
-            />
-          )}
+          <Suspense fallback={<PageFallback />}>
+            {tab === 'dashboard' && (
+              <DashboardPage
+                devices={devices}
+                recentFiles={recentFiles}
+                transfers={transfers}
+                onRefreshDevice={async (id) => {
+                  await apiFetch(`/api/devices/${id}/refresh-storage`, { method: 'POST' });
+                  setTimeout(loadData, 500);
+                }}
+                onOpenVolume={(deviceId, volume) => {
+                  setFilesTarget({ deviceId, volume });
+                  setTab('files');
+                }}
+                onGoDevices={() => setTab('devices')}
+              />
+            )}
 
-          {tab === 'files' && (
-            <FilesPage
-              devices={devices}
-              initialDeviceId={filesTarget.deviceId}
-              initialVolume={filesTarget.volume}
-            />
-          )}
+            {tab === 'files' && (
+              <FilesPage
+                devices={devices}
+                initialDeviceId={filesTarget.deviceId}
+                initialVolume={filesTarget.volume}
+                pendingCommandAction={pendingCmdAction}
+              />
+            )}
 
-          {tab === 'internal' && <FilesPage devices={devices} initialVolume="internal" title="Internal Storage" />}
-          {tab === 'microsd' && <FilesPage devices={devices} initialVolume="microsd" title="Portable microSD" />}
-          {tab === 'photos' && <FilesPage devices={devices} categoryFilter="image" title="Photos" />}
-          {tab === 'videos' && <FilesPage devices={devices} categoryFilter="video" title="Videos" />}
-          {tab === 'documents' && <FilesPage devices={devices} categoryFilter="document" title="Documents" />}
+            {tab === 'internal' && <FilesPage devices={devices} initialVolume="internal" title="Internal Storage" pendingCommandAction={pendingCmdAction} />}
+            {tab === 'microsd' && <FilesPage devices={devices} initialVolume="microsd" title="Portable microSD" pendingCommandAction={pendingCmdAction} />}
+            {tab === 'photos' && <FilesPage devices={devices} categoryFilter="image" title="Photos" pendingCommandAction={pendingCmdAction} />}
+            {tab === 'videos' && <FilesPage devices={devices} categoryFilter="video" title="Videos" pendingCommandAction={pendingCmdAction} />}
+            {tab === 'documents' && <FilesPage devices={devices} categoryFilter="document" title="Documents" pendingCommandAction={pendingCmdAction} />}
 
-          {tab === 'recent' && (
-            <div className="card">
-              <h3 style={{ marginTop: 0 }}>Recent Files</h3>
-              {recentFiles.length === 0 ? (
-                <p style={{ color: 'var(--muted)' }}>No cached recent files yet. Browse a folder in My Files first.</p>
-              ) : (
-                recentFiles.map((f) => (
-                  <div
-                    key={`${f.volumeKey}:${f.relativePath}`}
-                    style={{
-                      display: 'flex',
-                      justifyContent: 'space-between',
-                      padding: '10px 0',
-                      borderBottom: '1px solid var(--border)',
-                    }}
-                  >
-                    <span>{f.name}</span>
-                    <span style={{ color: 'var(--muted)', fontSize: '0.85rem' }}>{f.volumeKey}</span>
-                  </div>
-                ))
-              )}
-            </div>
-          )}
+            {tab === 'recent' && (
+              <Card>
+                <h3 style={{ marginTop: 0 }}>Recent Files</h3>
+                {recentFiles.length === 0 ? (
+                  <p style={{ color: 'var(--muted)' }}>No cached recent files yet. Browse a folder in My Files first.</p>
+                ) : (
+                  recentFiles.map((f) => (
+                    <div
+                      key={`${f.volumeKey}:${f.relativePath}`}
+                      style={{
+                        display: 'flex',
+                        justifyContent: 'space-between',
+                        padding: '10px 0',
+                        borderBottom: '1px solid var(--border-subtle)',
+                      }}
+                    >
+                      <span>{f.name}</span>
+                      <span style={{ color: 'var(--muted)', fontSize: 'var(--text-xs)' }}>{f.volumeKey}</span>
+                    </div>
+                  ))
+                )}
+              </Card>
+            )}
 
-          {tab === 'transfers' && <TransfersPage transfers={transfers} onReload={loadData} />}
-          {tab === 'shares' && <SharesPage />}
-          {tab === 'devices' && <DevicesPage devices={devices} onReload={loadData} />}
-          {tab === 'settings' && <SettingsPage user={user} onLogout={handleLogout} />}
+            {tab === 'transfers' && <TransfersPage transfers={transfers} onReload={loadData} />}
+            {tab === 'shares' && <SharesPage />}
+            {tab === 'devices' && <DevicesPage devices={devices} onReload={loadData} />}
+            {tab === 'settings' && (
+              <SettingsPage user={user} onLogout={handleLogout} themeMode={themeMode} onChangeTheme={handleSetTheme} />
+            )}
 
-          {tab === 'profile' && (
-            <div style={{ display: 'flex', flexDirection: 'column', gap: 14 }}>
-              <SettingsPage user={user} onLogout={handleLogout} />
-              <DevicesPage devices={devices} onReload={loadData} />
-            </div>
-          )}
+            {tab === 'profile' && (
+              <div style={{ display: 'flex', flexDirection: 'column', gap: 16 }}>
+                <SettingsPage user={user} onLogout={handleLogout} themeMode={themeMode} onChangeTheme={handleSetTheme} />
+                <DevicesPage devices={devices} onReload={loadData} />
+              </div>
+            )}
+          </Suspense>
         </main>
       </div>
 
-      <nav className="mobile-bottom-nav">
-        <button className={`mobile-nav-btn ${tab === 'dashboard' ? 'active' : ''}`} onClick={() => setTab('dashboard')}>
-          <Home size={19} />
-          <span>Home</span>
-        </button>
-        <button className={`mobile-nav-btn ${tab === 'files' ? 'active' : ''}`} onClick={() => setTab('files')}>
-          <FolderOpen size={19} />
-          <span>Files</span>
-        </button>
-        <button className={`mobile-nav-btn ${tab === 'transfers' ? 'active' : ''}`} onClick={() => setTab('transfers')}>
-          <ArrowUpDown size={19} />
-          <span>Uploads</span>
-        </button>
-        <button className={`mobile-nav-btn ${tab === 'shares' ? 'active' : ''}`} onClick={() => setTab('shares')}>
-          <Share2 size={19} />
-          <span>Shared</span>
-        </button>
-        <button className={`mobile-nav-btn ${tab === 'profile' ? 'active' : ''}`} onClick={() => setTab('profile')}>
-          <UserIcon size={19} />
-          <span>Profile</span>
-        </button>
+      {/* Mobile Bottom Nav with Floating Pill Indicator */}
+      <nav className="c-mobile-nav" aria-label="Mobile navigation">
+        {[
+          { id: 'dashboard' as Tab, label: 'Home', icon: <Home size={19} strokeWidth={1.75} /> },
+          { id: 'files' as Tab, label: 'Files', icon: <FolderOpen size={19} strokeWidth={1.75} /> },
+          { id: 'transfers' as Tab, label: 'Uploads', icon: <ArrowUpDown size={19} strokeWidth={1.75} /> },
+          { id: 'shares' as Tab, label: 'Shared', icon: <Share2 size={19} strokeWidth={1.75} /> },
+          { id: 'profile' as Tab, label: 'Profile', icon: <UserIcon size={19} strokeWidth={1.75} /> },
+        ].map((item) => {
+          const active = tab === item.id;
+          return (
+            <button
+              key={item.id}
+              type="button"
+              aria-current={active ? 'page' : undefined}
+              className={`c-mobile-nav__btn ${active ? 'is-active' : ''}`}
+              onClick={() => setTab(item.id)}
+            >
+              <span className="c-mobile-nav__pill">{item.icon}</span>
+              <span>{item.label}</span>
+            </button>
+          );
+        })}
       </nav>
+
+      <CommandPalette
+        open={cmdOpen}
+        onClose={() => setCmdOpen(false)}
+        recentFiles={recentFiles}
+        onNavigateTab={(next) => setTab(next)}
+        onTriggerUpload={() => {
+          setTab('files');
+          setPendingCmdAction({ type: 'upload', nonce: Date.now() });
+        }}
+        onTriggerNewFolder={() => {
+          setTab('files');
+          setPendingCmdAction({ type: 'new-folder', nonce: Date.now() });
+        }}
+        onOpenRecentFile={(f) => {
+          setFilesTarget({ deviceId: primaryDevice?.id, volume: f.volumeKey });
+          setTab('files');
+        }}
+        onCycleTheme={cycleTheme}
+        themeLabel={themeLabel}
+      />
     </div>
   );
 };

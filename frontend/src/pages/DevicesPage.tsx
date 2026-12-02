@@ -1,6 +1,12 @@
 import React, { useState } from 'react';
-import { Plus, RefreshCw, ShieldAlert, Trash2, Copy, Check } from 'lucide-react';
+import { Check, Copy, Plus, RefreshCw, ShieldAlert, Smartphone, Trash2 } from 'lucide-react';
 import { apiFetch, formatBytes, formatTime } from '../api/client';
+import { BottomSheet } from '../components/BottomSheet';
+import { Button, IconButton } from '../components/Button';
+import { Card, StatusPill } from '../components/Card';
+import { EmptyState } from '../components/EmptyState';
+import { ProgressBar } from '../components/StorageRing';
+import { useToast } from '../components/Toast';
 import { Device } from '../types';
 
 interface Props {
@@ -13,6 +19,8 @@ export const DevicesPage: React.FC<Props> = ({ devices, onReload }) => {
   const [pairingResult, setPairingResult] = useState<{ code: string; expiresAt: string; deviceName: string } | null>(null);
   const [copied, setCopied] = useState(false);
   const [error, setError] = useState('');
+  const [confirmAction, setConfirmAction] = useState<{ type: 'revoke' | 'delete'; device: Device } | null>(null);
+  const { showToast } = useToast();
 
   const handlePair = async (e: React.FormEvent) => {
     e.preventDefault();
@@ -23,25 +31,29 @@ export const DevicesPage: React.FC<Props> = ({ devices, onReload }) => {
         body: JSON.stringify({ deviceName }),
       });
       setPairingResult(res);
+      showToast('One-time pairing code generated', 'ok');
     } catch (err) {
       setError(err instanceof Error ? err.message : 'Failed to create pairing code');
     }
   };
 
-  const handleRevoke = async (id: string) => {
-    if (!confirm('Revoke this device? Its WebSocket connection will be terminated immediately.')) return;
-    await apiFetch(`/api/devices/${id}/revoke`, { method: 'POST' });
-    onReload();
-  };
-
-  const handleDelete = async (id: string) => {
-    if (!confirm('Delete this device record and its cached metadata?')) return;
-    await apiFetch(`/api/devices/${id}`, { method: 'DELETE' });
+  const runConfirmedAction = async () => {
+    if (!confirmAction) return;
+    const { type, device } = confirmAction;
+    setConfirmAction(null);
+    if (type === 'revoke') {
+      await apiFetch(`/api/devices/${device.id}/revoke`, { method: 'POST' });
+      showToast(`${device.deviceName} revoked`, 'info');
+    } else {
+      await apiFetch(`/api/devices/${device.id}`, { method: 'DELETE' });
+      showToast(`${device.deviceName} deleted`, 'info');
+    }
     onReload();
   };
 
   const handleRefresh = async (id: string) => {
     await apiFetch(`/api/devices/${id}/refresh-storage`, { method: 'POST' });
+    showToast('Storage refresh requested', 'info');
     setTimeout(onReload, 600);
   };
 
@@ -51,112 +63,190 @@ export const DevicesPage: React.FC<Props> = ({ devices, onReload }) => {
 
   return (
     <div style={{ display: 'flex', flexDirection: 'column', gap: 18 }}>
-      <div className="card">
-        <h3 style={{ marginTop: 0 }}>Pair Redmi Storage Agent</h3>
+      <Card>
+        <h3 style={{ marginTop: 0, marginBottom: 6, fontSize: 'var(--text-base)', fontWeight: 600 }}>
+          Pair Redmi Storage Agent
+        </h3>
+        <p style={{ margin: '0 0 14px', fontSize: 'var(--text-xs)', color: 'var(--muted)' }}>
+          Generate a one-time pairing code for the Cloudora Agent Android app or Termux relay.
+        </p>
+
         <form onSubmit={handlePair} style={{ display: 'flex', gap: 10, flexWrap: 'wrap' }}>
           <input
             type="text"
+            className="c-input"
             value={deviceName}
             onChange={(e) => setDeviceName(e.target.value)}
             placeholder="Device Name (e.g. Redmi 9 Power)"
             style={{ flex: 1, minWidth: 220 }}
           />
-          <button type="submit" className="btn-primary">
-            <Plus size={14} style={{ verticalAlign: 'middle', marginRight: 6 }} />
+          <Button type="submit" variant="primary">
+            <Plus size={15} strokeWidth={1.75} />
             Generate Pairing Code
-          </button>
+          </Button>
         </form>
-        {error && <p style={{ color: '#fca5a5', fontSize: '0.85rem' }}>{error}</p>}
+
+        {error && <p style={{ color: 'var(--danger)', fontSize: 'var(--text-xs)', marginBottom: 0 }}>{error}</p>}
 
         {pairingResult && (
           <div
             style={{
               marginTop: 16,
               padding: 14,
-              background: 'var(--bg)',
+              background: 'var(--surface-2)',
               border: '1px solid var(--border)',
-              borderRadius: 8,
+              borderRadius: 'var(--radius-control)',
             }}
           >
-            <div style={{ fontSize: '0.9rem', marginBottom: 6 }}>
-              One-Time Pairing Code: <strong style={{ color: '#6ee7b7', fontSize: '1.05rem' }}>{pairingResult.code}</strong>
-              <span style={{ color: 'var(--muted)', marginLeft: 10, fontSize: '0.8rem' }}>
+            <div style={{ display: 'flex', alignItems: 'center', gap: 10, flexWrap: 'wrap', marginBottom: 8 }}>
+              <span style={{ fontSize: 'var(--text-sm)' }}>One-Time Pairing Code:</span>
+              <strong className="tabular-nums" style={{ color: 'var(--ok)', fontSize: 'var(--text-base)', letterSpacing: '0.04em' }}>
+                {pairingResult.code}
+              </strong>
+              <span style={{ color: 'var(--muted)', fontSize: 'var(--text-xs)' }}>
                 Expires {formatTime(pairingResult.expiresAt)}
               </span>
             </div>
-            <div style={{ fontSize: '0.82rem', color: 'var(--muted)', marginBottom: 8 }}>
-              Run this inside <code>android-storage-agent/</code> on your Redmi (Termux):
+            <div style={{ fontSize: 'var(--text-xs)', color: 'var(--muted)', marginBottom: 8 }}>
+              Enter the code in Cloudora Agent (Android) or run in <code>android-storage-agent/</code>:
             </div>
             <div style={{ display: 'flex', gap: 8, alignItems: 'center' }}>
-              <code style={{ flex: 1, padding: 8, background: 'var(--surface)', borderRadius: 6, fontSize: '0.8rem', overflowX: 'auto' }}>
+              <code
+                style={{
+                  flex: 1,
+                  padding: '9px 12px',
+                  background: 'var(--surface)',
+                  border: '1px solid var(--border)',
+                  borderRadius: 10,
+                  fontSize: 'var(--text-xs)',
+                  overflowX: 'auto',
+                }}
+              >
                 {pairCmd}
               </code>
-              <button
-                className="btn-secondary"
+              <IconButton
+                aria-label="Copy pairing command"
                 onClick={() => {
                   navigator.clipboard.writeText(pairCmd);
                   setCopied(true);
+                  showToast('Pairing command copied', 'ok');
                   setTimeout(() => setCopied(false), 2000);
                 }}
               >
-                {copied ? <Check size={14} /> : <Copy size={14} />}
-              </button>
+                {copied ? <Check size={15} strokeWidth={1.75} color="var(--ok)" /> : <Copy size={15} strokeWidth={1.75} />}
+              </IconButton>
             </div>
           </div>
         )}
-      </div>
+      </Card>
 
-      {devices.map((d) => (
-        <div key={d.id} className="card">
-          <div style={{ display: 'flex', justifyContent: 'space-between', flexWrap: 'wrap', gap: 12 }}>
-            <div>
-              <div style={{ display: 'flex', alignItems: 'center', gap: 10 }}>
-                <h4 style={{ margin: 0 }}>{d.deviceName}</h4>
-                <span className={`badge ${d.status === 'online' ? 'badge-ok' : d.status === 'revoked' ? 'badge-danger' : 'badge-warn'}`}>
-                  {d.status}
-                </span>
-              </div>
-              <div style={{ fontSize: '0.8rem', color: 'var(--muted)', marginTop: 4 }}>
-                ID: <code>{d.id}</code> • Agent: v{d.agentVersion || '—'} • Last heartbeat: {formatTime(d.lastSeenAt)}
-              </div>
-            </div>
-
-            <div style={{ display: 'flex', gap: 8 }}>
-              <button className="btn-secondary" disabled={d.status !== 'online'} onClick={() => handleRefresh(d.id)}>
-                <RefreshCw size={14} />
-              </button>
-              {d.status !== 'revoked' && (
-                <button className="btn-danger" onClick={() => handleRevoke(d.id)}>
-                  <ShieldAlert size={14} style={{ verticalAlign: 'middle', marginRight: 4 }} />
-                  Revoke
-                </button>
-              )}
-              <button className="btn-danger" onClick={() => handleDelete(d.id)}>
-                <Trash2 size={14} />
-              </button>
-            </div>
-          </div>
-
-          {d.volumes.length > 0 && (
-            <div style={{ marginTop: 14, display: 'grid', gridTemplateColumns: 'repeat(auto-fit, minmax(240px, 1fr))', gap: 10 }}>
-              {d.volumes.map((v) => (
-                <div key={v.volumeKey} style={{ background: 'var(--bg)', padding: 12, borderRadius: 8, border: '1px solid var(--border)' }}>
-                  <div style={{ display: 'flex', justifyContent: 'space-between', fontSize: '0.85rem', fontWeight: 600 }}>
-                    <span>{v.label}</span>
-                    <span>{v.status}</span>
-                  </div>
-                  <div style={{ fontSize: '0.78rem', color: 'var(--muted)', marginTop: 4 }}>
-                    Path: {v.mountPath || '—'}
-                  </div>
-                  <div style={{ fontSize: '0.78rem', color: 'var(--muted)', marginTop: 2 }}>
-                    Free {formatBytes(v.availableBytes)} of {formatBytes(v.totalBytes)} • Readable: {String(v.readable)} • Writable: {String(v.writable)}
-                  </div>
+      {devices.length === 0 ? (
+        <Card>
+          <EmptyState
+            icon={<Smartphone size={24} strokeWidth={1.75} />}
+            title="No Devices Paired"
+            description="Generate a pairing code above and enter it in Cloudora Agent on your phone."
+          />
+        </Card>
+      ) : (
+        devices.map((d) => (
+          <Card key={d.id}>
+            <div style={{ display: 'flex', justifyContent: 'space-between', flexWrap: 'wrap', gap: 12 }}>
+              <div>
+                <div style={{ display: 'flex', alignItems: 'center', gap: 10, flexWrap: 'wrap' }}>
+                  <h4 style={{ margin: 0, fontSize: 'var(--text-base)', fontWeight: 600 }}>{d.deviceName}</h4>
+                  <StatusPill tone={d.status === 'online' ? 'ok' : d.status === 'revoked' ? 'danger' : 'warn'} dot>
+                    {d.status}
+                  </StatusPill>
                 </div>
-              ))}
+                <div style={{ fontSize: 'var(--text-xs)', color: 'var(--muted)', marginTop: 4 }}>
+                  ID <code>{d.id}</code> · Agent v{d.agentVersion || '—'} · Last heartbeat {formatTime(d.lastSeenAt)}
+                </div>
+              </div>
+
+              <div style={{ display: 'flex', gap: 8 }}>
+                <IconButton
+                  aria-label={`Refresh ${d.deviceName}`}
+                  disabled={d.status !== 'online'}
+                  onClick={() => handleRefresh(d.id)}
+                >
+                  <RefreshCw size={15} strokeWidth={1.75} />
+                </IconButton>
+                {d.status !== 'revoked' && (
+                  <Button
+                    variant="danger"
+                    size="sm"
+                    onClick={() => setConfirmAction({ type: 'revoke', device: d })}
+                  >
+                    <ShieldAlert size={14} strokeWidth={1.75} />
+                    Revoke
+                  </Button>
+                )}
+                <IconButton
+                  variant="danger"
+                  aria-label={`Delete ${d.deviceName}`}
+                  onClick={() => setConfirmAction({ type: 'delete', device: d })}
+                >
+                  <Trash2 size={15} strokeWidth={1.75} />
+                </IconButton>
+              </div>
             </div>
-          )}
+
+            {d.volumes.length > 0 && (
+              <div style={{ marginTop: 14, display: 'grid', gridTemplateColumns: 'repeat(auto-fit, minmax(240px, 1fr))', gap: 12 }}>
+                {d.volumes.map((v) => {
+                  const pct = v.totalBytes > 0 ? Math.min(100, Math.round((v.usedBytes / v.totalBytes) * 100)) : 0;
+                  return (
+                    <div
+                      key={v.volumeKey}
+                      style={{
+                        background: 'var(--surface-2)',
+                        padding: 12,
+                        borderRadius: 'var(--radius-control)',
+                        border: '1px solid var(--border)',
+                        display: 'flex',
+                        flexDirection: 'column',
+                        gap: 8,
+                      }}
+                    >
+                      <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', fontSize: 'var(--text-sm)', fontWeight: 600 }}>
+                        <span>{v.label}</span>
+                        <StatusPill tone={v.status === 'writable' || v.status === 'mounted' ? 'ok' : 'warn'}>{v.status}</StatusPill>
+                      </div>
+                      <ProgressBar percent={pct} />
+                      <div style={{ fontSize: 'var(--text-xs)', color: 'var(--muted)' }}>
+                        Path: {v.mountPath || '—'}
+                      </div>
+                      <div className="tabular-nums" style={{ fontSize: 'var(--text-xs)', color: 'var(--muted)' }}>
+                        Free {formatBytes(v.availableBytes)} of {formatBytes(v.totalBytes)} · Readable: {String(v.readable)} · Writable: {String(v.writable)}
+                      </div>
+                    </div>
+                  );
+                })}
+              </div>
+            )}
+          </Card>
+        ))
+      )}
+
+      <BottomSheet
+        open={Boolean(confirmAction)}
+        onClose={() => setConfirmAction(null)}
+        maxWidth={440}
+        title={confirmAction?.type === 'revoke' ? 'Revoke Device?' : 'Delete Device?'}
+      >
+        <p style={{ margin: '0 0 16px', color: 'var(--muted)', fontSize: 'var(--text-sm)' }}>
+          {confirmAction?.type === 'revoke'
+            ? `Revoke "${confirmAction?.device.deviceName}"? Its WebSocket connection will be terminated immediately.`
+            : `Delete "${confirmAction?.device.deviceName}" and its cached metadata permanently?`}
+        </p>
+        <div style={{ display: 'flex', justifyContent: 'flex-end', gap: 10 }}>
+          <Button variant="ghost" onClick={() => setConfirmAction(null)}>Cancel</Button>
+          <Button variant="danger" onClick={runConfirmedAction}>
+            {confirmAction?.type === 'revoke' ? 'Revoke Device' : 'Delete Device'}
+          </Button>
         </div>
-      ))}
+      </BottomSheet>
     </div>
   );
 };

@@ -1,6 +1,9 @@
-import React, { useEffect, useState } from 'react';
-import { Lock } from 'lucide-react';
+import React, { useEffect, useRef, useState } from 'react';
+import { Lock, Moon, ShieldCheck, Sun } from 'lucide-react';
 import { apiFetch } from '../api/client';
+import { Button, IconButton } from '../components/Button';
+import { Card } from '../components/Card';
+import { applyThemeMode, getInitialThemeMode, ThemeMode } from '../tokens';
 import { User } from '../types';
 
 interface Props {
@@ -11,11 +14,13 @@ export const AuthPage: React.FC<Props> = ({ onAuthed }) => {
   const [initialized, setInitialized] = useState<boolean | null>(null);
   const [email, setEmail] = useState('');
   const [password, setPassword] = useState('');
-  const [totpCode, setTotpCode] = useState('');
+  const [otpDigits, setOtpDigits] = useState<string[]>(['', '', '', '', '', '']);
   const [needs2fa, setNeeds2fa] = useState(false);
   const [displayName, setDisplayName] = useState('');
   const [error, setError] = useState('');
   const [loading, setLoading] = useState(false);
+  const [themeMode, setThemeMode] = useState<ThemeMode>(() => getInitialThemeMode());
+  const otpRefs = useRef<(HTMLInputElement | null)[]>([]);
 
   useEffect(() => {
     apiFetch<{ initialized: boolean }>('/api/auth/setup-status')
@@ -29,6 +34,53 @@ export const AuthPage: React.FC<Props> = ({ onAuthed }) => {
         setInitialized(false);
       });
   }, []);
+
+  useEffect(() => {
+    if (needs2fa) {
+      window.setTimeout(() => otpRefs.current[0]?.focus(), 40);
+    }
+  }, [needs2fa]);
+
+  const totpCode = otpDigits.join('');
+
+  const handleOtpChange = (index: number, raw: string) => {
+    const cleaned = raw.replace(/\D/g, '');
+    if (!cleaned) {
+      setOtpDigits((prev) => {
+        const next = [...prev];
+        next[index] = '';
+        return next;
+      });
+      return;
+    }
+    if (cleaned.length > 1) {
+      const chars = cleaned.slice(0, 6).split('');
+      setOtpDigits((prev) => {
+        const next = [...prev];
+        for (let i = 0; i < 6; i += 1) {
+          if (chars[i]) next[i] = chars[i];
+        }
+        return next;
+      });
+      const target = Math.min(5, chars.length);
+      otpRefs.current[target]?.focus();
+      return;
+    }
+    setOtpDigits((prev) => {
+      const next = [...prev];
+      next[index] = cleaned;
+      return next;
+    });
+    if (index < 5) {
+      otpRefs.current[index + 1]?.focus();
+    }
+  };
+
+  const handleOtpKeyDown = (index: number, e: React.KeyboardEvent<HTMLInputElement>) => {
+    if (e.key === 'Backspace' && !otpDigits[index] && index > 0) {
+      otpRefs.current[index - 1]?.focus();
+    }
+  };
 
   const handleSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
@@ -61,111 +113,164 @@ export const AuthPage: React.FC<Props> = ({ onAuthed }) => {
     }
   };
 
+  const toggleTheme = () => {
+    const next: ThemeMode = themeMode === 'dark' ? 'light' : 'dark';
+    setThemeMode(next);
+    applyThemeMode(next);
+  };
+
   return (
     <div
       style={{
         minHeight: '100vh',
         display: 'flex',
+        flexDirection: 'column',
         alignItems: 'center',
         justifyContent: 'center',
         padding: 20,
+        background: 'var(--bg)',
+        position: 'relative',
       }}
     >
-      <div className="card" style={{ maxWidth: 420, width: '100%', padding: 28 }}>
-        <div style={{ display: 'flex', alignItems: 'center', gap: 10, marginBottom: 8 }}>
-          <img src="/icons/logo.png" alt="Cloudora" width={30} height={30} style={{ borderRadius: 8 }} />
-          <h2 style={{ margin: 0 }}>Cloudora</h2>
+      <div style={{ position: 'absolute', top: 20, right: 20 }}>
+        <IconButton aria-label="Toggle theme" onClick={toggleTheme} title="Switch theme">
+          {themeMode === 'light' ? <Moon size={16} strokeWidth={1.75} /> : <Sun size={16} strokeWidth={1.75} />}
+        </IconButton>
+      </div>
+
+      <Card style={{ maxWidth: 420, width: '100%', padding: 28 }}>
+        <div style={{ display: 'flex', flexDirection: 'column', alignItems: 'flex-start', gap: 10, marginBottom: 20 }}>
+          <div style={{ display: 'flex', alignItems: 'center', gap: 12 }}>
+            <img src="/icons/logo.png" alt="Cloudora" width={36} height={36} style={{ borderRadius: 10 }} />
+            <span
+              style={{
+                fontSize: 'var(--text-xl)',
+                fontWeight: 600,
+                letterSpacing: '-0.03em',
+                background: 'var(--accent-grad)',
+                WebkitBackgroundClip: 'text',
+                backgroundClip: 'text',
+                color: 'transparent',
+              }}
+            >
+              Cloudora
+            </span>
+          </div>
+          <p style={{ color: 'var(--muted)', margin: 0, fontSize: 'var(--text-sm)' }}>
+            {initialized === false
+              ? 'Create the owner account for your personal Redmi cloud.'
+              : 'Sign in to access your Redmi 9 Power personal cloud.'}
+          </p>
         </div>
-        <p style={{ color: 'var(--muted)', marginTop: 0, marginBottom: 20, fontSize: '0.9rem' }}>
-          {initialized === false
-            ? 'Create the owner account for your personal Redmi cloud.'
-            : 'Sign in to access your Redmi 9 Power storage.'}
-        </p>
 
         {error && (
           <div
+            role="alert"
             style={{
-              background: 'rgba(239,68,68,0.15)',
-              border: '1px solid rgba(239,68,68,0.4)',
-              color: '#fca5a5',
-              padding: '10px 12px',
-              borderRadius: 8,
-              marginBottom: 14,
-              fontSize: '0.85rem',
+              background: 'var(--danger-soft)',
+              border: '1px solid rgba(251, 113, 133, 0.36)',
+              color: 'var(--danger)',
+              padding: '10px 14px',
+              borderRadius: 'var(--radius-control)',
+              marginBottom: 16,
+              fontSize: 'var(--text-xs)',
             }}
           >
             {error}
           </div>
         )}
 
-        <form onSubmit={handleSubmit} style={{ display: 'flex', flexDirection: 'column', gap: 12 }}>
+        <form onSubmit={handleSubmit} style={{ display: 'flex', flexDirection: 'column', gap: 14 }}>
           {initialized === false && (
-            <div>
-              <label style={{ display: 'block', fontSize: '0.82rem', color: 'var(--muted)', marginBottom: 4 }}>
+            <label style={{ display: 'flex', flexDirection: 'column', gap: 6 }}>
+              <span style={{ fontSize: 'var(--text-xs)', fontWeight: 500, color: 'var(--muted)' }}>
                 Display Name
-              </label>
+              </span>
               <input
                 type="text"
+                className="c-input"
                 value={displayName}
                 onChange={(e) => setDisplayName(e.target.value)}
                 placeholder="Srinath"
-                style={{ width: '100%' }}
               />
-            </div>
+            </label>
           )}
 
-          <div>
-            <label style={{ display: 'block', fontSize: '0.82rem', color: 'var(--muted)', marginBottom: 4 }}>
+          <label style={{ display: 'flex', flexDirection: 'column', gap: 6 }}>
+            <span style={{ fontSize: 'var(--text-xs)', fontWeight: 500, color: 'var(--muted)' }}>
               Email
-            </label>
+            </span>
             <input
               type="email"
+              className="c-input"
               required
+              autoComplete="email"
               value={email}
               onChange={(e) => setEmail(e.target.value)}
               placeholder="you@example.com"
-              style={{ width: '100%' }}
             />
-          </div>
+          </label>
 
-          <div>
-            <label style={{ display: 'block', fontSize: '0.82rem', color: 'var(--muted)', marginBottom: 4 }}>
+          <label style={{ display: 'flex', flexDirection: 'column', gap: 6 }}>
+            <span style={{ fontSize: 'var(--text-xs)', fontWeight: 500, color: 'var(--muted)' }}>
               Password {initialized === false ? '(min 10 chars)' : ''}
-            </label>
+            </span>
             <input
               type="password"
+              className="c-input"
               required
+              autoComplete={initialized === false ? 'new-password' : 'current-password'}
               minLength={initialized === false ? 10 : 1}
               value={password}
               onChange={(e) => setPassword(e.target.value)}
               placeholder="••••••••••"
-              style={{ width: '100%' }}
             />
-          </div>
+          </label>
 
           {needs2fa && initialized !== false && (
-            <div>
-              <label style={{ display: 'block', fontSize: '0.82rem', color: 'var(--muted)', marginBottom: 4 }}>
+            <div style={{ display: 'flex', flexDirection: 'column', gap: 8 }}>
+              <span style={{ display: 'inline-flex', alignItems: 'center', gap: 6, fontSize: 'var(--text-xs)', fontWeight: 500, color: 'var(--accent-2)' }}>
+                <ShieldCheck size={14} strokeWidth={1.75} />
                 2FA Authenticator Code (6 digits)
-              </label>
-              <input
-                type="text"
-                inputMode="numeric"
-                required
-                value={totpCode}
-                onChange={(e) => setTotpCode(e.target.value)}
-                placeholder="123456"
-                style={{ width: '100%' }}
-              />
+              </span>
+              <div style={{ display: 'grid', gridTemplateColumns: 'repeat(6, 1fr)', gap: 8 }}>
+                {otpDigits.map((digit, idx) => (
+                  <input
+                    key={idx}
+                    ref={(el) => { otpRefs.current[idx] = el; }}
+                    type="text"
+                    inputMode="numeric"
+                    maxLength={6}
+                    aria-label={`2FA digit ${idx + 1}`}
+                    value={digit}
+                    onChange={(e) => handleOtpChange(idx, e.target.value)}
+                    onKeyDown={(e) => handleOtpKeyDown(idx, e)}
+                    className="c-input tabular-nums"
+                    style={{
+                      textAlign: 'center',
+                      fontSize: 'var(--text-base)',
+                      fontWeight: 600,
+                      padding: '10px 4px',
+                    }}
+                  />
+                ))}
+              </div>
             </div>
           )}
 
-          <button type="submit" className="btn-primary" disabled={loading || initialized === null} style={{ marginTop: 6 }}>
-            <Lock size={14} style={{ verticalAlign: 'middle', marginRight: 6 }} />
+          <Button
+            type="submit"
+            variant="primary"
+            size="lg"
+            loading={loading}
+            disabled={initialized === null || (needs2fa && totpCode.length < 6)}
+            style={{ width: '100%', marginTop: 4 }}
+          >
+            <Lock size={16} strokeWidth={1.75} />
             {loading ? 'Please wait...' : initialized === false ? 'Create Owner Account' : 'Sign In'}
-          </button>
+          </Button>
         </form>
-      </div>
+      </Card>
     </div>
   );
 };

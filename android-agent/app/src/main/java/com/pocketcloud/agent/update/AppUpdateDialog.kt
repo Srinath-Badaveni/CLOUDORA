@@ -1,13 +1,26 @@
 package com.pocketcloud.agent.update
 
+import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.verticalScroll
+import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.rounded.*
 import androidx.compose.material3.*
-import androidx.compose.runtime.Composable
+import androidx.compose.runtime.*
+import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
-import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
+import com.pocketcloud.agent.ui.components.ButtonVariant
+import com.pocketcloud.agent.ui.components.CloudoraBottomSheet
+import com.pocketcloud.agent.ui.components.CloudoraButton
+import com.pocketcloud.agent.ui.components.CloudoraCard
+import com.pocketcloud.agent.ui.components.CloudoraProgressBar
+import com.pocketcloud.agent.ui.components.StatusPill
+import com.pocketcloud.agent.ui.components.StatusTone
+import com.pocketcloud.agent.ui.theme.CloudoraSpacing
+import com.pocketcloud.agent.ui.theme.CloudoraTheme
+import com.pocketcloud.agent.ui.theme.TabularStyle
 import java.io.File
 
 data class UpdateUiState(
@@ -39,117 +52,179 @@ fun AppUpdateDialog(
     val release = state.availableRelease ?: return
     if (!state.showDialog) return
 
+    val palette = CloudoraTheme.palette
     val canDismiss = !release.mandatory && !state.isDownloading && !state.isVerifying
+    var notesExpanded by remember { mutableStateOf(false) }
 
-    AlertDialog(
-        onDismissRequest = { if (canDismiss) onDismissLater() },
-        title = {
-            Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
-                Text(
-                    text = if (release.mandatory) "Mandatory Update Required" else "Agent Update Available",
-                    fontWeight = FontWeight.Bold,
-                )
-                Text(
-                    text = "Current: v$currentVersionName ($currentVersionCode) -> Latest: v${release.versionName} (${release.versionCode})",
-                    style = MaterialTheme.typography.bodySmall,
-                    color = MaterialTheme.colorScheme.primary,
-                )
-            }
-        },
-        text = {
-            Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
-                Text("What's new:", fontWeight = FontWeight.SemiBold, style = MaterialTheme.typography.labelLarge)
-                Box(
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .heightIn(max = 180.dp)
-                        .verticalScroll(rememberScrollState()),
+    CloudoraBottomSheet(
+        onDismiss = { if (canDismiss) onDismissLater() },
+        title = if (release.mandatory) "Mandatory Update Required" else "Agent Update Available",
+    ) {
+        CloudoraCard(elevated = true, contentPadding = PaddingValues(CloudoraSpacing.sm)) {
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.SpaceBetween,
+            ) {
+                Row(
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(CloudoraSpacing.xs),
                 ) {
-                    Text(
-                        text = release.releaseNotes,
-                        style = MaterialTheme.typography.bodySmall,
-                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    StatusPill(text = "v$currentVersionName ($currentVersionCode)", tone = StatusTone.Muted)
+                    Icon(Icons.Rounded.ArrowForward, contentDescription = "to", tint = palette.accent, modifier = Modifier.size(16.dp))
+                    StatusPill(text = "v${release.versionName} (${release.versionCode})", tone = StatusTone.Accent)
+                }
+                if (release.mandatory) {
+                    StatusPill(text = "Required", tone = StatusTone.Warn)
+                }
+            }
+        }
+
+        Surface(
+            onClick = { notesExpanded = !notesExpanded },
+            color = palette.surface2,
+            shape = MaterialTheme.shapes.small,
+            modifier = Modifier.fillMaxWidth(),
+        ) {
+            Column(modifier = Modifier.padding(CloudoraSpacing.sm)) {
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                    verticalAlignment = Alignment.CenterVertically,
+                ) {
+                    Text("Release Notes", style = MaterialTheme.typography.labelLarge, color = palette.text)
+                    Icon(
+                        if (notesExpanded) Icons.Rounded.ExpandLess else Icons.Rounded.ExpandMore,
+                        contentDescription = if (notesExpanded) "Collapse release notes" else "Expand release notes",
+                        tint = palette.muted,
                     )
                 }
-
-                if (state.isDownloading || state.isVerifying) {
-                    val total = state.totalBytes.coerceAtLeast(release.apkSizeBytes)
-                    val progress = if (total > 0) (state.downloadedBytes.toFloat() / total.toFloat()).coerceIn(0f, 1f) else 0f
-                    LinearProgressIndicator(
-                        progress = { progress },
-                        modifier = Modifier.fillMaxWidth(),
-                    )
-                    val dlText = if (state.isVerifying) {
-                        "Verifying SHA-256 checksum..."
-                    } else if (total > 0) {
-                        "Downloading: ${formatSizeMb(state.downloadedBytes)} / ${formatSizeMb(total)} (${(progress * 100).toInt()}%)"
-                    } else {
-                        "Downloading: ${formatSizeMb(state.downloadedBytes)}..."
+                AnimatedVisibility(visible = notesExpanded) {
+                    Box(
+                        modifier = Modifier
+                            .padding(top = CloudoraSpacing.xs)
+                            .fillMaxWidth()
+                            .heightIn(max = 180.dp)
+                            .verticalScroll(rememberScrollState()),
+                    ) {
+                        Text(
+                            text = release.releaseNotes,
+                            style = MaterialTheme.typography.bodySmall,
+                            color = palette.muted,
+                        )
                     }
-                    Text(dlText, style = MaterialTheme.typography.bodySmall)
                 }
+            }
+        }
 
-                if (state.needsInstallPermission) {
-                    Text(
-                        "Permission needed: allow 'Install unknown apps' for this app, then return to finish installing.",
-                        style = MaterialTheme.typography.bodySmall,
-                        color = MaterialTheme.colorScheme.tertiary,
-                    )
-                }
+        if (state.isDownloading || state.isVerifying || state.verifiedApk != null) {
+            val total = state.totalBytes.coerceAtLeast(release.apkSizeBytes)
+            val progress = when {
+                state.verifiedApk != null -> 1f
+                state.isVerifying -> 1f
+                total > 0 -> (state.downloadedBytes.toFloat() / total.toFloat()).coerceIn(0f, 1f)
+                else -> 0f
+            }
 
-                if (state.installerLaunched) {
+            Column(verticalArrangement = Arrangement.spacedBy(CloudoraSpacing.xs)) {
+                CloudoraProgressBar(
+                    progress = progress,
+                    tone = if (state.verifiedApk != null) StatusTone.Ok else StatusTone.Accent,
+                )
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                    verticalAlignment = Alignment.CenterVertically,
+                ) {
+                    val dlText = when {
+                        state.verifiedApk != null -> "SHA-256 verified · Ready to install"
+                        state.isVerifying -> "Verifying SHA-256 checksum..."
+                        total > 0 -> "Downloading ${formatSizeMb(state.downloadedBytes)} / ${formatSizeMb(total)}"
+                        else -> "Downloading ${formatSizeMb(state.downloadedBytes)}..."
+                    }
+                    Text(dlText, style = MaterialTheme.typography.bodySmall, color = palette.text)
                     Text(
-                        "System package installer opened. Confirm installation in Android's prompt to complete the update.",
-                        style = MaterialTheme.typography.bodySmall,
-                        color = MaterialTheme.colorScheme.primary,
-                    )
-                }
-
-                state.errorMessage?.let { err ->
-                    Text(
-                        text = err,
-                        style = MaterialTheme.typography.bodySmall,
-                        color = MaterialTheme.colorScheme.error,
+                        "${(progress * 100).toInt()}%",
+                        style = MaterialTheme.typography.labelMedium.merge(TabularStyle),
+                        color = palette.accent2,
                     )
                 }
             }
-        },
-        confirmButton = {
+        }
+
+        if (state.needsInstallPermission) {
+            StatusPill(
+                text = "Allow 'Install unknown apps' to finish updating.",
+                tone = StatusTone.Warn,
+            )
+        }
+
+        if (state.installerLaunched) {
+            StatusPill(
+                text = "System installer opened — confirm in Android prompt.",
+                tone = StatusTone.Ok,
+            )
+        }
+
+        state.errorMessage?.let { err ->
+            Text(text = err, style = MaterialTheme.typography.bodySmall, color = palette.danger)
+        }
+
+        Row(
+            modifier = Modifier.fillMaxWidth(),
+            horizontalArrangement = Arrangement.spacedBy(CloudoraSpacing.sm),
+        ) {
+            if (state.isDownloading) {
+                CloudoraButton(
+                    text = "Cancel",
+                    onClick = onCancelDownload,
+                    variant = ButtonVariant.Secondary,
+                    modifier = Modifier.weight(1f),
+                )
+            } else if (!release.mandatory) {
+                CloudoraButton(
+                    text = "Later",
+                    onClick = onDismissLater,
+                    variant = ButtonVariant.Ghost,
+                    modifier = Modifier.weight(1f),
+                )
+            }
+
             when {
                 state.isDownloading || state.isVerifying -> {
-                    Button(onClick = {}, enabled = false) {
-                        Text(if (state.isVerifying) "Verifying..." else "Downloading...")
-                    }
+                    CloudoraButton(
+                        text = if (state.isVerifying) "Verifying..." else "Downloading...",
+                        onClick = {},
+                        enabled = false,
+                        modifier = Modifier.weight(1.4f),
+                    )
                 }
                 state.needsInstallPermission -> {
-                    Button(onClick = onOpenInstallPermission) {
-                        Text("Allow Install Permission")
-                    }
+                    CloudoraButton(
+                        text = "Allow Install Permission",
+                        onClick = onOpenInstallPermission,
+                        modifier = Modifier.weight(1.6f),
+                    )
                 }
                 state.verifiedApk != null -> {
-                    Button(onClick = onInstallVerified) {
-                        Text(if (state.installerLaunched) "Re-open Installer" else "Install Now")
-                    }
+                    CloudoraButton(
+                        text = if (state.installerLaunched) "Re-open Installer" else "Install Now",
+                        onClick = onInstallVerified,
+                        leadingIcon = Icons.Rounded.InstallMobile,
+                        modifier = Modifier.weight(1.6f),
+                    )
                 }
                 else -> {
-                    Button(onClick = onStartDownload) {
-                        Text(if (state.errorMessage != null) "Retry" else "Update Now")
-                    }
+                    CloudoraButton(
+                        text = if (state.errorMessage != null) "Retry" else "Update Now",
+                        onClick = onStartDownload,
+                        leadingIcon = Icons.Rounded.SystemUpdate,
+                        modifier = Modifier.weight(1.6f),
+                    )
                 }
             }
-        },
-        dismissButton = {
-            if (state.isDownloading) {
-                TextButton(onClick = onCancelDownload) {
-                    Text("Cancel")
-                }
-            } else if (!release.mandatory) {
-                TextButton(onClick = onDismissLater) {
-                    Text("Later")
-                }
-            }
-        },
-    )
+        }
+    }
 }
 
 private fun formatSizeMb(bytes: Long): String {

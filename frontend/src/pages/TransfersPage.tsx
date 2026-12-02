@@ -1,6 +1,12 @@
 import React, { useState } from 'react';
-import { ArrowDownLeft, ArrowUpRight, CheckCircle2, Clock, RefreshCw, XCircle } from 'lucide-react';
+import { ArrowDownLeft, ArrowUpDown, ArrowUpRight, CheckCircle2, Clock, RefreshCw, XCircle } from 'lucide-react';
 import { apiFetch, formatBytes, formatTime } from '../api/client';
+import { Button, IconButton } from '../components/Button';
+import { Card, StatusPill } from '../components/Card';
+import { SegmentedControl } from '../components/Chip';
+import { EmptyState } from '../components/EmptyState';
+import { ProgressBar } from '../components/StorageRing';
+import { useToast } from '../components/Toast';
 import { TransferRecord } from '../types';
 
 interface Props {
@@ -10,55 +16,77 @@ interface Props {
 
 export const TransfersPage: React.FC<Props> = ({ transfers, onReload }) => {
   const [filter, setFilter] = useState<'all' | 'transferring' | 'completed' | 'failed'>('all');
+  const { showToast } = useToast();
 
   const handleCancel = async (id: string) => {
-    await apiFetch(`/api/transfers/${id}/cancel`, { method: 'POST' });
-    onReload();
+    try {
+      await apiFetch(`/api/transfers/${id}/cancel`, { method: 'POST' });
+      showToast('Transfer cancelled', 'info');
+      onReload();
+    } catch (err) {
+      showToast(err instanceof Error ? err.message : 'Failed to cancel transfer', 'danger');
+    }
   };
 
   const filtered = transfers.filter((t) => (filter === 'all' ? true : t.status === filter));
 
-  const statusBadge = (status: string) => {
-    if (status === 'completed') return <span className="badge badge-ok"><CheckCircle2 size={12} /> completed</span>;
-    if (status === 'failed' || status === 'cancelled') return <span className="badge badge-danger">{status}</span>;
-    return <span className="badge badge-warn"><Clock size={12} /> {status}</span>;
+  const renderStatus = (status: string) => {
+    if (status === 'completed') {
+      return (
+        <StatusPill tone="ok">
+          <CheckCircle2 size={12} strokeWidth={1.75} />
+          completed
+        </StatusPill>
+      );
+    }
+    if (status === 'failed' || status === 'cancelled') {
+      return <StatusPill tone="danger">{status}</StatusPill>;
+    }
+    return (
+      <StatusPill tone="warn">
+        <Clock size={12} strokeWidth={1.75} />
+        {status}
+      </StatusPill>
+    );
   };
 
   return (
-    <div style={{ display: 'flex', flexDirection: 'column', gap: 14 }}>
-      <div className="card" style={{ display: 'flex', flexWrap: 'wrap', justifyContent: 'space-between', alignItems: 'center', gap: 12 }}>
-        <div className="pill-group">
-          {([
-            ['all', `All (${transfers.length})`],
-            ['transferring', 'Active'],
-            ['completed', 'Completed'],
-            ['failed', 'Failed'],
-          ] as const).map(([key, label]) => (
-            <button
-              key={key}
-              className={`pill-btn ${filter === key ? 'active' : ''}`}
-              onClick={() => setFilter(key)}
-            >
-              {label}
-            </button>
-          ))}
-        </div>
+    <div style={{ display: 'flex', flexDirection: 'column', gap: 16 }}>
+      <Card variant="compact">
+        <div style={{ display: 'flex', flexWrap: 'wrap', justifyContent: 'space-between', alignItems: 'center', gap: 12 }}>
+          <div className="c-scroll-row">
+            <SegmentedControl
+              ariaLabel="Filter transfers"
+              value={filter}
+              onChange={setFilter}
+              options={[
+                { value: 'all', label: `All (${transfers.length})` },
+                { value: 'transferring', label: 'Active' },
+                { value: 'completed', label: 'Completed' },
+                { value: 'failed', label: 'Failed' },
+              ]}
+            />
+          </div>
 
-        <button className="btn-secondary" onClick={onReload}>
-          <RefreshCw size={14} style={{ verticalAlign: 'middle', marginRight: 6 }} />
-          Refresh
-        </button>
-      </div>
+          <Button variant="secondary" size="sm" onClick={onReload}>
+            <RefreshCw size={14} strokeWidth={1.75} />
+            Refresh
+          </Button>
+        </div>
+      </Card>
 
       {filtered.length === 0 ? (
-        <div className="card" style={{ textAlign: 'center', padding: 32, color: 'var(--muted)' }}>
-          No transfers match this filter.
-        </div>
+        <Card>
+          <EmptyState
+            icon={<ArrowUpDown size={24} strokeWidth={1.75} />}
+            title="No Transfers Found"
+            description="Uploads and downloads with your Redmi device will appear here with real-time progress and SHA-256 verification."
+          />
+        </Card>
       ) : (
         <>
-          {/* Desktop Table */}
-          <div className="card desktop-only" style={{ padding: 0, overflowX: 'auto' }}>
-            <table className="table">
+          <Card className="c-desktop-only" style={{ padding: 0, overflowX: 'auto' }}>
+            <table className="c-table">
               <thead>
                 <tr>
                   <th>File</th>
@@ -68,7 +96,7 @@ export const TransfersPage: React.FC<Props> = ({ transfers, onReload }) => {
                   <th>Status</th>
                   <th>SHA-256</th>
                   <th>Time</th>
-                  <th></th>
+                  <th style={{ textAlign: 'right' }}>Action</th>
                 </tr>
               </thead>
               <tbody>
@@ -80,33 +108,41 @@ export const TransfersPage: React.FC<Props> = ({ transfers, onReload }) => {
                         {t.file_name}
                       </td>
                       <td>
-                        <span style={{ display: 'inline-flex', alignItems: 'center', gap: 5, fontSize: '0.82rem', color: 'var(--muted)' }}>
-                          {t.direction === 'upload' ? <ArrowUpRight size={14} color="#2563eb" /> : <ArrowDownLeft size={14} color="#059669" />}
+                        <span style={{ display: 'inline-flex', alignItems: 'center', gap: 6, fontSize: 'var(--text-xs)', color: 'var(--muted)' }}>
+                          {t.direction === 'upload' ? (
+                            <ArrowUpRight size={14} strokeWidth={1.75} color="var(--accent)" />
+                          ) : (
+                            <ArrowDownLeft size={14} strokeWidth={1.75} color="var(--ok)" />
+                          )}
                           {t.direction}
                         </span>
                       </td>
                       <td>
-                        <span className="badge badge-muted">{t.volume_key === 'microsd' ? 'SD Card' : 'Internal'}</span>
+                        <StatusPill tone="muted">{t.volume_key === 'microsd' ? 'SD Card' : 'Internal'}</StatusPill>
                       </td>
-                      <td>{formatBytes(t.bytes_transferred || t.total_size)}</td>
+                      <td className="tabular-nums">{formatBytes(t.bytes_transferred || t.total_size)}</td>
                       <td>
-                        {statusBadge(t.status)}
+                        {renderStatus(t.status)}
                         {t.status === 'transferring' && (
-                          <div className="progress-track" style={{ margin: '6px 0 0', width: 110 }}>
-                            <div className="progress-fill" style={{ width: `${pct}%` }} />
+                          <div style={{ marginTop: 6, width: 120 }}>
+                            <ProgressBar percent={pct} ariaLabel={`${t.file_name} progress`} />
                           </div>
                         )}
-                        {t.error_message && <div style={{ fontSize: '0.75rem', color: 'var(--danger)', marginTop: 4 }}>{t.error_message}</div>}
+                        {t.error_message && (
+                          <div style={{ fontSize: 'var(--text-xs)', color: 'var(--danger)', marginTop: 4 }}>{t.error_message}</div>
+                        )}
                       </td>
-                      <td style={{ fontFamily: 'monospace', fontSize: '0.76rem', color: 'var(--muted)' }}>
+                      <td style={{ fontFamily: 'monospace', fontSize: 'var(--text-xs)', color: 'var(--muted)' }}>
                         {t.sha256 ? `${t.sha256.slice(0, 12)}…` : '—'}
                       </td>
-                      <td style={{ color: 'var(--muted)', whiteSpace: 'nowrap' }}>{formatTime(t.created_at)}</td>
-                      <td>
+                      <td className="tabular-nums" style={{ color: 'var(--muted)', whiteSpace: 'nowrap', fontSize: 'var(--text-xs)' }}>
+                        {formatTime(t.created_at)}
+                      </td>
+                      <td style={{ textAlign: 'right' }}>
                         {t.status === 'transferring' && (
-                          <button className="btn-danger" style={{ padding: '4px 8px' }} onClick={() => handleCancel(t.id)} title="Cancel">
-                            <XCircle size={13} />
-                          </button>
+                          <IconButton variant="danger" aria-label={`Cancel ${t.file_name}`} onClick={() => handleCancel(t.id)} style={{ width: 32, height: 32 }}>
+                            <XCircle size={14} strokeWidth={1.75} />
+                          </IconButton>
                         )}
                       </td>
                     </tr>
@@ -114,51 +150,50 @@ export const TransfersPage: React.FC<Props> = ({ transfers, onReload }) => {
                 })}
               </tbody>
             </table>
-          </div>
+          </Card>
 
-          {/* Mobile Cards */}
-          <div className="mobile-only">
+          <div className="c-mobile-only">
             {filtered.map((t) => {
               const pct = t.total_size > 0 ? Math.min(100, Math.round((t.bytes_transferred / t.total_size) * 100)) : 0;
               return (
-                <div key={t.id} className="card" style={{ padding: 14, display: 'flex', flexDirection: 'column', gap: 8 }}>
+                <Card key={t.id} variant="compact" style={{ display: 'flex', flexDirection: 'column', gap: 10 }}>
                   <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'flex-start', gap: 8 }}>
                     <div style={{ display: 'flex', alignItems: 'center', gap: 8, minWidth: 0 }}>
-                      {t.direction === 'upload' ? <ArrowUpRight size={16} color="#2563eb" /> : <ArrowDownLeft size={16} color="#059669" />}
-                      <strong style={{ fontSize: '0.9rem', overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}>
+                      {t.direction === 'upload' ? (
+                        <ArrowUpRight size={16} strokeWidth={1.75} color="var(--accent)" />
+                      ) : (
+                        <ArrowDownLeft size={16} strokeWidth={1.75} color="var(--ok)" />
+                      )}
+                      <strong style={{ fontSize: 'var(--text-sm)', overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}>
                         {t.file_name}
                       </strong>
                     </div>
-                    {statusBadge(t.status)}
+                    {renderStatus(t.status)}
                   </div>
 
-                  <div style={{ display: 'flex', justifyContent: 'space-between', fontSize: '0.8rem', color: 'var(--muted)' }}>
-                    <span>{t.volume_key === 'microsd' ? 'SD Card' : 'Internal'} • {formatBytes(t.bytes_transferred || t.total_size)}</span>
+                  <div className="tabular-nums" style={{ display: 'flex', justifyContent: 'space-between', fontSize: 'var(--text-xs)', color: 'var(--muted)' }}>
+                    <span>{t.volume_key === 'microsd' ? 'SD Card' : 'Internal'} · {formatBytes(t.bytes_transferred || t.total_size)}</span>
                     <span>{formatTime(t.created_at)}</span>
                   </div>
 
-                  {t.status === 'transferring' && (
-                    <div className="progress-track" style={{ margin: '2px 0' }}>
-                      <div className="progress-fill" style={{ width: `${pct}%` }} />
-                    </div>
-                  )}
+                  {t.status === 'transferring' && <ProgressBar percent={pct} />}
 
                   {t.sha256 && (
-                    <div style={{ fontSize: '0.74rem', fontFamily: 'monospace', color: 'var(--muted)' }}>
+                    <div style={{ fontSize: 'var(--text-xs)', fontFamily: 'monospace', color: 'var(--muted)' }}>
                       SHA-256: {t.sha256.slice(0, 18)}…
                     </div>
                   )}
 
                   {t.error_message && (
-                    <div style={{ fontSize: '0.78rem', color: 'var(--danger)' }}>{t.error_message}</div>
+                    <div style={{ fontSize: 'var(--text-xs)', color: 'var(--danger)' }}>{t.error_message}</div>
                   )}
 
                   {t.status === 'transferring' && (
-                    <button className="btn-danger" style={{ alignSelf: 'flex-end', padding: '5px 10px' }} onClick={() => handleCancel(t.id)}>
+                    <Button variant="danger" size="sm" onClick={() => handleCancel(t.id)} style={{ alignSelf: 'flex-end' }}>
                       Cancel
-                    </button>
+                    </Button>
                   )}
-                </div>
+                </Card>
               );
             })}
           </div>

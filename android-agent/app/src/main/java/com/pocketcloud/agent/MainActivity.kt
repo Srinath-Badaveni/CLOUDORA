@@ -9,20 +9,22 @@ import android.os.Bundle
 import android.provider.Settings
 import androidx.activity.ComponentActivity
 import androidx.activity.compose.setContent
+import androidx.activity.enableEdgeToEdge
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.padding
 import androidx.compose.material.icons.Icons
-import androidx.compose.material.icons.filled.Cloud
-import androidx.compose.material.icons.filled.Dashboard
-import androidx.compose.material.icons.filled.Folder
-import androidx.compose.material.icons.filled.PlayArrow
-import androidx.compose.material.icons.filled.SwapVert
+import androidx.compose.material.icons.rounded.*
 import androidx.compose.material3.*
 import androidx.compose.runtime.*
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.hapticfeedback.HapticFeedbackType
+import androidx.compose.ui.platform.LocalHapticFeedback
+import androidx.compose.ui.unit.dp
 import androidx.core.content.ContextCompat
 import androidx.documentfile.provider.DocumentFile
+import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import androidx.lifecycle.lifecycleScope
 import androidx.work.ExistingPeriodicWorkPolicy
 import androidx.work.OneTimeWorkRequestBuilder
@@ -36,6 +38,8 @@ import com.pocketcloud.agent.service.BackupWorker
 import com.pocketcloud.agent.storage.SafStorageAdapter
 import com.pocketcloud.agent.transfer.TransferEngine
 import com.pocketcloud.agent.ui.*
+import com.pocketcloud.agent.ui.theme.CloudoraTheme
+import com.pocketcloud.agent.ui.theme.ThemePreference
 import com.pocketcloud.agent.update.AppUpdateDialog
 import com.pocketcloud.agent.update.AppUpdateEngine
 import com.pocketcloud.agent.update.AppUpdateInstaller
@@ -227,6 +231,7 @@ class MainActivity : ComponentActivity() {
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
+        enableEdgeToEdge()
 
         credentialStore = CredentialStore(this)
         adapters = mapOf(
@@ -257,7 +262,17 @@ class MainActivity : ComponentActivity() {
         refreshStorageStatuses()
 
         setContent {
-            MaterialTheme(colorScheme = darkColorScheme()) {
+            var themePref by remember {
+                mutableStateOf(
+                    runCatching { ThemePreference.valueOf(credentialStore.getThemePreference()) }
+                        .getOrDefault(ThemePreference.SYSTEM)
+                )
+            }
+
+            CloudoraTheme(preference = themePref) {
+                val palette = CloudoraTheme.palette
+                val haptics = LocalHapticFeedback.current
+
                 LaunchedEffect(Unit) {
                     checkForAppUpdates(manual = false)
                 }
@@ -275,47 +290,49 @@ class MainActivity : ComponentActivity() {
                     onDismissLater = { dismissUpdateDialog() },
                 )
 
-                val uiState by AgentStateStore.state.collectAsState()
-                val transfers by (AgentForegroundService.sharedClient?.transferEngine?.records ?: tempEngine.records).collectAsState()
+                val uiState by AgentStateStore.state.collectAsStateWithLifecycle()
+                val transfers by (AgentForegroundService.sharedClient?.transferEngine?.records ?: tempEngine.records)
+                    .collectAsStateWithLifecycle()
                 var selectedTab by remember { mutableIntStateOf(if (uiState.isPaired) 1 else 0) }
 
                 Scaffold(
+                    containerColor = palette.bg,
                     bottomBar = {
-                        NavigationBar {
-                            NavigationBarItem(
-                                selected = selectedTab == 0,
-                                onClick = { selectedTab = 0 },
-                                icon = { Icon(Icons.Default.Cloud, contentDescription = "Pair") },
-                                label = { Text("Pair") },
+                        NavigationBar(
+                            containerColor = palette.surface,
+                            contentColor = palette.text,
+                            tonalElevation = 0.dp,
+                        ) {
+                            val navColors = NavigationBarItemDefaults.colors(
+                                selectedIconColor = palette.accent,
+                                selectedTextColor = palette.text,
+                                indicatorColor = palette.accentSoft,
+                                unselectedIconColor = palette.muted,
+                                unselectedTextColor = palette.muted,
                             )
-                            NavigationBarItem(
-                                selected = selectedTab == 1,
-                                onClick = { selectedTab = 1 },
-                                icon = { Icon(Icons.Default.Dashboard, contentDescription = "Dash") },
-                                label = { Text("Dash") },
+                            val tabs = listOf(
+                                Triple(0, "Pair", Icons.Rounded.Cloud),
+                                Triple(1, "Dash", Icons.Rounded.Dashboard),
+                                Triple(2, "Storage", Icons.Rounded.Folder),
+                                Triple(3, "Service", Icons.Rounded.PlayArrow),
+                                Triple(4, "Transfers", Icons.Rounded.SwapVert),
                             )
-                            NavigationBarItem(
-                                selected = selectedTab == 2,
-                                onClick = { selectedTab = 2 },
-                                icon = { Icon(Icons.Default.Folder, contentDescription = "Storage") },
-                                label = { Text("Storage") },
-                            )
-                            NavigationBarItem(
-                                selected = selectedTab == 3,
-                                onClick = { selectedTab = 3 },
-                                icon = { Icon(Icons.Default.PlayArrow, contentDescription = "Service") },
-                                label = { Text("Service") },
-                            )
-                            NavigationBarItem(
-                                selected = selectedTab == 4,
-                                onClick = { selectedTab = 4 },
-                                icon = { Icon(Icons.Default.SwapVert, contentDescription = "Transfers") },
-                                label = { Text("Transfers") },
-                            )
+                            tabs.forEach { (idx, label, icon) ->
+                                NavigationBarItem(
+                                    selected = selectedTab == idx,
+                                    onClick = {
+                                        haptics.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+                                        selectedTab = idx
+                                    },
+                                    icon = { Icon(icon, contentDescription = label) },
+                                    label = { Text(label) },
+                                    colors = navColors,
+                                )
+                            }
                         }
                     },
                 ) { padding ->
-                    Box(modifier = Modifier.padding(padding)) {
+                    Box(modifier = Modifier.padding(padding).fillMaxSize()) {
                         when (selectedTab) {
                             0 -> PairingScreen(
                                 initialServerUrl = uiState.serverUrl,
@@ -403,6 +420,11 @@ class MainActivity : ComponentActivity() {
                                 installedVersionText = "v${BuildConfig.VERSION_NAME} (${BuildConfig.VERSION_CODE})",
                                 onCheckForUpdates = { checkForAppUpdates(manual = true) },
                                 onOpenUpdateDialog = { updateUiState = updateUiState.copy(showDialog = true) },
+                                themePref = themePref,
+                                onSelectTheme = { next ->
+                                    themePref = next
+                                    credentialStore.setThemePreference(next.name)
+                                },
                             )
                             4 -> TransfersScreen(
                                 records = transfers,

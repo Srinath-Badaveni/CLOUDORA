@@ -1,6 +1,11 @@
-  import React from 'react';
-import { HardDrive, RefreshCw, Smartphone, Wifi, WifiOff, ArrowUpDown, FileText } from 'lucide-react';
+import React from 'react';
+import { ArrowUpRight, ArrowDownLeft, FileText, HardDrive, RefreshCw, Smartphone, Wifi, WifiOff } from 'lucide-react';
 import { formatBytes, formatTime } from '../api/client';
+import { Button } from '../components/Button';
+import { Card, StatusPill, StatusTone } from '../components/Card';
+import { EmptyState } from '../components/EmptyState';
+import { EntryTypeIcon } from '../components/FileCard';
+import { ProgressBar, StorageRing } from '../components/StorageRing';
 import { Device, FileEntry, StorageVolume, TransferRecord } from '../types';
 
 interface Props {
@@ -12,14 +17,10 @@ interface Props {
   onGoDevices: () => void;
 }
 
-function VolumeBadge({ status }: { status: StorageVolume['status'] }) {
-  if (status === 'writable' || status === 'mounted') {
-    return <span className="badge badge-ok">{status}</span>;
-  }
-  if (status === 'readable' || status === 'permission_required') {
-    return <span className="badge badge-warn">{status.replace('_', ' ')}</span>;
-  }
-  return <span className="badge badge-danger">{status}</span>;
+function volumeStatusTone(status: StorageVolume['status']): StatusTone {
+  if (status === 'writable' || status === 'mounted') return 'ok';
+  if (status === 'readable' || status === 'permission_required') return 'warn';
+  return 'danger';
 }
 
 export const DashboardPage: React.FC<Props> = ({
@@ -34,23 +35,25 @@ export const DashboardPage: React.FC<Props> = ({
 
   if (!primaryDevice) {
     return (
-      <div className="card" style={{ textAlign: 'center', padding: 40 }}>
-        <Smartphone size={42} color="#3b82f6" />
-        <h3>No Redmi Device Paired Yet</h3>
-        <p style={{ color: 'var(--muted)', maxWidth: 460, margin: '8px auto 20px' }}>
-          Pair your Redmi 9 Power running Termux to view real internal and microSD storage and browse your files.
-        </p>
-        <button className="btn-primary" onClick={onGoDevices}>
-          Pair Redmi Device
-        </button>
-      </div>
+      <Card>
+        <EmptyState
+          icon={<Smartphone size={26} strokeWidth={1.75} />}
+          title="No Redmi Device Paired Yet"
+          description="Pair your Redmi 9 Power running Cloudora Agent to inspect real internal and microSD storage and browse your files."
+          action={
+            <Button variant="primary" onClick={onGoDevices}>
+              Pair Redmi Device
+            </Button>
+          }
+        />
+      </Card>
     );
   }
 
   const internalVol = primaryDevice.volumes.find((v) => v.volumeKey === 'internal');
   const microSdVol = primaryDevice.volumes.find((v) => v.volumeKey === 'microsd');
 
-  // Total available storage computed strictly from real reported volumes (never fabricated)
+  // Total available storage computed strictly from real reported volumes
   const totalAvailableBytes = primaryDevice.volumes.reduce(
     (sum, v) => sum + (v.readable ? v.availableBytes : 0),
     0
@@ -60,164 +63,276 @@ export const DashboardPage: React.FC<Props> = ({
   const renderVolumeCard = (vol: StorageVolume | undefined, fallbackTitle: string, key: 'internal' | 'microsd') => {
     if (!vol) {
       return (
-        <div className="card">
-          <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center' }}>
-            <h4 style={{ margin: 0 }}>{fallbackTitle}</h4>
-            <span className="badge badge-muted">awaiting report</span>
+        <Card key={key}>
+          <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginBottom: 12 }}>
+            <div style={{ display: 'flex', alignItems: 'center', gap: 10 }}>
+              <HardDrive size={18} strokeWidth={1.75} color="var(--accent)" />
+              <h3 style={{ margin: 0, fontSize: 'var(--text-base)', fontWeight: 600 }}>{fallbackTitle}</h3>
+            </div>
+            <StatusPill tone="muted">Awaiting report</StatusPill>
           </div>
-          <p style={{ color: 'var(--muted)', fontSize: '0.85rem', marginTop: 12 }}>
+          <p style={{ color: 'var(--muted)', fontSize: 'var(--text-sm)', margin: 0 }}>
             Waiting for Redmi agent to report real {fallbackTitle} capacity.
           </p>
-        </div>
+        </Card>
       );
     }
 
     const pct = vol.totalBytes > 0 ? Math.min(100, Math.round((vol.usedBytes / vol.totalBytes) * 100)) : 0;
 
     return (
-      <div className="card">
-        <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginBottom: 6 }}>
-          <div style={{ display: 'flex', alignItems: 'center', gap: 8 }}>
-            <HardDrive size={18} color="#3b82f6" />
-            <h4 style={{ margin: 0 }}>{vol.label}</h4>
+      <Card key={key}>
+        <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'flex-start', gap: 16 }}>
+          <div style={{ display: 'flex', alignItems: 'center', gap: 16, minWidth: 0, flex: 1 }}>
+            <StorageRing percent={pct} size={84} strokeWidth={8} label={`${vol.label} ${pct}% used`} />
+            <div style={{ minWidth: 0, flex: 1 }}>
+              <div style={{ display: 'flex', alignItems: 'center', gap: 8, flexWrap: 'wrap', marginBottom: 4 }}>
+                <h3 style={{ margin: 0, fontSize: 'var(--text-base)', fontWeight: 600 }}>{vol.label}</h3>
+                <StatusPill tone={volumeStatusTone(vol.status)}>{vol.status.replace('_', ' ')}</StatusPill>
+              </div>
+              <div style={{ fontSize: 'var(--text-xs)', color: 'var(--muted)', overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}>
+                {vol.mountPath || 'Not mounted'} · {vol.adapterType}
+              </div>
+              <div
+                className="tabular-nums"
+                style={{ display: 'flex', flexWrap: 'wrap', gap: 12, marginTop: 10, fontSize: 'var(--text-xs)' }}
+              >
+                <span>
+                  <strong style={{ color: 'var(--text)' }}>{formatBytes(vol.usedBytes)}</strong>{' '}
+                  <span style={{ color: 'var(--muted)' }}>used</span>
+                </span>
+                <span>
+                  <strong style={{ color: 'var(--ok)' }}>{formatBytes(vol.availableBytes)}</strong>{' '}
+                  <span style={{ color: 'var(--muted)' }}>free</span>
+                </span>
+                <span>
+                  <strong style={{ color: 'var(--text)' }}>{formatBytes(vol.totalBytes)}</strong>{' '}
+                  <span style={{ color: 'var(--muted)' }}>total</span>
+                </span>
+              </div>
+            </div>
           </div>
-          <VolumeBadge status={vol.status} />
-        </div>
-
-        <div style={{ fontSize: '0.8rem', color: 'var(--muted)', wordBreak: 'break-all' }}>
-          {vol.mountPath || 'Not mounted'} • {vol.adapterType}
-        </div>
-
-        <div className="progress-track">
-          <div
-            className="progress-fill"
-            style={{
-              width: `${pct}%`,
-              background: pct > 90 ? 'var(--danger)' : pct > 75 ? 'var(--warn)' : 'var(--accent)',
-            }}
-          />
-        </div>
-
-        <div style={{ display: 'flex', justifyContent: 'space-between', fontSize: '0.85rem' }}>
-          <span>Used: {formatBytes(vol.usedBytes)}</span>
-          <span>Free: {formatBytes(vol.availableBytes)}</span>
-          <span>Total: {formatBytes(vol.totalBytes)}</span>
         </div>
 
         {vol.details && typeof vol.details.message === 'string' && !vol.writable && (
-          <div style={{ marginTop: 10, fontSize: '0.8rem', color: '#fcd34d' }}>
+          <div
+            style={{
+              marginTop: 12,
+              padding: '8px 12px',
+              borderRadius: 'var(--radius-control)',
+              background: 'var(--warn-soft)',
+              color: 'var(--warn)',
+              fontSize: 'var(--text-xs)',
+            }}
+          >
             {vol.details.message}
           </div>
         )}
 
-        <div style={{ marginTop: 14 }}>
-          <button
-            className="btn-secondary"
+        <div style={{ marginTop: 14, display: 'flex', justifyContent: 'flex-end' }}>
+          <Button
+            variant="secondary"
+            size="sm"
             disabled={!vol.readable}
             onClick={() => onOpenVolume(primaryDevice.id, key)}
           >
             Browse {vol.label}
-          </button>
+          </Button>
         </div>
-      </div>
+      </Card>
     );
   };
 
   return (
     <div style={{ display: 'flex', flexDirection: 'column', gap: 20 }}>
-      <div className="card" style={{ display: 'flex', flexWrap: 'wrap', justifyContent: 'space-between', alignItems: 'center', gap: 14 }}>
-        <div>
-          <div style={{ display: 'flex', alignItems: 'center', gap: 10 }}>
-            <Smartphone size={22} color="#3b82f6" />
-            <h3 style={{ margin: 0 }}>{primaryDevice.deviceName}</h3>
-            {primaryDevice.status === 'online' ? (
-              <span className="badge badge-ok">
-                <Wifi size={12} /> Online
-              </span>
-            ) : (
-              <span className="badge badge-danger">
-                <WifiOff size={12} /> {primaryDevice.status}
-              </span>
-            )}
+      {/* Device Health Card */}
+      <Card>
+        <div style={{ display: 'flex', flexWrap: 'wrap', justifyContent: 'space-between', alignItems: 'center', gap: 16 }}>
+          <div style={{ display: 'flex', alignItems: 'center', gap: 14, minWidth: 0 }}>
+            <div
+              style={{
+                width: 48,
+                height: 48,
+                borderRadius: 14,
+                background: 'var(--accent-soft)',
+                color: 'var(--accent)',
+                display: 'flex',
+                alignItems: 'center',
+                justifyContent: 'center',
+                flexShrink: 0,
+              }}
+            >
+              <Smartphone size={22} strokeWidth={1.75} />
+            </div>
+            <div style={{ minWidth: 0 }}>
+              <div style={{ display: 'flex', alignItems: 'center', gap: 10, flexWrap: 'wrap' }}>
+                <h2 style={{ margin: 0, fontSize: 'var(--text-lg)', fontWeight: 600 }}>{primaryDevice.deviceName}</h2>
+                {primaryDevice.status === 'online' ? (
+                  <StatusPill tone="ok" dot>
+                    <Wifi size={12} strokeWidth={1.75} />
+                    Online
+                  </StatusPill>
+                ) : (
+                  <StatusPill tone="danger" dot>
+                    <WifiOff size={12} strokeWidth={1.75} />
+                    {primaryDevice.status}
+                  </StatusPill>
+                )}
+              </div>
+              <div style={{ color: 'var(--muted)', fontSize: 'var(--text-xs)', marginTop: 4 }}>
+                ID <code>{primaryDevice.id}</code> · Agent v{primaryDevice.agentVersion || '—'} · Last sync {formatTime(primaryDevice.lastSyncAt || primaryDevice.lastSeenAt)}
+              </div>
+            </div>
           </div>
-          <div style={{ color: 'var(--muted)', fontSize: '0.82rem', marginTop: 6 }}>
-            ID: <code>{primaryDevice.id}</code> • Agent v{primaryDevice.agentVersion || '—'} • Last sync: {formatTime(primaryDevice.lastSyncAt || primaryDevice.lastSeenAt)}
+
+          <div style={{ display: 'flex', alignItems: 'center', gap: 16 }}>
+            <div style={{ textAlign: 'right' }}>
+              <div style={{ fontSize: 'var(--text-xs)', color: 'var(--muted)' }}>Total Available</div>
+              <div className="tabular-nums" style={{ fontSize: 'var(--text-lg)', fontWeight: 600 }}>
+                {formatBytes(totalAvailableBytes)}
+              </div>
+            </div>
+            <Button
+              variant="secondary"
+              disabled={primaryDevice.status !== 'online'}
+              onClick={() => onRefreshDevice(primaryDevice.id)}
+            >
+              <RefreshCw size={15} strokeWidth={1.75} />
+              Refresh
+            </Button>
           </div>
         </div>
+      </Card>
 
-        <div style={{ display: 'flex', alignItems: 'center', gap: 14 }}>
-          <div style={{ textAlign: 'right' }}>
-            <div style={{ fontSize: '0.75rem', color: 'var(--muted)' }}>Total Available</div>
-            <div style={{ fontSize: '1.15rem', fontWeight: 700 }}>{formatBytes(totalAvailableBytes)}</div>
-          </div>
-          <button
-            className="btn-secondary"
-            disabled={primaryDevice.status !== 'online'}
-            onClick={() => onRefreshDevice(primaryDevice.id)}
-          >
-            <RefreshCw size={14} style={{ verticalAlign: 'middle', marginRight: 6 }} />
-            Refresh
-          </button>
-        </div>
-      </div>
-
-      <div className="grid-2">
+      {/* Storage Rings */}
+      <div className="c-grid-2">
         {renderVolumeCard(internalVol, 'Internal Storage', 'internal')}
         {renderVolumeCard(microSdVol, 'Portable microSD', 'microsd')}
       </div>
 
-      <div className="grid-2">
-        <div className="card">
-          <div style={{ display: 'flex', alignItems: 'center', gap: 8, marginBottom: 12 }}>
-            <ArrowUpDown size={18} color="#3b82f6" />
-            <h4 style={{ margin: 0 }}>Active Transfers ({activeTransfers.length})</h4>
+      {/* Recent Files Strip */}
+      <Card className="c-section-defer">
+        <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', marginBottom: 12 }}>
+          <div style={{ display: 'flex', alignItems: 'center', gap: 8 }}>
+            <FileText size={18} strokeWidth={1.75} color="var(--accent)" />
+            <h3 style={{ margin: 0, fontSize: 'var(--text-base)', fontWeight: 600 }}>Recent Files</h3>
           </div>
-          {activeTransfers.length === 0 ? (
-            <p style={{ color: 'var(--muted)', fontSize: '0.85rem', margin: 0 }}>No active transfers right now.</p>
-          ) : (
-            activeTransfers.map((t) => (
-              <div key={t.id} style={{ padding: '8px 0', borderBottom: '1px solid var(--border)', fontSize: '0.85rem' }}>
-                <div>{t.file_name} ({t.direction})</div>
-                <div style={{ color: 'var(--muted)', fontSize: '0.78rem' }}>
-                  {formatBytes(t.bytes_transferred)} / {formatBytes(t.total_size)}
-                </div>
-              </div>
-            ))
-          )}
+          <Button variant="ghost" size="sm" onClick={() => onOpenVolume(primaryDevice.id, 'internal')}>
+            Open My Files
+          </Button>
         </div>
 
-        <div className="card">
-          <div style={{ display: 'flex', alignItems: 'center', gap: 8, marginBottom: 12 }}>
-            <FileText size={18} color="#3b82f6" />
-            <h4 style={{ margin: 0 }}>Recent Files</h4>
-          </div>
-          {recentFiles.length === 0 ? (
-            <p style={{ color: 'var(--muted)', fontSize: '0.85rem', margin: 0 }}>
-              Browse a folder in My Files to populate recent file metadata.
-            </p>
-          ) : (
-            recentFiles.slice(0, 6).map((f) => (
-              <div
+        {recentFiles.length === 0 ? (
+          <p style={{ color: 'var(--muted)', fontSize: 'var(--text-sm)', margin: 0 }}>
+            Browse a folder in My Files to populate your recent files strip.
+          </p>
+        ) : (
+          <div className="c-scroll-row" style={{ paddingBottom: 4 }}>
+            {recentFiles.slice(0, 10).map((f) => (
+              <button
                 key={`${f.volumeKey}:${f.relativePath}`}
+                type="button"
+                onClick={() => onOpenVolume(primaryDevice.id, f.volumeKey)}
                 style={{
+                  minWidth: 184,
+                  maxWidth: 210,
+                  padding: 12,
+                  borderRadius: 'var(--radius-control)',
+                  border: '1px solid var(--border)',
+                  background: 'var(--surface-2)',
+                  color: 'var(--text)',
                   display: 'flex',
-                  justifyContent: 'space-between',
-                  padding: '6px 0',
-                  borderBottom: '1px solid var(--border)',
-                  fontSize: '0.85rem',
+                  alignItems: 'center',
+                  gap: 10,
+                  cursor: 'pointer',
+                  textAlign: 'left',
+                  flexShrink: 0,
                 }}
               >
-                <span style={{ overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap', maxWidth: '65%' }}>
-                  {f.name}
+                <span
+                  style={{
+                    width: 34,
+                    height: 34,
+                    borderRadius: 10,
+                    background: 'var(--surface)',
+                    display: 'inline-flex',
+                    alignItems: 'center',
+                    justifyContent: 'center',
+                    flexShrink: 0,
+                  }}
+                >
+                  <EntryTypeIcon entry={f} size={18} />
                 </span>
-                <span style={{ color: 'var(--muted)' }}>
-                  {f.volumeKey} • {formatBytes(f.size)}
+                <span style={{ minWidth: 0, flex: 1 }}>
+                  <div
+                    style={{
+                      fontSize: 'var(--text-xs)',
+                      fontWeight: 600,
+                      overflow: 'hidden',
+                      textOverflow: 'ellipsis',
+                      whiteSpace: 'nowrap',
+                    }}
+                  >
+                    {f.name}
+                  </div>
+                  <div className="tabular-nums" style={{ fontSize: 11, color: 'var(--muted)' }}>
+                    {f.volumeKey === 'microsd' ? 'SD Card' : 'Internal'} · {formatBytes(f.size)}
+                  </div>
                 </span>
-              </div>
-            ))
-          )}
+              </button>
+            ))}
+          </div>
+        )}
+      </Card>
+
+      {/* Active Transfers */}
+      <Card className="c-section-defer">
+        <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', marginBottom: 12 }}>
+          <h3 style={{ margin: 0, fontSize: 'var(--text-base)', fontWeight: 600 }}>
+            Active Transfers ({activeTransfers.length})
+          </h3>
         </div>
-      </div>
+        {activeTransfers.length === 0 ? (
+          <p style={{ color: 'var(--muted)', fontSize: 'var(--text-sm)', margin: 0 }}>
+            No active transfers right now.
+          </p>
+        ) : (
+          <div style={{ display: 'flex', flexDirection: 'column', gap: 10 }}>
+            {activeTransfers.map((t) => {
+              const pct = t.total_size > 0 ? Math.min(100, Math.round((t.bytes_transferred / t.total_size) * 100)) : 0;
+              return (
+                <div
+                  key={t.id}
+                  style={{
+                    padding: 12,
+                    borderRadius: 'var(--radius-control)',
+                    background: 'var(--surface-2)',
+                    border: '1px solid var(--border)',
+                    display: 'flex',
+                    flexDirection: 'column',
+                    gap: 8,
+                  }}
+                >
+                  <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', gap: 8 }}>
+                    <span style={{ display: 'inline-flex', alignItems: 'center', gap: 8, minWidth: 0, fontWeight: 500 }}>
+                      {t.direction === 'upload' ? (
+                        <ArrowUpRight size={15} strokeWidth={1.75} color="var(--accent)" />
+                      ) : (
+                        <ArrowDownLeft size={15} strokeWidth={1.75} color="var(--ok)" />
+                      )}
+                      <span style={{ overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}>{t.file_name}</span>
+                    </span>
+                    <span className="tabular-nums" style={{ fontSize: 'var(--text-xs)', color: 'var(--muted)' }}>
+                      {pct}% · {formatBytes(t.bytes_transferred)} / {formatBytes(t.total_size)}
+                    </span>
+                  </div>
+                  <ProgressBar percent={pct} ariaLabel={`${t.file_name} progress`} />
+                </div>
+              );
+            })}
+          </div>
+        )}
+      </Card>
     </div>
   );
 };

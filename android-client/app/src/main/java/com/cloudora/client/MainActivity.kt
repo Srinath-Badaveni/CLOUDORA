@@ -6,21 +6,28 @@ import android.os.Bundle
 import android.provider.OpenableColumns
 import androidx.activity.ComponentActivity
 import androidx.activity.compose.setContent
+import androidx.activity.enableEdgeToEdge
 import androidx.activity.result.contract.ActivityResultContracts
+import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.lazy.LazyColumn
+import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.material.icons.Icons
-import androidx.compose.material.icons.filled.Cloud
-import androidx.compose.material.icons.filled.CloudUpload
-import androidx.compose.material.icons.filled.Settings
+import androidx.compose.material.icons.rounded.*
 import androidx.compose.material3.*
 import androidx.compose.runtime.*
+import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.hapticfeedback.HapticFeedbackType
+import androidx.compose.ui.platform.LocalHapticFeedback
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
 import androidx.documentfile.provider.DocumentFile
+import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import androidx.lifecycle.lifecycleScope
+import androidx.lifecycle.viewmodel.compose.viewModel
 import androidx.work.Constraints
 import androidx.work.ExistingPeriodicWorkPolicy
 import androidx.work.NetworkType
@@ -28,6 +35,12 @@ import androidx.work.OneTimeWorkRequestBuilder
 import androidx.work.PeriodicWorkRequestBuilder
 import androidx.work.WorkInfo
 import androidx.work.WorkManager
+import com.cloudora.client.ui.CloudViewModel
+import com.cloudora.client.ui.components.*
+import com.cloudora.client.ui.theme.CloudoraSpacing
+import com.cloudora.client.ui.theme.CloudoraTheme
+import com.cloudora.client.ui.theme.ControlShape
+import com.cloudora.client.ui.theme.ThemePreference
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.delay
@@ -41,7 +54,7 @@ class MainActivity : ComponentActivity() {
     private lateinit var prefs: ClientPrefs
     private var folderVersion by mutableIntStateOf(0)
     private var pendingDownloadEntry: RemoteEntryDto? = null
-    private var pendingUploadTarget: Triple<String, String, String>? = null // deviceId, volume, path
+    private var pendingUploadTarget: Triple<String, String, String>? = null
     private var onUploadCompleteCallback: (() -> Unit)? = null
     private var uploadBannerState by mutableStateOf<String?>(null)
     private val updateEngine by lazy { AppUpdateEngine(UpdateConfig.fromBuildConfig()) }
@@ -276,19 +289,25 @@ class MainActivity : ComponentActivity() {
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
+        enableEdgeToEdge()
         prefs = ClientPrefs(this)
 
-        val darkColors = darkColorScheme(
-            background = Color(0xFF0D1117),
-            surface = Color(0xFF161B22),
-            primary = Color(0xFF2F81F7),
-            onBackground = Color(0xFFF0F6FC),
-            onSurface = Color(0xFFF0F6FC),
-        )
-
         setContent {
-            MaterialTheme(colorScheme = darkColors) {
+            var themePref by remember {
+                mutableStateOf(
+                    runCatching { ThemePreference.valueOf(prefs.getThemePreference()) }
+                        .getOrDefault(ThemePreference.SYSTEM)
+                )
+            }
+
+            CloudoraTheme(preference = themePref) {
+                val palette = CloudoraTheme.palette
+                val haptics = LocalHapticFeedback.current
+                val cloudViewModel: CloudViewModel = viewModel()
+                val cloudState by cloudViewModel.uiState.collectAsStateWithLifecycle()
+
                 LaunchedEffect(Unit) {
+                    cloudViewModel.initTargetDevice(prefs.getTargetDevice())
                     checkForAppUpdates(manual = false)
                 }
 
@@ -310,7 +329,7 @@ class MainActivity : ComponentActivity() {
                 var selectedTab by remember { mutableIntStateOf(0) }
 
                 if (cookie == null || !serverUrl.startsWith("http")) {
-                    Surface(modifier = Modifier.fillMaxSize(), color = MaterialTheme.colorScheme.background) {
+                    Surface(modifier = Modifier.fillMaxSize().windowInsetsPadding(WindowInsets.safeDrawing), color = palette.bg) {
                         SingleSignInScreen(
                             initialServerUrl = serverUrl,
                             initialEmail = prefs.getEmail(),
@@ -322,18 +341,8 @@ class MainActivity : ComponentActivity() {
                             },
                         )
                     }
-                    return@MaterialTheme
+                    return@CloudoraTheme
                 }
-
-                var devices by remember { mutableStateOf<List<DeviceDto>>(emptyList()) }
-                var activeDevId by remember { mutableStateOf(prefs.getTargetDevice()) }
-                var activeVolume by remember { mutableStateOf("internal") }
-                var currentPath by remember { mutableStateOf("") }
-                var activeCategory by remember { mutableStateOf("all") }
-                var entries by remember { mutableStateOf<List<RemoteEntryDto>>(emptyList()) }
-                var stale by remember { mutableStateOf(false) }
-                var loadingFiles by remember { mutableStateOf(false) }
-                var filesError by remember { mutableStateOf<String?>(null) }
 
                 var previewEntry by remember { mutableStateOf<RemoteEntryDto?>(null) }
                 var previewBytes by remember { mutableStateOf<ByteArray?>(null) }
@@ -341,77 +350,56 @@ class MainActivity : ComponentActivity() {
                 var previewError by remember { mutableStateOf<String?>(null) }
                 var downloadPrompt by remember { mutableStateOf<RemoteEntryDto?>(null) }
 
-                fun reloadCloud(forceRefresh: Boolean = false) {
-                    val ck = cookie ?: return
-                    if (!serverUrl.startsWith("http")) return
-                    loadingFiles = true
-                    filesError = null
-                    lifecycleScope.launch(Dispatchers.IO) {
-                        val devs = CloudApiClient.getDevices(serverUrl, ck).getOrElse { emptyList() }
-                        val devId = if (devs.any { it.id == activeDevId }) {
-                            activeDevId
-                        } else {
-                            devs.firstOrNull { it.status == "online" }?.id ?: devs.firstOrNull()?.id ?: ""
-                        }
-                        val isCategoryFiltered = activeCategory != "all"
-                        val listRes = if (devId.isNotBlank()) {
-                            CloudApiClient.listFiles(
-                                serverUrl = serverUrl,
-                                cookie = ck,
-                                deviceId = devId,
-                                volumeKey = activeVolume,
-                                path = if (isCategoryFiltered) "" else currentPath,
-                                recursive = isCategoryFiltered,
-                                category = activeCategory,
-                                forceRefresh = forceRefresh,
-                            )
-                        } else {
-                            Result.failure(IllegalStateException("No Redmi device paired yet"))
-                        }
-                        withContext(Dispatchers.Main) {
-                            loadingFiles = false
-                            devices = devs
-                            if (devId != activeDevId) {
-                                activeDevId = devId
-                                currentPath = ""
-                                prefs.saveBackupTarget(devId, prefs.getTargetVolume(), prefs.getTargetDir(), prefs.isBackupEnabled())
-                            }
-                            listRes.onSuccess { (list, isStale) ->
-                                entries = list
-                                stale = isStale
-                            }.onFailure { err ->
-                                filesError = err.message
-                            }
-                        }
-                    }
-                }
-
-                LaunchedEffect(cookie, serverUrl, activeVolume, currentPath, activeCategory) {
+                LaunchedEffect(cookie, serverUrl) {
                     if (cookie != null && serverUrl.startsWith("http")) {
-                        reloadCloud()
+                        cloudViewModel.reloadCloud(serverUrl, cookie, prefs)
                     }
                 }
 
                 Scaffold(
+                    containerColor = palette.bg,
                     bottomBar = {
-                        NavigationBar(containerColor = Color(0xFF161B22)) {
+                        NavigationBar(
+                            containerColor = palette.surface,
+                            contentColor = palette.text,
+                            tonalElevation = 0.dp,
+                        ) {
+                            val navColors = NavigationBarItemDefaults.colors(
+                                selectedIconColor = palette.accent,
+                                selectedTextColor = palette.text,
+                                indicatorColor = palette.accentSoft,
+                                unselectedIconColor = palette.muted,
+                                unselectedTextColor = palette.muted,
+                            )
                             NavigationBarItem(
                                 selected = selectedTab == 0,
-                                onClick = { selectedTab = 0 },
-                                icon = { Icon(Icons.Default.Cloud, contentDescription = "Cloud") },
+                                onClick = {
+                                    haptics.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+                                    selectedTab = 0
+                                },
+                                icon = { Icon(Icons.Rounded.Cloud, contentDescription = "Cloud") },
                                 label = { Text("Cloud") },
+                                colors = navColors,
                             )
                             NavigationBarItem(
                                 selected = selectedTab == 1,
-                                onClick = { selectedTab = 1 },
-                                icon = { Icon(Icons.Default.CloudUpload, contentDescription = "Auto-Backup") },
+                                onClick = {
+                                    haptics.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+                                    selectedTab = 1
+                                },
+                                icon = { Icon(Icons.Rounded.CloudUpload, contentDescription = "Auto-Backup") },
                                 label = { Text("Auto-Backup") },
+                                colors = navColors,
                             )
                             NavigationBarItem(
                                 selected = selectedTab == 2,
-                                onClick = { selectedTab = 2 },
-                                icon = { Icon(Icons.Default.Settings, contentDescription = "Server") },
+                                onClick = {
+                                    haptics.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+                                    selectedTab = 2
+                                },
+                                icon = { Icon(Icons.Rounded.Settings, contentDescription = "Server") },
                                 label = { Text("Server") },
+                                colors = navColors,
                             )
                         }
                     },
@@ -422,31 +410,31 @@ class MainActivity : ComponentActivity() {
                                 NativeCloudBrowserScreen(
                                     serverUrl = serverUrl,
                                     cookie = cookie ?: "",
-                                    devices = devices,
-                                    selectedDeviceId = activeDevId,
-                                    onSelectDevice = { activeDevId = it; currentPath = ""; reloadCloud() },
-                                    volumeKey = activeVolume,
-                                    onSelectVolume = { activeVolume = it; currentPath = "" },
-                                    currentPath = currentPath,
-                                    onNavigatePath = { currentPath = it },
-                                    category = activeCategory,
-                                    onSelectCategory = { activeCategory = it },
-                                    entries = entries,
-                                    stale = stale,
-                                    loading = loadingFiles,
-                                    error = filesError,
+                                    devices = cloudState.devices,
+                                    selectedDeviceId = cloudState.activeDeviceId,
+                                    onSelectDevice = { cloudViewModel.selectDevice(it, serverUrl, cookie ?: "", prefs) },
+                                    volumeKey = cloudState.activeVolume,
+                                    onSelectVolume = { cloudViewModel.selectVolume(it, serverUrl, cookie ?: "", prefs) },
+                                    currentPath = cloudState.currentPath,
+                                    onNavigatePath = { cloudViewModel.navigatePath(it, serverUrl, cookie ?: "", prefs) },
+                                    category = cloudState.activeCategory,
+                                    onSelectCategory = { cloudViewModel.selectCategory(it, serverUrl, cookie ?: "", prefs) },
+                                    entries = cloudState.entries,
+                                    stale = cloudState.stale,
+                                    loading = cloudState.loading,
+                                    error = cloudState.error,
                                     uploadStatus = uploadBannerState,
-                                    onRefresh = { reloadCloud(forceRefresh = true) },
+                                    onRefresh = { cloudViewModel.reloadCloud(serverUrl, cookie, prefs, forceRefresh = true) },
                                     onUploadClick = {
-                                        pendingUploadTarget = Triple(activeDevId, activeVolume, currentPath)
-                                        onUploadCompleteCallback = { reloadCloud() }
+                                        pendingUploadTarget = Triple(cloudState.activeDeviceId, cloudState.activeVolume, cloudState.currentPath)
+                                        onUploadCompleteCallback = { cloudViewModel.reloadCloud(serverUrl, cookie, prefs) }
                                         nativeUploadPicker.launch(arrayOf("*/*"))
                                     },
                                     onCreateFolder = { name ->
                                         val ck = cookie ?: return@NativeCloudBrowserScreen
                                         lifecycleScope.launch(Dispatchers.IO) {
-                                            CloudApiClient.createFolder(serverUrl, ck, activeDevId, activeVolume, currentPath, name)
-                                            withContext(Dispatchers.Main) { reloadCloud() }
+                                            CloudApiClient.createFolder(serverUrl, ck, cloudState.activeDeviceId, cloudState.activeVolume, cloudState.currentPath, name)
+                                            withContext(Dispatchers.Main) { cloudViewModel.reloadCloud(serverUrl, ck, prefs) }
                                         }
                                     },
                                     onPreview = { item ->
@@ -457,7 +445,7 @@ class MainActivity : ComponentActivity() {
                                             previewLoading = true
                                             val ck = cookie ?: return@NativeCloudBrowserScreen
                                             lifecycleScope.launch(Dispatchers.IO) {
-                                                val res = CloudApiClient.fetchPreviewBytes(serverUrl, ck, activeDevId, activeVolume, item.relativePath)
+                                                val res = CloudApiClient.fetchPreviewBytes(serverUrl, ck, cloudState.activeDeviceId, cloudState.activeVolume, item.relativePath)
                                                 withContext(Dispatchers.Main) {
                                                     previewLoading = false
                                                     res.onSuccess { previewBytes = it }.onFailure { previewError = it.message }
@@ -469,7 +457,7 @@ class MainActivity : ComponentActivity() {
                                     onShare = { item ->
                                         val ck = cookie ?: return@NativeCloudBrowserScreen
                                         lifecycleScope.launch(Dispatchers.IO) {
-                                            val res = CloudApiClient.createEncryptedShare(serverUrl, ck, activeDevId, activeVolume, item.relativePath, item.name)
+                                            val res = CloudApiClient.createEncryptedShare(serverUrl, ck, cloudState.activeDeviceId, cloudState.activeVolume, item.relativePath, item.name)
                                             withContext(Dispatchers.Main) {
                                                 res.onSuccess { (url, pass) ->
                                                     val sendIntent = Intent(Intent.ACTION_SEND).apply {
@@ -484,28 +472,27 @@ class MainActivity : ComponentActivity() {
                                     onRename = { item, newName ->
                                         val ck = cookie ?: return@NativeCloudBrowserScreen
                                         lifecycleScope.launch(Dispatchers.IO) {
-                                            CloudApiClient.renameEntry(serverUrl, ck, activeDevId, activeVolume, item.relativePath, newName)
-                                            withContext(Dispatchers.Main) { reloadCloud() }
+                                            CloudApiClient.renameEntry(serverUrl, ck, cloudState.activeDeviceId, cloudState.activeVolume, item.relativePath, newName)
+                                            withContext(Dispatchers.Main) { cloudViewModel.reloadCloud(serverUrl, ck, prefs) }
                                         }
                                     },
                                     onDelete = { item ->
                                         val ck = cookie ?: return@NativeCloudBrowserScreen
                                         lifecycleScope.launch(Dispatchers.IO) {
-                                            CloudApiClient.deleteEntry(serverUrl, ck, activeDevId, activeVolume, item.relativePath)
-                                            withContext(Dispatchers.Main) { reloadCloud() }
+                                            CloudApiClient.deleteEntry(serverUrl, ck, cloudState.activeDeviceId, cloudState.activeVolume, item.relativePath)
+                                            withContext(Dispatchers.Main) { cloudViewModel.reloadCloud(serverUrl, ck, prefs) }
                                         }
                                     },
                                 )
                             }
                             1 -> AutoBackupTab(
                                 prefs = prefs,
-                                devices = devices,
+                                devices = cloudState.devices,
                                 isSignedIn = cookie != null,
                                 folderVersion = folderVersion,
                                 onDevicesLoaded = { list, newCookie ->
-                                    devices = list
+                                    cloudViewModel.updateDevices(list)
                                     cookie = newCookie
-                                    if (activeDevId.isBlank() && list.isNotEmpty()) activeDevId = list.first().id
                                 },
                                 onPickFolder = { backupFolderPicker.launch(null) },
                                 onClearFolders = {
@@ -538,6 +525,11 @@ class MainActivity : ComponentActivity() {
                                 currentUrl = serverUrl,
                                 isSignedIn = cookie != null,
                                 updateState = updateUiState,
+                                themePref = themePref,
+                                onSelectTheme = { next ->
+                                    themePref = next
+                                    prefs.setThemePreference(next.name)
+                                },
                                 onCheckForUpdates = { checkForAppUpdates(manual = true) },
                                 onOpenUpdateDialog = { updateUiState = updateUiState.copy(showDialog = true) },
                                 onSave = { url ->
@@ -573,6 +565,7 @@ class MainActivity : ComponentActivity() {
                     val savedDirName = savedDirUri?.let { DocumentFile.fromTreeUri(this@MainActivity, it)?.name }
                     AlertDialog(
                         onDismissRequest = { downloadPrompt = null },
+                        containerColor = palette.surface,
                         title = { Text("Save File") },
                         text = {
                             Text(
@@ -581,26 +574,38 @@ class MainActivity : ComponentActivity() {
                             )
                         },
                         confirmButton = {
-                            Button(onClick = {
-                                downloadPrompt = null
-                                val ck = cookie ?: return@Button
-                                if (savedDirUri != null) {
-                                    val dir = DocumentFile.fromTreeUri(this@MainActivity, savedDirUri)
-                                    val doc = dir?.createFile("application/octet-stream", entry.name)
-                                    if (doc != null) {
-                                        lifecycleScope.launch(Dispatchers.IO) {
-                                            CloudApiClient.downloadToUri(this@MainActivity, serverUrl, ck, activeDevId, entry.volumeKey, entry.relativePath, doc.uri)
+                            CloudoraButton(
+                                text = if (savedDirName != null) "Save to $savedDirName" else "Choose Folder...",
+                                height = 42.dp,
+                                onClick = {
+                                    downloadPrompt = null
+                                    val ck = cookie ?: return@CloudoraButton
+                                    if (savedDirUri != null) {
+                                        val dir = DocumentFile.fromTreeUri(this@MainActivity, savedDirUri)
+                                        val doc = dir?.createFile("application/octet-stream", entry.name)
+                                        if (doc != null) {
+                                            lifecycleScope.launch(Dispatchers.IO) {
+                                                CloudApiClient.downloadToUri(
+                                                    this@MainActivity,
+                                                    serverUrl,
+                                                    ck,
+                                                    cloudState.activeDeviceId,
+                                                    entry.volumeKey,
+                                                    entry.relativePath,
+                                                    doc.uri,
+                                                )
+                                            }
+                                            return@CloudoraButton
                                         }
-                                        return@Button
                                     }
-                                }
-                                pendingDownloadEntry = entry
-                                saveDownloadPicker.launch(entry.name)
-                            }) {
-                                Text(if (savedDirName != null) "Save to $savedDirName" else "Choose Folder...")
-                            }
+                                    pendingDownloadEntry = entry
+                                    saveDownloadPicker.launch(entry.name)
+                                },
+                            )
                         },
-                        dismissButton = { TextButton(onClick = { downloadPrompt = null }) { Text("Cancel") } },
+                        dismissButton = {
+                            CloudoraButton(text = "Cancel", variant = ButtonVariant.Ghost, height = 42.dp, onClick = { downloadPrompt = null })
+                        },
                     )
                 }
             }
@@ -619,6 +624,7 @@ class MainActivity : ComponentActivity() {
         onSchedule: (Boolean) -> Unit,
         onBackupNow: () -> Unit,
     ) {
+        val palette = CloudoraTheme.palette
         var email by remember { mutableStateOf(prefs.getEmail()) }
         var password by remember { mutableStateOf("") }
         var totp by remember { mutableStateOf("") }
@@ -630,20 +636,20 @@ class MainActivity : ComponentActivity() {
         var loading by remember { mutableStateOf(false) }
         var liveSummary by remember { mutableStateOf(prefs.getSummary()) }
         var workerStateText by remember { mutableStateOf("Idle") }
+        var workerTone by remember { mutableStateOf(StatusTone.Muted) }
 
-        // Poll WorkManager state & summary while tab is visible
         LaunchedEffect(Unit) {
             while (true) {
                 val infos = withContext(Dispatchers.IO) {
                     WorkManager.getInstance(this@MainActivity).getWorkInfosByTag("cloudora_backup_now").get()
                 }
                 val latest = infos.lastOrNull()
-                workerStateText = when (latest?.state) {
-                    WorkInfo.State.RUNNING -> "Backing up..."
-                    WorkInfo.State.ENQUEUED -> "Queued (waiting for network)"
-                    WorkInfo.State.SUCCEEDED -> "Completed"
-                    WorkInfo.State.FAILED -> "Failed"
-                    else -> "Idle"
+                when (latest?.state) {
+                    WorkInfo.State.RUNNING -> { workerStateText = "Backing up..."; workerTone = StatusTone.Accent }
+                    WorkInfo.State.ENQUEUED -> { workerStateText = "Queued"; workerTone = StatusTone.Warn }
+                    WorkInfo.State.SUCCEEDED -> { workerStateText = "Completed"; workerTone = StatusTone.Ok }
+                    WorkInfo.State.FAILED -> { workerStateText = "Failed"; workerTone = StatusTone.Danger }
+                    else -> { workerStateText = "Idle"; workerTone = StatusTone.Muted }
                 }
                 liveSummary = prefs.getSummary()
                 delay(2000)
@@ -660,173 +666,257 @@ class MainActivity : ComponentActivity() {
         val volLabel = if (volume == "microsd") "SD Card" else "Internal Storage"
 
         LazyColumn(
-            modifier = Modifier.fillMaxSize().padding(16.dp),
-            verticalArrangement = Arrangement.spacedBy(12.dp),
+            modifier = Modifier.fillMaxSize().padding(horizontal = CloudoraSpacing.md),
+            contentPadding = PaddingValues(vertical = CloudoraSpacing.md),
+            verticalArrangement = Arrangement.spacedBy(CloudoraSpacing.md),
         ) {
             item {
-                Text("Auto-Backup to Redmi", style = MaterialTheme.typography.headlineSmall, fontWeight = FontWeight.Bold)
-                Text(
-                    "New files in selected Samsung folders are backed up automatically while keeping their exact subfolder structure.",
-                    style = MaterialTheme.typography.bodySmall,
-                    color = MaterialTheme.colorScheme.onSurfaceVariant,
-                )
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                    verticalAlignment = Alignment.CenterVertically,
+                ) {
+                    Column(modifier = Modifier.weight(1f)) {
+                        Text("Auto-Backup", style = MaterialTheme.typography.headlineSmall, color = palette.text)
+                        Text(
+                            "Mirror selected phone folders to your Redmi automatically.",
+                            style = MaterialTheme.typography.bodySmall,
+                            color = palette.muted,
+                        )
+                    }
+                    StatusPill(text = workerStateText, tone = workerTone, showDot = true)
+                }
             }
 
             if (!isSignedIn || devices.isEmpty()) {
                 item {
-                    Card(modifier = Modifier.fillMaxWidth()) {
-                        Column(modifier = Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                            Text("1. Sign In & Load Redmi", fontWeight = FontWeight.SemiBold)
-                            OutlinedTextField(value = email, onValueChange = { email = it }, label = { Text("Email") }, singleLine = true, modifier = Modifier.fillMaxWidth())
-                            OutlinedTextField(value = password, onValueChange = { password = it }, label = { Text("Password") }, singleLine = true, modifier = Modifier.fillMaxWidth())
-                            OutlinedTextField(value = totp, onValueChange = { totp = it }, label = { Text("2FA Code (if enabled)") }, singleLine = true, modifier = Modifier.fillMaxWidth())
-                            Button(
-                                enabled = !loading && prefs.getServerUrl().startsWith("http") && email.isNotBlank() && password.isNotBlank(),
-                                onClick = {
-                                    loading = true
-                                    authMsg = null
-                                    lifecycleScope.launch(Dispatchers.IO) {
-                                        val loginRes = CloudApiClient.login(prefs.getServerUrl(), email, password, totp)
-                                        val devs = loginRes.getOrNull()?.let { ck ->
-                                            CloudApiClient.getDevices(prefs.getServerUrl(), ck).getOrNull()?.let { Pair(ck, it) }
-                                        }
-                                        withContext(Dispatchers.Main) {
-                                            loading = false
-                                            if (devs != null) {
-                                                prefs.saveSession(email, devs.first)
-                                                if (selectedDev.isBlank() && devs.second.isNotEmpty()) {
-                                                    selectedDev = devs.second.first().id
-                                                    prefs.saveBackupTarget(selectedDev, volume, targetDir, enabled)
-                                                }
-                                                onDevicesLoaded(devs.second, devs.first)
-                                                authMsg = "Connected! Found ${devs.second.size} Redmi device(s)."
-                                            } else {
-                                                authMsg = "Error: ${loginRes.exceptionOrNull()?.message}"
+                    CloudoraCard {
+                        StepperHeader(step = "0", title = "Connect Account")
+                        Spacer(Modifier.height(CloudoraSpacing.xs))
+                        OutlinedTextField(value = email, onValueChange = { email = it }, label = { Text("Email") }, singleLine = true, shape = ControlShape, modifier = Modifier.fillMaxWidth())
+                        Spacer(Modifier.height(CloudoraSpacing.xs))
+                        OutlinedTextField(value = password, onValueChange = { password = it }, label = { Text("Password") }, singleLine = true, shape = ControlShape, modifier = Modifier.fillMaxWidth())
+                        Spacer(Modifier.height(CloudoraSpacing.xs))
+                        OutlinedTextField(value = totp, onValueChange = { totp = it }, label = { Text("2FA Code (if enabled)") }, singleLine = true, shape = ControlShape, modifier = Modifier.fillMaxWidth())
+                        Spacer(Modifier.height(CloudoraSpacing.sm))
+                        CloudoraButton(
+                            text = if (loading) "Connecting..." else "Sign In & Load Redmi",
+                            enabled = !loading && prefs.getServerUrl().startsWith("http") && email.isNotBlank() && password.isNotBlank(),
+                            onClick = {
+                                loading = true
+                                authMsg = null
+                                lifecycleScope.launch(Dispatchers.IO) {
+                                    val loginRes = CloudApiClient.login(prefs.getServerUrl(), email, password, totp)
+                                    val devs = loginRes.getOrNull()?.let { ck ->
+                                        CloudApiClient.getDevices(prefs.getServerUrl(), ck).getOrNull()?.let { Pair(ck, it) }
+                                    }
+                                    withContext(Dispatchers.Main) {
+                                        loading = false
+                                        if (devs != null) {
+                                            prefs.saveSession(email, devs.first)
+                                            if (selectedDev.isBlank() && devs.second.isNotEmpty()) {
+                                                selectedDev = devs.second.first().id
+                                                prefs.saveBackupTarget(selectedDev, volume, targetDir, enabled)
                                             }
+                                            onDevicesLoaded(devs.second, devs.first)
+                                            authMsg = "Connected! Found ${devs.second.size} Redmi device(s)."
+                                        } else {
+                                            authMsg = "Error: ${loginRes.exceptionOrNull()?.message}"
                                         }
                                     }
-                                },
-                                modifier = Modifier.fillMaxWidth(),
-                            ) {
-                                Text(if (loading) "Connecting..." else "Sign In & Load Redmi")
-                            }
-                            authMsg?.let { Text(it, style = MaterialTheme.typography.bodySmall) }
-                        }
-                    }
-                }
-            }
-
-            item {
-                Card(modifier = Modifier.fillMaxWidth()) {
-                    Column(modifier = Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                        LaunchedEffect(devices) {
-                            if (devices.isNotEmpty() && devices.none { it.id == selectedDev }) {
-                                val next = devices.firstOrNull { it.status == "online" } ?: devices.first()
-                                selectedDev = next.id
-                                prefs.saveBackupTarget(next.id, volume, targetDir, enabled)
-                            }
-                        }
-                        Text("Destination on Redmi", fontWeight = FontWeight.SemiBold)
-                        devices.forEach { d ->
-                            Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                                RadioButton(selected = selectedDev == d.id, onClick = {
-                                    selectedDev = d.id
-                                    prefs.saveBackupTarget(d.id, volume, targetDir, enabled)
-                                })
-                                Text("${d.deviceName} (${d.status})", modifier = Modifier.padding(top = 12.dp))
-                            }
-                        }
-
-                        val selectedDeviceObj = devices.firstOrNull { it.id == selectedDev }
-                        val intVol = selectedDeviceObj?.volumes?.firstOrNull { it.volumeKey == "internal" }
-                        val sdVol = selectedDeviceObj?.volumes?.firstOrNull { it.volumeKey == "microsd" }
-
-                        Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                            FilterChip(
-                                selected = volume == "internal",
-                                onClick = {
-                                    volume = "internal"
-                                    prefs.saveBackupTarget(selectedDev, "internal", targetDir, enabled)
-                                },
-                                label = {
-                                    Text(
-                                        if (intVol != null) "Internal (${intVol.status})"
-                                        else "Internal Storage"
-                                    )
-                                },
-                            )
-                            FilterChip(
-                                selected = volume == "microsd",
-                                onClick = {
-                                    volume = "microsd"
-                                    prefs.saveBackupTarget(selectedDev, "microsd", targetDir, enabled)
-                                },
-                                label = {
-                                    Text(
-                                        if (sdVol != null) "SD Card (${sdVol.status})"
-                                        else "SD Card"
-                                    )
-                                },
-                            )
-                        }
-
-                        OutlinedTextField(
-                            value = targetDir,
-                            onValueChange = {
-                                targetDir = it
-                                prefs.saveBackupTarget(selectedDev, volume, it, enabled)
+                                }
                             },
-                            label = { Text("Base Folder in Cloud (blank = Cloud root)") },
-                            placeholder = { Text("Leave blank for Cloud base folder") },
-                            singleLine = true,
                             modifier = Modifier.fillMaxWidth(),
                         )
+                        authMsg?.let {
+                            Spacer(Modifier.height(CloudoraSpacing.xs))
+                            Text(it, style = MaterialTheme.typography.bodySmall, color = palette.muted)
+                        }
+                    }
+                }
+            }
 
-                        Card(colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surfaceVariant)) {
-                            val cleanTarget = targetDir.trim('/')
-                            val pathPreview = if (cleanTarget.isNotEmpty()) "$volLabel / $cleanTarget / <FolderName>" else "$volLabel / <FolderName>"
-                            Text(
-                                "Uploads into Redmi's writable folder:\n$targetDeviceName -> $pathPreview",
-                                modifier = Modifier.padding(10.dp),
-                                style = MaterialTheme.typography.bodySmall,
+            // Step 1: Destination
+            item {
+                CloudoraCard {
+                    LaunchedEffect(devices) {
+                        if (devices.isNotEmpty() && devices.none { it.id == selectedDev }) {
+                            val next = devices.firstOrNull { it.status == "online" } ?: devices.first()
+                            selectedDev = next.id
+                            prefs.saveBackupTarget(next.id, volume, targetDir, enabled)
+                        }
+                    }
+                    StepperHeader(step = "1", title = "Destination on Redmi")
+                    Spacer(Modifier.height(CloudoraSpacing.xs))
+
+                    devices.forEach { d ->
+                        Row(
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(8.dp),
+                        ) {
+                            RadioButton(
+                                selected = selectedDev == d.id,
+                                onClick = {
+                                    selectedDev = d.id
+                                    prefs.saveBackupTarget(d.id, volume, targetDir, enabled)
+                                },
+                            )
+                            Text(d.deviceName, style = MaterialTheme.typography.bodyMedium, color = palette.text)
+                            StatusPill(
+                                text = d.status,
+                                tone = if (d.status == "online") StatusTone.Ok else StatusTone.Danger,
+                            )
+                        }
+                    }
+
+                    val selectedDeviceObj = devices.firstOrNull { it.id == selectedDev }
+                    val intVol = selectedDeviceObj?.volumes?.firstOrNull { it.volumeKey == "internal" }
+                    val sdVol = selectedDeviceObj?.volumes?.firstOrNull { it.volumeKey == "microsd" }
+
+                    Spacer(Modifier.height(CloudoraSpacing.xs))
+                    Row(horizontalArrangement = Arrangement.spacedBy(CloudoraSpacing.xs)) {
+                        CloudoraChip(
+                            label = if (intVol != null) "Internal (${intVol.status})" else "Internal",
+                            selected = volume == "internal",
+                            onClick = {
+                                volume = "internal"
+                                prefs.saveBackupTarget(selectedDev, "internal", targetDir, enabled)
+                            },
+                        )
+                        CloudoraChip(
+                            label = if (sdVol != null) "SD Card (${sdVol.status})" else "SD Card",
+                            selected = volume == "microsd",
+                            onClick = {
+                                volume = "microsd"
+                                prefs.saveBackupTarget(selectedDev, "microsd", targetDir, enabled)
+                            },
+                        )
+                    }
+
+                    Spacer(Modifier.height(CloudoraSpacing.sm))
+                    OutlinedTextField(
+                        value = targetDir,
+                        onValueChange = {
+                            targetDir = it
+                            prefs.saveBackupTarget(selectedDev, volume, it, enabled)
+                        },
+                        label = { Text("Base Folder in Cloud (blank = root)") },
+                        placeholder = { Text("Leave blank for Cloud base folder") },
+                        singleLine = true,
+                        shape = ControlShape,
+                        modifier = Modifier.fillMaxWidth(),
+                    )
+
+                    Spacer(Modifier.height(CloudoraSpacing.sm))
+                    Surface(
+                        shape = ControlShape,
+                        color = palette.surface2,
+                        border = BorderStroke(1.dp, palette.border),
+                        modifier = Modifier.fillMaxWidth(),
+                    ) {
+                        val cleanTarget = targetDir.trim('/')
+                        val pathPreview = if (cleanTarget.isNotEmpty()) "$volLabel / $cleanTarget / <FolderName>" else "$volLabel / <FolderName>"
+                        Text(
+                            text = "$targetDeviceName -> $pathPreview",
+                            modifier = Modifier.padding(CloudoraSpacing.sm),
+                            style = MaterialTheme.typography.bodySmall,
+                            color = palette.muted,
+                        )
+                    }
+                }
+            }
+
+            // Step 2: Sources
+            item {
+                CloudoraCard {
+                    StepperHeader(step = "2", title = "Source Folders")
+                    Spacer(Modifier.height(CloudoraSpacing.xs))
+                    Text(
+                        text = if (folderNames.isEmpty()) "No phone folders selected yet." else "Watching: ${folderNames.joinToString(", ")}",
+                        style = MaterialTheme.typography.bodySmall,
+                        color = if (folderNames.isEmpty()) palette.muted else palette.text,
+                    )
+                    Spacer(Modifier.height(CloudoraSpacing.sm))
+                    Row(horizontalArrangement = Arrangement.spacedBy(CloudoraSpacing.xs)) {
+                        CloudoraButton(
+                            text = "Add Folder",
+                            onClick = onPickFolder,
+                            variant = ButtonVariant.Secondary,
+                            leadingIcon = Icons.Rounded.CreateNewFolder,
+                            height = 44.dp,
+                        )
+                        if (folderNames.isNotEmpty()) {
+                            CloudoraButton(
+                                text = "Clear",
+                                onClick = onClearFolders,
+                                variant = ButtonVariant.Ghost,
+                                height = 44.dp,
                             )
                         }
                     }
                 }
             }
 
+            // Step 3: Schedule
             item {
-                Card(modifier = Modifier.fillMaxWidth()) {
-                    Column(modifier = Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                        Text("Source Folders on This Phone", fontWeight = FontWeight.SemiBold)
-                        Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                            OutlinedButton(onClick = onPickFolder) { Text("+ Add Folder") }
-                            if (folderNames.isNotEmpty()) {
-                                OutlinedButton(onClick = onClearFolders) { Text("Clear") }
-                            }
+                CloudoraCard {
+                    StepperHeader(step = "3", title = "Schedule & Run")
+                    Spacer(Modifier.height(CloudoraSpacing.xs))
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                        verticalAlignment = Alignment.CenterVertically,
+                    ) {
+                        Column(modifier = Modifier.weight(1f).padding(end = CloudoraSpacing.sm)) {
+                            Text("Automatic 15-min backup", style = MaterialTheme.typography.bodyMedium, color = palette.text)
+                            Text(
+                                "WorkManager runs every 15 minutes when connected to Wi-Fi or mobile data.",
+                                style = MaterialTheme.typography.bodySmall,
+                                color = palette.muted,
+                            )
                         }
-                        Text("Watching: ${if (folderNames.isEmpty()) "None selected" else folderNames.joinToString(", ")}", style = MaterialTheme.typography.bodySmall)
-                        Text("Status: $workerStateText", fontWeight = FontWeight.Medium, color = MaterialTheme.colorScheme.primary)
-                        Text("Last run: $liveSummary", style = MaterialTheme.typography.bodySmall)
-                        Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween) {
-                            Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                                Switch(checked = enabled, onCheckedChange = {
-                                    enabled = it
-                                    prefs.saveBackupTarget(selectedDev, volume, targetDir, it)
-                                    onSchedule(it)
-                                })
-                                Text("Auto-backup (15m)", modifier = Modifier.padding(top = 12.dp))
-                            }
-                            Button(
-                                onClick = onBackupNow,
-                                enabled = isSignedIn && selectedDev.isNotBlank() && folderNames.isNotEmpty(),
-                            ) {
-                                Text("Backup Now")
-                            }
-                        }
+                        Switch(
+                            checked = enabled,
+                            onCheckedChange = {
+                                enabled = it
+                                prefs.saveBackupTarget(selectedDev, volume, targetDir, it)
+                                onSchedule(it)
+                            },
+                        )
                     }
+
+                    Spacer(Modifier.height(CloudoraSpacing.xs))
+                    Text("Last run: $liveSummary", style = MaterialTheme.typography.bodySmall, color = palette.muted)
+                    Spacer(Modifier.height(CloudoraSpacing.sm))
+                    CloudoraButton(
+                        text = "Backup Now",
+                        onClick = onBackupNow,
+                        enabled = isSignedIn && selectedDev.isNotBlank() && folderNames.isNotEmpty(),
+                        leadingIcon = Icons.Rounded.Backup,
+                        modifier = Modifier.fillMaxWidth(),
+                    )
                 }
             }
+        }
+    }
+
+    @Composable
+    private fun StepperHeader(step: String, title: String) {
+        val palette = CloudoraTheme.palette
+        Row(
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(CloudoraSpacing.xs),
+        ) {
+            Surface(
+                shape = CircleShape,
+                color = palette.accentSoft,
+                modifier = Modifier.size(26.dp),
+            ) {
+                Box(contentAlignment = Alignment.Center) {
+                    Text(step, style = MaterialTheme.typography.labelSmall, color = palette.accent)
+                }
+            }
+            Text(title, style = MaterialTheme.typography.titleMedium, color = palette.text)
         }
     }
 
@@ -835,86 +925,148 @@ class MainActivity : ComponentActivity() {
         currentUrl: String,
         isSignedIn: Boolean,
         updateState: UpdateUiState,
+        themePref: ThemePreference,
+        onSelectTheme: (ThemePreference) -> Unit,
         onCheckForUpdates: () -> Unit,
         onOpenUpdateDialog: () -> Unit,
         onSave: (String) -> Unit,
         onSignOut: () -> Unit,
     ) {
+        val palette = CloudoraTheme.palette
         var url by remember(currentUrl) { mutableStateOf(currentUrl.ifBlank { "https://" }) }
         val dlUri = prefs.getDownloadFolderUri()
         val dlName = remember(folderVersion, dlUri) {
             dlUri?.let { DocumentFile.fromTreeUri(this@MainActivity, it)?.name ?: it.lastPathSegment }
         }
 
-        Column(
-            modifier = Modifier.fillMaxSize().padding(20.dp),
-            verticalArrangement = Arrangement.spacedBy(12.dp),
+        LazyColumn(
+            modifier = Modifier.fillMaxSize().padding(horizontal = CloudoraSpacing.md),
+            contentPadding = PaddingValues(vertical = CloudoraSpacing.md),
+            verticalArrangement = Arrangement.spacedBy(CloudoraSpacing.md),
         ) {
-            Text("Server & Folder Settings", style = MaterialTheme.typography.headlineSmall, fontWeight = FontWeight.Bold)
-            OutlinedTextField(
-                value = url,
-                onValueChange = { url = it },
-                label = { Text("Render Server URL") },
-                placeholder = { Text("https://your-app.onrender.com") },
-                singleLine = true,
-                modifier = Modifier.fillMaxWidth(),
-            )
-            Button(enabled = url.startsWith("http"), onClick = { onSave(url) }, modifier = Modifier.fillMaxWidth()) {
-                Text("Save & Open Cloud")
+            item {
+                Text("Server & Settings", style = MaterialTheme.typography.headlineSmall, color = palette.text)
+            }
+
+            item {
+                Text("SERVER CONNECTION", style = MaterialTheme.typography.labelSmall, color = palette.muted)
+                Spacer(Modifier.height(CloudoraSpacing.xs))
+                CloudoraCard {
+                    OutlinedTextField(
+                        value = url,
+                        onValueChange = { url = it },
+                        label = { Text("Render Server URL") },
+                        placeholder = { Text("https://your-app.onrender.com") },
+                        singleLine = true,
+                        shape = ControlShape,
+                        modifier = Modifier.fillMaxWidth(),
+                    )
+                    Spacer(Modifier.height(CloudoraSpacing.sm))
+                    CloudoraButton(
+                        text = "Save & Open Cloud",
+                        enabled = url.startsWith("http"),
+                        onClick = { onSave(url) },
+                        modifier = Modifier.fillMaxWidth(),
+                    )
+                }
+            }
+
+            item {
+                Text("APPEARANCE", style = MaterialTheme.typography.labelSmall, color = palette.muted)
+                Spacer(Modifier.height(CloudoraSpacing.xs))
+                CloudoraCard {
+                    Text("Theme", style = MaterialTheme.typography.titleMedium, color = palette.text)
+                    Spacer(Modifier.height(CloudoraSpacing.xs))
+                    SegmentedControl(
+                        selected = themePref,
+                        options = listOf(
+                            SegmentedOption(ThemePreference.SYSTEM, "System"),
+                            SegmentedOption(ThemePreference.DARK, "Dark"),
+                            SegmentedOption(ThemePreference.LIGHT, "Light"),
+                        ),
+                        onSelect = onSelectTheme,
+                    )
+                }
+            }
+
+            item {
+                Text("DOWNLOADS", style = MaterialTheme.typography.labelSmall, color = palette.muted)
+                Spacer(Modifier.height(CloudoraSpacing.xs))
+                CloudoraCard {
+                    Text("Download Folder", style = MaterialTheme.typography.titleMedium, color = palette.text)
+                    Spacer(Modifier.height(4.dp))
+                    Text(
+                        text = dlName ?: "Ask where to save every time",
+                        style = MaterialTheme.typography.bodySmall,
+                        color = palette.muted,
+                    )
+                    Spacer(Modifier.height(CloudoraSpacing.sm))
+                    Row(horizontalArrangement = Arrangement.spacedBy(CloudoraSpacing.xs)) {
+                        CloudoraButton(
+                            text = "Select Folder",
+                            variant = ButtonVariant.Secondary,
+                            onClick = { downloadFolderPicker.launch(null) },
+                            height = 44.dp,
+                        )
+                        if (dlUri != null) {
+                            CloudoraButton(
+                                text = "Always Ask",
+                                variant = ButtonVariant.Ghost,
+                                height = 44.dp,
+                                onClick = {
+                                    prefs.setDownloadFolderUri(null)
+                                    folderVersion++
+                                },
+                            )
+                        }
+                    }
+                }
+            }
+
+            item {
+                Text("APP UPDATES", style = MaterialTheme.typography.labelSmall, color = palette.muted)
+                Spacer(Modifier.height(CloudoraSpacing.xs))
+                CloudoraCard {
+                    Text(
+                        text = "Installed: v${BuildConfig.VERSION_NAME} (${BuildConfig.VERSION_CODE})",
+                        style = MaterialTheme.typography.bodyMedium,
+                        color = palette.text,
+                    )
+                    updateState.statusMessage?.let { msg ->
+                        Spacer(Modifier.height(4.dp))
+                        Text(msg, style = MaterialTheme.typography.bodySmall, color = palette.accent2)
+                    }
+                    Spacer(Modifier.height(CloudoraSpacing.sm))
+                    Row(horizontalArrangement = Arrangement.spacedBy(CloudoraSpacing.xs)) {
+                        CloudoraButton(
+                            text = if (updateState.isChecking) "Checking..." else "Check for Updates",
+                            enabled = !updateState.isChecking,
+                            variant = ButtonVariant.Secondary,
+                            onClick = onCheckForUpdates,
+                            height = 44.dp,
+                        )
+                        if (updateState.availableRelease != null && !updateState.showDialog) {
+                            CloudoraButton(
+                                text = "View Update",
+                                onClick = onOpenUpdateDialog,
+                                height = 44.dp,
+                            )
+                        }
+                    }
+                }
             }
 
             if (isSignedIn) {
-                OutlinedButton(onClick = onSignOut, modifier = Modifier.fillMaxWidth()) {
-                    Text("Sign Out")
-                }
-            }
-
-            HorizontalDivider(modifier = Modifier.padding(vertical = 8.dp))
-            Text("Download Folder on This Phone", style = MaterialTheme.typography.titleMedium, fontWeight = FontWeight.SemiBold)
-            Text(
-                "Configured folder: ${dlName ?: "Ask where to save every time"}",
-                style = MaterialTheme.typography.bodySmall,
-                color = MaterialTheme.colorScheme.onSurfaceVariant,
-            )
-            Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                OutlinedButton(onClick = { downloadFolderPicker.launch(null) }) {
-                    Text("Select Download Folder")
-                }
-                if (dlUri != null) {
-                    OutlinedButton(onClick = {
-                        prefs.setDownloadFolderUri(null)
-                        folderVersion++
-                    }) {
-                        Text("Always Ask")
-                    }
-                }
-            }
-
-            HorizontalDivider(modifier = Modifier.padding(vertical = 8.dp))
-            Text("App Updates", style = MaterialTheme.typography.titleMedium, fontWeight = FontWeight.SemiBold)
-            Text(
-                "Installed version: v${BuildConfig.VERSION_NAME} (${BuildConfig.VERSION_CODE})",
-                style = MaterialTheme.typography.bodySmall,
-                color = MaterialTheme.colorScheme.onSurfaceVariant,
-            )
-            updateState.statusMessage?.let { msg ->
-                Text(
-                    msg,
-                    style = MaterialTheme.typography.bodySmall,
-                    color = MaterialTheme.colorScheme.primary,
-                )
-            }
-            Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                Button(
-                    onClick = onCheckForUpdates,
-                    enabled = !updateState.isChecking,
-                ) {
-                    Text(if (updateState.isChecking) "Checking..." else "Check for Updates")
-                }
-                if (updateState.availableRelease != null && !updateState.showDialog) {
-                    OutlinedButton(onClick = onOpenUpdateDialog) {
-                        Text("View Update")
-                    }
+                item {
+                    Text("ACCOUNT", style = MaterialTheme.typography.labelSmall, color = palette.muted)
+                    Spacer(Modifier.height(CloudoraSpacing.xs))
+                    CloudoraButton(
+                        text = "Sign Out",
+                        variant = ButtonVariant.Danger,
+                        leadingIcon = Icons.Rounded.Logout,
+                        onClick = onSignOut,
+                        modifier = Modifier.fillMaxWidth(),
+                    )
                 }
             }
         }

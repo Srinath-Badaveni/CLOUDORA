@@ -49,7 +49,7 @@ class ClientPrefs(context: Context) {
     }
 
     fun getTargetDevice(): String = prefs.getString("target_device", "") ?: ""
-    fun getTargetVolume(): String = prefs.getString("target_volume", "microsd") ?: "microsd"
+    fun getTargetVolume(): String = prefs.getString("target_volume", "internal") ?: "internal"
     fun getTargetDir(): String = prefs.getString("target_dir", "") ?: ""
     fun isBackupEnabled(): Boolean = prefs.getBoolean("backup_enabled", false)
 

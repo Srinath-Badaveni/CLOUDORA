@@ -561,15 +561,37 @@ class MainActivity : ComponentActivity() {
                             }
                         }
 
+                        val selectedDeviceObj = devices.firstOrNull { it.id == selectedDev }
+                        val intVol = selectedDeviceObj?.volumes?.firstOrNull { it.volumeKey == "internal" }
+                        val sdVol = selectedDeviceObj?.volumes?.firstOrNull { it.volumeKey == "microsd" }
+
                         Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                            FilterChip(selected = volume == "microsd", onClick = {
-                                volume = "microsd"
-                                prefs.saveBackupTarget(selectedDev, "microsd", targetDir, enabled)
-                            }, label = { Text("SD Card") })
-                            FilterChip(selected = volume == "internal", onClick = {
-                                volume = "internal"
-                                prefs.saveBackupTarget(selectedDev, "internal", targetDir, enabled)
-                            }, label = { Text("Internal Storage") })
+                            FilterChip(
+                                selected = volume == "internal",
+                                onClick = {
+                                    volume = "internal"
+                                    prefs.saveBackupTarget(selectedDev, "internal", targetDir, enabled)
+                                },
+                                label = {
+                                    Text(
+                                        if (intVol != null) "Internal (${intVol.status})"
+                                        else "Internal Storage"
+                                    )
+                                },
+                            )
+                            FilterChip(
+                                selected = volume == "microsd",
+                                onClick = {
+                                    volume = "microsd"
+                                    prefs.saveBackupTarget(selectedDev, "microsd", targetDir, enabled)
+                                },
+                                label = {
+                                    Text(
+                                        if (sdVol != null) "SD Card (${sdVol.status})"
+                                        else "SD Card"
+                                    )
+                                },
+                            )
                         }
 
                         OutlinedTextField(

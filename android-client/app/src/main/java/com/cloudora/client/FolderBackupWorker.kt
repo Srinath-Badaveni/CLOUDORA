@@ -44,6 +44,11 @@ class FolderBackupWorker(
         if (activeDeviceId != deviceId) {
             prefs.saveBackupTarget(activeDeviceId, volumeKey, customDir, prefs.isBackupEnabled())
         }
+        val targetVol = targetDev.volumes.firstOrNull { it.volumeKey == volumeKey }
+        if (targetVol != null && targetVol.status != "writable") {
+            prefs.setSummary("Paused: Redmi $volumeKey is ${targetVol.status}. Select a writable volume.")
+            return Result.success()
+        }
 
         var baseParent = ""
         if (customDir.isNotEmpty()) {

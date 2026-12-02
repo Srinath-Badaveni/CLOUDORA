@@ -1,19 +1,10 @@
 package com.cloudora.client
 
-import android.app.DownloadManager
-import android.content.Context
 import android.content.Intent
 import android.net.Uri
 import android.os.Bundle
-import android.os.Environment
-import android.webkit.CookieManager
-import android.webkit.URLUtil
-import android.webkit.ValueCallback
-import android.webkit.WebChromeClient
-import android.webkit.WebView
-import android.webkit.WebViewClient
+import android.provider.OpenableColumns
 import androidx.activity.ComponentActivity
-import androidx.activity.OnBackPressedCallback
 import androidx.activity.compose.setContent
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.foundation.layout.*
@@ -28,7 +19,6 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
-import androidx.compose.ui.viewinterop.AndroidView
 import androidx.documentfile.provider.DocumentFile
 import androidx.lifecycle.lifecycleScope
 import androidx.work.Constraints
@@ -36,34 +26,83 @@ import androidx.work.ExistingPeriodicWorkPolicy
 import androidx.work.NetworkType
 import androidx.work.OneTimeWorkRequestBuilder
 import androidx.work.PeriodicWorkRequestBuilder
+import androidx.work.WorkInfo
 import androidx.work.WorkManager
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import java.util.concurrent.TimeUnit
 
 class MainActivity : ComponentActivity() {
     private lateinit var prefs: ClientPrefs
-    private var fileChooserCb: ValueCallback<Array<Uri>>? = null
-    private var activeWebView: WebView? = null
     private var folderVersion by mutableIntStateOf(0)
-    private var pendingDownloadUrl: Pair<String, String>? = null // url to filename
-    private var downloadConfirmPrompt by mutableStateOf<Pair<String, String>?>(null)
+    private var pendingDownloadEntry: RemoteEntryDto? = null
+    private var pendingUploadTarget: Triple<String, String, String>? = null // deviceId, volume, path
+    private var onUploadCompleteCallback: (() -> Unit)? = null
+    private var uploadBannerState by mutableStateOf<String?>(null)
 
-    private val webFilePicker = registerForActivityResult(
+    private val nativeUploadPicker = registerForActivityResult(
         ActivityResultContracts.OpenMultipleDocuments()
-    ) { uris ->
-        fileChooserCb?.onReceiveValue(uris.toTypedArray())
-        fileChooserCb = null
+    ) { uris: List<Uri> ->
+        val target = pendingUploadTarget ?: return@registerForActivityResult
+        val cookie = prefs.getCookie() ?: return@registerForActivityResult
+        if (uris.isEmpty()) return@registerForActivityResult
+
+        lifecycleScope.launch(Dispatchers.IO) {
+            for ((idx, uri) in uris.withIndex()) {
+                val (name, size) = queryUriMeta(uri)
+                withContext(Dispatchers.Main) {
+                    uploadBannerState = "Uploading ${idx + 1}/${uris.size}: $name..."
+                }
+                CloudApiClient.uploadUriInChunks(
+                    context = this@MainActivity,
+                    serverUrl = prefs.getServerUrl(),
+                    cookie = cookie,
+                    deviceId = target.first,
+                    volumeKey = target.second,
+                    targetDir = target.third,
+                    fileName = name,
+                    totalSize = size,
+                    sourceUri = uri,
+                )
+            }
+            withContext(Dispatchers.Main) {
+                uploadBannerState = null
+                onUploadCompleteCallback?.invoke()
+            }
+        }
     }
 
     private val saveDownloadPicker = registerForActivityResult(
         ActivityResultContracts.CreateDocument("*/*")
     ) { destUri: Uri? ->
-        val pending = pendingDownloadUrl ?: return@registerForActivityResult
-        pendingDownloadUrl = null
-        if (destUri != null) {
-            downloadUrlToSafUri(pending.first, destUri)
+        val entry = pendingDownloadEntry ?: return@registerForActivityResult
+        pendingDownloadEntry = null
+        val cookie = prefs.getCookie() ?: return@registerForActivityResult
+        val devId = prefs.getTargetDevice()
+        if (destUri != null && devId.isNotBlank()) {
+            lifecycleScope.launch(Dispatchers.IO) {
+                CloudApiClient.downloadToUri(
+                    this@MainActivity,
+                    prefs.getServerUrl(),
+                    cookie,
+                    devId,
+                    entry.volumeKey,
+                    entry.relativePath,
+                    destUri,
+                )
+            }
+        }
+    }
+
+    private val backupFolderPicker = registerForActivityResult(
+        ActivityResultContracts.OpenDocumentTree()
+    ) { uri: Uri? ->
+        if (uri != null) {
+            contentResolver.takePersistableUriPermission(uri, Intent.FLAG_GRANT_READ_URI_PERMISSION)
+            prefs.addSourceUri(uri)
+            folderVersion++
         }
     }
 
@@ -78,31 +117,23 @@ class MainActivity : ComponentActivity() {
         }
     }
 
-    private val backupFolderPicker = registerForActivityResult(
-        ActivityResultContracts.OpenDocumentTree()
-    ) { uri: Uri? ->
-        if (uri != null) {
-            contentResolver.takePersistableUriPermission(uri, Intent.FLAG_GRANT_READ_URI_PERMISSION)
-            prefs.addSourceUri(uri)
-            folderVersion++
+    private fun queryUriMeta(uri: Uri): Pair<String, Long> {
+        var name = "upload.bin"
+        var size = 0L
+        contentResolver.query(uri, null, null, null, null)?.use { c ->
+            if (c.moveToFirst()) {
+                val nIdx = c.getColumnIndex(OpenableColumns.DISPLAY_NAME)
+                val sIdx = c.getColumnIndex(OpenableColumns.SIZE)
+                if (nIdx >= 0) name = c.getString(nIdx) ?: name
+                if (sIdx >= 0) size = c.getLong(sIdx)
+            }
         }
+        return Pair(name, size)
     }
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         prefs = ClientPrefs(this)
-
-        onBackPressedDispatcher.addCallback(this, object : OnBackPressedCallback(true) {
-            override fun handleOnBackPressed() {
-                val wv = activeWebView
-                if (wv != null && wv.canGoBack()) {
-                    wv.goBack()
-                } else {
-                    isEnabled = false
-                    onBackPressedDispatcher.onBackPressed()
-                }
-            }
-        })
 
         val darkColors = darkColorScheme(
             background = Color(0xFF0D1117),
@@ -115,7 +146,75 @@ class MainActivity : ComponentActivity() {
         setContent {
             MaterialTheme(colorScheme = darkColors) {
                 var serverUrl by remember { mutableStateOf(prefs.getServerUrl()) }
-                var selectedTab by remember { mutableIntStateOf(if (serverUrl.startsWith("http")) 0 else 2) }
+                var cookie by remember { mutableStateOf(prefs.getCookie()?.takeIf { it.isNotBlank() }) }
+                var selectedTab by remember { mutableIntStateOf(0) }
+
+                if (cookie == null || !serverUrl.startsWith("http")) {
+                    Surface(modifier = Modifier.fillMaxSize(), color = MaterialTheme.colorScheme.background) {
+                        SingleSignInScreen(
+                            initialServerUrl = serverUrl,
+                            initialEmail = prefs.getEmail(),
+                            onSignedIn = { url, newCookie, email ->
+                                prefs.setServerUrl(url)
+                                prefs.saveSession(email, newCookie)
+                                serverUrl = prefs.getServerUrl()
+                                cookie = newCookie
+                            },
+                        )
+                    }
+                    return@MaterialTheme
+                }
+
+                var devices by remember { mutableStateOf<List<DeviceDto>>(emptyList()) }
+                var activeDevId by remember { mutableStateOf(prefs.getTargetDevice()) }
+                var activeVolume by remember { mutableStateOf("internal") }
+                var currentPath by remember { mutableStateOf("") }
+                var entries by remember { mutableStateOf<List<RemoteEntryDto>>(emptyList()) }
+                var stale by remember { mutableStateOf(false) }
+                var loadingFiles by remember { mutableStateOf(false) }
+                var filesError by remember { mutableStateOf<String?>(null) }
+
+                var previewEntry by remember { mutableStateOf<RemoteEntryDto?>(null) }
+                var previewBytes by remember { mutableStateOf<ByteArray?>(null) }
+                var previewLoading by remember { mutableStateOf(false) }
+                var previewError by remember { mutableStateOf<String?>(null) }
+                var downloadPrompt by remember { mutableStateOf<RemoteEntryDto?>(null) }
+
+                fun reloadCloud() {
+                    val ck = cookie ?: return
+                    if (!serverUrl.startsWith("http")) return
+                    loadingFiles = true
+                    filesError = null
+                    lifecycleScope.launch(Dispatchers.IO) {
+                        val devs = CloudApiClient.getDevices(serverUrl, ck).getOrElse { emptyList() }
+                        val devId = activeDevId.ifBlank { devs.firstOrNull()?.id ?: "" }
+                        val listRes = if (devId.isNotBlank()) {
+                            CloudApiClient.listFiles(serverUrl, ck, devId, activeVolume, currentPath)
+                        } else {
+                            Result.failure(IllegalStateException("No Redmi device paired yet"))
+                        }
+                        withContext(Dispatchers.Main) {
+                            loadingFiles = false
+                            devices = devs
+                            if (activeDevId.isBlank() && devId.isNotBlank()) {
+                                activeDevId = devId
+                                prefs.saveBackupTarget(devId, prefs.getTargetVolume(), prefs.getTargetDir(), prefs.isBackupEnabled())
+                            }
+                            listRes.onSuccess { (list, isStale) ->
+                                entries = list
+                                stale = isStale
+                            }.onFailure { err ->
+                                filesError = err.message
+                            }
+                        }
+                    }
+                }
+
+                LaunchedEffect(cookie, serverUrl, activeVolume, currentPath) {
+                    if (cookie != null && serverUrl.startsWith("http")) {
+                        reloadCloud()
+                    }
+                }
 
                 Scaffold(
                     bottomBar = {
@@ -143,19 +242,93 @@ class MainActivity : ComponentActivity() {
                 ) { padding ->
                     Box(modifier = Modifier.padding(padding).fillMaxSize()) {
                         when (selectedTab) {
-                            0 -> CloudWebTab(
-                                serverUrl = serverUrl,
-                                onWebViewReady = { activeWebView = it },
-                                onFileChooser = { cb ->
-                                    fileChooserCb?.onReceiveValue(null)
-                                    fileChooserCb = cb
-                                    webFilePicker.launch(arrayOf("*/*"))
-                                },
-                                onGoSetup = { selectedTab = 2 },
-                            )
+                            0 -> {
+                                NativeCloudBrowserScreen(
+                                    serverUrl = serverUrl,
+                                    cookie = cookie ?: "",
+                                    devices = devices,
+                                    selectedDeviceId = activeDevId,
+                                    onSelectDevice = { activeDevId = it; currentPath = ""; reloadCloud() },
+                                    volumeKey = activeVolume,
+                                    onSelectVolume = { activeVolume = it; currentPath = "" },
+                                    currentPath = currentPath,
+                                    onNavigatePath = { currentPath = it },
+                                    entries = entries,
+                                    stale = stale,
+                                    loading = loadingFiles,
+                                    error = filesError,
+                                    uploadStatus = uploadBannerState,
+                                    onRefresh = { reloadCloud() },
+                                    onUploadClick = {
+                                        pendingUploadTarget = Triple(activeDevId, activeVolume, currentPath)
+                                        onUploadCompleteCallback = { reloadCloud() }
+                                        nativeUploadPicker.launch(arrayOf("*/*"))
+                                    },
+                                    onCreateFolder = { name ->
+                                        val ck = cookie ?: return@NativeCloudBrowserScreen
+                                        lifecycleScope.launch(Dispatchers.IO) {
+                                            CloudApiClient.createFolder(serverUrl, ck, activeDevId, activeVolume, currentPath, name)
+                                            withContext(Dispatchers.Main) { reloadCloud() }
+                                        }
+                                    },
+                                    onPreview = { item ->
+                                        previewEntry = item
+                                        previewBytes = null
+                                        previewError = null
+                                        if (item.mimeCategory == "image" || item.mimeCategory == "text") {
+                                            previewLoading = true
+                                            val ck = cookie ?: return@NativeCloudBrowserScreen
+                                            lifecycleScope.launch(Dispatchers.IO) {
+                                                val res = CloudApiClient.fetchPreviewBytes(serverUrl, ck, activeDevId, activeVolume, item.relativePath)
+                                                withContext(Dispatchers.Main) {
+                                                    previewLoading = false
+                                                    res.onSuccess { previewBytes = it }.onFailure { previewError = it.message }
+                                                }
+                                            }
+                                        }
+                                    },
+                                    onDownload = { item -> downloadPrompt = item },
+                                    onShare = { item ->
+                                        val ck = cookie ?: return@NativeCloudBrowserScreen
+                                        lifecycleScope.launch(Dispatchers.IO) {
+                                            val res = CloudApiClient.createEncryptedShare(serverUrl, ck, activeDevId, activeVolume, item.relativePath, item.name)
+                                            withContext(Dispatchers.Main) {
+                                                res.onSuccess { (url, pass) ->
+                                                    val sendIntent = Intent(Intent.ACTION_SEND).apply {
+                                                        type = "text/plain"
+                                                        putExtra(Intent.EXTRA_TEXT, "Cloudora Encrypted Share\nFile: ${item.name}\nLink: $url\nPasscode: $pass")
+                                                    }
+                                                    startActivity(Intent.createChooser(sendIntent, "Share Encrypted Link"))
+                                                }
+                                            }
+                                        }
+                                    },
+                                    onRename = { item, newName ->
+                                        val ck = cookie ?: return@NativeCloudBrowserScreen
+                                        lifecycleScope.launch(Dispatchers.IO) {
+                                            CloudApiClient.renameEntry(serverUrl, ck, activeDevId, activeVolume, item.relativePath, newName)
+                                            withContext(Dispatchers.Main) { reloadCloud() }
+                                        }
+                                    },
+                                    onDelete = { item ->
+                                        val ck = cookie ?: return@NativeCloudBrowserScreen
+                                        lifecycleScope.launch(Dispatchers.IO) {
+                                            CloudApiClient.deleteEntry(serverUrl, ck, activeDevId, activeVolume, item.relativePath)
+                                            withContext(Dispatchers.Main) { reloadCloud() }
+                                        }
+                                    },
+                                )
+                            }
                             1 -> AutoBackupTab(
                                 prefs = prefs,
+                                devices = devices,
+                                isSignedIn = cookie != null,
                                 folderVersion = folderVersion,
+                                onDevicesLoaded = { list, newCookie ->
+                                    devices = list
+                                    cookie = newCookie
+                                    if (activeDevId.isBlank() && list.isNotEmpty()) activeDevId = list.first().id
+                                },
                                 onPickFolder = { backupFolderPicker.launch(null) },
                                 onClearFolders = {
                                     prefs.clearSourceUris()
@@ -167,6 +340,7 @@ class MainActivity : ComponentActivity() {
                                         val c = Constraints.Builder().setRequiredNetworkType(NetworkType.CONNECTED).build()
                                         val req = PeriodicWorkRequestBuilder<FolderBackupWorker>(15, TimeUnit.MINUTES)
                                             .setConstraints(c)
+                                            .addTag("cloudora_backup_now")
                                             .build()
                                         wm.enqueueUniquePeriodicWork("cloudora_client_backup", ExistingPeriodicWorkPolicy.UPDATE, req)
                                     } else {
@@ -175,130 +349,78 @@ class MainActivity : ComponentActivity() {
                                 },
                                 onBackupNow = {
                                     val c = Constraints.Builder().setRequiredNetworkType(NetworkType.CONNECTED).build()
-                                    WorkManager.getInstance(this@MainActivity)
-                                        .enqueue(OneTimeWorkRequestBuilder<FolderBackupWorker>().setConstraints(c).build())
+                                    val req = OneTimeWorkRequestBuilder<FolderBackupWorker>()
+                                        .setConstraints(c)
+                                        .addTag("cloudora_backup_now")
+                                        .build()
+                                    WorkManager.getInstance(this@MainActivity).enqueue(req)
                                 },
                             )
                             2 -> ServerSetupTab(
                                 currentUrl = serverUrl,
+                                isSignedIn = cookie != null,
                                 onSave = { url ->
                                     prefs.setServerUrl(url)
                                     serverUrl = prefs.getServerUrl()
                                     selectedTab = 0
                                 },
+                                onSignOut = {
+                                    prefs.saveSession(prefs.getEmail(), "")
+                                    cookie = null
+                                },
                             )
                         }
                     }
                 }
-            }
-        }
-    }
 
-    @Composable
-    private fun CloudWebTab(
-        serverUrl: String,
-        onWebViewReady: (WebView) -> Unit,
-        onFileChooser: (ValueCallback<Array<Uri>>) -> Unit,
-        onGoSetup: () -> Unit,
-    ) {
-        if (!serverUrl.startsWith("http")) {
-            Column(
-                modifier = Modifier.fillMaxSize().padding(24.dp),
-                verticalArrangement = Arrangement.spacedBy(12.dp),
-            ) {
-                Text("Welcome to Cloudora", style = MaterialTheme.typography.headlineSmall, fontWeight = FontWeight.Bold)
-                Text("Enter your Render Cloudora URL to access all your Redmi files, photos, videos, and sharing.")
-                Button(onClick = onGoSetup) { Text("Set Render URL") }
-            }
-            return
-        }
-
-        AndroidView(
-            modifier = Modifier.fillMaxSize(),
-            factory = { ctx ->
-                WebView(ctx).apply {
-                    CookieManager.getInstance().setAcceptCookie(true)
-                    CookieManager.getInstance().setAcceptThirdPartyCookies(this, true)
-                    settings.javaScriptEnabled = true
-                    settings.domStorageEnabled = true
-                    settings.allowFileAccess = true
-                    webViewClient = WebViewClient()
-                    webChromeClient = object : WebChromeClient() {
-                        override fun onShowFileChooser(
-                            webView: WebView?,
-                            filePathCallback: ValueCallback<Array<Uri>>?,
-                            fileChooserParams: FileChooserParams?,
-                        ): Boolean {
-                            if (filePathCallback != null) {
-                                onFileChooser(filePathCallback)
-                                return true
-                            }
-                            return false
-                        }
-                    }
-                    setDownloadListener { url, _userAgent, contentDisposition, mimetype, _ ->
-                        // Never auto-download previews or without user confirmation
-                        if (url.contains("preview=1") || url.contains("preview=true")) return@setDownloadListener
-                        val fileName = URLUtil.guessFileName(url, contentDisposition, mimetype)
-                        downloadConfirmPrompt = Pair(url, fileName)
-                    }
-                    loadUrl(serverUrl)
-                    onWebViewReady(this)
-                }
-            },
-        )
-
-        downloadConfirmPrompt?.let { (dlUrl, dlName) ->
-            val savedDirUri = prefs.getDownloadFolderUri()
-            val savedDirName = savedDirUri?.let { DocumentFile.fromTreeUri(this@MainActivity, it)?.name }
-            AlertDialog(
-                onDismissRequest = { downloadConfirmPrompt = null },
-                title = { Text("Download File") },
-                text = {
-                    Text(
-                        if (savedDirName != null) "Save \"$dlName\" to configured folder \"$savedDirName\"?"
-                        else "Choose where to save \"$dlName\" on your Samsung phone."
+                previewEntry?.let { entry ->
+                    NativePreviewDialog(
+                        entry = entry,
+                        bytes = previewBytes,
+                        loading = previewLoading,
+                        error = previewError,
+                        onDownload = {
+                            previewEntry = null
+                            downloadPrompt = entry
+                        },
+                        onDismiss = { previewEntry = null },
                     )
-                },
-                confirmButton = {
-                    Button(onClick = {
-                        downloadConfirmPrompt = null
-                        if (savedDirUri != null) {
-                            val dir = DocumentFile.fromTreeUri(this@MainActivity, savedDirUri)
-                            val doc = dir?.createFile("application/octet-stream", dlName)
-                            if (doc != null) {
-                                downloadUrlToSafUri(dlUrl, doc.uri)
-                                return@Button
-                            }
-                        }
-                        pendingDownloadUrl = Pair(dlUrl, dlName)
-                        saveDownloadPicker.launch(dlName)
-                    }) {
-                        Text(if (savedDirName != null) "Save to $savedDirName" else "Choose Folder...")
-                    }
-                },
-                dismissButton = {
-                    TextButton(onClick = { downloadConfirmPrompt = null }) { Text("Cancel") }
-                },
-            )
-        }
-    }
+                }
 
-    private fun downloadUrlToSafUri(url: String, destUri: Uri) {
-        val cookie = CookieManager.getInstance().getCookie(url) ?: ""
-        lifecycleScope.launch(Dispatchers.IO) {
-            runCatching {
-                val client = okhttp3.OkHttpClient()
-                val req = okhttp3.Request.Builder()
-                    .url(url)
-                    .apply { if (cookie.isNotBlank()) header("Cookie", cookie) }
-                    .get()
-                    .build()
-                client.newCall(req).execute().use { resp ->
-                    val body = resp.body ?: return@use
-                    contentResolver.openOutputStream(destUri)?.use { out ->
-                        body.byteStream().use { input -> input.copyTo(out, 64 * 1024) }
-                    }
+                downloadPrompt?.let { entry ->
+                    val savedDirUri = prefs.getDownloadFolderUri()
+                    val savedDirName = savedDirUri?.let { DocumentFile.fromTreeUri(this@MainActivity, it)?.name }
+                    AlertDialog(
+                        onDismissRequest = { downloadPrompt = null },
+                        title = { Text("Save File") },
+                        text = {
+                            Text(
+                                if (savedDirName != null) "Save \"${entry.name}\" into \"$savedDirName\"?"
+                                else "Choose where to save \"${entry.name}\" on your phone."
+                            )
+                        },
+                        confirmButton = {
+                            Button(onClick = {
+                                downloadPrompt = null
+                                val ck = cookie ?: return@Button
+                                if (savedDirUri != null) {
+                                    val dir = DocumentFile.fromTreeUri(this@MainActivity, savedDirUri)
+                                    val doc = dir?.createFile("application/octet-stream", entry.name)
+                                    if (doc != null) {
+                                        lifecycleScope.launch(Dispatchers.IO) {
+                                            CloudApiClient.downloadToUri(this@MainActivity, serverUrl, ck, activeDevId, entry.volumeKey, entry.relativePath, doc.uri)
+                                        }
+                                        return@Button
+                                    }
+                                }
+                                pendingDownloadEntry = entry
+                                saveDownloadPicker.launch(entry.name)
+                            }) {
+                                Text(if (savedDirName != null) "Save to $savedDirName" else "Choose Folder...")
+                            }
+                        },
+                        dismissButton = { TextButton(onClick = { downloadPrompt = null }) { Text("Cancel") } },
+                    )
                 }
             }
         }
@@ -307,7 +429,10 @@ class MainActivity : ComponentActivity() {
     @Composable
     private fun AutoBackupTab(
         prefs: ClientPrefs,
+        devices: List<DeviceDto>,
+        isSignedIn: Boolean,
         folderVersion: Int,
+        onDevicesLoaded: (List<DeviceDto>, String) -> Unit,
         onPickFolder: () -> Unit,
         onClearFolders: () -> Unit,
         onSchedule: (Boolean) -> Unit,
@@ -316,19 +441,42 @@ class MainActivity : ComponentActivity() {
         var email by remember { mutableStateOf(prefs.getEmail()) }
         var password by remember { mutableStateOf("") }
         var totp by remember { mutableStateOf("") }
-        var devices by remember { mutableStateOf<List<Pair<String, String>>>(emptyList()) }
         var selectedDev by remember { mutableStateOf(prefs.getTargetDevice()) }
         var volume by remember { mutableStateOf(prefs.getTargetVolume()) }
         var targetDir by remember { mutableStateOf(prefs.getTargetDir()) }
         var enabled by remember { mutableStateOf(prefs.isBackupEnabled()) }
-        var status by remember { mutableStateOf<String?>(null) }
+        var authMsg by remember { mutableStateOf<String?>(null) }
         var loading by remember { mutableStateOf(false) }
+        var liveSummary by remember { mutableStateOf(prefs.getSummary()) }
+        var workerStateText by remember { mutableStateOf("Idle") }
+
+        // Poll WorkManager state & summary while tab is visible
+        LaunchedEffect(Unit) {
+            while (true) {
+                val infos = withContext(Dispatchers.IO) {
+                    WorkManager.getInstance(this@MainActivity).getWorkInfosByTag("cloudora_backup_now").get()
+                }
+                val latest = infos.lastOrNull()
+                workerStateText = when (latest?.state) {
+                    WorkInfo.State.RUNNING -> "Backing up..."
+                    WorkInfo.State.ENQUEUED -> "Queued (waiting for network)"
+                    WorkInfo.State.SUCCEEDED -> "Completed"
+                    WorkInfo.State.FAILED -> "Failed"
+                    else -> "Idle"
+                }
+                liveSummary = prefs.getSummary()
+                delay(2000)
+            }
+        }
 
         val folderNames = remember(folderVersion) {
             prefs.getSourceUris().map { u ->
                 DocumentFile.fromTreeUri(this@MainActivity, u)?.name ?: u.lastPathSegment ?: "Folder"
             }
         }
+
+        val targetDeviceName = devices.firstOrNull { it.id == selectedDev }?.deviceName ?: selectedDev.ifBlank { "Not selected" }
+        val volLabel = if (volume == "microsd") "SD Card" else "Internal Storage"
 
         LazyColumn(
             modifier = Modifier.fillMaxSize().padding(16.dp),
@@ -337,87 +485,116 @@ class MainActivity : ComponentActivity() {
             item {
                 Text("Auto-Backup to Redmi", style = MaterialTheme.typography.headlineSmall, fontWeight = FontWeight.Bold)
                 Text(
-                    "Automatically upload new photos & files from selected folders on this phone to your Redmi.",
+                    "New files in selected Samsung folders are backed up automatically while keeping their exact subfolder structure.",
                     style = MaterialTheme.typography.bodySmall,
                     color = MaterialTheme.colorScheme.onSurfaceVariant,
                 )
             }
-            item {
-                Card(modifier = Modifier.fillMaxWidth()) {
-                    Column(modifier = Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                        Text("1. Account", fontWeight = FontWeight.SemiBold)
-                        OutlinedTextField(value = email, onValueChange = { email = it }, label = { Text("Email") }, singleLine = true, modifier = Modifier.fillMaxWidth())
-                        OutlinedTextField(value = password, onValueChange = { password = it }, label = { Text("Password") }, singleLine = true, modifier = Modifier.fillMaxWidth())
-                        OutlinedTextField(value = totp, onValueChange = { totp = it }, label = { Text("2FA Code (if enabled)") }, singleLine = true, modifier = Modifier.fillMaxWidth())
-                        Button(
-                            enabled = !loading && prefs.getServerUrl().startsWith("http") && email.isNotBlank() && password.isNotBlank(),
-                            onClick = {
-                                loading = true
-                                status = null
-                                lifecycleScope.launch(Dispatchers.IO) {
-                                    val res = FolderBackupWorker.loginAndLoadDevices(prefs.getServerUrl(), email, password, totp)
-                                    withContext(Dispatchers.Main) {
-                                        loading = false
-                                        res.onSuccess { (cookie, list) ->
-                                            prefs.saveSession(email, cookie)
-                                            devices = list
-                                            if (selectedDev.isBlank() && list.isNotEmpty()) {
-                                                selectedDev = list.first().first
-                                                prefs.saveBackupTarget(selectedDev, volume, targetDir, enabled)
+
+            if (!isSignedIn || devices.isEmpty()) {
+                item {
+                    Card(modifier = Modifier.fillMaxWidth()) {
+                        Column(modifier = Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                            Text("1. Sign In & Load Redmi", fontWeight = FontWeight.SemiBold)
+                            OutlinedTextField(value = email, onValueChange = { email = it }, label = { Text("Email") }, singleLine = true, modifier = Modifier.fillMaxWidth())
+                            OutlinedTextField(value = password, onValueChange = { password = it }, label = { Text("Password") }, singleLine = true, modifier = Modifier.fillMaxWidth())
+                            OutlinedTextField(value = totp, onValueChange = { totp = it }, label = { Text("2FA Code (if enabled)") }, singleLine = true, modifier = Modifier.fillMaxWidth())
+                            Button(
+                                enabled = !loading && prefs.getServerUrl().startsWith("http") && email.isNotBlank() && password.isNotBlank(),
+                                onClick = {
+                                    loading = true
+                                    authMsg = null
+                                    lifecycleScope.launch(Dispatchers.IO) {
+                                        val loginRes = CloudApiClient.login(prefs.getServerUrl(), email, password, totp)
+                                        val devs = loginRes.getOrNull()?.let { ck ->
+                                            CloudApiClient.getDevices(prefs.getServerUrl(), ck).getOrNull()?.let { Pair(ck, it) }
+                                        }
+                                        withContext(Dispatchers.Main) {
+                                            loading = false
+                                            if (devs != null) {
+                                                prefs.saveSession(email, devs.first)
+                                                if (selectedDev.isBlank() && devs.second.isNotEmpty()) {
+                                                    selectedDev = devs.second.first().id
+                                                    prefs.saveBackupTarget(selectedDev, volume, targetDir, enabled)
+                                                }
+                                                onDevicesLoaded(devs.second, devs.first)
+                                                authMsg = "Connected! Found ${devs.second.size} Redmi device(s)."
+                                            } else {
+                                                authMsg = "Error: ${loginRes.exceptionOrNull()?.message}"
                                             }
-                                            status = "Signed in! Found ${list.size} Redmi device(s)."
-                                        }.onFailure { err ->
-                                            status = "Error: ${err.message}"
                                         }
                                     }
-                                }
-                            },
-                            modifier = Modifier.fillMaxWidth(),
-                        ) {
-                            Text(if (loading) "Signing in..." else "Sign In & Select Redmi")
+                                },
+                                modifier = Modifier.fillMaxWidth(),
+                            ) {
+                                Text(if (loading) "Connecting..." else "Sign In & Load Redmi")
+                            }
+                            authMsg?.let { Text(it, style = MaterialTheme.typography.bodySmall) }
                         }
-                        status?.let { Text(it, style = MaterialTheme.typography.bodySmall) }
                     }
                 }
             }
+
             item {
                 Card(modifier = Modifier.fillMaxWidth()) {
                     Column(modifier = Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                        Text("2. Folders & Destination", fontWeight = FontWeight.SemiBold)
-                        devices.forEach { (id, label) ->
+                        Text("Destination on Redmi", fontWeight = FontWeight.SemiBold)
+                        devices.forEach { d ->
                             Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                                RadioButton(selected = selectedDev == id, onClick = {
-                                    selectedDev = id
-                                    prefs.saveBackupTarget(id, volume, targetDir, enabled)
+                                RadioButton(selected = selectedDev == d.id, onClick = {
+                                    selectedDev = d.id
+                                    prefs.saveBackupTarget(d.id, volume, targetDir, enabled)
                                 })
-                                Text(label, modifier = Modifier.padding(top = 12.dp))
+                                Text("${d.deviceName} (${d.status})", modifier = Modifier.padding(top = 12.dp))
                             }
                         }
+
+                        Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                            FilterChip(selected = volume == "microsd", onClick = {
+                                volume = "microsd"
+                                prefs.saveBackupTarget(selectedDev, "microsd", targetDir, enabled)
+                            }, label = { Text("SD Card") })
+                            FilterChip(selected = volume == "internal", onClick = {
+                                volume = "internal"
+                                prefs.saveBackupTarget(selectedDev, "internal", targetDir, enabled)
+                            }, label = { Text("Internal Storage") })
+                        }
+
                         OutlinedTextField(
                             value = targetDir,
                             onValueChange = {
                                 targetDir = it
                                 prefs.saveBackupTarget(selectedDev, volume, it, enabled)
                             },
-                            label = { Text("Folder on Redmi") },
+                            label = { Text("Backup Root Folder on Redmi") },
                             singleLine = true,
                             modifier = Modifier.fillMaxWidth(),
                         )
+
+                        Card(colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surfaceVariant)) {
+                            Text(
+                                "Files will be saved on Redmi at:\n$targetDeviceName -> $volLabel / Cloudora / ${targetDir.ifBlank { "SamsungBackup" }} / <FolderName>",
+                                modifier = Modifier.padding(10.dp),
+                                style = MaterialTheme.typography.bodySmall,
+                            )
+                        }
+                    }
+                }
+            }
+
+            item {
+                Card(modifier = Modifier.fillMaxWidth()) {
+                    Column(modifier = Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                        Text("Source Folders on This Phone", fontWeight = FontWeight.SemiBold)
                         Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                            OutlinedButton(onClick = {
-                                val next = if (volume == "microsd") "internal" else "microsd"
-                                volume = next
-                                prefs.saveBackupTarget(selectedDev, next, targetDir, enabled)
-                            }) {
-                                Text("Volume: ${if (volume == "microsd") "SD Card" else "Internal"}")
-                            }
                             OutlinedButton(onClick = onPickFolder) { Text("+ Add Folder") }
                             if (folderNames.isNotEmpty()) {
                                 OutlinedButton(onClick = onClearFolders) { Text("Clear") }
                             }
                         }
-                        Text("Watching: ${if (folderNames.isEmpty()) "None" else folderNames.joinToString(", ")}", style = MaterialTheme.typography.bodySmall)
-                        Text("Last run: ${prefs.getSummary()}", style = MaterialTheme.typography.bodySmall)
+                        Text("Watching: ${if (folderNames.isEmpty()) "None selected" else folderNames.joinToString(", ")}", style = MaterialTheme.typography.bodySmall)
+                        Text("Status: $workerStateText", fontWeight = FontWeight.Medium, color = MaterialTheme.colorScheme.primary)
+                        Text("Last run: $liveSummary", style = MaterialTheme.typography.bodySmall)
                         Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween) {
                             Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                                 Switch(checked = enabled, onCheckedChange = {
@@ -429,7 +606,7 @@ class MainActivity : ComponentActivity() {
                             }
                             Button(
                                 onClick = onBackupNow,
-                                enabled = prefs.getCookie() != null && selectedDev.isNotBlank() && folderNames.isNotEmpty(),
+                                enabled = isSignedIn && selectedDev.isNotBlank() && folderNames.isNotEmpty(),
                             ) {
                                 Text("Backup Now")
                             }
@@ -443,37 +620,41 @@ class MainActivity : ComponentActivity() {
     @Composable
     private fun ServerSetupTab(
         currentUrl: String,
+        isSignedIn: Boolean,
         onSave: (String) -> Unit,
+        onSignOut: () -> Unit,
     ) {
         var url by remember(currentUrl) { mutableStateOf(currentUrl.ifBlank { "https://" }) }
+        val dlUri = prefs.getDownloadFolderUri()
+        val dlName = remember(folderVersion, dlUri) {
+            dlUri?.let { DocumentFile.fromTreeUri(this@MainActivity, it)?.name ?: it.lastPathSegment }
+        }
+
         Column(
             modifier = Modifier.fillMaxSize().padding(20.dp),
             verticalArrangement = Arrangement.spacedBy(12.dp),
         ) {
-            Text("Cloudora Server", style = MaterialTheme.typography.headlineSmall, fontWeight = FontWeight.Bold)
-            Text("Enter your Render Cloudora URL to connect this Samsung client app.", style = MaterialTheme.typography.bodySmall)
+            Text("Server & Folder Settings", style = MaterialTheme.typography.headlineSmall, fontWeight = FontWeight.Bold)
             OutlinedTextField(
                 value = url,
                 onValueChange = { url = it },
-                label = { Text("Render URL") },
+                label = { Text("Render Server URL") },
                 placeholder = { Text("https://your-app.onrender.com") },
                 singleLine = true,
                 modifier = Modifier.fillMaxWidth(),
             )
-            Button(
-                enabled = url.startsWith("http"),
-                onClick = { onSave(url) },
-                modifier = Modifier.fillMaxWidth(),
-            ) {
-                Text("Save & Open Cloudora")
+            Button(enabled = url.startsWith("http"), onClick = { onSave(url) }, modifier = Modifier.fillMaxWidth()) {
+                Text("Save & Open Cloud")
+            }
+
+            if (isSignedIn) {
+                OutlinedButton(onClick = onSignOut, modifier = Modifier.fillMaxWidth()) {
+                    Text("Sign Out")
+                }
             }
 
             HorizontalDivider(modifier = Modifier.padding(vertical = 8.dp))
-            Text("Download Folder Configuration", style = MaterialTheme.typography.titleMedium, fontWeight = FontWeight.SemiBold)
-            val dlUri = prefs.getDownloadFolderUri()
-            val dlName = remember(folderVersion, dlUri) {
-                dlUri?.let { DocumentFile.fromTreeUri(this@MainActivity, it)?.name ?: it.lastPathSegment }
-            }
+            Text("Download Folder on This Phone", style = MaterialTheme.typography.titleMedium, fontWeight = FontWeight.SemiBold)
             Text(
                 "Configured folder: ${dlName ?: "Ask where to save every time"}",
                 style = MaterialTheme.typography.bodySmall,

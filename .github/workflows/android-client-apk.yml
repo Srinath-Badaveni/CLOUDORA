@@ -110,22 +110,26 @@ jobs:
           export SHA NOTES
           python3 -c '
           import json, os
+          vn = os.environ["VN"]
+          vc = int(os.environ["VC"])
+          sha = os.environ["SHA"]
+          notes = os.environ["NOTES"]
           meta = {
               "appId": "com.cloudora.client",
               "tag": os.environ["TAG"],
-              "versionCode": int(os.environ["VC"]),
-              "versionName": os.environ["VN"],
+              "versionCode": vc,
+              "versionName": vn,
               "mandatory": os.environ["MANDATORY"] == "true",
               "apkFileName": "cloudora-client-release.apk",
-              "sha256": os.environ["SHA"],
-              "releaseNotes": os.environ["NOTES"],
+              "sha256": sha,
+              "releaseNotes": notes,
           }
           with open("release-out/update-metadata.json", "w") as f:
               json.dump(meta, f, indent=2)
           with open("release-out/release-notes.md", "w") as f:
-              f.write(f"### Cloudora Client v{os.environ[\"VN\"]} (versionCode: {os.environ[\"VC\"]})\n\n")
-              f.write(os.environ["NOTES"] + "\n\n")
-              f.write(f"**SHA-256:** `{os.environ[\"SHA\"]}`\n")
+              f.write(f"### Cloudora Client v{vn} (versionCode: {vc})\n\n")
+              f.write(notes + "\n\n")
+              f.write(f"**SHA-256:** `{sha}`\n")
           '
         env:
           TAG: ${{ steps.ver.outputs.tag }}

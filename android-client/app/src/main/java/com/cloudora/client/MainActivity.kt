@@ -23,6 +23,7 @@ import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.hapticfeedback.HapticFeedbackType
 import androidx.compose.ui.platform.LocalHapticFeedback
 import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.documentfile.provider.DocumentFile
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
@@ -40,6 +41,7 @@ import com.cloudora.client.ui.components.*
 import com.cloudora.client.ui.theme.CloudoraSpacing
 import com.cloudora.client.ui.theme.CloudoraTheme
 import com.cloudora.client.ui.theme.ControlShape
+import com.cloudora.client.ui.theme.TabularStyle
 import com.cloudora.client.ui.theme.ThemePreference
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
@@ -525,7 +527,7 @@ class MainActivity : ComponentActivity() {
                                 currentUrl = serverUrl,
                                 isSignedIn = cookie != null,
                                 devices = cloudState.devices,
-                                selectedDeviceId = cloudState.activeDevId,
+                                selectedDeviceId = cloudState.activeDeviceId,
                                 volumeKey = cloudState.activeVolume,
                                 onRefreshStatus = {
                                     val ck = cookie

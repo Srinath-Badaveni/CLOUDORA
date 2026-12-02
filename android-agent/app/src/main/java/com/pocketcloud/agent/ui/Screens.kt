@@ -10,6 +10,7 @@ import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
 import com.pocketcloud.agent.BuildConfig
 import com.pocketcloud.agent.network.AgentUiState
+import com.pocketcloud.agent.service.RemoteFileItem
 import com.pocketcloud.agent.storage.VolumeStatus
 import com.pocketcloud.agent.transfer.TransferRecordUi
 
@@ -410,6 +411,8 @@ fun ClientSyncScreen(
     onClearSources: () -> Unit,
     onSaveConfig: (deviceId: String, volume: String, dir: String, enabled: Boolean) -> Unit,
     onSyncNow: () -> Unit,
+    onBrowseFiles: (deviceId: String, volume: String, path: String, cb: (Result<List<RemoteFileItem>>) -> Unit) -> Unit,
+    onDownloadFile: (deviceId: String, volume: String, item: RemoteFileItem) -> Unit,
 ) {
     var serverUrl by remember(initialServerUrl) { mutableStateOf(initialServerUrl.ifBlank { "https://" }) }
     var email by remember(initialEmail) { mutableStateOf(initialEmail) }
@@ -422,6 +425,10 @@ fun ClientSyncScreen(
     var enabled by remember(syncEnabled) { mutableStateOf(syncEnabled) }
     var statusMsg by remember { mutableStateOf<String?>(null) }
     var loading by remember { mutableStateOf(false) }
+    var browsePath by remember { mutableStateOf("") }
+    var remoteItems by remember { mutableStateOf<List<RemoteFileItem>>(emptyList()) }
+    var browseError by remember { mutableStateOf<String?>(null) }
+    var loadingBrowse by remember { mutableStateOf(false) }
 
     LazyColumn(
         modifier = Modifier
@@ -537,6 +544,83 @@ fun ClientSyncScreen(
                             enabled = isLoggedIn && selectedDevice.isNotBlank() && sourceFolderNames.isNotEmpty(),
                         ) {
                             Text("Sync Now")
+                        }
+                    }
+                }
+            }
+        }
+
+        if (isLoggedIn && selectedDevice.isNotBlank()) {
+            item {
+                Card(modifier = Modifier.fillMaxWidth()) {
+                    Column(modifier = Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            horizontalArrangement = Arrangement.SpaceBetween,
+                        ) {
+                            Text("3. Browse Redmi Files", fontWeight = FontWeight.SemiBold)
+                            Button(
+                                enabled = !loadingBrowse,
+                                onClick = {
+                                    loadingBrowse = true
+                                    browseError = null
+                                    onBrowseFiles(selectedDevice, volume, browsePath) { res ->
+                                        loadingBrowse = false
+                                        res.onSuccess { remoteItems = it }
+                                            .onFailure { browseError = it.message }
+                                    }
+                                },
+                            ) {
+                                Text(if (loadingBrowse) "Loading..." else "Load Files")
+                            }
+                        }
+                        if (browsePath.isNotEmpty()) {
+                            Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                                OutlinedButton(onClick = {
+                                    val parent = browsePath.substringBeforeLast('/', "")
+                                    browsePath = parent
+                                    loadingBrowse = true
+                                    onBrowseFiles(selectedDevice, volume, parent) { res ->
+                                        loadingBrowse = false
+                                        res.onSuccess { remoteItems = it }
+                                            .onFailure { browseError = it.message }
+                                    }
+                                }) {
+                                    Text("Up")
+                                }
+                                Text("/$browsePath", modifier = Modifier.padding(top = 12.dp), style = MaterialTheme.typography.bodySmall)
+                            }
+                        }
+                        browseError?.let {
+                            Text(it, color = MaterialTheme.colorScheme.error, style = MaterialTheme.typography.bodySmall)
+                        }
+                        remoteItems.forEach { item ->
+                            Row(
+                                modifier = Modifier.fillMaxWidth(),
+                                horizontalArrangement = Arrangement.SpaceBetween,
+                            ) {
+                                TextButton(
+                                    onClick = {
+                                        if (item.isDir) {
+                                            browsePath = item.relativePath
+                                            loadingBrowse = true
+                                            onBrowseFiles(selectedDevice, volume, item.relativePath) { res ->
+                                                loadingBrowse = false
+                                                res.onSuccess { remoteItems = it }
+                                                    .onFailure { browseError = it.message }
+                                            }
+                                        }
+                                    },
+                                    modifier = Modifier.weight(1f),
+                                ) {
+                                    Text(if (item.isDir) "📁 ${item.name}" else "📄 ${item.name} (${formatBytes(item.size)})")
+                                }
+                                if (!item.isDir) {
+                                    OutlinedButton(onClick = { onDownloadFile(selectedDevice, volume, item) }) {
+                                        Text("Save")
+                                    }
+                                }
+                            }
                         }
                     }
                 }

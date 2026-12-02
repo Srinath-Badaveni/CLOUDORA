@@ -37,6 +37,7 @@ import com.pocketcloud.agent.security.CredentialStore
 import com.pocketcloud.agent.service.AgentForegroundService
 import com.pocketcloud.agent.service.BackupWorker
 import com.pocketcloud.agent.service.ClientSyncWorker
+import com.pocketcloud.agent.service.RemoteFileItem
 import com.pocketcloud.agent.storage.SafStorageAdapter
 import com.pocketcloud.agent.transfer.TransferEngine
 import com.pocketcloud.agent.ui.*
@@ -50,6 +51,29 @@ class MainActivity : ComponentActivity() {
     private lateinit var adapters: Map<String, SafStorageAdapter>
     private lateinit var pairingClient: PocketCloudClient
     private var pendingVolumeKey: String = "internal"
+    private var pendingDownload: Triple<String, String, RemoteFileItem>? = null
+
+    private val saveFileLauncher = registerForActivityResult(
+        ActivityResultContracts.CreateDocument("*/*")
+    ) { destUri: Uri? ->
+        val dl = pendingDownload ?: return@registerForActivityResult
+        pendingDownload = null
+        if (destUri != null) {
+            val cookie = credentialStore.getClientCookie() ?: return@registerForActivityResult
+            val serverUrl = credentialStore.getServerUrl()
+            lifecycleScope.launch(Dispatchers.IO) {
+                ClientSyncWorker.downloadRemoteFile(
+                    this@MainActivity,
+                    serverUrl,
+                    cookie,
+                    dl.first,
+                    dl.second,
+                    dl.third.relativePath,
+                    destUri,
+                )
+            }
+        }
+    }
 
     private val folderPickerLauncher = registerForActivityResult(
         ActivityResultContracts.OpenDocumentTree()
@@ -309,6 +333,27 @@ class MainActivity : ComponentActivity() {
                                             .build()
                                         WorkManager.getInstance(this@MainActivity)
                                             .enqueue(OneTimeWorkRequestBuilder<ClientSyncWorker>().setConstraints(constraints).build())
+                                    },
+                                    onBrowseFiles = { devId, vol, path, cb ->
+                                        val cookie = credentialStore.getClientCookie()
+                                        if (cookie == null) {
+                                            cb(Result.failure(IllegalStateException("Sign in first")))
+                                        } else {
+                                            lifecycleScope.launch(Dispatchers.IO) {
+                                                val res = ClientSyncWorker.listRemoteFiles(
+                                                    credentialStore.getServerUrl(),
+                                                    cookie,
+                                                    devId,
+                                                    vol,
+                                                    path,
+                                                )
+                                                withContext(Dispatchers.Main) { cb(res) }
+                                            }
+                                        }
+                                    },
+                                    onDownloadFile = { devId, vol, item ->
+                                        pendingDownload = Triple(devId, vol, item)
+                                        saveFileLauncher.launch(item.name)
                                     },
                                 )
                             }

@@ -1,6 +1,7 @@
 package com.pocketcloud.agent.service
 
 import android.content.Context
+import android.net.Uri
 import androidx.documentfile.provider.DocumentFile
 import androidx.work.CoroutineWorker
 import androidx.work.WorkerParameters
@@ -13,6 +14,14 @@ import org.json.JSONObject
 import java.net.URLEncoder
 import java.time.Instant
 import java.util.concurrent.TimeUnit
+
+data class RemoteFileItem(
+    val name: String,
+    val relativePath: String,
+    val isDir: Boolean,
+    val size: Long,
+    val mimeCategory: String,
+)
 
 class ClientSyncWorker(
     appContext: Context,
@@ -77,6 +86,78 @@ class ClientSyncWorker(
                     list
                 }
                 Pair(cookie, devices)
+            }
+        }
+
+        fun listRemoteFiles(
+            serverUrl: String,
+            cookie: String,
+            deviceId: String,
+            volumeKey: String,
+            path: String,
+        ): Result<List<RemoteFileItem>> {
+            val base = serverUrl.trim().trimEnd('/')
+            val url = "$base/api/files/list?deviceId=${URLEncoder.encode(deviceId, "UTF-8")}" +
+                "&volumeKey=${URLEncoder.encode(volumeKey, "UTF-8")}" +
+                "&path=${URLEncoder.encode(path, "UTF-8")}&pageSize=200"
+            return runCatching {
+                val req = Request.Builder().url(url).header("Cookie", cookie).get().build()
+                http.newCall(req).execute().use { resp ->
+                    val json = JSONObject(resp.body?.string() ?: "{}")
+                    if (!resp.isSuccessful) throw IllegalStateException(json.optString("error", "List failed (${resp.code})"))
+                    val arr = json.optJSONArray("entries")
+                    val out = mutableListOf<RemoteFileItem>()
+                    if (arr != null) {
+                        for (i in 0 until arr.length()) {
+                            val e = arr.getJSONObject(i)
+                            out.add(
+                                RemoteFileItem(
+                                    name = e.getString("name"),
+                                    relativePath = e.getString("relativePath"),
+                                    isDir = e.optBoolean("isDir", false),
+                                    size = e.optLong("size", 0L),
+                                    mimeCategory = e.optString("mimeCategory", "file"),
+                                )
+                            )
+                        }
+                    }
+                    out
+                }
+            }
+        }
+
+        fun downloadRemoteFile(
+            context: Context,
+            serverUrl: String,
+            cookie: String,
+            deviceId: String,
+            volumeKey: String,
+            relativePath: String,
+            destUri: Uri,
+        ): Result<Long> {
+            val base = serverUrl.trim().trimEnd('/')
+            val url = "$base/api/transfers/download?deviceId=${URLEncoder.encode(deviceId, "UTF-8")}" +
+                "&volumeKey=${URLEncoder.encode(volumeKey, "UTF-8")}" +
+                "&path=${URLEncoder.encode(relativePath, "UTF-8")}"
+            return runCatching {
+                val req = Request.Builder().url(url).header("Cookie", cookie).get().build()
+                http.newCall(req).execute().use { resp ->
+                    if (!resp.isSuccessful) throw IllegalStateException("Download failed (${resp.code})")
+                    val body = resp.body ?: throw IllegalStateException("Empty download body")
+                    var total = 0L
+                    context.contentResolver.openOutputStream(destUri)?.use { out ->
+                        body.byteStream().use { input ->
+                            val buf = ByteArray(64 * 1024)
+                            while (true) {
+                                val n = input.read(buf)
+                                if (n < 0) break
+                                out.write(buf, 0, n)
+                                total += n
+                            }
+                        }
+                    } ?: throw IllegalStateException("Cannot write destination file")
+                    total
+                }
             }
         }
     }

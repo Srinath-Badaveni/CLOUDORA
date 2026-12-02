@@ -3,6 +3,7 @@ export interface User {
   email: string;
   displayName: string;
   role: 'owner' | 'user' | 'viewer';
+  totpEnabled?: boolean;
 }
 
 export interface StorageVolume {

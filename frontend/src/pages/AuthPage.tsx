@@ -11,6 +11,8 @@ export const AuthPage: React.FC<Props> = ({ onAuthed }) => {
   const [initialized, setInitialized] = useState<boolean | null>(null);
   const [email, setEmail] = useState('');
   const [password, setPassword] = useState('');
+  const [totpCode, setTotpCode] = useState('');
+  const [needs2fa, setNeeds2fa] = useState(false);
   const [displayName, setDisplayName] = useState('');
   const [error, setError] = useState('');
   const [loading, setLoading] = useState(false);
@@ -35,11 +37,22 @@ export const AuthPage: React.FC<Props> = ({ onAuthed }) => {
     try {
       const endpoint = initialized === false ? '/api/auth/register' : '/api/auth/login';
       const payload =
-        initialized === false ? { email, password, displayName } : { email, password };
-      const data = await apiFetch<{ user: User }>(endpoint, {
+        initialized === false
+          ? { email, password, displayName }
+          : { email, password, ...(needs2fa ? { totpCode } : {}) };
+      const res = await fetch(endpoint, {
         method: 'POST',
+        credentials: 'include',
+        headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify(payload),
       });
+      const data = await res.json();
+      if (!res.ok) {
+        if (data?.requires2fa) {
+          setNeeds2fa(true);
+        }
+        throw new Error(data?.error || 'Authentication failed');
+      }
       onAuthed(data.user);
     } catch (err) {
       setError(err instanceof Error ? err.message : 'Authentication failed');
@@ -129,6 +142,23 @@ export const AuthPage: React.FC<Props> = ({ onAuthed }) => {
               style={{ width: '100%' }}
             />
           </div>
+
+          {needs2fa && initialized !== false && (
+            <div>
+              <label style={{ display: 'block', fontSize: '0.82rem', color: 'var(--muted)', marginBottom: 4 }}>
+                2FA Authenticator Code (6 digits)
+              </label>
+              <input
+                type="text"
+                inputMode="numeric"
+                required
+                value={totpCode}
+                onChange={(e) => setTotpCode(e.target.value)}
+                placeholder="123456"
+                style={{ width: '100%' }}
+              />
+            </div>
+          )}
 
           <button type="submit" className="btn-primary" disabled={loading || initialized === null} style={{ marginTop: 6 }}>
             <Lock size={14} style={{ verticalAlign: 'middle', marginRight: 6 }} />

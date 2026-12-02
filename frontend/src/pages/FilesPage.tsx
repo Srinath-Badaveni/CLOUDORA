@@ -293,7 +293,8 @@ export const FilesPage: React.FC<Props> = ({
   };
 
   const handleShare = async (entry: FileEntry) => {
-    const res = await apiFetch<{ token: string }>('/api/files/share', {
+    const customPass = prompt('Enter a Share Passcode (leave blank to auto-generate a secure passcode):') ?? '';
+    const res = await apiFetch<{ token: string; passcode: string }>('/api/files/share', {
       method: 'POST',
       body: JSON.stringify({
         deviceId,
@@ -301,19 +302,21 @@ export const FilesPage: React.FC<Props> = ({
         path: entry.relativePath,
         fileName: entry.name,
         expiresInHours: 24,
+        ...(customPass.trim() ? { passcode: customPass.trim() } : {}),
       }),
     });
     const url = `${window.location.origin}/api/share/${res.token}`;
+    const shareText = `Cloudora Encrypted Share\nFile: ${entry.name}\nLink: ${url}\nPasscode: ${res.passcode}`;
     if (navigator.share) {
       try {
-        await navigator.share({ title: entry.name, url });
+        await navigator.share({ title: entry.name, text: shareText });
         return;
       } catch {
         // fallback to clipboard
       }
     }
-    await navigator.clipboard.writeText(url);
-    alert(`Share link copied to clipboard (valid 24h):\n${url}`);
+    await navigator.clipboard.writeText(shareText);
+    alert(`Encrypted share link + passcode copied to clipboard:\n\n${shareText}`);
   };
 
   const selectedFiles = entries.filter((e) => selected.has(e.relativePath) && !e.isDir);
@@ -335,9 +338,10 @@ export const FilesPage: React.FC<Props> = ({
 
   const handleBulkShare = async () => {
     if (selectedFiles.length === 0) return;
+    const customPass = prompt('Enter a Passcode for these shared files (leave blank to auto-generate):') ?? '';
     const links: string[] = [];
     for (const f of selectedFiles) {
-      const res = await apiFetch<{ token: string }>('/api/files/share', {
+      const res = await apiFetch<{ token: string; passcode: string }>('/api/files/share', {
         method: 'POST',
         body: JSON.stringify({
           deviceId,
@@ -345,21 +349,22 @@ export const FilesPage: React.FC<Props> = ({
           path: f.relativePath,
           fileName: f.name,
           expiresInHours: 24,
+          ...(customPass.trim() ? { passcode: customPass.trim() } : {}),
         }),
       });
-      links.push(`${f.name}: ${window.location.origin}/api/share/${res.token}`);
+      links.push(`${f.name}\nLink: ${window.location.origin}/api/share/${res.token}\nPasscode: ${res.passcode}`);
     }
-    const text = links.join('\n');
+    const text = links.join('\n\n');
     if (navigator.share) {
       try {
-        await navigator.share({ title: `${selectedFiles.length} Cloudora files`, text });
+        await navigator.share({ title: `${selectedFiles.length} Cloudora encrypted files`, text });
         return;
       } catch {
         // fallback to clipboard
       }
     }
     await navigator.clipboard.writeText(text);
-    alert(`${selectedFiles.length} share link(s) copied to clipboard (valid 24h).`);
+    alert(`${selectedFiles.length} encrypted share link(s) + passcode(s) copied to clipboard.`);
   };
 
   const toggleSelectAll = () => {
@@ -395,14 +400,71 @@ export const FilesPage: React.FC<Props> = ({
 
   return (
     <div style={{ display: 'flex', flexDirection: 'column', gap: 14 }}>
-      <div className="card" style={{ display: 'flex', flexWrap: 'wrap', gap: 10, alignItems: 'center', justifyContent: 'space-between' }}>
-        <div style={{ display: 'flex', alignItems: 'center', gap: 12, flexWrap: 'wrap' }}>
-          <div className="pill-group">
+      <div className="card" style={{ display: 'flex', flexDirection: 'column', gap: 10, padding: '12px 14px' }}>
+        <div style={{ display: 'flex', gap: 8, alignItems: 'center' }}>
+          <div style={{ position: 'relative', flex: 1, minWidth: 0 }}>
+            <Search size={15} style={{ position: 'absolute', left: 11, top: '50%', transform: 'translateY(-50%)', color: 'var(--muted)' }} />
+            <input
+              type="text"
+              placeholder="Search files..."
+              value={search}
+              onChange={(e) => setSearch(e.target.value)}
+              style={{ width: '100%', paddingLeft: 34, paddingRight: search ? 30 : 10, paddingTop: 8, paddingBottom: 8, fontSize: '0.88rem' }}
+            />
+            {search && (
+              <button
+                type="button"
+                aria-label="Clear search"
+                onClick={() => setSearch('')}
+                style={{
+                  position: 'absolute',
+                  right: 4,
+                  top: '50%',
+                  transform: 'translateY(-50%)',
+                  background: 'transparent',
+                  color: 'var(--muted)',
+                  padding: 4,
+                }}
+              >
+                <X size={14} />
+              </button>
+            )}
+          </div>
+
+          <input
+            type="file"
+            multiple
+            ref={fileInputRef}
+            style={{ display: 'none' }}
+            onChange={(e) => handleUpload(e.target.files)}
+          />
+          <button className="btn-primary desktop-inline" disabled={!isOnline} onClick={() => fileInputRef.current?.click()} style={{ alignItems: 'center', gap: 6 }}>
+            <Upload size={14} />
+            <span>Upload</span>
+          </button>
+          <button className="btn-secondary" disabled={!isOnline} onClick={handleCreateFolder} title="New Folder" style={{ padding: '8px 10px' }}>
+            <FolderPlus size={15} />
+          </button>
+          <button
+            className="btn-secondary"
+            onClick={() => setLayout((l) => (l === 'list' ? 'grid' : 'list'))}
+            title={layout === 'list' ? 'Grid View' : 'List View'}
+            style={{ padding: '8px 10px' }}
+          >
+            {layout === 'list' ? <Grid size={15} /> : <List size={15} />}
+          </button>
+          <button className="btn-secondary" onClick={loadFiles} title="Refresh" style={{ padding: '8px 10px' }}>
+            <RefreshCw size={15} />
+          </button>
+        </div>
+
+        <div className="h-scroll-row">
+          <div className="pill-group" style={{ flexShrink: 0 }}>
             <button
               className={`pill-btn ${volumeKey === 'internal' ? 'active' : ''}`}
               onClick={() => { setVolumeKey('internal'); setCurrentPath(''); }}
             >
-              Internal Storage
+              Internal
             </button>
             <button
               className={`pill-btn ${volumeKey === 'microsd' ? 'active' : ''}`}
@@ -411,7 +473,8 @@ export const FilesPage: React.FC<Props> = ({
               SD Card
             </button>
           </div>
-          <div className="pill-group">
+
+          <div className="pill-group" style={{ flexShrink: 0 }}>
             {(
               [
                 ['all', 'All'],
@@ -429,7 +492,27 @@ export const FilesPage: React.FC<Props> = ({
               </button>
             ))}
           </div>
-          <label style={{ display: 'inline-flex', alignItems: 'center', gap: 6, fontSize: '0.8rem', color: 'var(--muted)', cursor: 'pointer' }}>
+
+          <select
+            value={sortBy}
+            onChange={(e) => setSortBy(e.target.value as typeof sortBy)}
+            style={{ padding: '6px 8px', fontSize: '0.8rem', flexShrink: 0 }}
+          >
+            <option value="name">Name</option>
+            <option value="size">Size</option>
+            <option value="modifiedAt">Modified</option>
+            <option value="type">Type</option>
+          </select>
+
+          <button
+            className="btn-secondary"
+            onClick={() => setSortOrder((o) => (o === 'asc' ? 'desc' : 'asc'))}
+            style={{ padding: '6px 9px', fontSize: '0.78rem', flexShrink: 0 }}
+          >
+            {sortOrder === 'asc' ? '↑' : '↓'}
+          </button>
+
+          <label className="desktop-inline" style={{ alignItems: 'center', gap: 5, fontSize: '0.78rem', color: 'var(--muted)', cursor: 'pointer', flexShrink: 0 }}>
             <input
               type="checkbox"
               checked={autoRetry}
@@ -438,53 +521,54 @@ export const FilesPage: React.FC<Props> = ({
                 localStorage.setItem('cloudora_auto_retry', String(e.target.checked));
               }}
             />
-            Auto-retry uploads
+            Auto-retry
           </label>
         </div>
 
-        <div style={{ display: 'flex', gap: 8, flexWrap: 'wrap' }}>
-          <input
-            type="file"
-            multiple
-            ref={fileInputRef}
-            style={{ display: 'none' }}
-            onChange={(e) => handleUpload(e.target.files)}
-          />
-          <button className="btn-primary" disabled={!isOnline} onClick={() => fileInputRef.current?.click()}>
-            <Upload size={14} style={{ verticalAlign: 'middle', marginRight: 6 }} />
-            Upload Files
-          </button>
-          <button className="btn-secondary" disabled={!isOnline} onClick={handleCreateFolder}>
-            <FolderPlus size={14} style={{ verticalAlign: 'middle', marginRight: 6 }} />
-            New Folder
-          </button>
-          {selected.size > 0 && (
-            <>
-              {selectedFiles.length > 0 && (
-                <>
-                  <button className="btn-secondary" disabled={!isOnline} onClick={handleBulkDownload}>
-                    <Download size={14} style={{ verticalAlign: 'middle', marginRight: 6 }} />
-                    Download ({selectedFiles.length})
-                  </button>
-                  <button className="btn-secondary" disabled={!isOnline} onClick={handleBulkShare}>
-                    <Share2 size={14} style={{ verticalAlign: 'middle', marginRight: 6 }} />
-                    Share ({selectedFiles.length})
-                  </button>
-                </>
-              )}
-              <button className="btn-danger" disabled={!isOnline} onClick={() => handleDelete(Array.from(selected))}>
-                <Trash2 size={14} style={{ verticalAlign: 'middle', marginRight: 6 }} />
-                Delete ({selected.size})
+        {(breadcrumbs.length > 0 || selected.size > 0) && (
+          <div style={{ display: 'flex', flexWrap: 'wrap', alignItems: 'center', justifyContent: 'space-between', gap: 8, borderTop: '1px solid var(--border)', paddingTop: 8 }}>
+            <div style={{ display: 'flex', alignItems: 'center', gap: 4, flexWrap: 'wrap', fontSize: '0.82rem' }}>
+              <button className="btn-secondary" style={{ padding: '3px 8px', fontSize: '0.78rem' }} onClick={() => setCurrentPath('')}>
+                {volumeKey === 'internal' ? 'Internal' : 'SD Card'}
               </button>
-              <button className="btn-secondary" onClick={() => setSelected(new Set())}>
-                Clear
-              </button>
-            </>
-          )}
-          <button className="btn-secondary" onClick={loadFiles} title="Refresh">
-            <RefreshCw size={14} />
-          </button>
-        </div>
+              {breadcrumbs.map((part, idx) => {
+                const pathUpTo = breadcrumbs.slice(0, idx + 1).join('/');
+                return (
+                  <React.Fragment key={pathUpTo}>
+                    <span style={{ color: 'var(--muted)' }}>/</span>
+                    <button className="btn-secondary" style={{ padding: '3px 8px', fontSize: '0.78rem' }} onClick={() => setCurrentPath(pathUpTo)}>
+                      {part}
+                    </button>
+                  </React.Fragment>
+                );
+              })}
+            </div>
+
+            {selected.size > 0 && (
+              <div style={{ display: 'flex', gap: 6, flexWrap: 'wrap' }}>
+                {selectedFiles.length > 0 && (
+                  <>
+                    <button className="btn-secondary" style={{ padding: '5px 9px', fontSize: '0.78rem' }} disabled={!isOnline} onClick={handleBulkDownload}>
+                      <Download size={13} style={{ verticalAlign: 'middle', marginRight: 4 }} />
+                      Download ({selectedFiles.length})
+                    </button>
+                    <button className="btn-secondary" style={{ padding: '5px 9px', fontSize: '0.78rem' }} disabled={!isOnline} onClick={handleBulkShare}>
+                      <Share2 size={13} style={{ verticalAlign: 'middle', marginRight: 4 }} />
+                      Share ({selectedFiles.length})
+                    </button>
+                  </>
+                )}
+                <button className="btn-danger" style={{ padding: '5px 9px', fontSize: '0.78rem' }} disabled={!isOnline} onClick={() => handleDelete(Array.from(selected))}>
+                  <Trash2 size={13} style={{ verticalAlign: 'middle', marginRight: 4 }} />
+                  Delete ({selected.size})
+                </button>
+                <button className="btn-secondary" style={{ padding: '5px 9px', fontSize: '0.78rem' }} onClick={() => setSelected(new Set())}>
+                  Clear
+                </button>
+              </div>
+            )}
+          </div>
+        )}
       </div>
 
       {uploadJobs.length > 0 && (
@@ -502,7 +586,7 @@ export const FilesPage: React.FC<Props> = ({
           {uploadJobs.map((job) => {
             const pct = job.file.size > 0 ? Math.min(100, Math.round((job.offset / job.file.size) * 100)) : 100;
             return (
-              <div key={job.id} style={{ background: 'rgba(6,10,19,0.7)', padding: 10, borderRadius: 10, border: '1px solid var(--border)' }}>
+              <div key={job.id} style={{ background: 'var(--surface-2)', padding: 10, borderRadius: 10, border: '1px solid var(--border)' }}>
                 <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', gap: 8, fontSize: '0.84rem' }}>
                   <span style={{ overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap', fontWeight: 500 }}>
                     {job.file.name}
@@ -572,81 +656,10 @@ export const FilesPage: React.FC<Props> = ({
       )}
 
       {error && (
-        <div className="card" style={{ borderColor: 'rgba(239,68,68,0.5)', color: '#fca5a5' }}>
+        <div className="card" style={{ borderColor: 'rgba(220,38,38,0.4)', color: 'var(--danger)' }}>
           {error}
         </div>
       )}
-
-      <div className="card" style={{ display: 'flex', flexDirection: 'column', gap: 12 }}>
-        <div style={{ display: 'flex', flexWrap: 'wrap', gap: 10, alignItems: 'center', justifyContent: 'space-between' }}>
-          <div style={{ position: 'relative', flex: '1 1 280px', minWidth: 220 }}>
-            <Search size={16} style={{ position: 'absolute', left: 12, top: '50%', transform: 'translateY(-50%)', color: 'var(--muted)' }} />
-            <input
-              type="text"
-              placeholder="Search files and folders by name..."
-              value={search}
-              onChange={(e) => setSearch(e.target.value)}
-              style={{ width: '100%', paddingLeft: 36, paddingRight: search ? 34 : 12, paddingTop: 10, paddingBottom: 10, fontSize: '0.9rem' }}
-            />
-            {search && (
-              <button
-                type="button"
-                aria-label="Clear search"
-                onClick={() => setSearch('')}
-                style={{
-                  position: 'absolute',
-                  right: 6,
-                  top: '50%',
-                  transform: 'translateY(-50%)',
-                  background: 'transparent',
-                  color: 'var(--muted)',
-                  padding: 4,
-                }}
-              >
-                <X size={15} />
-              </button>
-            )}
-          </div>
-
-          <div style={{ display: 'flex', gap: 8, alignItems: 'center', flexWrap: 'wrap' }}>
-            <select value={sortBy} onChange={(e) => setSortBy(e.target.value as typeof sortBy)}>
-              <option value="name">Sort: Name</option>
-              <option value="size">Sort: Size</option>
-              <option value="modifiedAt">Sort: Modified</option>
-              <option value="type">Sort: Type</option>
-            </select>
-            <button className="btn-secondary" onClick={() => setSortOrder((o) => (o === 'asc' ? 'desc' : 'asc'))}>
-              {sortOrder === 'asc' ? '↑ Asc' : '↓ Desc'}
-            </button>
-            <button
-              className="btn-secondary"
-              onClick={() => setLayout((l) => (l === 'list' ? 'grid' : 'list'))}
-              style={{ display: 'inline-flex', alignItems: 'center', gap: 6 }}
-            >
-              {layout === 'list' ? <Grid size={14} /> : <List size={14} />}
-              <span>{layout === 'list' ? 'Grid' : 'List'}</span>
-            </button>
-          </div>
-        </div>
-
-        <div style={{ display: 'flex', alignItems: 'center', gap: 6, flexWrap: 'wrap', fontSize: '0.85rem', borderTop: '1px solid var(--border)', paddingTop: 10 }}>
-          <span style={{ color: 'var(--muted)', fontSize: '0.78rem', marginRight: 4 }}>Path:</span>
-          <button className="btn-secondary" style={{ padding: '4px 10px' }} onClick={() => setCurrentPath('')}>
-            {volumeKey === 'internal' ? 'Internal' : 'microSD'}
-          </button>
-          {breadcrumbs.map((part, idx) => {
-            const pathUpTo = breadcrumbs.slice(0, idx + 1).join('/');
-            return (
-              <React.Fragment key={pathUpTo}>
-                <span style={{ color: 'var(--muted)' }}>/</span>
-                <button className="btn-secondary" style={{ padding: '4px 10px' }} onClick={() => setCurrentPath(pathUpTo)}>
-                  {part}
-                </button>
-              </React.Fragment>
-            );
-          })}
-        </div>
-      </div>
 
       <div
         className={`card ${isDragging ? 'drop-active' : ''}`}

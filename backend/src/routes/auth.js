@@ -5,8 +5,12 @@ import { col } from '../db/mongo.js';
 import { authLimiter } from '../middleware/rateLimit.js';
 import { requireAuth } from '../middleware/auth.js';
 import { logAudit } from '../utils/audit.js';
+import { decryptSecret, encryptSecret } from '../utils/cryptoBox.js';
+import { buildOtpAuthUri, generateTotpSecret, verifyTotp } from '../utils/totp.js';
 
 const router = Router();
+const MAX_FAILED_ATTEMPTS = 5;
+const LOCKOUT_MS = 15 * 60 * 1000; // 15 minutes
 
 router.get('/setup-status', async (_req, res) => {
   try {
@@ -60,6 +64,10 @@ router.post('/register', authLimiter, async (req, res) => {
       display_name: safeName,
       password_hash: passwordHash,
       role,
+      totp_enabled: false,
+      totp_secret_enc: null,
+      failed_login_attempts: 0,
+      locked_until: null,
       created_at: new Date(),
     });
 
@@ -76,7 +84,7 @@ router.post('/register', authLimiter, async (req, res) => {
     });
 
     return res.status(201).json({
-      user: { id: userId, email: normalizedEmail, displayName: safeName, role },
+      user: { id: userId, email: normalizedEmail, displayName: safeName, role, totpEnabled: false },
     });
   } catch (err) {
     console.error('[Auth] register error:', err);
@@ -86,7 +94,7 @@ router.post('/register', authLimiter, async (req, res) => {
 
 router.post('/login', authLimiter, async (req, res) => {
   try {
-    const { email, password } = req.body || {};
+    const { email, password, totpCode } = req.body || {};
     if (!email || !password || typeof email !== 'string' || typeof password !== 'string') {
       return res.status(400).json({ error: 'Email and password are required' });
     }
@@ -104,15 +112,67 @@ router.post('/login', authLimiter, async (req, res) => {
       return res.status(401).json({ error: 'Invalid email or password' });
     }
 
+    if (user.locked_until && new Date(user.locked_until).getTime() > Date.now()) {
+      const minsLeft = Math.ceil((new Date(user.locked_until).getTime() - Date.now()) / 60000);
+      return res.status(423).json({
+        error: `Account temporarily locked due to repeated failed attempts. Try again in ${minsLeft} minute(s).`,
+      });
+    }
+
     const valid = await argon2.verify(user.password_hash, password);
     if (!valid) {
+      const nextAttempts = (user.failed_login_attempts || 0) + 1;
+      const shouldLock = nextAttempts >= MAX_FAILED_ATTEMPTS;
+      await users.updateOne(
+        { id: user.id },
+        {
+          $set: {
+            failed_login_attempts: shouldLock ? 0 : nextAttempts,
+            locked_until: shouldLock ? new Date(Date.now() + LOCKOUT_MS) : null,
+          },
+        }
+      );
       await logAudit({
         userId: user.id,
-        eventType: 'LOGIN_FAILED',
+        eventType: shouldLock ? 'ACCOUNT_LOCKED' : 'LOGIN_FAILED',
         ipAddress: req.ip,
-        details: { email: normalizedEmail, reason: 'invalid_password' },
+        details: { email: normalizedEmail, attempts: nextAttempts },
       });
-      return res.status(401).json({ error: 'Invalid email or password' });
+      return res.status(shouldLock ? 423 : 401).json({
+        error: shouldLock
+          ? 'Too many failed logins. Account locked for 15 minutes.'
+          : 'Invalid email or password',
+      });
+    }
+
+    // Layer 3: Verify TOTP 2FA if enabled
+    if (user.totp_enabled && user.totp_secret_enc) {
+      if (!totpCode) {
+        return res.status(401).json({
+          requires2fa: true,
+          error: 'Two-factor authentication code required',
+        });
+      }
+      const secret = decryptSecret(user.totp_secret_enc);
+      if (!verifyTotp(secret, totpCode)) {
+        await logAudit({
+          userId: user.id,
+          eventType: 'LOGIN_2FA_FAILED',
+          ipAddress: req.ip,
+        });
+        return res.status(401).json({
+          requires2fa: true,
+          error: 'Invalid 2FA authenticator code',
+        });
+      }
+    }
+
+    // Reset failed attempts on successful login
+    if (user.failed_login_attempts > 0 || user.locked_until) {
+      await users.updateOne(
+        { id: user.id },
+        { $set: { failed_login_attempts: 0, locked_until: null } }
+      );
     }
 
     req.session.regenerate((err) => {
@@ -129,6 +189,7 @@ router.post('/login', authLimiter, async (req, res) => {
         userId: user.id,
         eventType: 'USER_LOGIN',
         ipAddress: req.ip,
+        details: { totpUsed: Boolean(user.totp_enabled) },
       });
 
       return res.json({
@@ -137,6 +198,7 @@ router.post('/login', authLimiter, async (req, res) => {
           email: user.email,
           displayName: user.display_name,
           role: user.role,
+          totpEnabled: Boolean(user.totp_enabled),
         },
       });
     });
@@ -158,18 +220,125 @@ router.post('/logout', requireAuth, (req, res) => {
   });
 });
 
-router.get('/me', (req, res) => {
+// Invalidate all active sessions for this user across all browsers/devices
+router.post('/logout-all', requireAuth, async (req, res) => {
+  try {
+    const userId = req.session.userId;
+    const sessionsCol = await col('sessions');
+    await sessionsCol.deleteMany({ session: { $regex: userId } }).catch(() => {});
+    await logAudit({ userId, eventType: 'ALL_SESSIONS_REVOKED', ipAddress: req.ip });
+    req.session.destroy(() => {
+      res.clearCookie('cloudora.sid');
+      res.json({ ok: true });
+    });
+  } catch {
+    res.status(500).json({ error: 'Failed to revoke sessions' });
+  }
+});
+
+router.get('/me', async (req, res) => {
   if (!req.session || !req.session.userId) {
     return res.status(401).json({ error: 'Not authenticated' });
   }
+  const users = await col('users');
+  const user = await users.findOne({ id: req.session.userId });
   return res.json({
     user: {
       id: req.session.userId,
       email: req.session.userEmail,
       displayName: req.session.displayName,
       role: req.session.userRole,
+      totpEnabled: Boolean(user?.totp_enabled),
     },
   });
+});
+
+// 2FA Setup
+router.post('/2fa/setup', requireAuth, async (req, res) => {
+  try {
+    const secret = generateTotpSecret();
+    const users = await col('users');
+    await users.updateOne(
+      { id: req.session.userId },
+      { $set: { totp_pending_secret_enc: encryptSecret(secret) } }
+    );
+    const otpauthUri = buildOtpAuthUri(req.session.userEmail, secret, 'Cloudora');
+    return res.json({ secret, otpauthUri });
+  } catch {
+    return res.status(500).json({ error: 'Failed to initialize 2FA setup' });
+  }
+});
+
+router.post('/2fa/verify', requireAuth, async (req, res) => {
+  try {
+    const { code } = req.body || {};
+    const users = await col('users');
+    const user = await users.findOne({ id: req.session.userId });
+    if (!user?.totp_pending_secret_enc) {
+      return res.status(400).json({ error: 'No pending 2FA setup found' });
+    }
+    const secret = decryptSecret(user.totp_pending_secret_enc);
+    if (!verifyTotp(secret, code)) {
+      return res.status(400).json({ error: 'Invalid 6-digit authenticator code' });
+    }
+    await users.updateOne(
+      { id: req.session.userId },
+      {
+        $set: {
+          totp_enabled: true,
+          totp_secret_enc: user.totp_pending_secret_enc,
+          totp_pending_secret_enc: null,
+        },
+      }
+    );
+    await logAudit({ userId: req.session.userId, eventType: '2FA_ENABLED', ipAddress: req.ip });
+    return res.json({ ok: true, totpEnabled: true });
+  } catch {
+    return res.status(500).json({ error: 'Failed to enable 2FA' });
+  }
+});
+
+router.post('/2fa/disable', requireAuth, async (req, res) => {
+  try {
+    const { password, code } = req.body || {};
+    const users = await col('users');
+    const user = await users.findOne({ id: req.session.userId });
+    if (!user) return res.status(404).json({ error: 'User not found' });
+
+    const passOk = await argon2.verify(user.password_hash, String(password || ''));
+    if (!passOk) return res.status(401).json({ error: 'Invalid password' });
+
+    if (user.totp_enabled && user.totp_secret_enc) {
+      const secret = decryptSecret(user.totp_secret_enc);
+      if (!verifyTotp(secret, code)) {
+        return res.status(401).json({ error: 'Invalid 2FA code' });
+      }
+    }
+
+    await users.updateOne(
+      { id: req.session.userId },
+      { $set: { totp_enabled: false, totp_secret_enc: null } }
+    );
+    await logAudit({ userId: req.session.userId, eventType: '2FA_DISABLED', ipAddress: req.ip });
+    return res.json({ ok: true, totpEnabled: false });
+  } catch {
+    return res.status(500).json({ error: 'Failed to disable 2FA' });
+  }
+});
+
+// Recent security audit logs for the authenticated owner
+router.get('/audit-logs', requireAuth, async (req, res) => {
+  try {
+    const auditCol = await col('audit_logs');
+    const logs = await auditCol
+      .find({ user_id: req.session.userId })
+      .sort({ created_at: -1 })
+      .limit(25)
+      .toArray();
+    return res.json({ logs });
+  } catch {
+    return res.status(500).json({ error: 'Failed to load audit logs' });
+  }
 });
 
 export default router;

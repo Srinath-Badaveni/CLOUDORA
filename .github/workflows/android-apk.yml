@@ -11,7 +11,7 @@ on:
       mandatory:
         description: 'Mark this release as a mandatory update'
         required: false
-        default: 'false'
+        default: false
         type: boolean
       release_notes:
         description: 'Optional custom release notes'

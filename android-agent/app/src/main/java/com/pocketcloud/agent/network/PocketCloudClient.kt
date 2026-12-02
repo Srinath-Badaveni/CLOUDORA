@@ -384,28 +384,30 @@ class PocketCloudClient(
 
             Protocol.DOWNLOAD_REQUEST -> {
                 val tid = msg.getString("transferId")
-                runCatching {
-                    transferEngine.streamDownload(
-                        transferId = tid,
-                        requestId = requestId,
-                        deviceId = creds.deviceId,
-                        volumeKey = msg.getString("volumeKey"),
-                        relPath = msg.getString("path"),
-                        chunkSize = msg.optInt("chunkSize", 4 * 1024 * 1024),
-                        ws = ws,
-                    )
-                }.onFailure { err ->
-                    ws.send(
-                        JSONObject().apply {
-                            put("protocolVersion", Protocol.VERSION)
-                            put("type", Protocol.DOWNLOAD_COMPLETE)
-                            put("requestId", requestId)
-                            put("transferId", tid)
-                            put("deviceId", creds.deviceId)
-                            put("status", "error")
-                            put("error", err.message ?: "Download failed")
-                        }.toString()
-                    )
+                scope.launch(Dispatchers.IO) {
+                    runCatching {
+                        transferEngine.streamDownload(
+                            transferId = tid,
+                            requestId = requestId,
+                            deviceId = creds.deviceId,
+                            volumeKey = msg.getString("volumeKey"),
+                            relPath = msg.getString("path"),
+                            chunkSize = msg.optInt("chunkSize", 4 * 1024 * 1024),
+                            ws = ws,
+                        )
+                    }.onFailure { err ->
+                        ws.send(
+                            JSONObject().apply {
+                                put("protocolVersion", Protocol.VERSION)
+                                put("type", Protocol.DOWNLOAD_COMPLETE)
+                                put("requestId", requestId)
+                                put("transferId", tid)
+                                put("deviceId", creds.deviceId)
+                                put("status", "error")
+                                put("error", err.message ?: "Download failed")
+                            }.toString()
+                        )
+                    }
                 }
             }
         }

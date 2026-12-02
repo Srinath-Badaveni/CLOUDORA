@@ -85,7 +85,21 @@ router.get('/list', requireAuth, async (req, res) => {
       });
 
       if (rpcRes.status !== 'ok') {
-        return res.status(400).json({ error: rpcRes.error || 'Failed to list files', errorCode: rpcRes.errorCode });
+        const errMsg = rpcRes.error || 'Failed to list files';
+        if (/not mounted|not accessible|permission/i.test(errMsg)) {
+          return res.json({
+            stale: false,
+            deviceOnline: true,
+            volumeUnavailable: true,
+            volumeError: errMsg,
+            volumeKey,
+            path: cleanPath,
+            entries: [],
+            totalCount: 0,
+            volumeStatus: 'permission_required',
+          });
+        }
+        return res.status(400).json({ error: errMsg, errorCode: rpcRes.errorCode });
       }
 
       if (!search && (Number(page) || 1) === 1) {

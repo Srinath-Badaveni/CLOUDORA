@@ -79,7 +79,15 @@ export const FilesPage: React.FC<Props> = ({
         sortBy,
         sortOrder,
       });
-      const data = await apiFetch<{ entries: FileEntry[]; stale: boolean }>(`/api/files/list?${qs.toString()}`);
+      const data = await apiFetch<{
+        entries: FileEntry[];
+        stale: boolean;
+        volumeUnavailable?: boolean;
+        volumeError?: string;
+      }>(`/api/files/list?${qs.toString()}`);
+      if (data.volumeUnavailable && data.volumeError) {
+        setError(data.volumeError);
+      }
       let list = data.entries || [];
       if (categoryFilter) {
         list = list.filter((e) => {
@@ -327,12 +335,21 @@ export const FilesPage: React.FC<Props> = ({
   return (
     <div style={{ display: 'flex', flexDirection: 'column', gap: 14 }}>
       <div className="card" style={{ display: 'flex', flexWrap: 'wrap', gap: 10, alignItems: 'center', justifyContent: 'space-between' }}>
-        <div style={{ display: 'flex', alignItems: 'center', gap: 10, flexWrap: 'wrap' }}>
-          <h3 style={{ margin: 0 }}>{title}</h3>
-          <select value={volumeKey} onChange={(e) => { setVolumeKey(e.target.value as 'internal' | 'microsd'); setCurrentPath(''); }}>
-            <option value="internal">Internal Storage</option>
-            <option value="microsd">Portable microSD</option>
-          </select>
+        <div style={{ display: 'flex', alignItems: 'center', gap: 12, flexWrap: 'wrap' }}>
+          <div className="pill-group">
+            <button
+              className={`pill-btn ${volumeKey === 'internal' ? 'active' : ''}`}
+              onClick={() => { setVolumeKey('internal'); setCurrentPath(''); }}
+            >
+              Internal Storage
+            </button>
+            <button
+              className={`pill-btn ${volumeKey === 'microsd' ? 'active' : ''}`}
+              onClick={() => { setVolumeKey('microsd'); setCurrentPath(''); }}
+            >
+              SD Card
+            </button>
+          </div>
           <label style={{ display: 'inline-flex', alignItems: 'center', gap: 6, fontSize: '0.8rem', color: 'var(--muted)', cursor: 'pointer' }}>
             <input
               type="checkbox"
@@ -608,7 +625,14 @@ export const FilesPage: React.FC<Props> = ({
                   {e.isDir ? (
                     <Folder size={44} color="#60a5fa" />
                   ) : e.mimeCategory === 'image' && isOnline ? (
-                    <img src={downloadUrl(e, true)} alt={e.name} loading="lazy" />
+                    <img
+                      src={downloadUrl(e, true)}
+                      alt={e.name}
+                      loading="lazy"
+                      onError={(ev) => {
+                        (ev.currentTarget as HTMLImageElement).style.display = 'none';
+                      }}
+                    />
                   ) : e.mimeCategory === 'video' && isOnline ? (
                     <>
                       <video src={downloadUrl(e, true)} muted preload="metadata" />

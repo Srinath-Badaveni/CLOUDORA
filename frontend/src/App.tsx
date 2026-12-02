@@ -1,7 +1,7 @@
 import React, { useCallback, useEffect, useState } from 'react';
 import {
-  ArrowUpDown, Clock, Database, Download, FileText, FolderOpen, HardDrive, Home, Image,
-  LayoutDashboard, LogOut, RefreshCw, Settings, Share2, Smartphone, User as UserIcon, Video, Wifi, WifiOff,
+  ArrowUpDown, Download, FolderOpen, Home,
+  LayoutDashboard, LogOut, RefreshCw, Settings, Share2, Smartphone, User as UserIcon, Wifi, WifiOff,
 } from 'lucide-react';
 import { apiFetch } from './api/client';
 import { usePwa } from './hooks/usePwa';
@@ -116,37 +116,13 @@ export const App: React.FC = () => {
     return <AuthPage onAuthed={(u) => setUser(u)} />;
   }
 
-  const navGroups: { title: string; items: { id: Tab; label: string; icon: React.ReactNode }[] }[] = [
-    {
-      title: 'Overview',
-      items: [{ id: 'dashboard', label: 'Dashboard', icon: <LayoutDashboard size={16} /> }],
-    },
-    {
-      title: 'Storage',
-      items: [
-        { id: 'files', label: 'My Files', icon: <FolderOpen size={16} /> },
-        { id: 'internal', label: 'Internal Storage', icon: <HardDrive size={16} /> },
-        { id: 'microsd', label: 'SD Card', icon: <Database size={16} /> },
-        { id: 'recent', label: 'Recent Files', icon: <Clock size={16} /> },
-      ],
-    },
-    {
-      title: 'Media',
-      items: [
-        { id: 'photos', label: 'Photos', icon: <Image size={16} /> },
-        { id: 'videos', label: 'Videos', icon: <Video size={16} /> },
-        { id: 'documents', label: 'Documents', icon: <FileText size={16} /> },
-      ],
-    },
-    {
-      title: 'System',
-      items: [
-        { id: 'transfers', label: 'Upload Manager', icon: <ArrowUpDown size={16} /> },
-        { id: 'shares', label: 'Shared Files', icon: <Share2 size={16} /> },
-        { id: 'devices', label: 'Device Management', icon: <Smartphone size={16} /> },
-        { id: 'settings', label: 'Settings', icon: <Settings size={16} /> },
-      ],
-    },
+  const navItems: { id: Tab; label: string; icon: React.ReactNode }[] = [
+    { id: 'dashboard', label: 'Dashboard', icon: <LayoutDashboard size={17} /> },
+    { id: 'files', label: 'My Files', icon: <FolderOpen size={17} /> },
+    { id: 'transfers', label: 'Transfers', icon: <ArrowUpDown size={17} /> },
+    { id: 'shares', label: 'Shared', icon: <Share2 size={17} /> },
+    { id: 'devices', label: 'Devices', icon: <Smartphone size={17} /> },
+    { id: 'settings', label: 'Settings', icon: <Settings size={17} /> },
   ];
 
   const primaryDevice = devices.find((d) => d.status !== 'revoked') || devices[0];
@@ -159,20 +135,15 @@ export const App: React.FC = () => {
           <span>Cloudora</span>
         </div>
 
-        {navGroups.map((group) => (
-          <React.Fragment key={group.title}>
-            <div className="nav-section">{group.title}</div>
-            {group.items.map((item) => (
-              <button
-                key={item.id}
-                className={`nav-item ${tab === item.id ? 'active' : ''}`}
-                onClick={() => setTab(item.id)}
-              >
-                {item.icon}
-                <span>{item.label}</span>
-              </button>
-            ))}
-          </React.Fragment>
+        {navItems.map((item) => (
+          <button
+            key={item.id}
+            className={`nav-item ${tab === item.id ? 'active' : ''}`}
+            onClick={() => setTab(item.id)}
+          >
+            {item.icon}
+            <span>{item.label}</span>
+          </button>
         ))}
 
         <div style={{ flex: 1 }} />

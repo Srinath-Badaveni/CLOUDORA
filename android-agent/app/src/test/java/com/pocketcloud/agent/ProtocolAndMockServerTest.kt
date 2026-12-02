@@ -90,6 +90,8 @@ class ProtocolAndMockServerTest {
         assertEquals("redmi-test-01", registeredDeviceId)
 
         ws.close(1000, "done")
-        server.shutdown()
+        client.dispatcher.executorService.shutdown()
+        client.connectionPool.evictAll()
+        runCatching { server.shutdown() }
     }
 }

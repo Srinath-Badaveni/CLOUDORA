@@ -1,7 +1,7 @@
 import React, { useCallback, useEffect, useRef, useState } from 'react';
 import {
   AlertTriangle, Download, Eye, File, FileText, Folder, FolderPlus, Grid, List,
-  Move, Pause, Pencil, Play, RefreshCw, RotateCcw, Search, Share2, Trash2, Upload, XCircle,
+  Move, Pause, Pencil, Play, RefreshCw, RotateCcw, Search, Share2, Trash2, Upload, X, XCircle,
 } from 'lucide-react';
 import { apiFetch, formatBytes, formatTime } from '../api/client';
 import { Device, FileEntry } from '../types';
@@ -36,6 +36,9 @@ export const FilesPage: React.FC<Props> = ({
   const activeDevices = devices.filter((d) => d.status !== 'revoked');
   const [deviceId, setDeviceId] = useState(initialDeviceId || activeDevices[0]?.id || '');
   const [volumeKey, setVolumeKey] = useState<'internal' | 'microsd'>(initialVolume);
+  const [activeCategory, setActiveCategory] = useState<'all' | 'image' | 'video' | 'document'>(
+    categoryFilter || 'all'
+  );
   const [currentPath, setCurrentPath] = useState('');
   const [entries, setEntries] = useState<FileEntry[]>([]);
   const [stale, setStale] = useState(false);
@@ -57,8 +60,12 @@ export const FilesPage: React.FC<Props> = ({
   const pausedJobsRef = useRef<Set<string>>(new Set());
 
   useEffect(() => {
-    setLayout(categoryFilter === 'image' || categoryFilter === 'video' ? 'grid' : 'list');
+    setActiveCategory(categoryFilter || 'all');
   }, [categoryFilter]);
+
+  useEffect(() => {
+    setLayout(activeCategory === 'image' || activeCategory === 'video' ? 'grid' : 'list');
+  }, [activeCategory]);
 
   useEffect(() => {
     if (!deviceId && activeDevices[0]?.id) {
@@ -89,13 +96,13 @@ export const FilesPage: React.FC<Props> = ({
         setError(data.volumeError);
       }
       let list = data.entries || [];
-      if (categoryFilter) {
+      if (activeCategory !== 'all') {
         list = list.filter((e) => {
           if (e.isDir) return true;
-          if (categoryFilter === 'document') {
+          if (activeCategory === 'document') {
             return ['pdf', 'text', 'document'].includes(e.mimeCategory);
           }
-          return e.mimeCategory === categoryFilter;
+          return e.mimeCategory === activeCategory;
         });
       }
       setEntries(list);
@@ -106,7 +113,7 @@ export const FilesPage: React.FC<Props> = ({
     } finally {
       setLoading(false);
     }
-  }, [deviceId, volumeKey, currentPath, search, sortBy, sortOrder, categoryFilter]);
+  }, [deviceId, volumeKey, currentPath, search, sortBy, sortOrder, activeCategory]);
 
   useEffect(() => {
     loadFiles();
@@ -309,6 +316,60 @@ export const FilesPage: React.FC<Props> = ({
     alert(`Share link copied to clipboard (valid 24h):\n${url}`);
   };
 
+  const selectedFiles = entries.filter((e) => selected.has(e.relativePath) && !e.isDir);
+
+  const handleBulkDownload = async () => {
+    for (let i = 0; i < selectedFiles.length; i += 1) {
+      const f = selectedFiles[i];
+      const a = document.createElement('a');
+      a.href = downloadUrl(f);
+      a.download = f.name;
+      document.body.appendChild(a);
+      a.click();
+      document.body.removeChild(a);
+      if (i < selectedFiles.length - 1) {
+        await new Promise((r) => setTimeout(r, 400));
+      }
+    }
+  };
+
+  const handleBulkShare = async () => {
+    if (selectedFiles.length === 0) return;
+    const links: string[] = [];
+    for (const f of selectedFiles) {
+      const res = await apiFetch<{ token: string }>('/api/files/share', {
+        method: 'POST',
+        body: JSON.stringify({
+          deviceId,
+          volumeKey,
+          path: f.relativePath,
+          fileName: f.name,
+          expiresInHours: 24,
+        }),
+      });
+      links.push(`${f.name}: ${window.location.origin}/api/share/${res.token}`);
+    }
+    const text = links.join('\n');
+    if (navigator.share) {
+      try {
+        await navigator.share({ title: `${selectedFiles.length} Cloudora files`, text });
+        return;
+      } catch {
+        // fallback to clipboard
+      }
+    }
+    await navigator.clipboard.writeText(text);
+    alert(`${selectedFiles.length} share link(s) copied to clipboard (valid 24h).`);
+  };
+
+  const toggleSelectAll = () => {
+    if (selected.size === entries.length && entries.length > 0) {
+      setSelected(new Set());
+    } else {
+      setSelected(new Set(entries.map((e) => e.relativePath)));
+    }
+  };
+
   const openPreview = async (entry: FileEntry) => {
     setPreviewEntry(entry);
     setPreviewText('');
@@ -350,6 +411,24 @@ export const FilesPage: React.FC<Props> = ({
               SD Card
             </button>
           </div>
+          <div className="pill-group">
+            {(
+              [
+                ['all', 'All'],
+                ['image', 'Photos'],
+                ['video', 'Videos'],
+                ['document', 'Docs'],
+              ] as const
+            ).map(([cat, label]) => (
+              <button
+                key={cat}
+                className={`pill-btn ${activeCategory === cat ? 'active' : ''}`}
+                onClick={() => setActiveCategory(cat)}
+              >
+                {label}
+              </button>
+            ))}
+          </div>
           <label style={{ display: 'inline-flex', alignItems: 'center', gap: 6, fontSize: '0.8rem', color: 'var(--muted)', cursor: 'pointer' }}>
             <input
               type="checkbox"
@@ -380,10 +459,27 @@ export const FilesPage: React.FC<Props> = ({
             New Folder
           </button>
           {selected.size > 0 && (
-            <button className="btn-danger" disabled={!isOnline} onClick={() => handleDelete(Array.from(selected))}>
-              <Trash2 size={14} style={{ verticalAlign: 'middle', marginRight: 6 }} />
-              Delete ({selected.size})
-            </button>
+            <>
+              {selectedFiles.length > 0 && (
+                <>
+                  <button className="btn-secondary" disabled={!isOnline} onClick={handleBulkDownload}>
+                    <Download size={14} style={{ verticalAlign: 'middle', marginRight: 6 }} />
+                    Download ({selectedFiles.length})
+                  </button>
+                  <button className="btn-secondary" disabled={!isOnline} onClick={handleBulkShare}>
+                    <Share2 size={14} style={{ verticalAlign: 'middle', marginRight: 6 }} />
+                    Share ({selectedFiles.length})
+                  </button>
+                </>
+              )}
+              <button className="btn-danger" disabled={!isOnline} onClick={() => handleDelete(Array.from(selected))}>
+                <Trash2 size={14} style={{ verticalAlign: 'middle', marginRight: 6 }} />
+                Delete ({selected.size})
+              </button>
+              <button className="btn-secondary" onClick={() => setSelected(new Set())}>
+                Clear
+              </button>
+            </>
           )}
           <button className="btn-secondary" onClick={loadFiles} title="Refresh">
             <RefreshCw size={14} />
@@ -481,8 +577,60 @@ export const FilesPage: React.FC<Props> = ({
         </div>
       )}
 
-      <div className="card" style={{ display: 'flex', flexWrap: 'wrap', gap: 10, alignItems: 'center', justifyContent: 'space-between' }}>
-        <div style={{ display: 'flex', alignItems: 'center', gap: 6, flexWrap: 'wrap', fontSize: '0.88rem' }}>
+      <div className="card" style={{ display: 'flex', flexDirection: 'column', gap: 12 }}>
+        <div style={{ display: 'flex', flexWrap: 'wrap', gap: 10, alignItems: 'center', justifyContent: 'space-between' }}>
+          <div style={{ position: 'relative', flex: '1 1 280px', minWidth: 220 }}>
+            <Search size={16} style={{ position: 'absolute', left: 12, top: '50%', transform: 'translateY(-50%)', color: 'var(--muted)' }} />
+            <input
+              type="text"
+              placeholder="Search files and folders by name..."
+              value={search}
+              onChange={(e) => setSearch(e.target.value)}
+              style={{ width: '100%', paddingLeft: 36, paddingRight: search ? 34 : 12, paddingTop: 10, paddingBottom: 10, fontSize: '0.9rem' }}
+            />
+            {search && (
+              <button
+                type="button"
+                aria-label="Clear search"
+                onClick={() => setSearch('')}
+                style={{
+                  position: 'absolute',
+                  right: 6,
+                  top: '50%',
+                  transform: 'translateY(-50%)',
+                  background: 'transparent',
+                  color: 'var(--muted)',
+                  padding: 4,
+                }}
+              >
+                <X size={15} />
+              </button>
+            )}
+          </div>
+
+          <div style={{ display: 'flex', gap: 8, alignItems: 'center', flexWrap: 'wrap' }}>
+            <select value={sortBy} onChange={(e) => setSortBy(e.target.value as typeof sortBy)}>
+              <option value="name">Sort: Name</option>
+              <option value="size">Sort: Size</option>
+              <option value="modifiedAt">Sort: Modified</option>
+              <option value="type">Sort: Type</option>
+            </select>
+            <button className="btn-secondary" onClick={() => setSortOrder((o) => (o === 'asc' ? 'desc' : 'asc'))}>
+              {sortOrder === 'asc' ? '↑ Asc' : '↓ Desc'}
+            </button>
+            <button
+              className="btn-secondary"
+              onClick={() => setLayout((l) => (l === 'list' ? 'grid' : 'list'))}
+              style={{ display: 'inline-flex', alignItems: 'center', gap: 6 }}
+            >
+              {layout === 'list' ? <Grid size={14} /> : <List size={14} />}
+              <span>{layout === 'list' ? 'Grid' : 'List'}</span>
+            </button>
+          </div>
+        </div>
+
+        <div style={{ display: 'flex', alignItems: 'center', gap: 6, flexWrap: 'wrap', fontSize: '0.85rem', borderTop: '1px solid var(--border)', paddingTop: 10 }}>
+          <span style={{ color: 'var(--muted)', fontSize: '0.78rem', marginRight: 4 }}>Path:</span>
           <button className="btn-secondary" style={{ padding: '4px 10px' }} onClick={() => setCurrentPath('')}>
             {volumeKey === 'internal' ? 'Internal' : 'microSD'}
           </button>
@@ -497,31 +645,6 @@ export const FilesPage: React.FC<Props> = ({
               </React.Fragment>
             );
           })}
-        </div>
-
-        <div style={{ display: 'flex', gap: 8, alignItems: 'center', flexWrap: 'wrap' }}>
-          <div style={{ position: 'relative' }}>
-            <Search size={14} style={{ position: 'absolute', left: 10, top: 11, color: 'var(--muted)' }} />
-            <input
-              type="text"
-              placeholder="Search..."
-              value={search}
-              onChange={(e) => setSearch(e.target.value)}
-              style={{ paddingLeft: 30, width: 170 }}
-            />
-          </div>
-          <select value={sortBy} onChange={(e) => setSortBy(e.target.value as typeof sortBy)}>
-            <option value="name">Name</option>
-            <option value="size">Size</option>
-            <option value="modifiedAt">Modified</option>
-            <option value="type">Type</option>
-          </select>
-          <button className="btn-secondary" onClick={() => setSortOrder((o) => (o === 'asc' ? 'desc' : 'asc'))}>
-            {sortOrder.toUpperCase()}
-          </button>
-          <button className="btn-secondary" onClick={() => setLayout((l) => (l === 'list' ? 'grid' : 'list'))} title="Toggle Grid / List">
-            {layout === 'list' ? <Grid size={14} /> : <List size={14} />}
-          </button>
         </div>
       </div>
 
@@ -551,7 +674,14 @@ export const FilesPage: React.FC<Props> = ({
           <table className="table">
             <thead>
               <tr>
-                <th style={{ width: 32 }}></th>
+                <th style={{ width: 32 }}>
+                  <input
+                    type="checkbox"
+                    checked={entries.length > 0 && selected.size === entries.length}
+                    onChange={toggleSelectAll}
+                    title="Select all"
+                  />
+                </th>
                 <th>Name</th>
                 <th>Size</th>
                 <th>Modified</th>
@@ -615,13 +745,47 @@ export const FilesPage: React.FC<Props> = ({
             </tbody>
           </table>
         ) : (
-          <div className="grid-3">
-            {entries.map((e) => (
-              <div key={e.relativePath} className="media-card">
-                <div
-                  className="media-thumb"
-                  onClick={() => (e.isDir ? setCurrentPath(e.relativePath) : openPreview(e))}
-                >
+          <div>
+            {entries.length > 0 && (
+              <div style={{ marginBottom: 10, display: 'flex', alignItems: 'center', gap: 10 }}>
+                <button className="btn-secondary" style={{ padding: '5px 10px', fontSize: '0.78rem' }} onClick={toggleSelectAll}>
+                  {selected.size === entries.length ? 'Deselect All' : 'Select All'}
+                </button>
+              </div>
+            )}
+            <div className="grid-3">
+              {entries.map((e) => {
+                const isSel = selected.has(e.relativePath);
+                return (
+                  <div
+                    key={e.relativePath}
+                    className="media-card"
+                    style={isSel ? { borderColor: 'var(--accent)', boxShadow: '0 0 0 2px rgba(37,99,235,0.2)' } : undefined}
+                  >
+                    <div
+                      className="media-thumb"
+                      onClick={() => (e.isDir ? setCurrentPath(e.relativePath) : openPreview(e))}
+                    >
+                      <input
+                        type="checkbox"
+                        checked={isSel}
+                        onClick={(ev) => ev.stopPropagation()}
+                        onChange={(ev) => {
+                          const next = new Set(selected);
+                          if (ev.target.checked) next.add(e.relativePath);
+                          else next.delete(e.relativePath);
+                          setSelected(next);
+                        }}
+                        style={{
+                          position: 'absolute',
+                          top: 8,
+                          left: 8,
+                          zIndex: 5,
+                          width: 18,
+                          height: 18,
+                          cursor: 'pointer',
+                        }}
+                      />
                   {e.isDir ? (
                     <Folder size={44} color="#60a5fa" />
                   ) : e.mimeCategory === 'image' && isOnline ? (
@@ -675,7 +839,9 @@ export const FilesPage: React.FC<Props> = ({
                   )}
                 </div>
               </div>
-            ))}
+                );
+              })}
+            </div>
           </div>
         )}
       </div>

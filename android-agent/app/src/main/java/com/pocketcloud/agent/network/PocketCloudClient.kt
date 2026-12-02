@@ -13,6 +13,7 @@ import com.pocketcloud.agent.transfer.TransferEngine
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
+import kotlinx.coroutines.channels.Channel
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
@@ -53,6 +54,12 @@ class PocketCloudClient(
     private var reconnectAttempt = 0
     @Volatile
     private var stopped = false
+    private sealed class WsEvent {
+        data class Text(val ws: WebSocket, val text: String) : WsEvent()
+        data class Binary(val ws: WebSocket, val bytes: ByteArray) : WsEvent()
+    }
+    private var eventChannel: Channel<WsEvent>? = null
+    private var eventProcessorJob: Job? = null
 
     fun pairDevice(serverUrl: String, code: String, deviceName: String): Result<PairedCredentials> {
         val cleanUrl = serverUrl.trim().trimEnd('/')
@@ -147,6 +154,25 @@ class PocketCloudClient(
         }
 
         val request = Request.Builder().url(wsUrl).build()
+        eventProcessorJob?.cancel()
+        eventChannel?.close()
+        val ch = Channel<WsEvent>(Channel.UNLIMITED)
+        eventChannel = ch
+        eventProcessorJob = scope.launch(Dispatchers.IO) {
+            for (ev in ch) {
+                when (ev) {
+                    is WsEvent.Text -> runCatching { handleTextMessage(ev.ws, creds, ev.text) }
+                        .onFailure { err -> AgentStateStore.update { s -> s.copy(lastError = err.message) } }
+                    is WsEvent.Binary -> runCatching {
+                        val frame = Protocol.decodeBinaryFrame(ev.bytes)
+                        if (frame.header.optString("type") == Protocol.UPLOAD_CHUNK) {
+                            transferEngine.handleUploadChunk(frame.header, frame.payload, ev.ws)
+                        }
+                    }.onFailure { err -> AgentStateStore.update { s -> s.copy(lastError = err.message) } }
+                }
+            }
+        }
+
         webSocket = httpClient.newWebSocket(request, object : WebSocketListener() {
             override fun onOpen(webSocket: WebSocket, response: Response) {
                 val statuses = adapters.values.map { it.probeStatus() }
@@ -169,22 +195,11 @@ class PocketCloudClient(
             }
 
             override fun onMessage(webSocket: WebSocket, text: String) {
-                scope.launch(Dispatchers.IO) {
-                    handleTextMessage(webSocket, creds, text)
-                }
+                eventChannel?.trySend(WsEvent.Text(webSocket, text))
             }
 
             override fun onMessage(webSocket: WebSocket, bytes: ByteString) {
-                scope.launch(Dispatchers.IO) {
-                    runCatching {
-                        val frame = Protocol.decodeBinaryFrame(bytes.toByteArray())
-                        if (frame.header.optString("type") == Protocol.UPLOAD_CHUNK) {
-                            transferEngine.handleUploadChunk(frame.header, frame.payload, webSocket)
-                        }
-                    }.onFailure { err ->
-                        AgentStateStore.update { s -> s.copy(lastError = err.message) }
-                    }
-                }
+                eventChannel?.trySend(WsEvent.Binary(webSocket, bytes.toByteArray()))
             }
 
             override fun onClosing(webSocket: WebSocket, code: Int, reason: String) {

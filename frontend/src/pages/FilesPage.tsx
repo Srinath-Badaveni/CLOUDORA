@@ -1,7 +1,7 @@
 import React, { useCallback, useEffect, useRef, useState } from 'react';
 import {
-  Download, Eye, File, Folder, FolderPlus, Grid, List, Move, Pencil,
-  RefreshCw, Search, Share2, Trash2, Upload, AlertTriangle,
+  AlertTriangle, Download, Eye, File, FileText, Folder, FolderPlus, Grid, List,
+  Move, Pause, Pencil, Play, RefreshCw, RotateCcw, Search, Share2, Trash2, Upload, XCircle,
 } from 'lucide-react';
 import { apiFetch, formatBytes, formatTime } from '../api/client';
 import { Device, FileEntry } from '../types';
@@ -12,6 +12,18 @@ interface Props {
   initialVolume?: 'internal' | 'microsd';
   categoryFilter?: 'image' | 'video' | 'document' | null;
   title?: string;
+}
+
+interface UploadJob {
+  id: string;
+  file: File;
+  transferId: string | null;
+  offset: number;
+  chunkIndex: number;
+  chunkSize: number;
+  status: 'uploading' | 'paused' | 'failed' | 'completed';
+  speedBps: number;
+  error?: string;
 }
 
 export const FilesPage: React.FC<Props> = ({
@@ -32,13 +44,21 @@ export const FilesPage: React.FC<Props> = ({
   const [search, setSearch] = useState('');
   const [sortBy, setSortBy] = useState<'name' | 'size' | 'modifiedAt' | 'type'>('name');
   const [sortOrder, setSortOrder] = useState<'asc' | 'desc'>('asc');
-  const [layout, setLayout] = useState<'list' | 'grid'>('list');
+  const [layout, setLayout] = useState<'list' | 'grid'>(
+    categoryFilter === 'image' || categoryFilter === 'video' ? 'grid' : 'list'
+  );
   const [selected, setSelected] = useState<Set<string>>(new Set());
-  const [uploadStatus, setUploadStatus] = useState<string | null>(null);
+  const [uploadJobs, setUploadJobs] = useState<UploadJob[]>([]);
+  const [autoRetry, setAutoRetry] = useState<boolean>(() => localStorage.getItem('cloudora_auto_retry') !== 'false');
   const [isDragging, setIsDragging] = useState(false);
   const [previewEntry, setPreviewEntry] = useState<FileEntry | null>(null);
   const [previewText, setPreviewText] = useState<string>('');
   const fileInputRef = useRef<HTMLInputElement>(null);
+  const pausedJobsRef = useRef<Set<string>>(new Set());
+
+  useEffect(() => {
+    setLayout(categoryFilter === 'image' || categoryFilter === 'video' ? 'grid' : 'list');
+  }, [categoryFilter]);
 
   useEffect(() => {
     if (!deviceId && activeDevices[0]?.id) {
@@ -87,59 +107,131 @@ export const FilesPage: React.FC<Props> = ({
   const selectedDevice = activeDevices.find((d) => d.id === deviceId);
   const isOnline = selectedDevice?.status === 'online';
 
-  const uploadSingleFile = (file: File, index: number, total: number): Promise<void> =>
-    new Promise((resolve, reject) => {
-      const qs = new URLSearchParams({
-        deviceId,
-        volumeKey,
-        targetDir: currentPath,
-        fileName: file.name,
-        totalSize: String(file.size),
+  const updateJob = (jobId: string, patch: Partial<UploadJob>) => {
+    setUploadJobs((prev) => prev.map((j) => (j.id === jobId ? { ...j, ...patch } : j)));
+  };
+
+  const runChunkedUpload = async (job: UploadJob) => {
+    pausedJobsRef.current.delete(job.id);
+    updateJob(job.id, { status: 'uploading', error: undefined });
+
+    let transferId = job.transferId;
+    let offset = job.offset;
+    let chunkIndex = job.chunkIndex;
+    let chunkSize = job.chunkSize;
+
+    try {
+      if (!transferId) {
+        const initRes = await apiFetch<{ transferId: string; offset: number; chunkSize: number }>(
+          '/api/transfers/upload/init',
+          {
+            method: 'POST',
+            body: JSON.stringify({
+              deviceId,
+              volumeKey,
+              targetDir: currentPath,
+              fileName: job.file.name,
+              totalSize: job.file.size,
+            }),
+          }
+        );
+        transferId = initRes.transferId;
+        offset = initRes.offset || 0;
+        chunkSize = initRes.chunkSize || 4 * 1024 * 1024;
+        updateJob(job.id, { transferId, offset, chunkSize });
+      }
+
+      while (offset < job.file.size || (job.file.size === 0 && chunkIndex === 0)) {
+        if (pausedJobsRef.current.has(job.id)) {
+          updateJob(job.id, { status: 'paused', offset, chunkIndex, transferId });
+          return;
+        }
+
+        const end = Math.min(job.file.size, offset + chunkSize);
+        const slice = job.file.slice(offset, end);
+        const t0 = performance.now();
+
+        let attempts = 0;
+        const maxAttempts = autoRetry ? 3 : 1;
+        let chunkOk = false;
+        let lastErr: Error | null = null;
+
+        while (attempts < maxAttempts && !chunkOk) {
+          attempts += 1;
+          try {
+            const qs = new URLSearchParams({
+              transferId,
+              offset: String(offset),
+              chunkIndex: String(chunkIndex),
+            });
+            const resp = await fetch(`/api/transfers/upload/chunk?${qs.toString()}`, {
+              method: 'POST',
+              credentials: 'include',
+              headers: { 'Content-Type': 'application/octet-stream' },
+              body: slice,
+            });
+            if (!resp.ok) {
+              const d = await resp.json().catch(() => ({}));
+              throw new Error(d.error || `Chunk failed (${resp.status})`);
+            }
+            chunkOk = true;
+          } catch (err) {
+            lastErr = err instanceof Error ? err : new Error('Chunk upload error');
+            if (attempts < maxAttempts) {
+              await new Promise((r) => setTimeout(r, 1200 * attempts));
+            }
+          }
+        }
+
+        if (!chunkOk) {
+          throw lastErr || new Error('Chunk upload failed');
+        }
+
+        const dtSec = Math.max(0.05, (performance.now() - t0) / 1000);
+        const speedBps = slice.size / dtSec;
+        offset = end;
+        chunkIndex += 1;
+        updateJob(job.id, { offset, chunkIndex, speedBps, transferId });
+        if (job.file.size === 0) break;
+      }
+
+      await apiFetch('/api/transfers/upload/finish', {
+        method: 'POST',
+        body: JSON.stringify({ transferId }),
       });
 
-      const xhr = new XMLHttpRequest();
-      xhr.open('POST', `/api/transfers/upload?${qs.toString()}`);
-      xhr.withCredentials = true;
-      xhr.setRequestHeader('Content-Type', 'application/octet-stream');
-
-      xhr.upload.onprogress = (ev) => {
-        if (ev.lengthComputable) {
-          const pct = Math.round((ev.loaded / ev.total) * 100);
-          setUploadStatus(`Uploading ${index + 1}/${total} (${pct}%)`);
-        }
-      };
-      xhr.onload = () => {
-        if (xhr.status >= 200 && xhr.status < 300) {
-          resolve();
-        } else {
-          let msg = 'Upload failed';
-          try {
-            msg = JSON.parse(xhr.responseText).error || msg;
-          } catch {
-            // ignore
-          }
-          reject(new Error(`${file.name}: ${msg}`));
-        }
-      };
-      xhr.onerror = () => reject(new Error(`${file.name}: Network error`));
-      xhr.send(file);
-    });
+      updateJob(job.id, { status: 'completed', offset: job.file.size, speedBps: 0 });
+      loadFiles();
+    } catch (err) {
+      updateJob(job.id, {
+        status: 'failed',
+        offset,
+        chunkIndex,
+        transferId,
+        speedBps: 0,
+        error: err instanceof Error ? err.message : 'Upload failed',
+      });
+    }
+  };
 
   const handleUpload = async (files: FileList | null) => {
     if (!files || files.length === 0 || !deviceId || !isOnline) return;
     setError('');
-    const list = Array.from(files);
-    try {
-      for (let i = 0; i < list.length; i += 1) {
-        setUploadStatus(`Uploading ${i + 1}/${list.length} (0%)`);
-        await uploadSingleFile(list[i], i, list.length);
-      }
-      loadFiles();
-    } catch (err) {
-      setError(err instanceof Error ? err.message : 'Upload failed');
-    } finally {
-      setUploadStatus(null);
-      if (fileInputRef.current) fileInputRef.current.value = '';
+    const newJobs: UploadJob[] = Array.from(files).map((file) => ({
+      id: `${Date.now()}-${Math.random().toString(36).slice(2, 8)}`,
+      file,
+      transferId: null,
+      offset: 0,
+      chunkIndex: 0,
+      chunkSize: 4 * 1024 * 1024,
+      status: 'uploading',
+      speedBps: 0,
+    }));
+    setUploadJobs((prev) => [...newJobs, ...prev].slice(0, 20));
+    if (fileInputRef.current) fileInputRef.current.value = '';
+
+    for (const job of newJobs) {
+      await runChunkedUpload(job);
     }
   };
 
@@ -202,7 +294,7 @@ export const FilesPage: React.FC<Props> = ({
         await navigator.share({ title: entry.name, url });
         return;
       } catch {
-        // user cancelled or unsupported; fallback to clipboard
+        // fallback to clipboard
       }
     }
     await navigator.clipboard.writeText(url);
@@ -241,6 +333,17 @@ export const FilesPage: React.FC<Props> = ({
             <option value="internal">Internal Storage</option>
             <option value="microsd">Portable microSD</option>
           </select>
+          <label style={{ display: 'inline-flex', alignItems: 'center', gap: 6, fontSize: '0.8rem', color: 'var(--muted)', cursor: 'pointer' }}>
+            <input
+              type="checkbox"
+              checked={autoRetry}
+              onChange={(e) => {
+                setAutoRetry(e.target.checked);
+                localStorage.setItem('cloudora_auto_retry', String(e.target.checked));
+              }}
+            />
+            Auto-retry uploads
+          </label>
         </div>
 
         <div style={{ display: 'flex', gap: 8, flexWrap: 'wrap' }}>
@@ -251,9 +354,9 @@ export const FilesPage: React.FC<Props> = ({
             style={{ display: 'none' }}
             onChange={(e) => handleUpload(e.target.files)}
           />
-          <button className="btn-primary" disabled={!isOnline || uploadStatus !== null} onClick={() => fileInputRef.current?.click()}>
+          <button className="btn-primary" disabled={!isOnline} onClick={() => fileInputRef.current?.click()}>
             <Upload size={14} style={{ verticalAlign: 'middle', marginRight: 6 }} />
-            {uploadStatus ?? 'Upload'}
+            Upload Files
           </button>
           <button className="btn-secondary" disabled={!isOnline} onClick={handleCreateFolder}>
             <FolderPlus size={14} style={{ verticalAlign: 'middle', marginRight: 6 }} />
@@ -265,11 +368,86 @@ export const FilesPage: React.FC<Props> = ({
               Delete ({selected.size})
             </button>
           )}
-          <button className="btn-secondary" onClick={loadFiles}>
+          <button className="btn-secondary" onClick={loadFiles} title="Refresh">
             <RefreshCw size={14} />
           </button>
         </div>
       </div>
+
+      {uploadJobs.length > 0 && (
+        <div className="card" style={{ display: 'flex', flexDirection: 'column', gap: 10 }}>
+          <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center' }}>
+            <strong style={{ fontSize: '0.9rem' }}>Upload Queue & Resume Tracker</strong>
+            <button
+              className="btn-secondary"
+              style={{ padding: '4px 10px', fontSize: '0.75rem' }}
+              onClick={() => setUploadJobs((prev) => prev.filter((j) => j.status === 'uploading' || j.status === 'paused'))}
+            >
+              Clear Finished
+            </button>
+          </div>
+          {uploadJobs.map((job) => {
+            const pct = job.file.size > 0 ? Math.min(100, Math.round((job.offset / job.file.size) * 100)) : 100;
+            return (
+              <div key={job.id} style={{ background: 'rgba(6,10,19,0.7)', padding: 10, borderRadius: 10, border: '1px solid var(--border)' }}>
+                <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', gap: 8, fontSize: '0.84rem' }}>
+                  <span style={{ overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap', fontWeight: 500 }}>
+                    {job.file.name}
+                  </span>
+                  <div style={{ display: 'flex', alignItems: 'center', gap: 6 }}>
+                    <span className={`badge ${job.status === 'completed' ? 'badge-ok' : job.status === 'failed' ? 'badge-danger' : 'badge-warn'}`}>
+                      {job.status} {pct}%
+                    </span>
+                    {job.status === 'uploading' && (
+                      <button
+                        className="btn-secondary"
+                        style={{ padding: '4px 8px' }}
+                        title="Pause"
+                        onClick={() => pausedJobsRef.current.add(job.id)}
+                      >
+                        <Pause size={12} />
+                      </button>
+                    )}
+                    {(job.status === 'paused' || job.status === 'failed') && (
+                      <button
+                        className="btn-primary"
+                        style={{ padding: '4px 8px' }}
+                        title="Resume"
+                        onClick={() => runChunkedUpload(job)}
+                      >
+                        <RotateCcw size={12} />
+                      </button>
+                    )}
+                    {job.status !== 'completed' && (
+                      <button
+                        className="btn-danger"
+                        style={{ padding: '4px 8px' }}
+                        title="Cancel"
+                        onClick={async () => {
+                          pausedJobsRef.current.add(job.id);
+                          if (job.transferId) {
+                            await apiFetch(`/api/transfers/${job.transferId}/cancel`, { method: 'POST' }).catch(() => {});
+                          }
+                          setUploadJobs((prev) => prev.filter((x) => x.id !== job.id));
+                        }}
+                      >
+                        <XCircle size={12} />
+                      </button>
+                    )}
+                  </div>
+                </div>
+                <div className="progress-track" style={{ margin: '6px 0' }}>
+                  <div className="progress-fill" style={{ width: `${pct}%` }} />
+                </div>
+                <div style={{ fontSize: '0.75rem', color: 'var(--muted)', display: 'flex', justifyContent: 'space-between' }}>
+                  <span>{formatBytes(job.offset)} / {formatBytes(job.file.size)}</span>
+                  <span>{job.speedBps > 0 ? `${formatBytes(job.speedBps)}/s` : job.error || ''}</span>
+                </div>
+              </div>
+            );
+          })}
+        </div>
+      )}
 
       {stale && (
         <div className="card" style={{ borderColor: 'rgba(245,158,11,0.5)', background: 'rgba(245,158,11,0.1)', display: 'flex', alignItems: 'center', gap: 10 }}>
@@ -324,7 +502,7 @@ export const FilesPage: React.FC<Props> = ({
           <button className="btn-secondary" onClick={() => setSortOrder((o) => (o === 'asc' ? 'desc' : 'asc'))}>
             {sortOrder.toUpperCase()}
           </button>
-          <button className="btn-secondary" onClick={() => setLayout((l) => (l === 'list' ? 'grid' : 'list'))}>
+          <button className="btn-secondary" onClick={() => setLayout((l) => (l === 'list' ? 'grid' : 'list'))} title="Toggle Grid / List">
             {layout === 'list' ? <Grid size={14} /> : <List size={14} />}
           </button>
         </div>
@@ -349,7 +527,9 @@ export const FilesPage: React.FC<Props> = ({
         {loading ? (
           <div style={{ padding: 24, color: 'var(--muted)' }}>Loading from Redmi...</div>
         ) : entries.length === 0 ? (
-          <div style={{ padding: 24, color: 'var(--muted)' }}>This folder is empty.</div>
+          <div style={{ padding: 28, color: 'var(--muted)', textAlign: 'center' }}>
+            This folder is empty. Drag &amp; drop files here or tap Upload Files.
+          </div>
         ) : layout === 'list' ? (
           <table className="table">
             <thead>
@@ -420,24 +600,55 @@ export const FilesPage: React.FC<Props> = ({
         ) : (
           <div className="grid-3">
             {entries.map((e) => (
-              <div
-                key={e.relativePath}
-                style={{
-                  background: 'var(--bg)',
-                  border: '1px solid var(--border)',
-                  borderRadius: 10,
-                  padding: 14,
-                  display: 'flex',
-                  flexDirection: 'column',
-                  gap: 8,
-                }}
-              >
-                <div style={{ display: 'flex', alignItems: 'center', gap: 8, cursor: 'pointer' }} onClick={() => (e.isDir ? setCurrentPath(e.relativePath) : openPreview(e))}>
-                  {e.isDir ? <Folder size={20} color="#60a5fa" /> : <File size={20} color="#94a3b8" />}
-                  <strong style={{ overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}>{e.name}</strong>
+              <div key={e.relativePath} className="media-card">
+                <div
+                  className="media-thumb"
+                  onClick={() => (e.isDir ? setCurrentPath(e.relativePath) : openPreview(e))}
+                >
+                  {e.isDir ? (
+                    <Folder size={44} color="#60a5fa" />
+                  ) : e.mimeCategory === 'image' && isOnline ? (
+                    <img src={downloadUrl(e, true)} alt={e.name} loading="lazy" />
+                  ) : e.mimeCategory === 'video' && isOnline ? (
+                    <>
+                      <video src={downloadUrl(e, true)} muted preload="metadata" />
+                      <div style={{ position: 'absolute', background: 'rgba(6,10,19,0.72)', borderRadius: 999, padding: 10 }}>
+                        <Play size={22} color="#fff" />
+                      </div>
+                    </>
+                  ) : e.mimeCategory === 'pdf' ? (
+                    <FileText size={40} color="#f87171" />
+                  ) : (
+                    <File size={40} color="#94a3b8" />
+                  )}
                 </div>
-                <div style={{ fontSize: '0.78rem', color: 'var(--muted)' }}>
-                  {e.isDir ? 'Folder' : formatBytes(e.size)} • {e.mimeCategory}
+
+                <div className="media-body">
+                  <strong
+                    style={{ overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap', fontSize: '0.85rem', cursor: 'pointer' }}
+                    onClick={() => (e.isDir ? setCurrentPath(e.relativePath) : openPreview(e))}
+                  >
+                    {e.name}
+                  </strong>
+                  <div style={{ fontSize: '0.75rem', color: 'var(--muted)' }}>
+                    {e.isDir ? 'Folder' : formatBytes(e.size)}
+                  </div>
+                  {!e.isDir && isOnline && (
+                    <div style={{ display: 'flex', gap: 6, marginTop: 4 }}>
+                      <button className="btn-secondary" style={{ padding: '4px 8px', flex: 1 }} onClick={() => openPreview(e)} title="Preview">
+                        <Eye size={13} />
+                      </button>
+                      <a href={downloadUrl(e)} className="btn-secondary" style={{ padding: '4px 8px', flex: 1, textAlign: 'center' }} title="Download">
+                        <Download size={13} />
+                      </a>
+                      <button className="btn-secondary" style={{ padding: '4px 8px', flex: 1 }} onClick={() => handleShare(e)} title="Share">
+                        <Share2 size={13} />
+                      </button>
+                      <button className="btn-danger" style={{ padding: '4px 8px' }} onClick={() => handleDelete([e.relativePath])} title="Delete">
+                        <Trash2 size={13} />
+                      </button>
+                    </div>
+                  )}
                 </div>
               </div>
             ))}
@@ -447,39 +658,45 @@ export const FilesPage: React.FC<Props> = ({
 
       {previewEntry && (
         <div className="modal-backdrop" onClick={() => setPreviewEntry(null)}>
-          <div className="modal" onClick={(e) => e.stopPropagation()} style={{ maxWidth: 820 }}>
-            <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginBottom: 14 }}>
-              <h4 style={{ margin: 0 }}>{previewEntry.name}</h4>
-              <button className="btn-secondary" onClick={() => setPreviewEntry(null)}>Close</button>
+          <div className="modal" onClick={(e) => e.stopPropagation()} style={{ maxWidth: 860 }}>
+            <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', gap: 10, marginBottom: 14 }}>
+              <h4 style={{ margin: 0, overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}>{previewEntry.name}</h4>
+              <div style={{ display: 'flex', gap: 8 }}>
+                <a href={downloadUrl(previewEntry)} className="btn-primary" style={{ padding: '7px 12px', fontSize: '0.82rem' }}>
+                  <Download size={13} style={{ verticalAlign: 'middle', marginRight: 4 }} />
+                  Download
+                </a>
+                <button className="btn-secondary" onClick={() => setPreviewEntry(null)}>Close</button>
+              </div>
             </div>
 
             {previewEntry.mimeCategory === 'image' && (
-              <img src={downloadUrl(previewEntry, true)} alt={previewEntry.name} style={{ maxWidth: '100%', maxHeight: '70vh', borderRadius: 8 }} />
+              <img src={downloadUrl(previewEntry, true)} alt={previewEntry.name} style={{ maxWidth: '100%', maxHeight: '72vh', borderRadius: 10, display: 'block', margin: '0 auto' }} />
             )}
             {previewEntry.mimeCategory === 'video' && (
-              <video src={downloadUrl(previewEntry, true)} controls style={{ width: '100%', maxHeight: '70vh', borderRadius: 8 }} />
+              <video src={downloadUrl(previewEntry, true)} controls autoPlay style={{ width: '100%', maxHeight: '72vh', borderRadius: 10 }} />
             )}
             {previewEntry.mimeCategory === 'pdf' && (
-              <iframe src={downloadUrl(previewEntry, true)} title={previewEntry.name} style={{ width: '100%', height: '70vh', border: 'none', borderRadius: 8 }} />
+              <iframe src={downloadUrl(previewEntry, true)} title={previewEntry.name} style={{ width: '100%', height: '72vh', border: 'none', borderRadius: 10 }} />
             )}
             {previewEntry.mimeCategory === 'text' && (
-              <pre style={{ background: 'var(--bg)', padding: 14, borderRadius: 8, overflow: 'auto', maxHeight: '65vh', fontSize: '0.82rem' }}>
+              <pre style={{ background: 'var(--bg)', padding: 14, borderRadius: 10, overflow: 'auto', maxHeight: '65vh', fontSize: '0.82rem' }}>
                 {previewText || 'Loading text...'}
               </pre>
             )}
             {!['image', 'video', 'pdf', 'text'].includes(previewEntry.mimeCategory) && (
               <p style={{ color: 'var(--muted)' }}>
-                Preview not available for this file type. Use Download instead.
+                Preview not available for this file type. Use Download above.
               </p>
             )}
           </div>
         </div>
       )}
+
       {isOnline && (
         <button
           className="fab"
           aria-label="Upload files"
-          disabled={uploadStatus !== null}
           onClick={() => fileInputRef.current?.click()}
         >
           <Upload size={22} />

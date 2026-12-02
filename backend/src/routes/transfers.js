@@ -354,4 +354,169 @@ router.post('/:id/cancel', requireAuth, async (req, res) => {
   }
 });
 
+// Resumable chunked upload endpoints for large files (Browser -> 4MB HTTP chunks -> Render -> WS -> Redmi)
+router.post('/upload/init', requireAuth, async (req, res) => {
+  try {
+    const { deviceId, volumeKey = 'internal', targetDir = '', fileName = 'upload.bin', totalSize = 0, sha256 = null } = req.body || {};
+    if (!deviceId || !['internal', 'microsd'].includes(volumeKey)) {
+      return res.status(400).json({ error: 'Valid deviceId and volumeKey are required' });
+    }
+    const cleanDir = String(targetDir).replace(/^\/+/, '');
+    if (cleanDir.includes('..') || cleanDir.includes('\0')) {
+      return res.status(400).json({ error: 'Invalid targetDir' });
+    }
+    const devicesCol = await col('devices');
+    const own = await devicesCol.findOne({ id: deviceId, user_id: req.session.userId });
+    if (!own) return res.status(404).json({ error: 'Device not found' });
+    if (own.status === 'revoked') return res.status(403).json({ error: 'Device revoked' });
+    if (!isDeviceConnected(deviceId)) return res.status(503).json({ error: 'Device is offline' });
+
+    const transferId = crypto.randomUUID();
+    const transfersCol = await col('transfers');
+    await transfersCol.insertOne({
+      id: transferId,
+      user_id: req.session.userId,
+      device_id: deviceId,
+      volume_key: volumeKey,
+      direction: 'upload',
+      file_name: String(fileName),
+      relative_path: cleanDir,
+      total_size: Number(totalSize || 0),
+      bytes_transferred: 0,
+      sha256: null,
+      status: 'transferring',
+      error_message: null,
+      created_at: new Date(),
+      updated_at: new Date(),
+    });
+
+    const startAck = await sendDeviceRpc(deviceId, {
+      type: MSG.UPLOAD_START,
+      transferId,
+      volumeKey,
+      targetDir: cleanDir,
+      fileName: String(fileName),
+      totalSize: Number(totalSize || 0),
+      expectedSha256: sha256 ? String(sha256).toLowerCase() : null,
+      chunkSize: CHUNK_SIZE,
+    });
+
+    if (startAck.status !== 'ok') {
+      throw new Error(startAck.error || 'Device rejected upload start');
+    }
+
+    return res.status(201).json({ transferId, offset: startAck.offset || 0, chunkSize: CHUNK_SIZE });
+  } catch (err) {
+    return res.status(err.status || 500).json({ error: err.message || 'Failed to init upload' });
+  }
+});
+
+router.post('/upload/chunk', requireAuth, async (req, res) => {
+  const transferId = String(req.query.transferId || '');
+  const offset = Number(req.query.offset || 0);
+  const chunkIndex = Number(req.query.chunkIndex || 0);
+  if (!transferId) return res.status(400).json({ error: 'transferId is required' });
+
+  const transfersCol = await col('transfers');
+  const tr = await transfersCol.findOne({ id: transferId, user_id: req.session.userId });
+  if (!tr) return res.status(404).json({ error: 'Transfer not found' });
+  if (!isDeviceConnected(tr.device_id)) return res.status(503).json({ error: 'Device is offline' });
+
+  try {
+    const chunks = [];
+    for await (const c of req) {
+      chunks.push(Buffer.isBuffer(c) ? c : Buffer.from(c));
+    }
+    const buf = Buffer.concat(chunks);
+    const chunkSha256 = crypto.createHash('sha256').update(buf).digest('hex');
+
+    const frame = encodeBinaryFrame(
+      {
+        protocolVersion: '1.0',
+        type: MSG.UPLOAD_CHUNK,
+        requestId: crypto.randomUUID(),
+        transferId,
+        deviceId: tr.device_id,
+        chunkIndex,
+        offset,
+        length: buf.length,
+        chunkSha256,
+      },
+      buf
+    );
+    await sendBinaryToDevice(tr.device_id, frame);
+
+    const newBytes = offset + buf.length;
+    await transfersCol.updateOne(
+      { id: transferId },
+      { $set: { bytes_transferred: newBytes, updated_at: new Date() } }
+    );
+
+    return res.json({ ok: true, bytesTransferred: newBytes });
+  } catch (err) {
+    await transfersCol.updateOne(
+      { id: transferId },
+      { $set: { status: 'failed', error_message: err.message, updated_at: new Date() } }
+    );
+    return res.status(err.status || 500).json({ error: err.message });
+  }
+});
+
+router.post('/upload/finish', requireAuth, async (req, res) => {
+  const { transferId } = req.body || {};
+  if (!transferId) return res.status(400).json({ error: 'transferId is required' });
+
+  const transfersCol = await col('transfers');
+  const tr = await transfersCol.findOne({ id: transferId, user_id: req.session.userId });
+  if (!tr) return res.status(404).json({ error: 'Transfer not found' });
+
+  try {
+    const completeAck = await sendDeviceRpc(
+      tr.device_id,
+      { type: MSG.UPLOAD_COMPLETE, transferId },
+      60000
+    );
+    if (completeAck.status !== 'ok') {
+      throw new Error(completeAck.error || 'Device failed to finalize file');
+    }
+
+    await transfersCol.updateOne(
+      { id: transferId },
+      {
+        $set: {
+          status: 'completed',
+          bytes_transferred: completeAck.size,
+          sha256: completeAck.sha256,
+          relative_path: completeAck.relativePath,
+          file_name: completeAck.fileName,
+          updated_at: new Date(),
+        },
+      }
+    );
+
+    await logAudit({
+      userId: req.session.userId,
+      deviceId: tr.device_id,
+      eventType: 'FILE_UPLOADED',
+      ipAddress: req.ip,
+      details: { volumeKey: tr.volume_key, path: completeAck.relativePath, size: completeAck.size, sha256: completeAck.sha256 },
+    });
+
+    return res.status(201).json({
+      ok: true,
+      transferId,
+      fileName: completeAck.fileName,
+      relativePath: completeAck.relativePath,
+      size: completeAck.size,
+      sha256: completeAck.sha256,
+    });
+  } catch (err) {
+    await transfersCol.updateOne(
+      { id: transferId },
+      { $set: { status: 'failed', error_message: err.message, updated_at: new Date() } }
+    );
+    return res.status(err.status || 500).json({ error: err.message });
+  }
+});
+
 export default router;

@@ -1,6 +1,7 @@
 package com.pocketcloud.agent.transfer
 
 import android.content.Context
+import android.webkit.MimeTypeMap
 import androidx.documentfile.provider.DocumentFile
 import com.pocketcloud.agent.protocol.Protocol
 import com.pocketcloud.agent.security.PathSanitizer
@@ -187,7 +188,9 @@ class TransferEngine(
         val targetDir = adapter.resolveDirectory(state.targetDirRel)
         val existing = targetDir.listFiles().mapNotNull { it.name }.toSet()
         val finalName = PathSanitizer.uniqueName(existing, state.desiredName)
-        val finalDoc = targetDir.createFile("application/octet-stream", finalName)
+        val ext = finalName.substringAfterLast('.', "").lowercase()
+        val mimeType = MimeTypeMap.getSingleton().getMimeTypeFromExtension(ext) ?: "application/octet-stream"
+        val finalDoc = targetDir.createFile(mimeType, finalName)
             ?: throw IllegalStateException("Cannot create final file $finalName")
 
         // Stream from verified .part file to final SAF destination, then delete .part

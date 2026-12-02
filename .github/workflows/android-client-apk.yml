@@ -66,16 +66,22 @@ jobs:
           echo "tag=${TAG}" >> "$GITHUB_OUTPUT"
 
       - name: Decode signing keystore
+        id: signing
         env:
           KEYSTORE_B64: ${{ secrets.ANDROID_KEYSTORE_BASE64 }}
+          KEYSTORE_PASSWORD: ${{ secrets.ANDROID_KEYSTORE_PASSWORD }}
+          KEY_ALIAS: ${{ secrets.ANDROID_KEY_ALIAS }}
+          KEY_PASSWORD: ${{ secrets.ANDROID_KEY_PASSWORD }}
         run: |
-          if [ -z "$KEYSTORE_B64" ]; then
-            echo "::error::Missing ANDROID_KEYSTORE_BASE64 secret. See docs/ANDROID_AUTO_UPDATE_SETUP.md."
-            exit 1
+          if [ -z "$KEYSTORE_B64" ] || [ -z "$KEYSTORE_PASSWORD" ] || [ -z "$KEY_ALIAS" ] || [ -z "$KEY_PASSWORD" ]; then
+            echo "::warning::Android signing secrets are incomplete; the release APK will be built unsigned and not published. See docs/ANDROID_AUTO_UPDATE_SETUP.md."
+            echo "configured=false" >> "$GITHUB_OUTPUT"
+          else
+            echo "$KEYSTORE_B64" | base64 -d > /tmp/cloudora-release.jks
+            echo "configured=true" >> "$GITHUB_OUTPUT"
           fi
-          echo "$KEYSTORE_B64" | base64 -d > /tmp/cloudora-release.jks
 
-      - name: Build signed release APK
+      - name: Build release APK
         env:
           ANDROID_KEYSTORE_PATH: /tmp/cloudora-release.jks
           ANDROID_KEYSTORE_PASSWORD: ${{ secrets.ANDROID_KEYSTORE_PASSWORD }}
@@ -88,6 +94,7 @@ jobs:
 
       - name: Prepare release artifacts & SHA-256
         id: pkg
+        if: steps.signing.outputs.configured == 'true'
         run: |
           mkdir -p release-out
           APK_SRC="app/build/outputs/apk/release/app-release.apk"
@@ -132,6 +139,7 @@ jobs:
 
       - name: Publish GitHub Release
         uses: softprops/action-gh-release@v2
+        if: steps.signing.outputs.configured == 'true'
         with:
           tag_name: ${{ steps.ver.outputs.tag }}
           name: Cloudora Client v${{ steps.ver.outputs.version_name }}
@@ -143,6 +151,7 @@ jobs:
 
       - name: Upload Cloudora Client Release APK Artifact
         uses: actions/upload-artifact@v4
+        if: steps.signing.outputs.configured == 'true'
         with:
           name: cloudora-client-release-apk
           path: android-client/release-out/cloudora-client-release.apk

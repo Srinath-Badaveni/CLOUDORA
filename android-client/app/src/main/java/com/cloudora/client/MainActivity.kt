@@ -187,7 +187,11 @@ class MainActivity : ComponentActivity() {
                     filesError = null
                     lifecycleScope.launch(Dispatchers.IO) {
                         val devs = CloudApiClient.getDevices(serverUrl, ck).getOrElse { emptyList() }
-                        val devId = activeDevId.ifBlank { devs.firstOrNull()?.id ?: "" }
+                        val devId = if (devs.any { it.id == activeDevId }) {
+                            activeDevId
+                        } else {
+                            devs.firstOrNull { it.status == "online" }?.id ?: devs.firstOrNull()?.id ?: ""
+                        }
                         val listRes = if (devId.isNotBlank()) {
                             CloudApiClient.listFiles(serverUrl, ck, devId, activeVolume, currentPath)
                         } else {
@@ -196,8 +200,9 @@ class MainActivity : ComponentActivity() {
                         withContext(Dispatchers.Main) {
                             loadingFiles = false
                             devices = devs
-                            if (activeDevId.isBlank() && devId.isNotBlank()) {
+                            if (devId != activeDevId) {
                                 activeDevId = devId
+                                currentPath = ""
                                 prefs.saveBackupTarget(devId, prefs.getTargetVolume(), prefs.getTargetDir(), prefs.isBackupEnabled())
                             }
                             listRes.onSuccess { (list, isStale) ->
@@ -538,6 +543,13 @@ class MainActivity : ComponentActivity() {
             item {
                 Card(modifier = Modifier.fillMaxWidth()) {
                     Column(modifier = Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                        LaunchedEffect(devices) {
+                            if (devices.isNotEmpty() && devices.none { it.id == selectedDev }) {
+                                val next = devices.firstOrNull { it.status == "online" } ?: devices.first()
+                                selectedDev = next.id
+                                prefs.saveBackupTarget(next.id, volume, targetDir, enabled)
+                            }
+                        }
                         Text("Destination on Redmi", fontWeight = FontWeight.SemiBold)
                         devices.forEach { d ->
                             Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
@@ -566,14 +578,17 @@ class MainActivity : ComponentActivity() {
                                 targetDir = it
                                 prefs.saveBackupTarget(selectedDev, volume, it, enabled)
                             },
-                            label = { Text("Backup Root Folder on Redmi") },
+                            label = { Text("Custom Folder Name on Redmi (optional)") },
+                            placeholder = { Text("Leave blank to use source folder name") },
                             singleLine = true,
                             modifier = Modifier.fillMaxWidth(),
                         )
 
                         Card(colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surfaceVariant)) {
+                            val cleanTarget = targetDir.trim('/')
+                            val pathPreview = if (cleanTarget.isNotEmpty()) "$volLabel / $cleanTarget / <SourceFolder> / ..." else "$volLabel / <SourceFolder> / ..."
                             Text(
-                                "Files will be saved on Redmi at:\n$targetDeviceName -> $volLabel / Cloudora / ${targetDir.ifBlank { "SamsungBackup" }} / <FolderName>",
+                                "Files will be saved inside Redmi's Cloudora root at:\n$targetDeviceName -> $pathPreview",
                                 modifier = Modifier.padding(10.dp),
                                 style = MaterialTheme.typography.bodySmall,
                             )

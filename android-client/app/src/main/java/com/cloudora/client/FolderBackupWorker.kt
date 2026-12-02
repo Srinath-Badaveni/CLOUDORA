@@ -20,26 +20,34 @@ class FolderBackupWorker(
         }
         val deviceId = prefs.getTargetDevice()
         val volumeKey = prefs.getTargetVolume()
-        val rootTargetDir = prefs.getTargetDir().trim('/').ifBlank { "SamsungBackup" }
+        val customDir = prefs.getTargetDir().trim('/')
         val sources = prefs.getSourceUris()
 
-        if (base.isBlank() || deviceId.isBlank() || sources.isEmpty()) {
-            prefs.setSummary("Missing Redmi target or source folders.")
+        if (base.isBlank() || sources.isEmpty()) {
+            prefs.setSummary("Missing source folders.")
             return Result.success()
         }
 
-        // Verify Redmi is online before creating folders
+        // Verify Redmi is online; auto-fallback to active device if old deviceId was removed
         val devices = CloudApiClient.getDevices(base, cookie).getOrElse { err ->
             prefs.setSummary("Paused: ${err.message}")
             return Result.retry()
         }
         val targetDev = devices.firstOrNull { it.id == deviceId }
+            ?: devices.firstOrNull { it.status == "online" }
+            ?: devices.firstOrNull()
         if (targetDev == null || targetDev.status != "online") {
             prefs.setSummary("Paused: Redmi is offline. Will retry automatically.")
             return Result.retry()
         }
+        val activeDeviceId = targetDev.id
+        if (activeDeviceId != deviceId) {
+            prefs.saveBackupTarget(activeDeviceId, volumeKey, customDir, prefs.isBackupEnabled())
+        }
 
-        CloudApiClient.ensureFolderExists(base, cookie, deviceId, volumeKey, "", rootTargetDir)
+        if (customDir.isNotEmpty()) {
+            CloudApiClient.ensureFolderExists(base, cookie, activeDeviceId, volumeKey, "", customDir)
+        }
 
         var uploaded = 0
         var skipped = 0
@@ -50,13 +58,13 @@ class FolderBackupWorker(
             val rootDoc = DocumentFile.fromTreeUri(applicationContext, uri) ?: continue
             if (!rootDoc.exists() || !rootDoc.isDirectory) continue
             val folderName = rootDoc.name ?: "Folder"
-            val remoteFolder = "$rootTargetDir/$folderName"
-            CloudApiClient.ensureFolderExists(base, cookie, deviceId, volumeKey, rootTargetDir, folderName)
+            val remoteFolder = if (customDir.isNotEmpty()) "$customDir/$folderName" else folderName
+            CloudApiClient.ensureFolderExists(base, cookie, activeDeviceId, volumeKey, customDir, folderName)
 
             val stats = syncDirectoryRecursive(
                 base = base,
                 cookie = cookie,
-                deviceId = deviceId,
+                deviceId = activeDeviceId,
                 volumeKey = volumeKey,
                 localDir = rootDoc,
                 remoteDirPath = remoteFolder,
@@ -68,7 +76,8 @@ class FolderBackupWorker(
         }
 
         val volLabel = if (volumeKey == "microsd") "SD Card" else "Internal"
-        prefs.setSummary("Saved $uploaded new, skipped $skipped, failed $failed -> ${targetDev.deviceName} ($volLabel/$rootTargetDir) at ${Instant.now()}")
+        val destLabel = if (customDir.isNotEmpty()) "$volLabel/$customDir/<FolderName>" else "$volLabel/<FolderName>"
+        prefs.setSummary("Saved $uploaded new, skipped $skipped, failed $failed -> ${targetDev.deviceName} ($destLabel) at ${Instant.now()}")
         return Result.success()
     }
 

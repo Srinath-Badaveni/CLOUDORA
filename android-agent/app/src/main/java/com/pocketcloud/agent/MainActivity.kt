@@ -7,6 +7,7 @@ import android.net.Uri
 import android.os.Build
 import android.os.Bundle
 import android.provider.Settings
+import android.webkit.ValueCallback
 import androidx.activity.ComponentActivity
 import androidx.activity.compose.setContent
 import androidx.activity.result.contract.ActivityResultContracts
@@ -17,6 +18,7 @@ import androidx.compose.material.icons.filled.Cloud
 import androidx.compose.material.icons.filled.CloudUpload
 import androidx.compose.material.icons.filled.Dashboard
 import androidx.compose.material.icons.filled.Folder
+import androidx.compose.material.icons.filled.Language
 import androidx.compose.material.icons.filled.PlayArrow
 import androidx.compose.material.icons.filled.SwapVert
 import androidx.compose.material3.*
@@ -52,6 +54,14 @@ class MainActivity : ComponentActivity() {
     private lateinit var pairingClient: PocketCloudClient
     private var pendingVolumeKey: String = "internal"
     private var pendingDownload: Triple<String, String, RemoteFileItem>? = null
+    private var webFileCallback: ValueCallback<Array<Uri>>? = null
+
+    private val webFilePickerLauncher = registerForActivityResult(
+        ActivityResultContracts.OpenMultipleDocuments()
+    ) { uris: List<Uri> ->
+        webFileCallback?.onReceiveValue(uris.toTypedArray())
+        webFileCallback = null
+    }
 
     private val saveFileLauncher = registerForActivityResult(
         ActivityResultContracts.CreateDocument("*/*")
@@ -177,6 +187,12 @@ class MainActivity : ComponentActivity() {
                                 onClick = { selectedTab = 5 },
                                 icon = { Icon(Icons.Default.CloudUpload, contentDescription = "Sync") },
                                 label = { Text("Sync") },
+                            )
+                            NavigationBarItem(
+                                selected = selectedTab == 6,
+                                onClick = { selectedTab = 6 },
+                                icon = { Icon(Icons.Default.Language, contentDescription = "Cloud") },
+                                label = { Text("Cloud") },
                             )
                         }
                     },
@@ -357,6 +373,14 @@ class MainActivity : ComponentActivity() {
                                     },
                                 )
                             }
+                            6 -> CloudWebScreen(
+                                serverUrl = credentialStore.getServerUrl(),
+                                onOpenFileChooser = { cb ->
+                                    webFileCallback?.onReceiveValue(null)
+                                    webFileCallback = cb
+                                    webFilePickerLauncher.launch(arrayOf("*/*"))
+                                },
+                            )
                         }
                     }
                 }

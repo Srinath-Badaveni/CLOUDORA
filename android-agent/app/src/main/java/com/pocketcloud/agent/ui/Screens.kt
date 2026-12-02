@@ -1,13 +1,25 @@
 package com.pocketcloud.agent.ui
 
+import android.app.DownloadManager
+import android.content.Context
+import android.net.Uri
+import android.os.Environment
+import android.webkit.CookieManager
+import android.webkit.URLUtil
+import android.webkit.ValueCallback
+import android.webkit.WebChromeClient
+import android.webkit.WebView
+import android.webkit.WebViewClient
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
 import androidx.compose.material3.*
 import androidx.compose.runtime.*
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
+import androidx.compose.ui.viewinterop.AndroidView
 import com.pocketcloud.agent.BuildConfig
 import com.pocketcloud.agent.network.AgentUiState
 import com.pocketcloud.agent.service.RemoteFileItem
@@ -627,4 +639,61 @@ fun ClientSyncScreen(
             }
         }
     }
+}
+
+@Composable
+fun CloudWebScreen(
+    serverUrl: String,
+    onOpenFileChooser: (ValueCallback<Array<Uri>>) -> Unit,
+) {
+    val context = LocalContext.current
+    if (serverUrl.isBlank() || !serverUrl.startsWith("http")) {
+        Column(modifier = Modifier.fillMaxSize().padding(20.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
+            Text("Cloudora Web", style = MaterialTheme.typography.headlineSmall, fontWeight = FontWeight.Bold)
+            Text("Configure your Render URL in the Pair or Sync tab first to open the full Cloudora interface here.")
+        }
+        return
+    }
+
+    AndroidView(
+        modifier = Modifier.fillMaxSize(),
+        factory = { ctx ->
+            WebView(ctx).apply {
+                CookieManager.getInstance().setAcceptCookie(true)
+                CookieManager.getInstance().setAcceptThirdPartyCookies(this, true)
+                settings.javaScriptEnabled = true
+                settings.domStorageEnabled = true
+                settings.allowFileAccess = true
+                webViewClient = WebViewClient()
+                webChromeClient = object : WebChromeClient() {
+                    override fun onShowFileChooser(
+                        webView: WebView?,
+                        filePathCallback: ValueCallback<Array<Uri>>?,
+                        fileChooserParams: FileChooserParams?,
+                    ): Boolean {
+                        if (filePathCallback != null) {
+                            onOpenFileChooser(filePathCallback)
+                            return true
+                        }
+                        return false
+                    }
+                }
+                setDownloadListener { url, userAgent, contentDisposition, mimetype, _ ->
+                    val req = DownloadManager.Request(Uri.parse(url)).apply {
+                        setMimeType(mimetype)
+                        val cookies = CookieManager.getInstance().getCookie(url)
+                        if (!cookies.isNullOrBlank()) addRequestHeader("Cookie", cookies)
+                        addRequestHeader("User-Agent", userAgent)
+                        val fileName = URLUtil.guessFileName(url, contentDisposition, mimetype)
+                        setTitle(fileName)
+                        setNotificationVisibility(DownloadManager.Request.VISIBILITY_VISIBLE_NOTIFY_COMPLETED)
+                        setDestinationInExternalPublicDir(Environment.DIRECTORY_DOWNLOADS, fileName)
+                    }
+                    val dm = ctx.getSystemService(Context.DOWNLOAD_SERVICE) as DownloadManager
+                    dm.enqueue(req)
+                }
+                loadUrl(serverUrl)
+            }
+        },
+    )
 }

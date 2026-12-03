@@ -63,6 +63,18 @@ private fun normalizeServerOrigin(raw: String): String {
 }
 
 @Composable
+private fun VaultStepHeader(step: String, title: String) {
+    val palette = CloudoraTheme.palette
+    Row(
+        verticalAlignment = Alignment.CenterVertically,
+        horizontalArrangement = Arrangement.spacedBy(8.dp),
+    ) {
+        StatusPill(text = "Step $step", tone = StatusTone.Accent)
+        Text(title, style = MaterialTheme.typography.titleSmall, color = palette.text, fontWeight = FontWeight.SemiBold)
+    }
+}
+
+@Composable
 fun LocalVaultScreen(
     credentialStore: CredentialStore,
     adapters: Map<String, SafStorageAdapter>,
@@ -351,7 +363,7 @@ fun LocalVaultScreen(
                         }
                     } else if (setupStep == 1) {
                         // Page 1: Email & Password (uses already-paired serverUrl)
-                        StepperHeader(step = "1 / 3", title = "Sign In to Cloudora")
+                        VaultStepHeader(step = "1 / 3", title = "Sign In to Cloudora")
                         Spacer(Modifier.height(4.dp))
                         Text(
                             "Server: ${resolvedServerUrl.ifBlank { "Not paired yet" }}",
@@ -388,7 +400,7 @@ fun LocalVaultScreen(
                         )
                     } else if (setupStep == 2) {
                         // Page 2: 2FA Verification
-                        StepperHeader(step = "2 / 3", title = "Two-Factor Authentication")
+                        VaultStepHeader(step = "2 / 3", title = "Two-Factor Authentication")
                         Spacer(Modifier.height(6.dp))
                         Text(
                             "Enter the 6-digit code from your Authenticator app.",
@@ -423,7 +435,7 @@ fun LocalVaultScreen(
                         }
                     } else {
                         // Page 3: Recovery Key & Offline Passphrase
-                        StepperHeader(step = "3 / 3", title = "Offline Vault Passphrase")
+                        VaultStepHeader(step = "3 / 3", title = "Offline Vault Passphrase")
                         Spacer(Modifier.height(6.dp))
                         Text(
                             "Enter your E2EE Recovery Key once, then choose an Offline Passphrase for future unlocks.",

@@ -59,6 +59,8 @@ import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import androidx.compose.ui.window.Dialog
+import androidx.compose.ui.window.DialogProperties
 import com.cloudora.client.ui.buildCloudoraImageLoader
 import com.cloudora.client.ui.components.*
 import com.cloudora.client.ui.theme.CloudoraSpacing
@@ -1004,56 +1006,149 @@ fun NativePreviewDialog(
     bytes: ByteArray?,
     loading: Boolean,
     error: String?,
+    currentIndex: Int = 0,
+    totalCount: Int = 1,
+    hasPrev: Boolean = false,
+    hasNext: Boolean = false,
+    onPrev: () -> Unit = {},
+    onNext: () -> Unit = {},
     onDownload: () -> Unit,
     onDismiss: () -> Unit,
 ) {
     val palette = CloudoraTheme.palette
-    AlertDialog(
+    Dialog(
         onDismissRequest = onDismiss,
-        containerColor = palette.surface,
-        title = { Text(entry.name, maxLines = 1, overflow = TextOverflow.Ellipsis) },
-        text = {
-            Column(modifier = Modifier.fillMaxWidth(), horizontalAlignment = Alignment.CenterHorizontally) {
-                if (loading) {
-                    CircularProgressIndicator(color = palette.accent)
-                } else if (error != null) {
-                    Text(error, color = palette.danger)
-                } else if (bytes != null && entry.mimeCategory == "image") {
-                    val bmp = remember(bytes) { BitmapFactory.decodeByteArray(bytes, 0, bytes.size) }
-                    if (bmp != null) {
-                        Image(
-                            bitmap = bmp.asImageBitmap(),
-                            contentDescription = entry.name,
-                            modifier = Modifier.fillMaxWidth().heightIn(max = 360.dp).clip(ControlShape),
-                            contentScale = ContentScale.Fit,
-                        )
-                    } else {
-                        Text("Could not decode image preview.", color = palette.muted)
-                    }
-                } else if (bytes != null && entry.mimeCategory == "text") {
-                    Box(
+        properties = DialogProperties(usePlatformDefaultWidth = false),
+    ) {
+        Surface(
+            modifier = Modifier.fillMaxSize(),
+            color = palette.bg,
+        ) {
+            Column(modifier = Modifier.fillMaxSize()) {
+                // Full-screen Top Bar
+                Surface(color = palette.surface) {
+                    Row(
                         modifier = Modifier
                             .fillMaxWidth()
-                            .heightIn(max = 320.dp)
-                            .clip(ControlShape)
-                            .background(palette.bg)
-                            .verticalScroll(rememberScrollState())
-                            .padding(CloudoraSpacing.sm),
+                            .statusBarsPadding()
+                            .padding(horizontal = CloudoraSpacing.sm, vertical = CloudoraSpacing.xs),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(CloudoraSpacing.xs),
                     ) {
-                        Text(
-                            String(bytes.take(4000).toByteArray(), Charsets.UTF_8),
-                            style = MaterialTheme.typography.bodySmall,
-                            color = palette.text,
+                        IconButton(onClick = onDismiss) {
+                            Icon(Icons.Rounded.ArrowBack, contentDescription = "Close", tint = palette.text)
+                        }
+                        Column(modifier = Modifier.weight(1f)) {
+                            Text(
+                                text = entry.name,
+                                style = MaterialTheme.typography.titleSmall,
+                                color = palette.text,
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis,
+                            )
+                            if (totalCount > 0) {
+                                Text(
+                                    text = "${currentIndex + 1} / $totalCount • ${fmtBytes(entry.size)}",
+                                    style = MaterialTheme.typography.labelSmall,
+                                    color = palette.muted,
+                                )
+                            }
+                        }
+                        IconButton(onClick = onDownload) {
+                            Icon(Icons.Rounded.Download, contentDescription = "Save to Phone", tint = palette.accent)
+                        }
+                    }
+                }
+
+                // Full-screen Content Stage
+                Box(
+                    modifier = Modifier
+                        .weight(1f)
+                        .fillMaxWidth()
+                        .padding(CloudoraSpacing.sm),
+                    contentAlignment = Alignment.Center,
+                ) {
+                    if (loading) {
+                        CircularProgressIndicator(color = palette.accent)
+                    } else if (error != null) {
+                        Text(error, color = palette.danger, style = MaterialTheme.typography.bodyMedium)
+                    } else if (bytes != null && entry.mimeCategory == "image") {
+                        val bmp = remember(bytes) { BitmapFactory.decodeByteArray(bytes, 0, bytes.size) }
+                        if (bmp != null) {
+                            Image(
+                                bitmap = bmp.asImageBitmap(),
+                                contentDescription = entry.name,
+                                modifier = Modifier.fillMaxSize(),
+                                contentScale = ContentScale.Fit,
+                            )
+                        } else {
+                            Text("Could not decode image preview.", color = palette.muted)
+                        }
+                    } else if (bytes != null && entry.mimeCategory == "text") {
+                        Box(
+                            modifier = Modifier
+                                .fillMaxSize()
+                                .clip(ControlShape)
+                                .background(palette.surface)
+                                .verticalScroll(rememberScrollState())
+                                .padding(CloudoraSpacing.md),
+                        ) {
+                            Text(
+                                String(bytes.take(16000).toByteArray(), Charsets.UTF_8),
+                                style = MaterialTheme.typography.bodySmall,
+                                color = palette.text,
+                            )
+                        }
+                    } else {
+                        Column(
+                            horizontalAlignment = Alignment.CenterHorizontally,
+                            verticalArrangement = Arrangement.spacedBy(CloudoraSpacing.sm),
+                        ) {
+                            Text(
+                                "Tap Save to download ${entry.name} (${fmtBytes(entry.size)}).",
+                                color = palette.muted,
+                                style = MaterialTheme.typography.bodyMedium,
+                            )
+                            CloudoraButton(
+                                text = "Save to Phone",
+                                onClick = onDownload,
+                                leadingIcon = Icons.Rounded.Download,
+                            )
+                        }
+                    }
+                }
+
+                // Bottom Forward / Backward Navigation Bar
+                Surface(color = palette.surface) {
+                    Row(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .navigationBarsPadding()
+                            .padding(horizontal = CloudoraSpacing.md, vertical = CloudoraSpacing.sm),
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                        verticalAlignment = Alignment.CenterVertically,
+                    ) {
+                        CloudoraButton(
+                            text = "Prev",
+                            variant = ButtonVariant.Secondary,
+                            leadingIcon = Icons.Rounded.ChevronLeft,
+                            enabled = hasPrev,
+                            onClick = onPrev,
+                            height = 44.dp,
+                        )
+                        CloudoraButton(
+                            text = "Next",
+                            variant = ButtonVariant.Secondary,
+                            leadingIcon = Icons.Rounded.ChevronRight,
+                            enabled = hasNext,
+                            onClick = onNext,
+                            height = 44.dp,
                         )
                     }
-                } else {
-                    Text("Tap Save to download ${entry.name} (${fmtBytes(entry.size)}).", color = palette.muted)
                 }
             }
-        },
-        confirmButton = { CloudoraButton(text = "Save", onClick = onDownload, height = 42.dp) },
-        dismissButton = { CloudoraButton(text = "Close", variant = ButtonVariant.Ghost, onClick = onDismiss, height = 42.dp) },
-    )
+        }
+    }
 }
 
 private fun <T> CoroutineScope.launchSafe(

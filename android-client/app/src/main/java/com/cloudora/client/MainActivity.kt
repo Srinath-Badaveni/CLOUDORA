@@ -352,6 +352,25 @@ class MainActivity : ComponentActivity() {
                 var previewError by remember { mutableStateOf<String?>(null) }
                 var downloadPrompt by remember { mutableStateOf<RemoteEntryDto?>(null) }
 
+                fun openPreviewItem(item: RemoteEntryDto) {
+                    previewEntry = item
+                    previewBytes = null
+                    previewError = null
+                    if (item.mimeCategory == "image" || item.mimeCategory == "text") {
+                        previewLoading = true
+                        val ck = cookie ?: return
+                        lifecycleScope.launch(Dispatchers.IO) {
+                            val res = CloudApiClient.fetchPreviewBytes(serverUrl, ck, cloudState.activeDeviceId, cloudState.activeVolume, item.relativePath)
+                            withContext(Dispatchers.Main) {
+                                previewLoading = false
+                                res.onSuccess { previewBytes = it }.onFailure { previewError = it.message }
+                            }
+                        }
+                    } else {
+                        previewLoading = false
+                    }
+                }
+
                 LaunchedEffect(cookie, serverUrl) {
                     if (cookie != null && serverUrl.startsWith("http")) {
                         cloudViewModel.reloadCloud(serverUrl, cookie, prefs)
@@ -439,22 +458,7 @@ class MainActivity : ComponentActivity() {
                                             withContext(Dispatchers.Main) { cloudViewModel.reloadCloud(serverUrl, ck, prefs) }
                                         }
                                     },
-                                    onPreview = { item ->
-                                        previewEntry = item
-                                        previewBytes = null
-                                        previewError = null
-                                        if (item.mimeCategory == "image" || item.mimeCategory == "text") {
-                                            previewLoading = true
-                                            val ck = cookie ?: return@NativeCloudBrowserScreen
-                                            lifecycleScope.launch(Dispatchers.IO) {
-                                                val res = CloudApiClient.fetchPreviewBytes(serverUrl, ck, cloudState.activeDeviceId, cloudState.activeVolume, item.relativePath)
-                                                withContext(Dispatchers.Main) {
-                                                    previewLoading = false
-                                                    res.onSuccess { previewBytes = it }.onFailure { previewError = it.message }
-                                                }
-                                            }
-                                        }
-                                    },
+                                    onPreview = { item -> openPreviewItem(item) },
                                     onDownload = { item -> downloadPrompt = item },
                                     onShare = { item ->
                                         val ck = cookie ?: return@NativeCloudBrowserScreen
@@ -558,11 +562,21 @@ class MainActivity : ComponentActivity() {
                 }
 
                 previewEntry?.let { entry ->
+                    val previewFiles = remember(cloudState.entries) { cloudState.entries.filter { !it.isDir } }
+                    val currentIdx = previewFiles.indexOfFirst { it.relativePath == entry.relativePath }
+                    val hasPrev = currentIdx > 0
+                    val hasNext = currentIdx >= 0 && currentIdx < previewFiles.lastIndex
                     NativePreviewDialog(
                         entry = entry,
                         bytes = previewBytes,
                         loading = previewLoading,
                         error = previewError,
+                        currentIndex = if (currentIdx >= 0) currentIdx else 0,
+                        totalCount = previewFiles.size,
+                        hasPrev = hasPrev,
+                        hasNext = hasNext,
+                        onPrev = { if (hasPrev) openPreviewItem(previewFiles[currentIdx - 1]) },
+                        onNext = { if (hasNext) openPreviewItem(previewFiles[currentIdx + 1]) },
                         onDownload = {
                             previewEntry = null
                             downloadPrompt = entry

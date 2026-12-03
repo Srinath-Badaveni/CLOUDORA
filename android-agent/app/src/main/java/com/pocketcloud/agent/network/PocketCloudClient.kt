@@ -54,6 +54,8 @@ class PocketCloudClient(
     private var reconnectAttempt = 0
     @Volatile
     private var stopped = false
+    @Volatile
+    private var lastAutoIndexSyncMs = 0L
     private sealed class WsEvent {
         data class Text(val ws: WebSocket, val text: String) : WsEvent()
         data class Binary(val ws: WebSocket, val bytes: ByteArray) : WsEvent()
@@ -241,7 +243,7 @@ class PocketCloudClient(
                     }
                     startHeartbeatLoop(ws, creds)
                     sendStorageStatus()
-                    launchIndexSync(ws, creds)
+                    launchIndexSync(ws, creds, force = false)
                 } else {
                     AgentStateStore.update {
                         it.copy(connectionState = "Rejected", lastError = msg.optString("error"))
@@ -372,7 +374,7 @@ class PocketCloudClient(
 
             Protocol.SYNC_INDEX -> {
                 val volKey = msg.optString("volumeKey").takeIf { it.isNotBlank() }
-                launchIndexSync(ws, creds, volKey)
+                launchIndexSync(ws, creds, volKey, force = true)
             }
 
             Protocol.UPLOAD_START -> {
@@ -496,7 +498,17 @@ class PocketCloudClient(
         }
     }
 
-    private fun launchIndexSync(ws: WebSocket, creds: PairedCredentials, onlyVolumeKey: String? = null) {
+    private fun launchIndexSync(
+        ws: WebSocket,
+        creds: PairedCredentials,
+        onlyVolumeKey: String? = null,
+        force: Boolean = true,
+    ) {
+        val now = System.currentTimeMillis()
+        if (!force && now - lastAutoIndexSyncMs < 15 * 60 * 1000L) {
+            return
+        }
+        lastAutoIndexSyncMs = now
         scope.launch(Dispatchers.IO) {
             val targets = if (onlyVolumeKey != null) {
                 adapters.filterKeys { it == onlyVolumeKey }
@@ -537,6 +549,15 @@ class PocketCloudClient(
                             put("totalEntries", entries.size)
                         }.toString()
                     )
+                    // Pre-warm up to 60 thumbnails locally so first grid load is fast
+                    var warmed = 0
+                    for (item in entries) {
+                        if (warmed >= 60) break
+                        if (!item.isDir && (item.mimeCategory == "image" || item.mimeCategory == "video")) {
+                            runCatching { adapter.generateThumbnailBase64(item.relativePath, 240) }
+                            warmed++
+                        }
+                    }
                 }
             }
         }

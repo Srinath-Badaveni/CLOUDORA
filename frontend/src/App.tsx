@@ -140,7 +140,8 @@ export const App: React.FC = () => {
           msg.type === 'DEVICE_ONLINE' ||
           msg.type === 'DEVICE_OFFLINE' ||
           msg.type === 'STORAGE_STATUS_UPDATE' ||
-          msg.type === 'UPLOAD_PROGRESS'
+          msg.type === 'UPLOAD_PROGRESS' ||
+          msg.type === 'CATALOG_UPDATED'
         ) {
           loadData();
         }

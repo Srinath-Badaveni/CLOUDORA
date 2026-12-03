@@ -485,13 +485,31 @@ export function createAgentWss() {
           const devicesCol = await col('devices');
           await devicesCol.updateOne(
             { id: authedDeviceId },
-            { $set: { [`last_indexed_at.${volumeKey}`]: new Date() } }
+            {
+              $set: { [`last_indexed_at.${volumeKey}`]: new Date() },
+              $inc: { catalog_version: 1 },
+            }
           );
+          broadcastToUser(authedUserId, {
+            type: 'CATALOG_UPDATED',
+            deviceId: authedDeviceId,
+            volumeKey,
+          });
         }
         return;
       }
 
       if (RPC_RESPONSE_TYPES.has(msg.type) && msg.requestId) {
+        if (msg.type === MSG.UPLOAD_COMPLETE && msg.status === 'ok') {
+          col('devices')
+            .then((devicesCol) => devicesCol.updateOne({ id: authedDeviceId }, { $inc: { catalog_version: 1 } }))
+            .catch(() => {});
+          broadcastToUser(authedUserId, {
+            type: 'CATALOG_UPDATED',
+            deviceId: authedDeviceId,
+            volumeKey: msg.volumeKey || 'internal',
+          });
+        }
         const pending = pendingRpcs.get(msg.requestId);
         if (pending) {
           clearTimeout(pending.timer);

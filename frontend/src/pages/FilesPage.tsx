@@ -1,8 +1,8 @@
 import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
-  AlertTriangle, ArrowUpDown, Download, Eye, FolderOpen, FolderPlus,
+  AlertTriangle, ArrowUpDown, ChevronLeft, ChevronRight, Download, Eye, FolderOpen, FolderPlus,
   Grid, List, Move, Pause, Pencil, RefreshCw, RotateCcw, Share2,
-  SlidersHorizontal, Trash2, Upload, XCircle,
+  SlidersHorizontal, Trash2, Upload, X, XCircle,
 } from 'lucide-react';
 import { apiFetch, formatBytes } from '../api/client';
 import { BottomSheet } from '../components/BottomSheet';
@@ -1180,65 +1180,199 @@ export const FilesPage: React.FC<Props> = ({
         )}
       </Card>
 
-      {/* Preview Sheet / Modal */}
-      <BottomSheet
-        open={Boolean(previewEntry)}
-        onClose={() => setPreviewEntry(null)}
-        maxWidth={860}
-        title={previewEntry?.name || ''}
-        headerActions={
-          previewEntry && (
-            <a href={downloadUrl(previewEntry)} className="c-btn c-btn--primary c-btn--sm">
-              <Download size={14} strokeWidth={1.75} />
-              Download
-            </a>
-          )
-        }
-      >
-        {previewEntry?.mimeCategory === 'image' && (
-          <img
-            src={downloadUrl(previewEntry, true)}
-            alt={previewEntry.name}
-            style={{ maxWidth: '100%', maxHeight: '72vh', borderRadius: 14, display: 'block', margin: '0 auto' }}
-          />
-        )}
-        {previewEntry?.mimeCategory === 'video' && (
-          <video
-            src={downloadUrl(previewEntry, true)}
-            controls
-            autoPlay
-            style={{ width: '100%', maxHeight: '72vh', borderRadius: 14 }}
-          />
-        )}
-        {previewEntry?.mimeCategory === 'pdf' && (
-          <iframe
-            src={downloadUrl(previewEntry, true)}
-            title={previewEntry.name}
-            style={{ width: '100%', height: '72vh', border: 'none', borderRadius: 14 }}
-          />
-        )}
-        {previewEntry?.mimeCategory === 'text' && (
-          <pre
+      {/* Full-Screen File Viewer */}
+      {previewEntry && (() => {
+        const previewFiles = entries.filter((e) => !e.isDir);
+        const currentIdx = previewFiles.findIndex((e) => e.relativePath === previewEntry.relativePath);
+        const hasPrev = currentIdx > 0;
+        const hasNext = currentIdx >= 0 && currentIdx < previewFiles.length - 1;
+        const goPrev = () => { if (hasPrev) openPreview(previewFiles[currentIdx - 1]); };
+        const goNext = () => { if (hasNext) openPreview(previewFiles[currentIdx + 1]); };
+
+        return (
+          <div
+            role="dialog"
+            aria-modal="true"
+            aria-label={previewEntry.name}
+            tabIndex={-1}
+            onKeyDown={(ev) => {
+              if (ev.key === 'Escape') setPreviewEntry(null);
+              else if (ev.key === 'ArrowLeft') goPrev();
+              else if (ev.key === 'ArrowRight') goNext();
+            }}
             style={{
-              background: 'var(--bg)',
-              padding: 14,
-              borderRadius: 14,
-              border: '1px solid var(--border)',
-              overflow: 'auto',
-              maxHeight: '65vh',
-              fontSize: 'var(--text-xs)',
-              margin: 0,
+              position: 'fixed',
+              inset: 0,
+              zIndex: 1000,
+              background: '#0d1117',
+              display: 'flex',
+              flexDirection: 'column',
             }}
           >
-            {previewText || 'Loading text...'}
-          </pre>
-        )}
-        {previewEntry && !['image', 'video', 'pdf', 'text'].includes(previewEntry.mimeCategory) && (
-          <p style={{ color: 'var(--muted)', margin: 0 }}>
-            Preview not available for this file type. Use Download above.
-          </p>
-        )}
-      </BottomSheet>
+            {/* Top Bar */}
+            <div
+              style={{
+                display: 'flex',
+                alignItems: 'center',
+                justifyContent: 'space-between',
+                gap: 12,
+                padding: '12px 16px',
+                background: 'var(--surface)',
+                borderBottom: '1px solid var(--border)',
+              }}
+            >
+              <div style={{ display: 'flex', alignItems: 'center', gap: 10, minWidth: 0, flex: 1 }}>
+                <IconButton aria-label="Close viewer" onClick={() => setPreviewEntry(null)}>
+                  <X size={18} strokeWidth={1.75} />
+                </IconButton>
+                <div style={{ minWidth: 0 }}>
+                  <div style={{ fontWeight: 600, fontSize: '0.95rem', color: 'var(--text)', overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}>
+                    {previewEntry.name}
+                  </div>
+                  {currentIdx >= 0 && (
+                    <div style={{ fontSize: '0.75rem', color: 'var(--muted)' }}>
+                      {currentIdx + 1} / {previewFiles.length}
+                    </div>
+                  )}
+                </div>
+              </div>
+              <div style={{ display: 'flex', alignItems: 'center', gap: 8 }}>
+                <Button variant="secondary" size="sm" disabled={!hasPrev} onClick={goPrev} aria-label="Previous file">
+                  <ChevronLeft size={16} strokeWidth={1.75} />
+                  Prev
+                </Button>
+                <Button variant="secondary" size="sm" disabled={!hasNext} onClick={goNext} aria-label="Next file">
+                  Next
+                  <ChevronRight size={16} strokeWidth={1.75} />
+                </Button>
+                <a href={downloadUrl(previewEntry)} className="c-btn c-btn--primary c-btn--sm">
+                  <Download size={14} strokeWidth={1.75} />
+                  Download
+                </a>
+              </div>
+            </div>
+
+            {/* Full-Screen Stage */}
+            <div
+              style={{
+                position: 'relative',
+                flex: 1,
+                minHeight: 0,
+                display: 'flex',
+                alignItems: 'center',
+                justifyContent: 'center',
+                padding: 16,
+                overflow: 'auto',
+              }}
+            >
+              {hasPrev && (
+                <button
+                  type="button"
+                  onClick={goPrev}
+                  aria-label="Previous file"
+                  style={{
+                    position: 'absolute',
+                    left: 14,
+                    top: '50%',
+                    transform: 'translateY(-50%)',
+                    zIndex: 10,
+                    width: 44,
+                    height: 44,
+                    borderRadius: '50%',
+                    background: 'rgba(22, 27, 34, 0.85)',
+                    border: '1px solid var(--border)',
+                    color: '#f0f6fc',
+                    display: 'flex',
+                    alignItems: 'center',
+                    justifyContent: 'center',
+                    cursor: 'pointer',
+                  }}
+                >
+                  <ChevronLeft size={22} />
+                </button>
+              )}
+
+              {previewEntry.mimeCategory === 'image' && (
+                <img
+                  src={downloadUrl(previewEntry, true)}
+                  alt={previewEntry.name}
+                  style={{ maxWidth: '100%', maxHeight: '100%', objectFit: 'contain', borderRadius: 8 }}
+                />
+              )}
+              {previewEntry.mimeCategory === 'video' && (
+                <video
+                  key={previewEntry.relativePath}
+                  src={downloadUrl(previewEntry, true)}
+                  controls
+                  autoPlay
+                  style={{ maxWidth: '100%', maxHeight: '100%', width: '100%', borderRadius: 8 }}
+                />
+              )}
+              {previewEntry.mimeCategory === 'pdf' && (
+                <iframe
+                  src={downloadUrl(previewEntry, true)}
+                  title={previewEntry.name}
+                  style={{ width: '100%', height: '100%', border: 'none', borderRadius: 8, background: '#fff' }}
+                />
+              )}
+              {previewEntry.mimeCategory === 'text' && (
+                <pre
+                  style={{
+                    width: '100%',
+                    maxWidth: 960,
+                    height: '100%',
+                    background: 'var(--surface)',
+                    padding: 18,
+                    borderRadius: 12,
+                    border: '1px solid var(--border)',
+                    overflow: 'auto',
+                    fontSize: '0.85rem',
+                    margin: 0,
+                  }}
+                >
+                  {previewText || 'Loading text...'}
+                </pre>
+              )}
+              {!['image', 'video', 'pdf', 'text'].includes(previewEntry.mimeCategory) && (
+                <div style={{ textAlign: 'center', color: 'var(--muted)' }}>
+                  <p>Preview not available for this file type.</p>
+                  <a href={downloadUrl(previewEntry)} className="c-btn c-btn--primary">
+                    <Download size={16} strokeWidth={1.75} />
+                    Download File
+                  </a>
+                </div>
+              )}
+
+              {hasNext && (
+                <button
+                  type="button"
+                  onClick={goNext}
+                  aria-label="Next file"
+                  style={{
+                    position: 'absolute',
+                    right: 14,
+                    top: '50%',
+                    transform: 'translateY(-50%)',
+                    zIndex: 10,
+                    width: 44,
+                    height: 44,
+                    borderRadius: '50%',
+                    background: 'rgba(22, 27, 34, 0.85)',
+                    border: '1px solid var(--border)',
+                    color: '#f0f6fc',
+                    display: 'flex',
+                    alignItems: 'center',
+                    justifyContent: 'center',
+                    cursor: 'pointer',
+                  }}
+                >
+                  <ChevronRight size={22} />
+                </button>
+              )}
+            </div>
+          </div>
+        );
+      })()}
 
       {/* File Overflow / Mobile Actions Sheet */}
       <BottomSheet

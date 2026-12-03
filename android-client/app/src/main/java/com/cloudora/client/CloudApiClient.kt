@@ -8,6 +8,7 @@ import okhttp3.Request
 import okhttp3.RequestBody.Companion.toRequestBody
 import org.json.JSONObject
 import java.net.URLEncoder
+import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.TimeUnit
 
 data class VolumeDto(
@@ -42,6 +43,8 @@ object CloudApiClient {
         .readTimeout(60, TimeUnit.SECONDS)
         .writeTimeout(60, TimeUnit.SECONDS)
         .build()
+
+    private val listEtagCache = ConcurrentHashMap<String, Pair<String, Pair<List<RemoteEntryDto>, Boolean>>>()
 
     private fun enc(s: String): String = URLEncoder.encode(s, "UTF-8")
 
@@ -129,8 +132,15 @@ object CloudApiClient {
             "&path=${enc(path)}&search=${enc(search)}&sortBy=${enc(sortBy)}&sortOrder=${enc(sortOrder)}" +
             "&recursive=$recursive&category=${enc(category)}&forceRefresh=$forceRefresh&pageSize=200"
         return runCatching {
-            val req = Request.Builder().url(url).header("Cookie", cookie).get().build()
-            http.newCall(req).execute().use { resp ->
+            val cached = if (!forceRefresh) listEtagCache[url] else null
+            val reqBuilder = Request.Builder().url(url).header("Cookie", cookie).get()
+            if (cached != null) {
+                reqBuilder.header("If-None-Match", cached.first)
+            }
+            http.newCall(reqBuilder.build()).execute().use { resp ->
+                if (resp.code == 304 && cached != null) {
+                    return@runCatching cached.second
+                }
                 val json = JSONObject(resp.body?.string() ?: "{}")
                 if (!resp.isSuccessful) throw IllegalStateException(json.optString("error", "List failed (${resp.code})"))
                 if (json.optBoolean("volumeUnavailable", false)) {
@@ -155,7 +165,12 @@ object CloudApiClient {
                         )
                     }
                 }
-                Pair(list, stale)
+                val result = Pair(list, stale)
+                val etag = resp.header("ETag")
+                if (!etag.isNullOrBlank()) {
+                    listEtagCache[url] = Pair(etag, result)
+                }
+                result
             }
         }
     }

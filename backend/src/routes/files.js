@@ -208,6 +208,13 @@ router.get("/list", requireAuth, async (req, res) => {
     const online = isDeviceConnected(deviceId);
     const pageNum = Math.max(1, Number(page) || 1);
     const limitNum = Math.min(500, Math.max(1, Number(pageSize) || 100));
+    const catalogVersion = Number(dev.catalog_version || 1);
+    const etag = `W/"${deviceId}:${volumeKey}:${cleanPath}:${isRecursive}:${category}:${pageNum}:${limitNum}:${sortBy}:${sortOrder}:${search}:${catalogVersion}"`;
+    if (!bypassCache && req.headers["if-none-match"] === etag) {
+      return res.status(304).end();
+    }
+    res.set("ETag", etag);
+    res.set("Cache-Control", "private, max-age=0, must-revalidate");
     const cacheCol = await col("file_metadata_cache");
 
     if (isRecursive) {
@@ -464,8 +471,17 @@ router.get("/thumbnail", requireAuth, async (req, res) => {
     const cacheKey = `${deviceId}:${volumeKey}:${cleanPath}`;
     const cached = thumbCache.get(cacheKey);
     if (cached) {
-      res.set("Cache-Control", "private, max-age=3600");
+      res.set("Cache-Control", "private, max-age=86400");
       return res.type("image/jpeg").send(cached);
+    }
+
+    const thumbsCol = await col("file_thumbnails");
+    const dbThumb = await thumbsCol.findOne({ id: cacheKey });
+    if (dbThumb?.data_base64) {
+      const buf = Buffer.from(dbThumb.data_base64, "base64");
+      putThumbCache(cacheKey, buf);
+      res.set("Cache-Control", "private, max-age=86400");
+      return res.type(dbThumb.mime_type || "image/jpeg").send(buf);
     }
 
     if (!isDeviceConnected(String(deviceId))) {
@@ -487,10 +503,26 @@ router.get("/thumbnail", requireAuth, async (req, res) => {
       return res.status(404).json({ error: rpcRes.error || "Thumbnail unavailable" });
     }
 
+    const mimeType = rpcRes.mimeType || "image/jpeg";
     const buf = Buffer.from(rpcRes.dataBase64, "base64");
     putThumbCache(cacheKey, buf);
-    res.set("Cache-Control", "private, max-age=3600");
-    return res.type(rpcRes.mimeType || "image/jpeg").send(buf);
+    await thumbsCol.updateOne(
+      { id: cacheKey },
+      {
+        $set: {
+          id: cacheKey,
+          device_id: String(deviceId),
+          volume_key: String(volumeKey),
+          relative_path: cleanPath,
+          mime_type: mimeType,
+          data_base64: rpcRes.dataBase64,
+          updated_at: new Date(),
+        },
+      },
+      { upsert: true },
+    );
+    res.set("Cache-Control", "private, max-age=86400");
+    return res.type(mimeType).send(buf);
   } catch (err) {
     return res.status(err.status || 500).json({ error: err.message || "Thumbnail failed" });
   }

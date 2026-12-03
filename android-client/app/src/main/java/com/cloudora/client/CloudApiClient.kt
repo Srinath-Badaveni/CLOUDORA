@@ -55,6 +55,15 @@ object CloudApiClient {
         .retryOnConnectionFailure(true)
         .build()
 
+    // Dedicated HTTP/1.1 client for long-lived binary streams to avoid HTTP/2 RST_STREAM (INTERNAL_ERROR) on proxies
+    val streamHttp: OkHttpClient = OkHttpClient.Builder()
+        .protocols(listOf(okhttp3.Protocol.HTTP_1_1))
+        .connectTimeout(25, TimeUnit.SECONDS)
+        .readTimeout(180, TimeUnit.SECONDS)
+        .writeTimeout(90, TimeUnit.SECONDS)
+        .retryOnConnectionFailure(true)
+        .build()
+
     private fun <T> withNetworkRetry(maxAttempts: Int = 3, block: () -> T): T {
         var lastErr: Throwable? = null
         for (attempt in 0 until maxAttempts) {
@@ -513,7 +522,7 @@ object CloudApiClient {
         val url = "$base/api/files/thumbnail?deviceId=${enc(deviceId)}&volumeKey=${enc(volumeKey)}&path=${enc(path)}"
         return runCatching {
             val req = Request.Builder().url(url).header("Cookie", cookie).get().build()
-            http.newCall(req).execute().use { resp ->
+            streamHttp.newCall(req).execute().use { resp ->
                 if (!resp.isSuccessful) throw IllegalStateException("Thumbnail failed (${resp.code})")
                 resp.body?.bytes() ?: ByteArray(0)
             }
@@ -537,7 +546,7 @@ object CloudApiClient {
         }
         return runCatching {
             val req = Request.Builder().url(url).header("Cookie", cookie).get().build()
-            http.newCall(req).execute().use { resp ->
+            streamHttp.newCall(req).execute().use { resp ->
                 if (!resp.isSuccessful) throw IllegalStateException("Preview failed (${resp.code})")
                 val rawBytes = resp.body?.bytes() ?: ByteArray(0)
                 if (resp.header("X-Cloudora-E2EE") == "e2ee-v1") {
@@ -581,7 +590,7 @@ object CloudApiClient {
         }
         return runCatching {
             val req = Request.Builder().url(url).header("Cookie", cookie).get().build()
-            http.newCall(req).execute().use { resp ->
+            streamHttp.newCall(req).execute().use { resp ->
                 if (!resp.isSuccessful) throw IllegalStateException("Download failed (${resp.code})")
                 val body = resp.body ?: throw IllegalStateException("Empty body")
                 if (resp.header("X-Cloudora-E2EE") == "e2ee-v1") {

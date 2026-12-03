@@ -89,7 +89,7 @@ class E2eeVideoStreamProxy(
                 }
 
                 var attempt = 0
-                val maxAttempts = 2
+                val maxAttempts = 3
                 while (!stopped.get() && attempt < maxAttempts) {
                     attempt++
                     try {
@@ -98,7 +98,7 @@ class E2eeVideoStreamProxy(
                             .header("Cookie", cookie)
                             .build()
 
-                        val call = CloudApiClient.http.newCall(req)
+                        val call = CloudApiClient.streamHttp.newCall(req)
                         activeCall = call
 
                         var shouldRetry = false
@@ -108,7 +108,9 @@ class E2eeVideoStreamProxy(
                                     shouldRetry = true
                                     return@use
                                 }
-                                upstreamError.set("HTTP ${resp.code}")
+                                val errBody = runCatching { resp.body?.string() }.getOrNull().orEmpty()
+                                val serverMsg = runCatching { org.json.JSONObject(errBody).optString("error") }.getOrNull()?.takeIf { it.isNotBlank() }
+                                upstreamError.set(if (serverMsg != null) "$serverMsg (${resp.code})" else "HTTP ${resp.code}")
                                 return@use
                             }
                             val body = resp.body ?: run {

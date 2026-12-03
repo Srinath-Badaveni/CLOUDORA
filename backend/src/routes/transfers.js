@@ -263,6 +263,8 @@ export async function streamFileFromDevice({
         if (!headersSent) {
           headersSent = true;
           res.setHeader('Content-Type', 'application/octet-stream');
+          res.setHeader('Cache-Control', 'no-store');
+          res.setHeader('X-Accel-Buffering', 'no');
           if (header.totalSize) {
             res.setHeader('Content-Length', String(header.totalSize));
           }
@@ -274,6 +276,7 @@ export async function streamFileFromDevice({
             res.setHeader('X-Cloudora-Stream-Header', e2eeMeta.streamHeader || '');
             res.setHeader('X-Cloudora-Key-Version', String(e2eeMeta.keyVersion || 1));
           }
+          res.flushHeaders?.();
         }
         bytesSent += payload.length;
         res.write(payload);

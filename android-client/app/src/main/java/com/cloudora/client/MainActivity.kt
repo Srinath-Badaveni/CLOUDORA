@@ -401,24 +401,11 @@ class MainActivity : ComponentActivity() {
                             items = listOf(
                                 GlassNavItem(0, "Home", Icons.Rounded.Home),
                                 GlassNavItem(1, "Files", Icons.Rounded.FolderOpen),
-                                GlassNavItem(99, "Upload", Icons.Rounded.Add, isCenterAction = true),
                                 GlassNavItem(2, "Backup", Icons.Rounded.CloudUpload),
                                 GlassNavItem(3, "Profile", Icons.Rounded.Person),
                             ),
                             selectedId = selectedTab,
-                            onSelect = { id ->
-                                if (id == 99) {
-                                    if (cloudState.activeDeviceId.isNotBlank()) {
-                                        pendingUploadTarget = Triple(cloudState.activeDeviceId, cloudState.activeVolume, cloudState.currentPath)
-                                        onUploadCompleteCallback = { cloudViewModel.reloadCloud(serverUrl, cookie, prefs) }
-                                        nativeUploadPicker.launch(arrayOf("*/*"))
-                                    } else {
-                                        selectedTab = 1
-                                    }
-                                } else {
-                                    selectedTab = id
-                                }
-                            },
+                            onSelect = { id -> selectedTab = id },
                         )
                     },
                 ) { padding ->
@@ -676,15 +663,10 @@ class MainActivity : ComponentActivity() {
         onBackupNow: () -> Unit,
     ) {
         val palette = CloudoraTheme.palette
-        var email by remember { mutableStateOf(prefs.getEmail()) }
-        var password by remember { mutableStateOf("") }
-        var totp by remember { mutableStateOf("") }
         var selectedDev by remember { mutableStateOf(prefs.getTargetDevice()) }
         var volume by remember { mutableStateOf(prefs.getTargetVolume()) }
         var targetDir by remember { mutableStateOf(prefs.getTargetDir()) }
         var enabled by remember { mutableStateOf(prefs.isBackupEnabled()) }
-        var authMsg by remember { mutableStateOf<String?>(null) }
-        var loading by remember { mutableStateOf(false) }
         var liveSummary by remember { mutableStateOf(prefs.getSummary()) }
         var workerStateText by remember { mutableStateOf("Idle") }
         var workerTone by remember { mutableStateOf(StatusTone.Muted) }
@@ -718,8 +700,8 @@ class MainActivity : ComponentActivity() {
 
         LazyColumn(
             modifier = Modifier.fillMaxSize().padding(horizontal = CloudoraSpacing.md),
-            contentPadding = PaddingValues(top = 0.dp, bottom = 108.dp),
-            verticalArrangement = Arrangement.spacedBy(CloudoraSpacing.md),
+            contentPadding = PaddingValues(top = 0.dp, bottom = 104.dp),
+            verticalArrangement = Arrangement.spacedBy(CloudoraSpacing.sm),
         ) {
             item {
                 Row(
@@ -739,57 +721,21 @@ class MainActivity : ComponentActivity() {
                 }
             }
 
-            if (!isSignedIn || devices.isEmpty()) {
+            if (devices.isEmpty()) {
                 item {
-                    CloudoraCard {
-                        StepperHeader(step = "0", title = "Connect Account")
-                        Spacer(Modifier.height(CloudoraSpacing.xs))
-                        OutlinedTextField(value = email, onValueChange = { email = it }, label = { Text("Email") }, singleLine = true, shape = ControlShape, modifier = Modifier.fillMaxWidth())
-                        Spacer(Modifier.height(CloudoraSpacing.xs))
-                        OutlinedTextField(value = password, onValueChange = { password = it }, label = { Text("Password") }, singleLine = true, shape = ControlShape, modifier = Modifier.fillMaxWidth())
-                        Spacer(Modifier.height(CloudoraSpacing.xs))
-                        OutlinedTextField(value = totp, onValueChange = { totp = it }, label = { Text("2FA Code (if enabled)") }, singleLine = true, shape = ControlShape, modifier = Modifier.fillMaxWidth())
-                        Spacer(Modifier.height(CloudoraSpacing.sm))
-                        CloudoraButton(
-                            text = if (loading) "Connecting..." else "Sign In & Load Redmi",
-                            enabled = !loading && prefs.getServerUrl().startsWith("http") && email.isNotBlank() && password.isNotBlank(),
-                            onClick = {
-                                loading = true
-                                authMsg = null
-                                lifecycleScope.launch(Dispatchers.IO) {
-                                    val loginRes = CloudApiClient.login(prefs.getServerUrl(), email, password, totp)
-                                    val devs = loginRes.getOrNull()?.let { ck ->
-                                        CloudApiClient.getDevices(prefs.getServerUrl(), ck).getOrNull()?.let { Pair(ck, it) }
-                                    }
-                                    withContext(Dispatchers.Main) {
-                                        loading = false
-                                        if (devs != null) {
-                                            prefs.saveSession(email, devs.first)
-                                            if (selectedDev.isBlank() && devs.second.isNotEmpty()) {
-                                                selectedDev = devs.second.first().id
-                                                prefs.saveBackupTarget(selectedDev, volume, targetDir, enabled)
-                                            }
-                                            onDevicesLoaded(devs.second, devs.first)
-                                            authMsg = "Connected! Found ${devs.second.size} Redmi device(s)."
-                                        } else {
-                                            authMsg = "Error: ${loginRes.exceptionOrNull()?.message}"
-                                        }
-                                    }
-                                }
-                            },
-                            modifier = Modifier.fillMaxWidth(),
+                    GlassCard(contentPadding = PaddingValues(14.dp)) {
+                        Text(
+                            "No Redmi device found yet. Tap Refresh in Profile or pair your Redmi Agent.",
+                            style = MaterialTheme.typography.bodySmall,
+                            color = palette.muted,
                         )
-                        authMsg?.let {
-                            Spacer(Modifier.height(CloudoraSpacing.xs))
-                            Text(it, style = MaterialTheme.typography.bodySmall, color = palette.muted)
-                        }
                     }
                 }
             }
 
             // Step 1: Destination
             item {
-                CloudoraCard {
+                GlassCard(contentPadding = PaddingValues(14.dp)) {
                     LaunchedEffect(devices) {
                         if (devices.isNotEmpty() && devices.none { it.id == selectedDev }) {
                             val next = devices.firstOrNull { it.status == "online" } ?: devices.first()
@@ -879,7 +825,7 @@ class MainActivity : ComponentActivity() {
 
             // Step 2: Sources
             item {
-                CloudoraCard {
+                GlassCard(contentPadding = PaddingValues(14.dp)) {
                     StepperHeader(step = "2", title = "Source Folders")
                     Spacer(Modifier.height(CloudoraSpacing.xs))
                     Text(
@@ -910,7 +856,7 @@ class MainActivity : ComponentActivity() {
 
             // Step 3: Schedule
             item {
-                CloudoraCard {
+                GlassCard(contentPadding = PaddingValues(14.dp)) {
                     StepperHeader(step = "3", title = "Schedule & Run")
                     Spacer(Modifier.height(CloudoraSpacing.xs))
                     Row(
@@ -996,11 +942,11 @@ class MainActivity : ComponentActivity() {
 
         LazyColumn(
             modifier = Modifier.fillMaxSize().padding(horizontal = CloudoraSpacing.md),
-            contentPadding = PaddingValues(top = 0.dp, bottom = 108.dp),
-            verticalArrangement = Arrangement.spacedBy(CloudoraSpacing.md),
+            contentPadding = PaddingValues(top = 0.dp, bottom = 104.dp),
+            verticalArrangement = Arrangement.spacedBy(CloudoraSpacing.sm),
         ) {
             item {
-                Text("Server & Settings", style = MaterialTheme.typography.headlineSmall, color = palette.text)
+                Text("Profile & Settings", style = MaterialTheme.typography.headlineSmall, color = palette.text)
             }
 
             item {
@@ -1011,21 +957,19 @@ class MainActivity : ComponentActivity() {
                     ((activeVol.usedBytes * 100) / activeVol.totalBytes).toInt().coerceIn(0, 100)
                 } else 0
 
-                Text("AGENT STATUS", style = MaterialTheme.typography.labelSmall, color = palette.muted)
-                Spacer(Modifier.height(CloudoraSpacing.xs))
-                CloudoraCard(contentPadding = PaddingValues(CloudoraSpacing.md)) {
+                GlassCard(elevated = true, contentPadding = PaddingValues(14.dp)) {
                     Row(
                         modifier = Modifier.fillMaxWidth(),
                         verticalAlignment = Alignment.CenterVertically,
-                        horizontalArrangement = Arrangement.spacedBy(CloudoraSpacing.md),
+                        horizontalArrangement = Arrangement.spacedBy(CloudoraSpacing.sm),
                     ) {
                         StorageRing(
                             percent = usedPct,
-                            size = 64.dp,
+                            size = 58.dp,
                             strokeWidth = 6.dp,
                             label = "Storage used $usedPct%",
                         )
-                        Column(modifier = Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(4.dp)) {
+                        Column(modifier = Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(2.dp)) {
                             Row(
                                 verticalAlignment = Alignment.CenterVertically,
                                 horizontalArrangement = Arrangement.spacedBy(CloudoraSpacing.xs),
@@ -1054,7 +998,7 @@ class MainActivity : ComponentActivity() {
                                 color = palette.muted,
                             )
                         }
-                        CloudoraIconButton(
+                        GlassIconButton(
                             icon = Icons.Rounded.Refresh,
                             contentDescription = "Refresh status",
                             onClick = onRefreshStatus,
@@ -1064,9 +1008,9 @@ class MainActivity : ComponentActivity() {
             }
 
             item {
-                Text("SERVER CONNECTION", style = MaterialTheme.typography.labelSmall, color = palette.muted)
-                Spacer(Modifier.height(CloudoraSpacing.xs))
-                CloudoraCard {
+                GlassCard(contentPadding = PaddingValues(14.dp)) {
+                    Text("SERVER CONNECTION", style = MaterialTheme.typography.labelSmall, color = palette.muted)
+                    Spacer(Modifier.height(6.dp))
                     OutlinedTextField(
                         value = url,
                         onValueChange = { url = it },
@@ -1076,22 +1020,21 @@ class MainActivity : ComponentActivity() {
                         shape = ControlShape,
                         modifier = Modifier.fillMaxWidth(),
                     )
-                    Spacer(Modifier.height(CloudoraSpacing.sm))
-                    CloudoraButton(
+                    Spacer(Modifier.height(CloudoraSpacing.xs))
+                    GlassButton(
                         text = "Save & Open Cloud",
                         enabled = url.startsWith("http"),
                         onClick = { onSave(url) },
                         modifier = Modifier.fillMaxWidth(),
+                        height = 44.dp,
                     )
                 }
             }
 
             item {
-                Text("APPEARANCE", style = MaterialTheme.typography.labelSmall, color = palette.muted)
-                Spacer(Modifier.height(CloudoraSpacing.xs))
-                CloudoraCard {
-                    Text("Theme", style = MaterialTheme.typography.titleMedium, color = palette.text)
-                    Spacer(Modifier.height(CloudoraSpacing.xs))
+                GlassCard(contentPadding = PaddingValues(14.dp)) {
+                    Text("APPEARANCE", style = MaterialTheme.typography.labelSmall, color = palette.muted)
+                    Spacer(Modifier.height(6.dp))
                     SegmentedControl(
                         selected = themePref,
                         options = listOf(
@@ -1105,29 +1048,27 @@ class MainActivity : ComponentActivity() {
             }
 
             item {
-                Text("DOWNLOADS", style = MaterialTheme.typography.labelSmall, color = palette.muted)
-                Spacer(Modifier.height(CloudoraSpacing.xs))
-                CloudoraCard {
-                    Text("Download Folder", style = MaterialTheme.typography.titleMedium, color = palette.text)
+                GlassCard(contentPadding = PaddingValues(14.dp)) {
+                    Text("DOWNLOAD FOLDER", style = MaterialTheme.typography.labelSmall, color = palette.muted)
                     Spacer(Modifier.height(4.dp))
                     Text(
                         text = dlName ?: "Ask where to save every time",
                         style = MaterialTheme.typography.bodySmall,
                         color = palette.muted,
                     )
-                    Spacer(Modifier.height(CloudoraSpacing.sm))
+                    Spacer(Modifier.height(CloudoraSpacing.xs))
                     Row(horizontalArrangement = Arrangement.spacedBy(CloudoraSpacing.xs)) {
-                        CloudoraButton(
+                        GlassButton(
                             text = "Select Folder",
                             variant = ButtonVariant.Secondary,
                             onClick = { downloadFolderPicker.launch(null) },
-                            height = 44.dp,
+                            height = 42.dp,
                         )
                         if (dlUri != null) {
-                            CloudoraButton(
+                            GlassButton(
                                 text = "Always Ask",
                                 variant = ButtonVariant.Ghost,
-                                height = 44.dp,
+                                height = 42.dp,
                                 onClick = {
                                     prefs.setDownloadFolderUri(null)
                                     folderVersion++
@@ -1139,9 +1080,9 @@ class MainActivity : ComponentActivity() {
             }
 
             item {
-                Text("APP UPDATES", style = MaterialTheme.typography.labelSmall, color = palette.muted)
-                Spacer(Modifier.height(CloudoraSpacing.xs))
-                CloudoraCard {
+                GlassCard(contentPadding = PaddingValues(14.dp)) {
+                    Text("APP UPDATES", style = MaterialTheme.typography.labelSmall, color = palette.muted)
+                    Spacer(Modifier.height(4.dp))
                     Text(
                         text = "Installed: v${BuildConfig.VERSION_NAME} (${BuildConfig.VERSION_CODE})",
                         style = MaterialTheme.typography.bodyMedium,
@@ -1151,20 +1092,20 @@ class MainActivity : ComponentActivity() {
                         Spacer(Modifier.height(4.dp))
                         Text(msg, style = MaterialTheme.typography.bodySmall, color = palette.accent2)
                     }
-                    Spacer(Modifier.height(CloudoraSpacing.sm))
+                    Spacer(Modifier.height(CloudoraSpacing.xs))
                     Row(horizontalArrangement = Arrangement.spacedBy(CloudoraSpacing.xs)) {
-                        CloudoraButton(
+                        GlassButton(
                             text = if (updateState.isChecking) "Checking..." else "Check for Updates",
                             enabled = !updateState.isChecking,
                             variant = ButtonVariant.Secondary,
                             onClick = onCheckForUpdates,
-                            height = 44.dp,
+                            height = 42.dp,
                         )
                         if (updateState.availableRelease != null && !updateState.showDialog) {
-                            CloudoraButton(
+                            GlassButton(
                                 text = "View Update",
                                 onClick = onOpenUpdateDialog,
-                                height = 44.dp,
+                                height = 42.dp,
                             )
                         }
                     }

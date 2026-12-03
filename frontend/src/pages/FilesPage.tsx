@@ -207,6 +207,7 @@ export const FilesPage: React.FC<Props> = ({
         deviceId,
         volumeKey,
         parentId,
+        ...(currentPath ? { legacyPath: currentPath } : {}),
         recursive: isCategoryFiltered || Boolean(debouncedSearch.trim()) ? 'true' : 'false',
         pageSize: '200',
         ...(forceRefresh ? { forceRefresh: 'true' } : {}),
@@ -666,6 +667,20 @@ export const FilesPage: React.FC<Props> = ({
 
   const fetchAndDecryptEntry = useCallback(
     async (entry: FileEntry): Promise<Blob> => {
+      // Explicit read-only support for pre-E2EE legacy files on disk
+      if (entry.encryptionVersion !== 'e2ee-v1') {
+        const qs = new URLSearchParams({
+          deviceId,
+          volumeKey,
+          path: entry.relativePath,
+        });
+        const resp = await fetch(`/api/transfers/download?${qs.toString()}`, { credentials: 'include' });
+        if (!resp.ok) {
+          const d = await resp.json().catch(() => ({}));
+          throw new Error(d.error || `Download failed (${resp.status})`);
+        }
+        return resp.blob();
+      }
       if (!vrk || !entry.entryId || !entry.wrappedFek || !entry.streamHeader) {
         throw new Error('Vault locked or missing E2EE key envelope');
       }

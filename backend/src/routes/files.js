@@ -63,6 +63,7 @@ router.get("/list", requireAuth, async (req, res) => {
       deviceId,
       volumeKey = "internal",
       parentId = "root",
+      legacyPath = "",
       recursive = "false",
       page = "1",
       pageSize = "200",
@@ -81,7 +82,7 @@ router.get("/list", requireAuth, async (req, res) => {
     const pageNum = Math.max(1, Number(page) || 1);
     const limitNum = Math.min(500, Math.max(1, Number(pageSize) || 200));
     const catalogVersion = Number(dev.catalog_version || 1);
-    const etag = `W/"${deviceId}:${volumeKey}:${parentId}:${isRecursive}:${pageNum}:${limitNum}:${catalogVersion}"`;
+    const etag = `W/"${deviceId}:${volumeKey}:${parentId}:${legacyPath}:${isRecursive}:${pageNum}:${limitNum}:${catalogVersion}"`;
 
     if (String(forceRefresh) !== "true" && req.headers["if-none-match"] === etag) {
       return res.status(304).end();
@@ -92,7 +93,18 @@ router.get("/list", requireAuth, async (req, res) => {
     const cacheCol = await col("file_metadata_cache");
     const filter = isRecursive
       ? { device_id: String(deviceId), volume_key: String(volumeKey) }
-      : { device_id: String(deviceId), volume_key: String(volumeKey), parent_id: String(parentId) };
+      : {
+          device_id: String(deviceId),
+          volume_key: String(volumeKey),
+          $or: [
+            { parent_id: String(parentId) },
+            ...(String(parentId) === "root"
+              ? [{ parent_path: "" }]
+              : legacyPath
+              ? [{ parent_path: String(legacyPath) }]
+              : []),
+          ],
+        };
 
     const rows = await cacheCol.find(filter).sort({ is_dir: -1, modified_at: -1 }).toArray();
     const startIdx = (pageNum - 1) * limitNum;

@@ -718,7 +718,7 @@ class MainActivity : ComponentActivity() {
 
         LazyColumn(
             modifier = Modifier.fillMaxSize().padding(horizontal = CloudoraSpacing.md),
-            contentPadding = PaddingValues(top = CloudoraSpacing.md, bottom = 108.dp),
+            contentPadding = PaddingValues(top = 0.dp, bottom = 108.dp),
             verticalArrangement = Arrangement.spacedBy(CloudoraSpacing.md),
         ) {
             item {
@@ -996,7 +996,7 @@ class MainActivity : ComponentActivity() {
 
         LazyColumn(
             modifier = Modifier.fillMaxSize().padding(horizontal = CloudoraSpacing.md),
-            contentPadding = PaddingValues(top = CloudoraSpacing.md, bottom = 108.dp),
+            contentPadding = PaddingValues(top = 0.dp, bottom = 108.dp),
             verticalArrangement = Arrangement.spacedBy(CloudoraSpacing.md),
         ) {
             item {

@@ -1,8 +1,8 @@
 import React, { Suspense, lazy, useCallback, useEffect, useState } from 'react';
 import {
-  ArrowUpDown, ChevronLeft, ChevronRight, Clock, Download, FileText, FolderOpen, Home,
-  Image as ImageIcon, LayoutDashboard, LogOut, Moon, RefreshCw, Search, Settings, Share2,
-  Smartphone, Sun, Upload, User as UserIcon, Video, Wifi, WifiOff,
+  ArrowUpDown, ChevronLeft, ChevronRight, Clock, Download, FolderOpen, Home,
+  LayoutDashboard, LogOut, Moon, RefreshCw, Search, Settings, Share2,
+  Smartphone, Sun, Upload, User as UserIcon, Wifi, WifiOff,
 } from 'lucide-react';
 import { apiFetch } from './api/client';
 import { Button, IconButton } from './components/Button';
@@ -179,9 +179,6 @@ export const App: React.FC = () => {
   const navItems: { id: Tab; label: string; icon: React.ReactNode }[] = [
     { id: 'dashboard', label: 'Overview', icon: <LayoutDashboard size={18} strokeWidth={1.75} /> },
     { id: 'files', label: 'My Files', icon: <FolderOpen size={18} strokeWidth={1.75} /> },
-    { id: 'photos', label: 'Photos', icon: <ImageIcon size={18} strokeWidth={1.75} /> },
-    { id: 'videos', label: 'Videos', icon: <Video size={18} strokeWidth={1.75} /> },
-    { id: 'documents', label: 'Docs & PDFs', icon: <FileText size={18} strokeWidth={1.75} /> },
     { id: 'recent', label: 'Recent', icon: <Clock size={18} strokeWidth={1.75} /> },
     { id: 'transfers', label: 'Uploads', icon: <ArrowUpDown size={18} strokeWidth={1.75} /> },
     { id: 'shares', label: 'Shared', icon: <Share2 size={18} strokeWidth={1.75} /> },

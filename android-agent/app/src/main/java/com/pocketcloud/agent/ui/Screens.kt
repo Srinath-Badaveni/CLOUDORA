@@ -210,7 +210,7 @@ fun DashboardScreen(state: AgentUiState) {
 
     LazyColumn(
         modifier = Modifier.fillMaxSize().padding(horizontal = CloudoraSpacing.md),
-        contentPadding = PaddingValues(vertical = CloudoraSpacing.md),
+        contentPadding = PaddingValues(top = 0.dp, bottom = CloudoraSpacing.md),
         verticalArrangement = Arrangement.spacedBy(CloudoraSpacing.md),
     ) {
         item {
@@ -388,7 +388,7 @@ fun StorageScreen(
 
     LazyColumn(
         modifier = Modifier.fillMaxSize().padding(horizontal = CloudoraSpacing.md),
-        contentPadding = PaddingValues(vertical = CloudoraSpacing.md),
+        contentPadding = PaddingValues(top = 0.dp, bottom = CloudoraSpacing.md),
         verticalArrangement = Arrangement.spacedBy(CloudoraSpacing.md),
     ) {
         item {
@@ -570,7 +570,7 @@ fun ServiceScreen(
 
     LazyColumn(
         modifier = Modifier.fillMaxSize().padding(horizontal = CloudoraSpacing.md),
-        contentPadding = PaddingValues(vertical = CloudoraSpacing.md),
+        contentPadding = PaddingValues(top = 0.dp, bottom = CloudoraSpacing.md),
         verticalArrangement = Arrangement.spacedBy(CloudoraSpacing.md),
     ) {
         item {
@@ -726,7 +726,7 @@ fun TransfersScreen(
 
     LazyColumn(
         modifier = Modifier.fillMaxSize().padding(horizontal = CloudoraSpacing.md),
-        contentPadding = PaddingValues(vertical = CloudoraSpacing.md),
+        contentPadding = PaddingValues(top = 0.dp, bottom = CloudoraSpacing.md),
         verticalArrangement = Arrangement.spacedBy(CloudoraSpacing.sm),
     ) {
         item {
@@ -898,7 +898,7 @@ fun ClientSyncScreen(
 
     LazyColumn(
         modifier = Modifier.fillMaxSize().padding(horizontal = CloudoraSpacing.md),
-        contentPadding = PaddingValues(vertical = CloudoraSpacing.md),
+        contentPadding = PaddingValues(top = 0.dp, bottom = CloudoraSpacing.md),
         verticalArrangement = Arrangement.spacedBy(CloudoraSpacing.md),
     ) {
         item {

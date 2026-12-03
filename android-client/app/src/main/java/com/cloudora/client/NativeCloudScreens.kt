@@ -334,7 +334,7 @@ fun HomeDashboardScreen(
 
     LazyColumn(
         modifier = Modifier.fillMaxSize().padding(horizontal = CloudoraSpacing.md),
-        contentPadding = PaddingValues(top = CloudoraSpacing.sm, bottom = 108.dp),
+        contentPadding = PaddingValues(top = 0.dp, bottom = 108.dp),
         verticalArrangement = Arrangement.spacedBy(CloudoraSpacing.md),
     ) {
         // Top Header: Branding, Greeting & Profile Avatar
@@ -751,7 +751,8 @@ fun NativeCloudBrowserScreen(
     val baseUrl = remember(serverUrl) { serverUrl.trim().trimEnd('/') }
 
     Scaffold(
-        containerColor = palette.bg,
+        containerColor = Color.Transparent,
+        contentWindowInsets = WindowInsets(0, 0, 0, 0),
         floatingActionButton = {
             if (isOnline && !selectionMode) {
                 ExtendedFloatingActionButton(
@@ -770,7 +771,7 @@ fun NativeCloudBrowserScreen(
             modifier = Modifier
                 .padding(innerPad)
                 .fillMaxSize()
-                .padding(horizontal = CloudoraSpacing.md, vertical = CloudoraSpacing.xs),
+                .padding(horizontal = CloudoraSpacing.md),
             verticalArrangement = Arrangement.spacedBy(CloudoraSpacing.sm),
         ) {
             if (selectionMode) {

@@ -40,13 +40,17 @@ interface UploadJob {
   error?: string;
 }
 
-const TEXT_LIKE_EXTS = /\.(txt|md|csv|json|log|xml|yaml|yml|html|htm|css|js|ts|tsx|jsx|py|kt|java|sql|sh|ini|conf)$/i;
+const TEXT_LIKE_EXTS = /\.(txt|md|json|log|xml|yaml|yml|html|htm|css|js|ts|tsx|jsx|py|kt|java|sql|sh|ini|conf)$/i;
+const SPREADSHEET_EXTS = /\.(xlsx|xls|xlsm|ods|csv)$/i;
 const AUDIO_EXTS = /\.(mp3|wav|ogg|m4a|flac|aac)$/i;
 const IMAGE_PREVIEW_EXTS = /\.(jpe?g|png|gif|webp|bmp|svg|avif|heic|heif)$/i;
 const VIDEO_PREVIEW_EXTS = /\.(mp4|mkv|webm|mov|avi|m4v|3gp)$/i;
 
+function isSpreadsheetEntry(e: FileEntry): boolean {
+  return !e.isDir && SPREADSHEET_EXTS.test(e.name);
+}
 function isTextLikeEntry(e: FileEntry): boolean {
-  return !e.isDir && (e.mimeCategory === 'text' || TEXT_LIKE_EXTS.test(e.name));
+  return !e.isDir && !isSpreadsheetEntry(e) && (e.mimeCategory === 'text' || TEXT_LIKE_EXTS.test(e.name));
 }
 function isAudioEntry(e: FileEntry): boolean {
   return !e.isDir && (e.mimeCategory === 'audio' || AUDIO_EXTS.test(e.name));
@@ -96,6 +100,10 @@ export const FilesPage: React.FC<Props> = ({
   const [isDragging, setIsDragging] = useState(false);
   const [previewEntry, setPreviewEntry] = useState<FileEntry | null>(null);
   const [previewText, setPreviewText] = useState<string>('');
+  const [previewSheets, setPreviewSheets] = useState<{ name: string; rows: string[][] }[]>([]);
+  const [activeSheetIdx, setActiveSheetIdx] = useState(0);
+  const [sheetLoading, setSheetLoading] = useState(false);
+  const [sheetError, setSheetError] = useState('');
   const [sheetEntry, setSheetEntry] = useState<FileEntry | null>(null);
 
   // Dialog states replacing browser prompt/confirm/alert
@@ -515,7 +523,33 @@ export const FilesPage: React.FC<Props> = ({
     async (entry: FileEntry) => {
       setPreviewEntry(entry);
       setPreviewText('');
-      if (isTextLikeEntry(entry)) {
+      setPreviewSheets([]);
+      setActiveSheetIdx(0);
+      setSheetError('');
+      if (isSpreadsheetEntry(entry)) {
+        setSheetLoading(true);
+        try {
+          const qs = new URLSearchParams({ deviceId, volumeKey, path: entry.relativePath, preview: '1' });
+          const res = await fetch(`/api/transfers/download?${qs.toString()}`, { credentials: 'include' });
+          if (!res.ok) throw new Error(`Failed to load spreadsheet (${res.status})`);
+          const buf = await res.arrayBuffer();
+          const XLSX = await import('xlsx');
+          const wb = XLSX.read(buf, { type: 'array' });
+          const parsed = wb.SheetNames.map((name) => {
+            const ws = wb.Sheets[name];
+            const rawRows = XLSX.utils.sheet_to_json<unknown[]>(ws, { header: 1, defval: '' });
+            const rows = rawRows.slice(0, 500).map((r) =>
+              (Array.isArray(r) ? r : []).slice(0, 50).map((cell) => String(cell ?? ''))
+            );
+            return { name, rows };
+          });
+          setPreviewSheets(parsed);
+        } catch (err) {
+          setSheetError(err instanceof Error ? err.message : 'Unable to parse spreadsheet');
+        } finally {
+          setSheetLoading(false);
+        }
+      } else if (isTextLikeEntry(entry)) {
         const qs = new URLSearchParams({ deviceId, volumeKey, path: entry.relativePath, preview: '1' });
         const res = await fetch(`/api/transfers/download?${qs.toString()}`, { credentials: 'include' });
         const txt = await res.text();
@@ -1358,6 +1392,61 @@ export const FilesPage: React.FC<Props> = ({
                   </div>
                 </div>
               )}
+              {isSpreadsheetEntry(previewEntry) && (
+                <div style={{ width: '100%', height: '100%', display: 'flex', flexDirection: 'column', gap: 10 }}>
+                  {sheetLoading ? (
+                    <Card elevated style={{ margin: 'auto', textAlign: 'center' }}>
+                      <div style={{ color: 'var(--muted)' }}>Parsing spreadsheet...</div>
+                    </Card>
+                  ) : sheetError ? (
+                    <Card elevated style={{ margin: 'auto', textAlign: 'center' }}>
+                      <div style={{ color: 'var(--danger)' }}>{sheetError}</div>
+                    </Card>
+                  ) : previewSheets.length === 0 ? (
+                    <Card elevated style={{ margin: 'auto', textAlign: 'center' }}>
+                      <div style={{ color: 'var(--muted)' }}>No sheets found in this workbook.</div>
+                    </Card>
+                  ) : (
+                    <>
+                      <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 8, flexWrap: 'wrap' }}>
+                        <div className="c-scroll-row" style={{ gap: 6 }}>
+                          {previewSheets.map((s, idx) => (
+                            <button
+                              key={s.name}
+                              type="button"
+                              className={`c-chip ${activeSheetIdx === idx ? 'is-active' : ''}`}
+                              onClick={() => setActiveSheetIdx(idx)}
+                            >
+                              {s.name}
+                            </button>
+                          ))}
+                        </div>
+                        <span style={{ fontSize: 'var(--text-xs)', color: 'var(--muted)' }}>
+                          {previewSheets[activeSheetIdx]?.rows.length || 0} rows
+                        </span>
+                      </div>
+                      <div
+                        className="c-card c-card--compact"
+                        style={{ flex: 1, minHeight: 0, overflow: 'auto', padding: 0 }}
+                      >
+                        <table className="c-table">
+                          <tbody>
+                            {(previewSheets[activeSheetIdx]?.rows || []).map((row, rIdx) => (
+                              <tr key={rIdx} style={rIdx === 0 ? { background: 'var(--surface-2)', fontWeight: 600 } : undefined}>
+                                {row.map((cell, cIdx) => (
+                                  <td key={cIdx} style={{ whiteSpace: 'nowrap', maxWidth: 280, overflow: 'hidden', textOverflow: 'ellipsis' }}>
+                                    {cell}
+                                  </td>
+                                ))}
+                              </tr>
+                            ))}
+                          </tbody>
+                        </table>
+                      </div>
+                    </>
+                  )}
+                </div>
+              )}
               {isTextLikeEntry(previewEntry) && (
                 <pre
                   style={{
@@ -1382,6 +1471,7 @@ export const FilesPage: React.FC<Props> = ({
                 !isVideoPreview(previewEntry) &&
                 !isAudioEntry(previewEntry) &&
                 !isPdfEntry(previewEntry) &&
+                !isSpreadsheetEntry(previewEntry) &&
                 !isTextLikeEntry(previewEntry) && (
                   <Card elevated style={{ maxWidth: 440, width: '100%', textAlign: 'center', display: 'flex', flexDirection: 'column', gap: 12, alignItems: 'center' }}>
                     <div style={{ fontWeight: 600, fontSize: '1rem', wordBreak: 'break-word' }}>{previewEntry.name}</div>

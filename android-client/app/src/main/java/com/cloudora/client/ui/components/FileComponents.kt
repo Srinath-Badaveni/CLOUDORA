@@ -48,13 +48,25 @@ data class FileActionCallbacks(
 
 @Composable
 fun CategoryIconBadge(isDir: Boolean, category: String, large: Boolean) {
+    if (isDir) {
+        Box(
+            modifier = Modifier
+                .size(if (large) 56.dp else 42.dp)
+                .clip(RoundedCornerShape(12.dp))
+                .background(CloudoraTheme.palette.accentSoft),
+            contentAlignment = Alignment.Center,
+        ) {
+            DualToneFolderIcon(size = if (large) 38.dp else 28.dp)
+        }
+        return
+    }
     val palette = CloudoraTheme.palette
     val (icon, tint, bg) = when {
-        isDir -> Triple(Icons.Rounded.Folder, palette.accent, palette.accentSoft)
         category == "image" -> Triple(Icons.Rounded.Image, palette.ok, palette.okSoft)
-        category == "video" -> Triple(Icons.Rounded.Videocam, palette.accent2, palette.accent.copy(alpha = 0.14f))
+        category == "video" -> Triple(Icons.Rounded.Videocam, palette.accent2, palette.accent2.copy(alpha = 0.16f))
         category == "pdf" -> Triple(Icons.Rounded.PictureAsPdf, palette.danger, palette.dangerSoft)
         category == "text" || category == "document" -> Triple(Icons.Rounded.Description, palette.warn, palette.warnSoft)
+        category == "audio" -> Triple(Icons.Rounded.AudioFile, palette.secondary, palette.secondary.copy(alpha = 0.16f))
         else -> Triple(Icons.Rounded.InsertDriveFile, palette.muted, palette.surface2)
     }
     Box(

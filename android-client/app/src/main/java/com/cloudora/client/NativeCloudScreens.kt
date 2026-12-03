@@ -19,6 +19,7 @@ import androidx.compose.foundation.lazy.grid.rememberLazyGridState
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.BasicTextField
 import androidx.compose.foundation.text.KeyboardActions
@@ -300,6 +301,277 @@ fun SingleSignInScreen(
                 height = 52.dp,
                 modifier = Modifier.fillMaxWidth(),
             )
+        }
+    }
+}
+
+@Composable
+fun HomeDashboardScreen(
+    userEmail: String,
+    devices: List<DeviceDto>,
+    selectedDeviceId: String,
+    entries: List<RemoteEntryDto>,
+    backupEnabled: Boolean,
+    backupSummary: String,
+    uploadStatus: String?,
+    onOpenFiles: (category: String, volumeKey: String) -> Unit,
+    onUploadClick: () -> Unit,
+    onOpenBackup: () -> Unit,
+    onOpenProfile: () -> Unit,
+    onRefresh: () -> Unit,
+) {
+    val palette = CloudoraTheme.palette
+    val activeDevice = devices.firstOrNull { it.id == selectedDeviceId } ?: devices.firstOrNull()
+    val isOnline = activeDevice?.status == "online"
+    val internalVol = activeDevice?.volumes?.firstOrNull { it.volumeKey == "internal" }
+    val sdVol = activeDevice?.volumes?.firstOrNull { it.volumeKey == "microsd" }
+    val totalBytes = activeDevice?.volumes?.filter { it.readable }?.sumOf { it.totalBytes } ?: 0L
+    val usedBytes = activeDevice?.volumes?.filter { it.readable }?.sumOf { it.usedBytes } ?: 0L
+    val availBytes = activeDevice?.volumes?.filter { it.readable }?.sumOf { it.availableBytes } ?: 0L
+    val usedPct = if (totalBytes > 0) ((usedBytes * 100) / totalBytes).toInt().coerceIn(0, 100) else 0
+    val displayName = userEmail.substringBefore('@').ifBlank { "Cloudora" }.replaceFirstChar { it.uppercase() }
+    val recentFiles = remember(entries) { entries.filter { !it.isDir }.take(6) }
+
+    LazyColumn(
+        modifier = Modifier.fillMaxSize().padding(horizontal = CloudoraSpacing.md),
+        contentPadding = PaddingValues(top = CloudoraSpacing.sm, bottom = 108.dp),
+        verticalArrangement = Arrangement.spacedBy(CloudoraSpacing.md),
+    ) {
+        // Top Header: Branding, Greeting & Profile Avatar
+        item {
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.SpaceBetween,
+                verticalAlignment = Alignment.CenterVertically,
+            ) {
+                Column {
+                    Text(
+                        text = "CLOUDORA",
+                        style = MaterialTheme.typography.labelSmall,
+                        color = palette.accent,
+                        fontWeight = FontWeight.Bold,
+                    )
+                    Text(
+                        text = "Hello, $displayName",
+                        style = MaterialTheme.typography.headlineSmall,
+                        color = palette.text,
+                        fontWeight = FontWeight.Bold,
+                    )
+                }
+                Row(
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(CloudoraSpacing.xs),
+                ) {
+                    GlassIconButton(
+                        icon = Icons.Rounded.Refresh,
+                        contentDescription = "Refresh",
+                        onClick = onRefresh,
+                    )
+                    Box(
+                        modifier = Modifier
+                            .size(40.dp)
+                            .clip(CircleShape)
+                            .background(palette.accentGradient)
+                            .clickable(onClick = onOpenProfile),
+                        contentAlignment = Alignment.Center,
+                    ) {
+                        Text(
+                            text = displayName.firstOrNull()?.toString() ?: "C",
+                            style = MaterialTheme.typography.titleMedium,
+                            color = Color.White,
+                            fontWeight = FontWeight.Bold,
+                        )
+                    }
+                }
+            }
+        }
+
+        if (!uploadStatus.isNullOrBlank()) {
+            item {
+                GlassUploadPanel(statusText = uploadStatus)
+            }
+        }
+
+        // Storage Overview Glass Card
+        item {
+            GlassCard(elevated = true) {
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(CloudoraSpacing.md),
+                ) {
+                    StorageRing(
+                        percent = usedPct,
+                        size = 80.dp,
+                        strokeWidth = 7.dp,
+                        label = "Storage $usedPct% used",
+                    )
+                    Column(modifier = Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(4.dp)) {
+                        Row(
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(CloudoraSpacing.xs),
+                        ) {
+                            Text(
+                                text = activeDevice?.deviceName ?: "No Redmi Paired",
+                                style = MaterialTheme.typography.titleMedium,
+                                color = palette.text,
+                                fontWeight = FontWeight.SemiBold,
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis,
+                                modifier = Modifier.weight(1f, fill = false),
+                            )
+                            StatusPill(
+                                text = if (isOnline) "Online" else "Offline",
+                                tone = if (isOnline) StatusTone.Ok else StatusTone.Danger,
+                                showDot = true,
+                            )
+                        }
+                        Text(
+                            text = "${fmtBytes(usedBytes)} used · ${fmtBytes(availBytes)} free",
+                            style = MaterialTheme.typography.bodySmall.merge(TabularStyle),
+                            color = palette.text,
+                        )
+                        Text(
+                            text = "Total capacity: ${fmtBytes(totalBytes)}",
+                            style = MaterialTheme.typography.labelSmall.merge(TabularStyle),
+                            color = palette.muted,
+                        )
+                    }
+                }
+            }
+        }
+
+        // Quick Actions Row
+        item {
+            Text("QUICK ACTIONS", style = MaterialTheme.typography.labelSmall, color = palette.muted)
+            Spacer(Modifier.height(CloudoraSpacing.xs))
+            Row(
+                modifier = Modifier.fillMaxWidth().horizontalScroll(rememberScrollState()),
+                horizontalArrangement = Arrangement.spacedBy(CloudoraSpacing.xs),
+            ) {
+                GlassButton(
+                    text = "Upload",
+                    leadingIcon = Icons.Rounded.CloudUpload,
+                    enabled = isOnline,
+                    onClick = onUploadClick,
+                    height = 42.dp,
+                )
+                GlassButton(
+                    text = "Photos",
+                    variant = ButtonVariant.Secondary,
+                    leadingIcon = Icons.Rounded.Image,
+                    onClick = { onOpenFiles("image", "internal") },
+                    height = 42.dp,
+                )
+                GlassButton(
+                    text = "Videos",
+                    variant = ButtonVariant.Secondary,
+                    leadingIcon = Icons.Rounded.Videocam,
+                    onClick = { onOpenFiles("video", "internal") },
+                    height = 42.dp,
+                )
+                GlassButton(
+                    text = "Docs",
+                    variant = ButtonVariant.Secondary,
+                    leadingIcon = Icons.Rounded.Description,
+                    onClick = { onOpenFiles("document", "internal") },
+                    height = 42.dp,
+                )
+            }
+        }
+
+        // Storage Volumes
+        item {
+            Text("STORAGE VOLUMES", style = MaterialTheme.typography.labelSmall, color = palette.muted)
+            Spacer(Modifier.height(CloudoraSpacing.xs))
+            Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(CloudoraSpacing.sm)) {
+                GlassCard(
+                    modifier = Modifier.weight(1f),
+                    onClick = { onOpenFiles("all", "internal") },
+                ) {
+                    DualToneFolderIcon(size = 32.dp)
+                    Spacer(Modifier.height(CloudoraSpacing.xs))
+                    Text("Internal", style = MaterialTheme.typography.titleSmall, color = palette.text, fontWeight = FontWeight.SemiBold)
+                    Text(
+                        text = internalVol?.let { "${fmtBytes(it.availableBytes)} free" } ?: "Tap to browse",
+                        style = MaterialTheme.typography.labelSmall.merge(TabularStyle),
+                        color = palette.muted,
+                    )
+                }
+                GlassCard(
+                    modifier = Modifier.weight(1f),
+                    onClick = { onOpenFiles("all", "microsd") },
+                ) {
+                    DualToneFolderIcon(size = 32.dp)
+                    Spacer(Modifier.height(CloudoraSpacing.xs))
+                    Text("SD Card", style = MaterialTheme.typography.titleSmall, color = palette.text, fontWeight = FontWeight.SemiBold)
+                    Text(
+                        text = sdVol?.let { if (it.readable) "${fmtBytes(it.availableBytes)} free" else it.status } ?: "Not selected",
+                        style = MaterialTheme.typography.labelSmall.merge(TabularStyle),
+                        color = palette.muted,
+                    )
+                }
+            }
+        }
+
+        // Backup Status Card
+        item {
+            GlassCard(onClick = onOpenBackup) {
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                    verticalAlignment = Alignment.CenterVertically,
+                ) {
+                    Column(modifier = Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(4.dp)) {
+                        Text("Auto-Backup Status", style = MaterialTheme.typography.titleSmall, color = palette.text, fontWeight = FontWeight.SemiBold)
+                        Text(backupSummary, style = MaterialTheme.typography.bodySmall, color = palette.muted, maxLines = 2, overflow = TextOverflow.Ellipsis)
+                    }
+                    StatusPill(
+                        text = if (backupEnabled) "Active" else "Paused",
+                        tone = if (backupEnabled) StatusTone.Ok else StatusTone.Muted,
+                    )
+                }
+            }
+        }
+
+        // Recent Files
+        item {
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.SpaceBetween,
+                verticalAlignment = Alignment.CenterVertically,
+            ) {
+                Text("RECENT FILES", style = MaterialTheme.typography.labelSmall, color = palette.muted)
+                TextButton(onClick = { onOpenFiles("all", "internal") }) {
+                    Text("View All", color = palette.accent)
+                }
+            }
+            if (recentFiles.isEmpty()) {
+                GlassCard {
+                    Text("No files loaded yet. Tap Refresh or browse My Files.", style = MaterialTheme.typography.bodySmall, color = palette.muted)
+                }
+            } else {
+                Column(verticalArrangement = Arrangement.spacedBy(CloudoraSpacing.xs)) {
+                    recentFiles.forEach { f ->
+                        GlassCard(
+                            contentPadding = PaddingValues(horizontal = CloudoraSpacing.md, vertical = CloudoraSpacing.sm),
+                            onClick = { onOpenFiles("all", f.volumeKey) },
+                        ) {
+                            Row(
+                                modifier = Modifier.fillMaxWidth(),
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.spacedBy(CloudoraSpacing.sm),
+                            ) {
+                                CategoryIconBadge(isDir = false, category = f.mimeCategory, large = false)
+                                Column(modifier = Modifier.weight(1f)) {
+                                    Text(f.name, style = MaterialTheme.typography.bodyMedium, color = palette.text, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                                    Text("${if (f.volumeKey == "microsd") "SD Card" else "Internal"} · ${fmtBytes(f.size)}", style = MaterialTheme.typography.labelSmall, color = palette.muted)
+                                }
+                            }
+                        }
+                    }
+                }
+            }
         }
     }
 }
@@ -649,7 +921,7 @@ fun NativeCloudBrowserScreen(
                 }
             }
 
-            CloudoraToastBanner(message = uploadStatus, tone = StatusTone.Accent)
+            GlassUploadPanel(statusText = uploadStatus)
 
             if (stale) {
                 CloudoraToastBanner(

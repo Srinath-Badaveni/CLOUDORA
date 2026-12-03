@@ -5,6 +5,7 @@ import android.net.Uri
 import android.os.Bundle
 import android.provider.OpenableColumns
 import androidx.activity.ComponentActivity
+import androidx.activity.compose.BackHandler
 import androidx.activity.compose.setContent
 import androidx.activity.enableEdgeToEdge
 import androidx.activity.result.contract.ActivityResultContracts
@@ -331,17 +332,19 @@ class MainActivity : ComponentActivity() {
                 var selectedTab by remember { mutableIntStateOf(0) }
 
                 if (cookie == null || !serverUrl.startsWith("http")) {
-                    Surface(modifier = Modifier.fillMaxSize().windowInsetsPadding(WindowInsets.safeDrawing), color = palette.bg) {
-                        SingleSignInScreen(
-                            initialServerUrl = serverUrl,
-                            initialEmail = prefs.getEmail(),
-                            onSignedIn = { url, newCookie, email ->
-                                prefs.setServerUrl(url)
-                                prefs.saveSession(email, newCookie)
-                                serverUrl = prefs.getServerUrl()
-                                cookie = newCookie
-                            },
-                        )
+                    AuroraBackground(modifier = Modifier.fillMaxSize()) {
+                        Box(modifier = Modifier.fillMaxSize().windowInsetsPadding(WindowInsets.safeDrawing)) {
+                            SingleSignInScreen(
+                                initialServerUrl = serverUrl,
+                                initialEmail = prefs.getEmail(),
+                                onSignedIn = { url, newCookie, email ->
+                                    prefs.setServerUrl(url)
+                                    prefs.saveSession(email, newCookie)
+                                    serverUrl = prefs.getServerUrl()
+                                    cookie = newCookie
+                                },
+                            )
+                        }
                     }
                     return@CloudoraTheme
                 }
@@ -377,57 +380,79 @@ class MainActivity : ComponentActivity() {
                     }
                 }
 
+                BackHandler(enabled = selectedTab != 0 || cloudState.currentPath.isNotEmpty()) {
+                    if (selectedTab == 1 && cloudState.currentPath.isNotEmpty()) {
+                        cloudViewModel.navigatePath(
+                            cloudState.currentPath.substringBeforeLast('/', ""),
+                            serverUrl,
+                            cookie ?: "",
+                            prefs,
+                        )
+                    } else if (selectedTab != 0) {
+                        selectedTab = 0
+                    }
+                }
+
+                AuroraBackground(modifier = Modifier.fillMaxSize()) {
                 Scaffold(
-                    containerColor = palette.bg,
+                    containerColor = Color.Transparent,
                     bottomBar = {
-                        NavigationBar(
-                            containerColor = palette.surface,
-                            contentColor = palette.text,
-                            tonalElevation = 0.dp,
-                        ) {
-                            val navColors = NavigationBarItemDefaults.colors(
-                                selectedIconColor = palette.accent,
-                                selectedTextColor = palette.text,
-                                indicatorColor = palette.accentSoft,
-                                unselectedIconColor = palette.muted,
-                                unselectedTextColor = palette.muted,
-                            )
-                            NavigationBarItem(
-                                selected = selectedTab == 0,
-                                onClick = {
-                                    haptics.performHapticFeedback(HapticFeedbackType.TextHandleMove)
-                                    selectedTab = 0
-                                },
-                                icon = { Icon(Icons.Rounded.Cloud, contentDescription = "Cloud") },
-                                label = { Text("Cloud") },
-                                colors = navColors,
-                            )
-                            NavigationBarItem(
-                                selected = selectedTab == 1,
-                                onClick = {
-                                    haptics.performHapticFeedback(HapticFeedbackType.TextHandleMove)
-                                    selectedTab = 1
-                                },
-                                icon = { Icon(Icons.Rounded.CloudUpload, contentDescription = "Auto-Backup") },
-                                label = { Text("Auto-Backup") },
-                                colors = navColors,
-                            )
-                            NavigationBarItem(
-                                selected = selectedTab == 2,
-                                onClick = {
-                                    haptics.performHapticFeedback(HapticFeedbackType.TextHandleMove)
-                                    selectedTab = 2
-                                },
-                                icon = { Icon(Icons.Rounded.Settings, contentDescription = "Server") },
-                                label = { Text("Server") },
-                                colors = navColors,
-                            )
-                        }
+                        GlassNavigationBar(
+                            items = listOf(
+                                GlassNavItem(0, "Home", Icons.Rounded.Home),
+                                GlassNavItem(1, "Files", Icons.Rounded.FolderOpen),
+                                GlassNavItem(99, "Upload", Icons.Rounded.Add, isCenterAction = true),
+                                GlassNavItem(2, "Backup", Icons.Rounded.CloudUpload),
+                                GlassNavItem(3, "Profile", Icons.Rounded.Person),
+                            ),
+                            selectedId = selectedTab,
+                            onSelect = { id ->
+                                if (id == 99) {
+                                    if (cloudState.activeDeviceId.isNotBlank()) {
+                                        pendingUploadTarget = Triple(cloudState.activeDeviceId, cloudState.activeVolume, cloudState.currentPath)
+                                        onUploadCompleteCallback = { cloudViewModel.reloadCloud(serverUrl, cookie, prefs) }
+                                        nativeUploadPicker.launch(arrayOf("*/*"))
+                                    } else {
+                                        selectedTab = 1
+                                    }
+                                } else {
+                                    selectedTab = id
+                                }
+                            },
+                        )
                     },
                 ) { padding ->
-                    Box(modifier = Modifier.padding(padding).fillMaxSize()) {
+                    Box(modifier = Modifier.padding(top = padding.calculateTopPadding()).fillMaxSize()) {
                         when (selectedTab) {
                             0 -> {
+                                HomeDashboardScreen(
+                                    userEmail = prefs.getEmail(),
+                                    devices = cloudState.devices,
+                                    selectedDeviceId = cloudState.activeDeviceId,
+                                    entries = cloudState.entries,
+                                    backupEnabled = prefs.isBackupEnabled(),
+                                    backupSummary = prefs.getSummary(),
+                                    uploadStatus = uploadBannerState,
+                                    onOpenFiles = { cat, vol ->
+                                        if (vol != cloudState.activeVolume) {
+                                            cloudViewModel.selectVolume(vol, serverUrl, cookie ?: "", prefs)
+                                        }
+                                        if (cat != cloudState.activeCategory) {
+                                            cloudViewModel.selectCategory(cat, serverUrl, cookie ?: "", prefs)
+                                        }
+                                        selectedTab = 1
+                                    },
+                                    onUploadClick = {
+                                        pendingUploadTarget = Triple(cloudState.activeDeviceId, cloudState.activeVolume, cloudState.currentPath)
+                                        onUploadCompleteCallback = { cloudViewModel.reloadCloud(serverUrl, cookie, prefs) }
+                                        nativeUploadPicker.launch(arrayOf("*/*"))
+                                    },
+                                    onOpenBackup = { selectedTab = 2 },
+                                    onOpenProfile = { selectedTab = 3 },
+                                    onRefresh = { cloudViewModel.reloadCloud(serverUrl, cookie, prefs, forceRefresh = true) },
+                                )
+                            }
+                            1 -> {
                                 NativeCloudBrowserScreen(
                                     serverUrl = serverUrl,
                                     cookie = cookie ?: "",
@@ -491,7 +516,7 @@ class MainActivity : ComponentActivity() {
                                     },
                                 )
                             }
-                            1 -> AutoBackupTab(
+                            2 -> AutoBackupTab(
                                 prefs = prefs,
                                 devices = cloudState.devices,
                                 isSignedIn = cookie != null,
@@ -527,7 +552,7 @@ class MainActivity : ComponentActivity() {
                                     WorkManager.getInstance(this@MainActivity).enqueue(req)
                                 },
                             )
-                            2 -> ServerSetupTab(
+                            3 -> ServerSetupTab(
                                 currentUrl = serverUrl,
                                 isSignedIn = cookie != null,
                                 devices = cloudState.devices,
@@ -559,6 +584,7 @@ class MainActivity : ComponentActivity() {
                             )
                         }
                     }
+                }
                 }
 
                 previewEntry?.let { entry ->
@@ -692,7 +718,7 @@ class MainActivity : ComponentActivity() {
 
         LazyColumn(
             modifier = Modifier.fillMaxSize().padding(horizontal = CloudoraSpacing.md),
-            contentPadding = PaddingValues(vertical = CloudoraSpacing.md),
+            contentPadding = PaddingValues(top = CloudoraSpacing.md, bottom = 108.dp),
             verticalArrangement = Arrangement.spacedBy(CloudoraSpacing.md),
         ) {
             item {
@@ -970,7 +996,7 @@ class MainActivity : ComponentActivity() {
 
         LazyColumn(
             modifier = Modifier.fillMaxSize().padding(horizontal = CloudoraSpacing.md),
-            contentPadding = PaddingValues(vertical = CloudoraSpacing.md),
+            contentPadding = PaddingValues(top = CloudoraSpacing.md, bottom = 108.dp),
             verticalArrangement = Arrangement.spacedBy(CloudoraSpacing.md),
         ) {
             item {

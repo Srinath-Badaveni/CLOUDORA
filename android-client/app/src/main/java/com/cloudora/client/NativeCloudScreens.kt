@@ -1563,10 +1563,11 @@ private fun ClientStreamingVideoPlayer(
     cookie: String,
     deviceId: String,
 ) {
+    val context = androidx.compose.ui.platform.LocalContext.current
     var streamUrl by remember(entry.entryId, entry.relativePath) { mutableStateOf<String?>(null) }
 
-    DisposableEffect(entry.entryId, entry.relativePath, serverUrl, cookie, deviceId) {
-        val proxy = com.cloudora.client.crypto.E2eeVideoStreamProxy(
+    val proxy = remember(entry.entryId, entry.relativePath, serverUrl, cookie, deviceId) {
+        com.cloudora.client.crypto.E2eeVideoStreamProxy(
             serverUrl = serverUrl,
             cookie = cookie,
             deviceId = deviceId,
@@ -1576,7 +1577,15 @@ private fun ClientStreamingVideoPlayer(
             encryptionVersion = entry.encryptionVersion,
             plainSize = entry.size,
         )
-        streamUrl = proxy.start()
+    }
+
+    LaunchedEffect(proxy) {
+        streamUrl = kotlinx.coroutines.withContext(kotlinx.coroutines.Dispatchers.IO) {
+            proxy.start(context.cacheDir)
+        }
+    }
+
+    DisposableEffect(proxy) {
         onDispose {
             // Immediately aborts active OkHttp Call + closes socket + triggers TRANSFER_CANCEL on agent
             proxy.stop()

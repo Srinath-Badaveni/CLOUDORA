@@ -289,7 +289,7 @@ class TransferEngine(
         val adapter = adapters[volumeKey] ?: throw IllegalArgumentException("Unknown volume: $volumeKey")
         val (doc, inputStream) = adapter.openFileInputStream(relPath)
         val totalSize = doc.length()
-        val effectiveChunk = chunkSize.coerceIn(64 * 1024, 8 * 1024 * 1024)
+        val effectiveChunk = chunkSize.coerceIn(64 * 1024, 512 * 1024)
         val buffer = ByteArray(effectiveChunk)
         val fullDigest = MessageDigest.getInstance("SHA-256")
         var offset = 0L

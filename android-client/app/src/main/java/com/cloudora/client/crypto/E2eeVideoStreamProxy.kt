@@ -4,19 +4,25 @@ import com.cloudora.client.CloudApiClient
 import okhttp3.Call
 import okhttp3.Request
 import java.io.BufferedReader
+import java.io.File
+import java.io.FileOutputStream
 import java.io.InputStreamReader
+import java.io.RandomAccessFile
 import java.net.InetAddress
 import java.net.ServerSocket
 import java.net.URLEncoder
 import java.util.concurrent.atomic.AtomicBoolean
+import java.util.concurrent.atomic.AtomicLong
+import java.util.concurrent.atomic.AtomicReference
 import kotlin.concurrent.thread
 
 /**
  * Localhost loopback HTTP proxy that streams an E2EE (or legacy) video
- * chunk-by-chunk from the relay, decrypting each 4 MiB secretstream chunk
- * in-flight so playback starts immediately without downloading the whole file.
- * Calling stop() immediately cancels the active OkHttp network Call, which
- * closes the relay HTTP socket and triggers TRANSFER_CANCEL on the storage agent.
+ * chunk-by-chunk from the relay using a single upstream download Call.
+ * Decrypted plaintext bytes are appended sequentially to a temporary stream file
+ * while serving HTTP Range / 206 Partial Content requests to VideoView/MediaPlayer.
+ * Calling stop() immediately cancels the active OkHttp Call (triggering
+ * TRANSFER_CANCEL on the storage agent) and deletes the temporary stream file.
  */
 class E2eeVideoStreamProxy(
     private val serverUrl: String,
@@ -30,15 +36,126 @@ class E2eeVideoStreamProxy(
 ) {
     private var serverSocket: ServerSocket? = null
     private val stopped = AtomicBoolean(false)
+    private val upstreamDone = AtomicBoolean(false)
+    private val writtenBytes = AtomicLong(0L)
+    private val totalPlainSize = AtomicLong(if (plainSize > 0L) plainSize else -1L)
+    private val upstreamError = AtomicReference<String?>(null)
+    private val dataLock = Object()
 
     @Volatile
     private var activeCall: Call? = null
 
-    fun start(): String {
-        val ss = ServerSocket(0, 4, InetAddress.getByName("127.0.0.1"))
+    @Volatile
+    private var streamFile: File? = null
+
+    fun start(cacheDir: File): String {
+        val dir = File(cacheDir, "stream_cache").apply { mkdirs() }
+        val safeId = entryId.replace(Regex("[^A-Za-z0-9_-]"), "_").ifBlank { "vid" }
+        val file = File(dir, "${safeId}_${System.nanoTime()}.mp4")
+        file.createNewFile()
+        streamFile = file
+
+        val ss = ServerSocket(0, 8, InetAddress.getByName("127.0.0.1"))
         serverSocket = ss
         val port = ss.localPort
 
+        startUpstreamProducer(file, port)
+        startHttpServer(ss, file, port)
+
+        return "http://127.0.0.1:$port/video.mp4"
+    }
+
+    private fun startUpstreamProducer(file: File, port: Int) {
+        thread(isDaemon = true, name = "cloudora-video-upstream-$port") {
+            try {
+                val base = serverUrl.trimEnd('/')
+                val encodedPath = URLEncoder.encode(path, "UTF-8")
+                val encodedEntryId = URLEncoder.encode(entryId, "UTF-8")
+                val remoteUrl =
+                    "$base/api/transfers/download?deviceId=$deviceId&volumeKey=$volumeKey&path=$encodedPath&entryId=$encodedEntryId"
+
+                val req = Request.Builder()
+                    .url(remoteUrl)
+                    .header("Cookie", cookie)
+                    .build()
+
+                val call = CloudApiClient.sharedOkHttp().newCall(req)
+                activeCall = call
+
+                call.execute().use { resp ->
+                    if (!resp.isSuccessful) {
+                        upstreamError.set("HTTP ${resp.code}")
+                        return@use
+                    }
+                    val body = resp.body ?: run {
+                        upstreamError.set("Empty response body")
+                        return@use
+                    }
+
+                    val isE2ee = resp.header("X-Cloudora-E2EE") == "e2ee-v1" ||
+                        encryptionVersion == "e2ee-v1"
+                    val wrappedFek = resp.header("X-Cloudora-Wrapped-Fek").orEmpty()
+                    val streamHeaderB64 = resp.header("X-Cloudora-Stream-Header").orEmpty()
+                    val keyVersion = resp.header("X-Cloudora-Key-Version")?.toIntOrNull() ?: 1
+
+                    FileOutputStream(file).use { fos ->
+                        if (isE2ee && wrappedFek.isNotBlank() && streamHeaderB64.isNotBlank()) {
+                            val vrk = E2eeCrypto.getVrk()
+                                ?: throw IllegalStateException("Vault is locked")
+                            val fek = E2eeCrypto.unwrapFek(vrk, wrappedFek, keyVersion)
+                            val decStream = E2eeCrypto.DecryptStream(fek, streamHeaderB64)
+                            val encChunkSize = E2eeCrypto.PLAIN_CHUNK_SIZE + 17
+                            val buf = ByteArray(encChunkSize)
+                            var chunkIdx = 0L
+
+                            body.byteStream().use { input ->
+                                while (!stopped.get()) {
+                                    var readTotal = 0
+                                    while (readTotal < buf.size && !stopped.get()) {
+                                        val n = input.read(buf, readTotal, buf.size - readTotal)
+                                        if (n < 0) break
+                                        readTotal += n
+                                    }
+                                    if (readTotal <= 0 || stopped.get()) break
+                                    val plain = decStream.decryptChunk(buf, readTotal, chunkIdx)
+                                    fos.write(plain)
+                                    fos.flush()
+                                    writtenBytes.addAndGet(plain.size.toLong())
+                                    synchronized(dataLock) { dataLock.notifyAll() }
+                                    chunkIdx++
+                                }
+                            }
+                        } else {
+                            val buf = ByteArray(64 * 1024)
+                            body.byteStream().use { input ->
+                                while (!stopped.get()) {
+                                    val n = input.read(buf)
+                                    if (n <= 0) break
+                                    fos.write(buf, 0, n)
+                                    fos.flush()
+                                    writtenBytes.addAndGet(n.toLong())
+                                    synchronized(dataLock) { dataLock.notifyAll() }
+                                }
+                            }
+                        }
+                    }
+
+                    if (!stopped.get()) {
+                        totalPlainSize.set(writtenBytes.get())
+                    }
+                }
+            } catch (e: Throwable) {
+                if (!stopped.get()) {
+                    upstreamError.set(e.message ?: "Stream error")
+                }
+            } finally {
+                upstreamDone.set(true)
+                synchronized(dataLock) { dataLock.notifyAll() }
+            }
+        }
+    }
+
+    private fun startHttpServer(ss: ServerSocket, file: File, port: Int) {
         thread(isDaemon = true, name = "cloudora-video-proxy-$port") {
             while (!stopped.get() && !ss.isClosed) {
                 val client = runCatching { ss.accept() }.getOrNull() ?: break
@@ -47,19 +164,25 @@ class E2eeVideoStreamProxy(
                         runCatching {
                             val reader = BufferedReader(InputStreamReader(sock.getInputStream()))
                             val requestLine = reader.readLine() ?: return@use
+                            var rangeHeader: String? = null
                             while (true) {
                                 val line = reader.readLine() ?: break
                                 if (line.isEmpty()) break
+                                if (line.startsWith("Range:", ignoreCase = true)) {
+                                    rangeHeader = line.substringAfter(':').trim()
+                                }
                             }
 
                             val isHead = requestLine.startsWith("HEAD ", ignoreCase = true)
                             val out = sock.getOutputStream()
+                            val knownTotal = totalPlainSize.get()
 
                             if (isHead) {
                                 val headers = buildString {
                                     append("HTTP/1.1 200 OK\r\n")
+                                    append("Accept-Ranges: bytes\r\n")
                                     append("Content-Type: video/mp4\r\n")
-                                    if (plainSize > 0L) append("Content-Length: $plainSize\r\n")
+                                    if (knownTotal > 0L) append("Content-Length: $knownTotal\r\n")
                                     append("Connection: close\r\n\r\n")
                                 }
                                 out.write(headers.toByteArray(Charsets.US_ASCII))
@@ -67,73 +190,93 @@ class E2eeVideoStreamProxy(
                                 return@use
                             }
 
-                            val base = serverUrl.trim().trimEnd('/')
-                            val enc = { s: String -> URLEncoder.encode(s, "UTF-8") }
-                            val url = if (encryptionVersion == "e2ee-v1" && entryId.isNotBlank()) {
-                                "$base/api/transfers/download?deviceId=${enc(deviceId)}&volumeKey=${enc(volumeKey)}&fileId=${enc(entryId)}"
-                            } else {
-                                "$base/api/transfers/download?deviceId=${enc(deviceId)}&volumeKey=${enc(volumeKey)}&path=${enc(path)}&preview=1"
+                            var rangeStart = 0L
+                            var rangeEnd = if (knownTotal > 0L) knownTotal - 1L else -1L
+                            var isPartial = false
+
+                            if (!rangeHeader.isNullOrBlank() && rangeHeader.startsWith("bytes=", ignoreCase = true)) {
+                                val spec = rangeHeader.substring(6).trim().substringBefore(',')
+                                val dashIdx = spec.indexOf('-')
+                                if (dashIdx >= 0) {
+                                    val startStr = spec.substring(0, dashIdx).trim()
+                                    val endStr = spec.substring(dashIdx + 1).trim()
+                                    if (startStr.isNotEmpty()) {
+                                        rangeStart = startStr.toLongOrNull() ?: 0L
+                                        val parsedEnd = endStr.toLongOrNull()
+                                        if (parsedEnd != null) {
+                                            rangeEnd = if (knownTotal > 0L) minOf(parsedEnd, knownTotal - 1L) else parsedEnd
+                                        }
+                                        isPartial = true
+                                    } else if (endStr.isNotEmpty() && knownTotal > 0L) {
+                                        val suffix = endStr.toLongOrNull() ?: 0L
+                                        rangeStart = (knownTotal - suffix).coerceAtLeast(0L)
+                                        rangeEnd = knownTotal - 1L
+                                        isPartial = true
+                                    }
+                                }
                             }
 
-                            val req = Request.Builder().url(url).header("Cookie", cookie).get().build()
-                            val call = CloudApiClient.http.newCall(req)
-                            activeCall = call
-
-                            call.execute().use { resp ->
-                                if (!resp.isSuccessful) {
-                                    out.write("HTTP/1.1 ${resp.code} Error\r\nConnection: close\r\n\r\n".toByteArray())
-                                    out.flush()
-                                    return@use
-                                }
-                                val body = resp.body ?: return@use
-
-                                val httpHeaders = buildString {
-                                    append("HTTP/1.1 200 OK\r\n")
-                                    append("Content-Type: video/mp4\r\n")
-                                    if (plainSize > 0L) append("Content-Length: $plainSize\r\n")
+                            if (knownTotal > 0L && rangeStart >= knownTotal) {
+                                val headers = buildString {
+                                    append("HTTP/1.1 416 Range Not Satisfiable\r\n")
+                                    append("Content-Range: bytes */$knownTotal\r\n")
                                     append("Connection: close\r\n\r\n")
                                 }
-                                out.write(httpHeaders.toByteArray(Charsets.US_ASCII))
+                                out.write(headers.toByteArray(Charsets.US_ASCII))
                                 out.flush()
+                                return@use
+                            }
 
-                                val isE2ee = resp.header("X-Cloudora-E2EE") == "e2ee-v1"
-                                if (isE2ee) {
-                                    val vrk = E2eeCrypto.activeVrk
-                                        ?: throw IllegalStateException("E2EE Vault locked")
-                                    val fId = resp.header("X-Cloudora-File-Id").orEmpty().ifBlank { entryId }
-                                    val wFek = resp.header("X-Cloudora-Wrapped-Fek").orEmpty()
-                                    val sHdr = resp.header("X-Cloudora-Stream-Header").orEmpty()
-                                    val kVer = resp.header("X-Cloudora-Key-Version")?.toIntOrNull() ?: 1
-                                    val decStream = E2eeCrypto.DecryptStream(vrk, wFek, sHdr, fId, kVer)
-
-                                    val maxCipherChunk = E2eeCrypto.PLAIN_CHUNK_SIZE + E2eeCrypto.SECRETSTREAM_ABYTES
-                                    val buf = ByteArray(maxCipherChunk)
-                                    var chunkIdx = 0
-                                    body.byteStream().use { input ->
-                                        while (!stopped.get()) {
-                                            var readTotal = 0
-                                            while (readTotal < buf.size && !stopped.get()) {
-                                                val n = input.read(buf, readTotal, buf.size - readTotal)
-                                                if (n < 0) break
-                                                readTotal += n
-                                            }
-                                            if (readTotal <= 0 || stopped.get()) break
-                                            val plain = decStream.decryptChunk(buf, readTotal, chunkIdx)
-                                            out.write(plain)
-                                            out.flush()
-                                            chunkIdx++
-                                        }
-                                    }
+                            val headers = buildString {
+                                if (isPartial && rangeEnd >= rangeStart && knownTotal > 0L) {
+                                    val contentLen = rangeEnd - rangeStart + 1L
+                                    append("HTTP/1.1 206 Partial Content\r\n")
+                                    append("Accept-Ranges: bytes\r\n")
+                                    append("Content-Type: video/mp4\r\n")
+                                    append("Content-Range: bytes $rangeStart-$rangeEnd/$knownTotal\r\n")
+                                    append("Content-Length: $contentLen\r\n")
                                 } else {
-                                    val buf = ByteArray(64 * 1024)
-                                    body.byteStream().use { input ->
-                                        while (!stopped.get()) {
-                                            val n = input.read(buf)
-                                            if (n < 0) break
-                                            out.write(buf, 0, n)
-                                            out.flush()
+                                    append("HTTP/1.1 200 OK\r\n")
+                                    append("Accept-Ranges: bytes\r\n")
+                                    append("Content-Type: video/mp4\r\n")
+                                    if (knownTotal > 0L) append("Content-Length: $knownTotal\r\n")
+                                }
+                                append("Connection: close\r\n\r\n")
+                            }
+                            out.write(headers.toByteArray(Charsets.US_ASCII))
+                            out.flush()
+
+                            RandomAccessFile(file, "r").use { raf ->
+                                val buf = ByteArray(32 * 1024)
+                                var pos = rangeStart
+                                while (!stopped.get()) {
+                                    if (rangeEnd >= 0L && pos > rangeEnd) break
+
+                                    var avail = writtenBytes.get()
+                                    if (pos >= avail) {
+                                        if (upstreamDone.get() || stopped.get()) break
+                                        synchronized(dataLock) {
+                                            while (pos >= writtenBytes.get() && !upstreamDone.get() && !stopped.get()) {
+                                                dataLock.wait(250)
+                                            }
+                                        }
+                                        avail = writtenBytes.get()
+                                        if (pos >= avail) {
+                                            if (upstreamDone.get() || stopped.get()) break
+                                            continue
                                         }
                                     }
+
+                                    val remainingInRange = if (rangeEnd >= 0L) rangeEnd - pos + 1L else Long.MAX_VALUE
+                                    val toRead = minOf(buf.size.toLong(), avail - pos, remainingInRange).toInt()
+                                    if (toRead <= 0) break
+
+                                    raf.seek(pos)
+                                    val n = raf.read(buf, 0, toRead)
+                                    if (n <= 0) break
+                                    out.write(buf, 0, n)
+                                    out.flush()
+                                    pos += n
                                 }
                             }
                         }
@@ -141,7 +284,6 @@ class E2eeVideoStreamProxy(
                 }
             }
         }
-        return "http://127.0.0.1:$port/stream.mp4"
     }
 
     fun stop() {
@@ -150,6 +292,9 @@ class E2eeVideoStreamProxy(
             activeCall = null
             runCatching { serverSocket?.close() }
             serverSocket = null
+            synchronized(dataLock) { dataLock.notifyAll() }
+            runCatching { streamFile?.delete() }
+            streamFile = null
         }
     }
 }

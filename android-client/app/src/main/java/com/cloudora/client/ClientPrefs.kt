@@ -5,6 +5,14 @@ import android.content.SharedPreferences
 import android.net.Uri
 import androidx.security.crypto.EncryptedSharedPreferences
 import androidx.security.crypto.MasterKey
+import org.json.JSONObject
+import java.security.MessageDigest
+
+data class PendingUploadRecord(
+    val transferId: String,
+    val offset: Long,
+    val sha256: String,
+)
 
 class ClientPrefs(context: Context) {
     private val prefs: SharedPreferences
@@ -90,4 +98,63 @@ class ClientPrefs(context: Context) {
     }
 
     fun getThemePreference(): String = prefs.getString("theme_preference", "SYSTEM") ?: "SYSTEM"
+
+    fun buildTransferKey(
+        deviceId: String,
+        volumeKey: String,
+        targetDir: String,
+        fileName: String,
+        totalSize: Long,
+        sourceUri: String = "",
+    ): String {
+        val raw = "$deviceId|${volumeKey.ifBlank { "internal" }}|${targetDir.trim('/')}|$fileName|$totalSize|$sourceUri"
+        val digest = MessageDigest.getInstance("SHA-256").digest(raw.toByteArray())
+        return digest.joinToString("") { "%02x".format(it) }.take(32)
+    }
+
+    fun getPendingUpload(transferKey: String): PendingUploadRecord? {
+        val raw = prefs.getString("pending_upload_$transferKey", null) ?: return null
+        return runCatching {
+            val obj = JSONObject(raw)
+            val id = obj.optString("transferId", "")
+            if (id.isBlank()) return null
+            PendingUploadRecord(
+                transferId = id,
+                offset = obj.optLong("offset", 0L).coerceAtLeast(0L),
+                sha256 = obj.optString("sha256", ""),
+            )
+        }.getOrNull()
+    }
+
+    fun savePendingUpload(transferKey: String, record: PendingUploadRecord) {
+        val obj = JSONObject().apply {
+            put("transferId", record.transferId)
+            put("offset", record.offset)
+            put("sha256", record.sha256)
+        }
+        prefs.edit().putString("pending_upload_$transferKey", obj.toString()).apply()
+    }
+
+    fun clearPendingUpload(transferKey: String) {
+        prefs.edit().remove("pending_upload_$transferKey").apply()
+    }
+
+    fun markFileCommitted(transferKey: String) {
+        val set = prefs.getStringSet("committed_files_ledger", emptySet())?.toMutableSet() ?: mutableSetOf()
+        set.add(transferKey)
+        val trimmed = if (set.size > 2000) set.toList().takeLast(2000).toSet() else set
+        prefs.edit().putStringSet("committed_files_ledger", trimmed).apply()
+    }
+
+    fun isFileCommitted(transferKey: String): Boolean {
+        val set = prefs.getStringSet("committed_files_ledger", emptySet()) ?: return false
+        return set.contains(transferKey)
+    }
+
+    fun unmarkFileCommitted(transferKey: String) {
+        val set = prefs.getStringSet("committed_files_ledger", emptySet())?.toMutableSet() ?: return
+        if (set.remove(transferKey)) {
+            prefs.edit().putStringSet("committed_files_ledger", set).apply()
+        }
+    }
 }

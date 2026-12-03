@@ -7,9 +7,16 @@ import okhttp3.OkHttpClient
 import okhttp3.Request
 import okhttp3.RequestBody.Companion.toRequestBody
 import org.json.JSONObject
+import java.io.InputStream
 import java.net.URLEncoder
+import java.security.MessageDigest
 import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.TimeUnit
+
+data class UploadOutcome(
+    val resumedFromBytes: Long = 0L,
+    val sha256: String = "",
+)
 
 data class VolumeDto(
     val volumeKey: String,
@@ -373,6 +380,37 @@ object CloudApiClient {
         }
     }
 
+    private fun computeUriSha256AndSize(context: Context, uri: Uri): Pair<String, Long> {
+        val digest = MessageDigest.getInstance("SHA-256")
+        var count = 0L
+        val buf = ByteArray(64 * 1024)
+        context.contentResolver.openInputStream(uri)?.use { input ->
+            while (true) {
+                val n = input.read(buf)
+                if (n < 0) break
+                digest.update(buf, 0, n)
+                count += n
+            }
+        } ?: throw IllegalStateException("Cannot read selected file")
+        val hex = digest.digest().joinToString("") { "%02x".format(it) }
+        return Pair(hex, count)
+    }
+
+    private fun skipFully(input: InputStream, bytesToSkip: Long) {
+        var remaining = bytesToSkip
+        val discard = ByteArray(64 * 1024)
+        while (remaining > 0L) {
+            val skipped = input.skip(remaining)
+            if (skipped > 0L) {
+                remaining -= skipped
+            } else {
+                val n = input.read(discard, 0, minOf(discard.size.toLong(), remaining).toInt())
+                if (n < 0) break
+                remaining -= n
+            }
+        }
+    }
+
     fun uploadUriInChunks(
         context: Context,
         serverUrl: String,
@@ -383,14 +421,41 @@ object CloudApiClient {
         fileName: String,
         totalSize: Long,
         sourceUri: Uri,
-    ): Result<Unit> = runCatching {
+        prefs: ClientPrefs? = null,
+        onProgress: (uploadedBytes: Long, totalBytes: Long) -> Unit = { _, _ -> },
+    ): Result<UploadOutcome> = runCatching {
         val base = serverUrl.trim().trimEnd('/')
+        if (base.isBlank()) throw IllegalStateException("Server URL is not configured")
+        if (deviceId.isBlank()) throw IllegalStateException("No target storage device selected")
+        val safeName = fileName.ifBlank { "upload.bin" }
+        val cleanVolume = volumeKey.ifBlank { "internal" }
+        val cleanTargetDir = targetDir.trim('/')
+
+        val (fileSha256, measuredSize) = computeUriSha256AndSize(context, sourceUri)
+        val resolvedTotalSize = if (measuredSize > 0L) measuredSize else totalSize.coerceAtLeast(0L)
+
+        val transferKey = prefs?.buildTransferKey(
+            deviceId = deviceId,
+            volumeKey = cleanVolume,
+            targetDir = cleanTargetDir,
+            fileName = safeName,
+            totalSize = resolvedTotalSize,
+            sourceUri = sourceUri.toString(),
+        )
+        val pending = transferKey?.let { prefs.getPendingUpload(it) }
+            ?.takeIf { it.sha256.isBlank() || it.sha256.equals(fileSha256, ignoreCase = true) }
+
         val initJson = JSONObject().apply {
             put("deviceId", deviceId)
-            put("volumeKey", volumeKey)
-            put("targetDir", targetDir)
-            put("fileName", fileName)
-            put("totalSize", totalSize)
+            put("volumeKey", cleanVolume)
+            put("targetDir", cleanTargetDir)
+            put("fileName", safeName)
+            put("totalSize", resolvedTotalSize)
+            put("sha256", fileSha256)
+            if (pending != null) {
+                put("transferId", pending.transferId)
+                put("resume", true)
+            }
         }
         val initReq = Request.Builder()
             .url("$base/api/transfers/upload/init")
@@ -398,16 +463,33 @@ object CloudApiClient {
             .post(initJson.toString().toRequestBody("application/json".toMediaType()))
             .build()
 
-        val transferId = http.newCall(initReq).execute().use { resp ->
-            val body = JSONObject(resp.body?.string() ?: "{}")
-            if (!resp.isSuccessful) throw IllegalStateException(body.optString("error", "Init failed"))
-            body.getString("transferId")
+        var transferId = ""
+        var serverOffset = 0L
+        var chunkSize = 4 * 1024 * 1024
+        http.newCall(initReq).execute().use { resp ->
+            val raw = resp.body?.string().orEmpty()
+            val body = runCatching { JSONObject(raw.ifBlank { "{}" }) }.getOrNull() ?: JSONObject()
+            if (!resp.isSuccessful) {
+                throw IllegalStateException(body.optString("error", "Upload init failed (${resp.code})"))
+            }
+            transferId = body.getString("transferId")
+            serverOffset = body.optLong("offset", 0L).coerceIn(0L, resolvedTotalSize)
+            chunkSize = body.optInt("chunkSize", 4 * 1024 * 1024).coerceAtLeast(64 * 1024)
         }
 
-        val buffer = ByteArray(4 * 1024 * 1024)
+        if (transferKey != null && prefs != null) {
+            prefs.savePendingUpload(transferKey, PendingUploadRecord(transferId, serverOffset, fileSha256))
+        }
+        onProgress(serverOffset, resolvedTotalSize)
+
+        val buffer = ByteArray(chunkSize)
+        var uploadedBytes = serverOffset
         context.contentResolver.openInputStream(sourceUri)?.use { input ->
-            var offset = 0L
-            var chunkIdx = 0
+            if (serverOffset > 0L) {
+                skipFully(input, serverOffset)
+            }
+            var offset = serverOffset
+            var chunkIdx = (serverOffset / chunkSize.toLong()).toInt()
             while (true) {
                 var readTotal = 0
                 while (readTotal < buffer.size) {
@@ -424,10 +506,21 @@ object CloudApiClient {
                     .post(buffer.toRequestBody("application/octet-stream".toMediaType(), 0, readTotal))
                     .build()
                 http.newCall(chunkReq).execute().use { resp ->
-                    if (!resp.isSuccessful) throw IllegalStateException("Chunk $chunkIdx failed (${resp.code})")
+                    if (!resp.isSuccessful) {
+                        val raw = resp.body?.string().orEmpty()
+                        val errMsg = runCatching { JSONObject(raw).optString("error") }.getOrNull()
+                            ?.takeIf { it.isNotBlank() }
+                        throw IllegalStateException(errMsg ?: "Chunk $chunkIdx failed (${resp.code})")
+                    }
                 }
                 offset += readTotal
+                uploadedBytes = offset
                 chunkIdx++
+                if (transferKey != null && prefs != null) {
+                    prefs.savePendingUpload(transferKey, PendingUploadRecord(transferId, offset, fileSha256))
+                }
+                val effectiveTotal = maxOf(resolvedTotalSize, uploadedBytes)
+                onProgress(uploadedBytes, effectiveTotal)
             }
         } ?: throw IllegalStateException("Cannot read selected file")
 
@@ -437,7 +530,22 @@ object CloudApiClient {
             .post(JSONObject().put("transferId", transferId).toString().toRequestBody("application/json".toMediaType()))
             .build()
         http.newCall(finishReq).execute().use { resp ->
-            if (!resp.isSuccessful) throw IllegalStateException("Finish failed (${resp.code})")
+            if (!resp.isSuccessful) {
+                val raw = resp.body?.string().orEmpty()
+                val errMsg = runCatching { JSONObject(raw).optString("error") }.getOrNull()
+                    ?.takeIf { it.isNotBlank() }
+                if (resp.code in 400..499 && transferKey != null && prefs != null) {
+                    prefs.clearPendingUpload(transferKey)
+                }
+                throw IllegalStateException(errMsg ?: "Finish failed (${resp.code})")
+            }
         }
+        if (transferKey != null && prefs != null) {
+            prefs.clearPendingUpload(transferKey)
+            prefs.markFileCommitted(transferKey)
+        }
+        val finalTotal = maxOf(resolvedTotalSize, uploadedBytes)
+        onProgress(finalTotal, finalTotal)
+        UploadOutcome(resumedFromBytes = serverOffset, sha256 = fileSha256)
     }
 }

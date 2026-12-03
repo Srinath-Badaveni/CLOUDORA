@@ -394,7 +394,16 @@ router.post('/:id/cancel', requireAuth, async (req, res) => {
 // Resumable chunked upload endpoints for large files (Browser -> 4MB HTTP chunks -> Render -> WS -> Redmi)
 router.post('/upload/init', requireAuth, async (req, res) => {
   try {
-    const { deviceId, volumeKey = 'internal', targetDir = '', fileName = 'upload.bin', totalSize = 0, sha256 = null } = req.body || {};
+    const {
+      deviceId,
+      volumeKey = 'internal',
+      targetDir = '',
+      fileName = 'upload.bin',
+      totalSize = 0,
+      sha256 = null,
+      transferId: requestedTransferId = null,
+      resume = false,
+    } = req.body || {};
     if (!deviceId || !['internal', 'microsd'].includes(volumeKey)) {
       return res.status(400).json({ error: 'Valid deviceId and volumeKey are required' });
     }
@@ -408,24 +417,45 @@ router.post('/upload/init', requireAuth, async (req, res) => {
     if (own.status === 'revoked') return res.status(403).json({ error: 'Device revoked' });
     if (!isDeviceConnected(deviceId)) return res.status(503).json({ error: 'Device is offline' });
 
-    const transferId = crypto.randomUUID();
     const transfersCol = await col('transfers');
-    await transfersCol.insertOne({
-      id: transferId,
-      user_id: req.session.userId,
-      device_id: deviceId,
-      volume_key: volumeKey,
-      direction: 'upload',
-      file_name: String(fileName),
-      relative_path: cleanDir,
-      total_size: Number(totalSize || 0),
-      bytes_transferred: 0,
-      sha256: null,
-      status: 'transferring',
-      error_message: null,
-      created_at: new Date(),
-      updated_at: new Date(),
-    });
+    let transferId = null;
+    let canResume = false;
+    if (resume && requestedTransferId) {
+      const existing = await transfersCol.findOne({
+        id: String(requestedTransferId),
+        user_id: req.session.userId,
+        device_id: deviceId,
+        volume_key: volumeKey,
+      });
+      if (existing && existing.status !== 'completed' && existing.status !== 'cancelled') {
+        transferId = existing.id;
+        canResume = true;
+        await transfersCol.updateOne(
+          { id: transferId },
+          { $set: { status: 'transferring', error_message: null, updated_at: new Date() } }
+        );
+      }
+    }
+
+    if (!transferId) {
+      transferId = crypto.randomUUID();
+      await transfersCol.insertOne({
+        id: transferId,
+        user_id: req.session.userId,
+        device_id: deviceId,
+        volume_key: volumeKey,
+        direction: 'upload',
+        file_name: String(fileName),
+        relative_path: cleanDir,
+        total_size: Number(totalSize || 0),
+        bytes_transferred: 0,
+        sha256: sha256 ? String(sha256).toLowerCase() : null,
+        status: 'transferring',
+        error_message: null,
+        created_at: new Date(),
+        updated_at: new Date(),
+      });
+    }
 
     const startAck = await sendDeviceRpc(deviceId, {
       type: MSG.UPLOAD_START,
@@ -436,13 +466,19 @@ router.post('/upload/init', requireAuth, async (req, res) => {
       totalSize: Number(totalSize || 0),
       expectedSha256: sha256 ? String(sha256).toLowerCase() : null,
       chunkSize: CHUNK_SIZE,
+      resume: canResume,
     });
 
     if (startAck.status !== 'ok') {
       throw new Error(startAck.error || 'Device rejected upload start');
     }
 
-    return res.status(201).json({ transferId, offset: startAck.offset || 0, chunkSize: CHUNK_SIZE });
+    return res.status(201).json({
+      transferId,
+      offset: startAck.offset || 0,
+      chunkSize: CHUNK_SIZE,
+      resumed: Boolean((startAck.offset || 0) > 0),
+    });
   } catch (err) {
     return res.status(err.status || 500).json({ error: err.message || 'Failed to init upload' });
   }

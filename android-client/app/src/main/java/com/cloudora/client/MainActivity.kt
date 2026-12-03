@@ -1,10 +1,14 @@
 package com.cloudora.client
 
+import android.Manifest
 import android.content.Intent
+import android.content.pm.PackageManager
 import android.net.Uri
+import android.os.Build
 import android.os.Bundle
 import android.provider.OpenableColumns
 import android.webkit.MimeTypeMap
+import androidx.core.content.ContextCompat
 import androidx.core.content.FileProvider
 import androidx.activity.ComponentActivity
 import androidx.activity.compose.BackHandler
@@ -203,6 +207,10 @@ class MainActivity : ComponentActivity() {
         updateUiState = updateUiState.copy(showDialog = false)
     }
 
+    private val notificationPermissionLauncher = registerForActivityResult(
+        ActivityResultContracts.RequestPermission()
+    ) { }
+
     private val nativeUploadPicker = registerForActivityResult(
         ActivityResultContracts.OpenMultipleDocuments()
     ) { uris: List<Uri> ->
@@ -211,26 +219,153 @@ class MainActivity : ComponentActivity() {
         if (uris.isEmpty()) return@registerForActivityResult
 
         lifecycleScope.launch(Dispatchers.IO) {
+            val serverUrl = prefs.getServerUrl()
+            var resolvedDeviceId = target.first
+            var resolvedVolumeKey = target.second.ifBlank { "internal" }
+            if (resolvedDeviceId.isBlank()) {
+                val devs = CloudApiClient.getDevices(serverUrl, cookie).getOrNull().orEmpty()
+                val dev = devs.firstOrNull { it.id == prefs.getTargetDevice() }
+                    ?: devs.firstOrNull { it.status == "online" }
+                    ?: devs.firstOrNull()
+                if (dev != null) {
+                    resolvedDeviceId = dev.id
+                    val vol = dev.volumes.firstOrNull { it.volumeKey == resolvedVolumeKey && it.status == "writable" }
+                        ?: dev.volumes.firstOrNull { it.status == "writable" }
+                    if (vol != null) resolvedVolumeKey = vol.volumeKey
+                }
+            }
+
+            if (resolvedDeviceId.isBlank()) {
+                val errMsg = "No connected storage device found. Connect Redmi Agent first."
+                UploadProgressTracker.startSession("Upload", uris.size, 0L)
+                UploadProgressTracker.finishSession(errMsg, lastError = errMsg)
+                UploadNotificationHelper.postCompleted(this@MainActivity, UploadProgressTracker.state.value)
+                withContext(Dispatchers.Main) {
+                    uploadBannerState = errMsg
+                }
+                return@launch
+            }
+
+            val metas = uris.map { queryUriMeta(it) }
+            val totalBytes = metas.sumOf { it.second.coerceAtLeast(0L) }
+            UploadProgressTracker.startSession(
+                mode = "Upload",
+                totalFiles = uris.size,
+                totalBytes = totalBytes,
+            )
+            UploadNotificationHelper.postProgress(this@MainActivity, UploadProgressTracker.state.value)
+
+            val existing = CloudApiClient.listFiles(
+                serverUrl = serverUrl,
+                cookie = cookie,
+                deviceId = resolvedDeviceId,
+                volumeKey = resolvedVolumeKey,
+                path = target.third,
+            ).getOrNull()?.first
+                ?.filter { !it.isDir }
+                ?.associate { it.name to it.size }
+                ?: emptyMap()
+
+            var completedBytes = 0L
+            var uploadedCount = 0
+            var skippedCount = 0
+            var failedCount = 0
+            var lastError: String? = null
+            var lastNotifyMs = 0L
+
             for ((idx, uri) in uris.withIndex()) {
-                val (name, size) = queryUriMeta(uri)
+                val (name, size) = metas[idx]
+                val safeSize = size.coerceAtLeast(0L)
+                val bytesBefore = completedBytes
+
+                if (existing[name] == safeSize) {
+                    skippedCount++
+                    completedBytes += safeSize
+                    UploadProgressTracker.updateFileProgress(
+                        fileName = name,
+                        fileIndex = idx + 1,
+                        fileUploadedBytes = safeSize,
+                        fileTotalBytes = safeSize,
+                        completedBytesBeforeFile = bytesBefore,
+                    )
+                    UploadProgressTracker.recordFileOutcome(name, skipped = true)
+                    UploadNotificationHelper.postProgress(this@MainActivity, UploadProgressTracker.state.value)
+                    continue
+                }
+
+                UploadProgressTracker.updateFileProgress(
+                    fileName = name,
+                    fileIndex = idx + 1,
+                    fileUploadedBytes = 0L,
+                    fileTotalBytes = safeSize,
+                    completedBytesBeforeFile = bytesBefore,
+                )
+                UploadNotificationHelper.postProgress(this@MainActivity, UploadProgressTracker.state.value)
                 withContext(Dispatchers.Main) {
                     uploadBannerState = "Uploading ${idx + 1}/${uris.size}: $name..."
                 }
-                CloudApiClient.uploadUriInChunks(
+
+                val res = CloudApiClient.uploadUriInChunks(
                     context = this@MainActivity,
-                    serverUrl = prefs.getServerUrl(),
+                    serverUrl = serverUrl,
                     cookie = cookie,
-                    deviceId = target.first,
-                    volumeKey = target.second,
+                    deviceId = resolvedDeviceId,
+                    volumeKey = resolvedVolumeKey,
                     targetDir = target.third,
                     fileName = name,
-                    totalSize = size,
+                    totalSize = safeSize,
                     sourceUri = uri,
+                    prefs = prefs,
+                    onProgress = { fileDone, fileTotal ->
+                        UploadProgressTracker.updateFileProgress(
+                            fileName = name,
+                            fileIndex = idx + 1,
+                            fileUploadedBytes = fileDone,
+                            fileTotalBytes = fileTotal,
+                            completedBytesBeforeFile = bytesBefore,
+                        )
+                        val now = System.currentTimeMillis()
+                        if (now - lastNotifyMs >= 350L || fileDone >= fileTotal) {
+                            lastNotifyMs = now
+                            UploadNotificationHelper.postProgress(this@MainActivity, UploadProgressTracker.state.value)
+                            val pct = if (fileTotal > 0L) ((fileDone * 100L) / fileTotal).toInt().coerceIn(0, 100) else 0
+                            launch(Dispatchers.Main) {
+                                uploadBannerState = "Uploading ${idx + 1}/${uris.size}: $name ($pct%)"
+                            }
+                        }
+                    },
                 )
+                completedBytes += safeSize
+                if (res.isSuccess) {
+                    uploadedCount++
+                    val resumedFrom = res.getOrNull()?.resumedFromBytes ?: 0L
+                    UploadProgressTracker.recordFileOutcome(name, uploaded = true, resumedFromBytes = resumedFrom)
+                } else {
+                    failedCount++
+                    lastError = res.exceptionOrNull()?.message ?: "Upload failed"
+                    UploadProgressTracker.recordFileOutcome(name, failed = true, error = lastError)
+                }
             }
+
+            val summary = if (failedCount == 0) {
+                "Committed $uploadedCount, skipped $skippedCount same file(s)"
+            } else {
+                "Committed $uploadedCount, skipped $skippedCount, failed $failedCount${if (!lastError.isNullOrBlank()) ": $lastError" else ""}"
+            }
+            UploadProgressTracker.finishSession(summaryMessage = summary, lastError = lastError)
+            UploadNotificationHelper.postCompleted(this@MainActivity, UploadProgressTracker.state.value)
+
             withContext(Dispatchers.Main) {
-                uploadBannerState = null
-                onUploadCompleteCallback?.invoke()
+                if (failedCount > 0) {
+                    uploadBannerState = summary
+                } else {
+                    uploadBannerState = summary
+                    onUploadCompleteCallback?.invoke()
+                    delay(3500L)
+                    if (uploadBannerState == summary) {
+                        uploadBannerState = null
+                    }
+                }
             }
         }
     }
@@ -296,6 +431,11 @@ class MainActivity : ComponentActivity() {
         super.onCreate(savedInstanceState)
         enableEdgeToEdge()
         prefs = ClientPrefs(this)
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU &&
+            ContextCompat.checkSelfPermission(this, Manifest.permission.POST_NOTIFICATIONS) != PackageManager.PERMISSION_GRANTED
+        ) {
+            notificationPermissionLauncher.launch(Manifest.permission.POST_NOTIFICATIONS)
+        }
 
         setContent {
             var themePref by remember {
@@ -421,7 +561,9 @@ class MainActivity : ComponentActivity() {
                 }
 
                 BackHandler(enabled = selectedTab != 0 || cloudState.currentPath.isNotEmpty()) {
-                    if (selectedTab == 1 && cloudState.currentPath.isNotEmpty()) {
+                    if (selectedTab == 4) {
+                        selectedTab = 2
+                    } else if (selectedTab == 1 && cloudState.currentPath.isNotEmpty()) {
                         cloudViewModel.navigatePath(
                             cloudState.currentPath.substringBeforeLast('/', ""),
                             serverUrl,
@@ -444,7 +586,7 @@ class MainActivity : ComponentActivity() {
                                 GlassNavItem(2, "Backup", Icons.Rounded.CloudUpload),
                                 GlassNavItem(3, "Profile", Icons.Rounded.Person),
                             ),
-                            selectedId = selectedTab,
+                            selectedId = if (selectedTab == 4) 2 else selectedTab,
                             onSelect = { id -> selectedTab = id },
                         )
                     },
@@ -570,6 +712,19 @@ class MainActivity : ComponentActivity() {
                                         wm.cancelUniqueWork("cloudora_client_backup")
                                     }
                                 },
+                                onBackupNow = {
+                                    val c = Constraints.Builder().setRequiredNetworkType(NetworkType.CONNECTED).build()
+                                    val req = OneTimeWorkRequestBuilder<FolderBackupWorker>()
+                                        .setConstraints(c)
+                                        .addTag("cloudora_backup_now")
+                                        .build()
+                                    WorkManager.getInstance(this@MainActivity).enqueue(req)
+                                    selectedTab = 4
+                                },
+                                onOpenProgress = { selectedTab = 4 },
+                            )
+                            4 -> BackupProgressScreen(
+                                onBack = { selectedTab = 2 },
                                 onBackupNow = {
                                     val c = Constraints.Builder().setRequiredNetworkType(NetworkType.CONNECTED).build()
                                     val req = OneTimeWorkRequestBuilder<FolderBackupWorker>()
@@ -703,6 +858,7 @@ class MainActivity : ComponentActivity() {
         onClearFolders: () -> Unit,
         onSchedule: (Boolean) -> Unit,
         onBackupNow: () -> Unit,
+        onOpenProgress: () -> Unit,
     ) {
         val palette = CloudoraTheme.palette
         var selectedDev by remember { mutableStateOf(prefs.getTargetDevice()) }
@@ -934,6 +1090,198 @@ class MainActivity : ComponentActivity() {
                         leadingIcon = Icons.Rounded.Backup,
                         modifier = Modifier.fillMaxWidth(),
                     )
+                    Spacer(Modifier.height(CloudoraSpacing.xs))
+                    CloudoraButton(
+                        text = "View Upload Progress",
+                        onClick = onOpenProgress,
+                        variant = ButtonVariant.Secondary,
+                        leadingIcon = Icons.Rounded.Timeline,
+                        modifier = Modifier.fillMaxWidth(),
+                    )
+                }
+            }
+        }
+    }
+
+    @Composable
+    private fun BackupProgressScreen(
+        onBack: () -> Unit,
+        onBackupNow: () -> Unit,
+    ) {
+        val palette = CloudoraTheme.palette
+        val progress by UploadProgressTracker.state.collectAsStateWithLifecycle()
+        val overallPct = (progress.overallProgress * 100f).toInt().coerceIn(0, 100)
+        val filePct = (progress.fileProgress * 100f).toInt().coerceIn(0, 100)
+
+        LazyColumn(
+            modifier = Modifier.fillMaxSize().padding(horizontal = CloudoraSpacing.md),
+            contentPadding = PaddingValues(top = 0.dp, bottom = 104.dp),
+            verticalArrangement = Arrangement.spacedBy(CloudoraSpacing.sm),
+        ) {
+            item {
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                    verticalAlignment = Alignment.CenterVertically,
+                ) {
+                    Row(
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(CloudoraSpacing.xs),
+                        modifier = Modifier.weight(1f),
+                    ) {
+                        IconButton(onClick = onBack) {
+                            Icon(Icons.Rounded.ArrowBack, contentDescription = "Back to Backup", tint = palette.text)
+                        }
+                        Column {
+                            Text("Upload Progress", style = MaterialTheme.typography.headlineSmall, color = palette.text)
+                            Text(progress.mode, style = MaterialTheme.typography.bodySmall, color = palette.muted)
+                        }
+                    }
+                    StatusBadge(
+                        text = when {
+                            progress.active -> "Running"
+                            progress.failedCount > 0 || !progress.lastError.isNullOrBlank() -> "Issues"
+                            progress.uploadedCount > 0 || progress.skippedCount > 0 -> "Done"
+                            else -> "Idle"
+                        },
+                        tone = when {
+                            progress.active -> StatusTone.Accent
+                            progress.failedCount > 0 || !progress.lastError.isNullOrBlank() -> StatusTone.Danger
+                            progress.uploadedCount > 0 || progress.skippedCount > 0 -> StatusTone.Ok
+                            else -> StatusTone.Muted
+                        },
+                    )
+                }
+            }
+
+            item {
+                GlassCard(contentPadding = PaddingValues(14.dp)) {
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                        verticalAlignment = Alignment.CenterVertically,
+                    ) {
+                        Text("Overall Progress", style = MaterialTheme.typography.titleMedium, color = palette.text)
+                        Text("$overallPct%", style = TabularStyle(MaterialTheme.typography.titleMedium), color = palette.accent)
+                    }
+                    Spacer(Modifier.height(CloudoraSpacing.xs))
+                    GlassProgressIndicator(progress = progress.overallProgress, height = 10.dp)
+                    Spacer(Modifier.height(CloudoraSpacing.xs))
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                    ) {
+                        Text(
+                            text = "${formatCompactBytes(progress.overallBytesUploaded)} / ${formatCompactBytes(progress.overallTotalBytes)}",
+                            style = TabularStyle(MaterialTheme.typography.bodySmall),
+                            color = palette.muted,
+                        )
+                        if (progress.totalFiles > 0) {
+                            Text(
+                                text = "${progress.fileIndex.coerceAtMost(progress.totalFiles)} / ${progress.totalFiles} files",
+                                style = TabularStyle(MaterialTheme.typography.bodySmall),
+                                color = palette.muted,
+                            )
+                        }
+                    }
+
+                    if (progress.active && progress.currentFile.isNotBlank()) {
+                        Spacer(Modifier.height(CloudoraSpacing.sm))
+                        Text(
+                            text = "Current file: ${progress.currentFile} ($filePct%)",
+                            style = MaterialTheme.typography.bodySmall,
+                            color = palette.text,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis,
+                        )
+                        Spacer(Modifier.height(CloudoraSpacing.xxs))
+                        GlassProgressIndicator(progress = progress.fileProgress, height = 6.dp)
+                    }
+
+                    Spacer(Modifier.height(CloudoraSpacing.sm))
+                    Text(
+                        text = progress.statusMessage,
+                        style = MaterialTheme.typography.bodySmall,
+                        color = palette.muted,
+                    )
+
+                    if (!progress.lastError.isNullOrBlank()) {
+                        Spacer(Modifier.height(CloudoraSpacing.xs))
+                        Surface(
+                            shape = ControlShape,
+                            color = palette.danger.copy(alpha = 0.12f),
+                            border = BorderStroke(1.dp, palette.danger.copy(alpha = 0.4f)),
+                            modifier = Modifier.fillMaxWidth(),
+                        ) {
+                            Text(
+                                text = progress.lastError!!,
+                                modifier = Modifier.padding(CloudoraSpacing.xs),
+                                style = MaterialTheme.typography.bodySmall,
+                                color = palette.danger,
+                            )
+                        }
+                    }
+                }
+            }
+
+            item {
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.spacedBy(CloudoraSpacing.xs),
+                ) {
+                    GlassCard(modifier = Modifier.weight(1f), contentPadding = PaddingValues(12.dp)) {
+                        Text("Committed", style = MaterialTheme.typography.labelSmall, color = palette.muted)
+                        val sub = if (progress.resumedCount > 0) " (${progress.resumedCount} resumed)" else ""
+                        Text("${progress.uploadedCount}$sub", style = TabularStyle(MaterialTheme.typography.titleMedium), color = palette.ok)
+                    }
+                    GlassCard(modifier = Modifier.weight(1f), contentPadding = PaddingValues(12.dp)) {
+                        Text("Skipped", style = MaterialTheme.typography.labelSmall, color = palette.muted)
+                        Text("${progress.skippedCount}", style = TabularStyle(MaterialTheme.typography.titleLarge), color = palette.text)
+                    }
+                    GlassCard(modifier = Modifier.weight(1f), contentPadding = PaddingValues(12.dp)) {
+                        Text("Failed", style = MaterialTheme.typography.labelSmall, color = palette.muted)
+                        Text("${progress.failedCount}", style = TabularStyle(MaterialTheme.typography.titleLarge), color = palette.danger)
+                    }
+                }
+            }
+
+            item {
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.spacedBy(CloudoraSpacing.xs),
+                ) {
+                    CloudoraButton(
+                        text = "Backup Now",
+                        onClick = onBackupNow,
+                        leadingIcon = Icons.Rounded.Backup,
+                        modifier = Modifier.weight(1f),
+                    )
+                    CloudoraButton(
+                        text = "Back",
+                        onClick = onBack,
+                        variant = ButtonVariant.Secondary,
+                        modifier = Modifier.weight(1f),
+                    )
+                }
+            }
+
+            if (progress.recentItems.isNotEmpty()) {
+                item {
+                    GlassCard(contentPadding = PaddingValues(14.dp)) {
+                        Text("Recent Activity", style = MaterialTheme.typography.titleMedium, color = palette.text)
+                        Spacer(Modifier.height(CloudoraSpacing.xs))
+                        Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                            progress.recentItems.forEach { line ->
+                                Text(
+                                    text = line,
+                                    style = MaterialTheme.typography.bodySmall,
+                                    color = if (line.startsWith("Failed:")) palette.danger else palette.muted,
+                                    maxLines = 2,
+                                    overflow = TextOverflow.Ellipsis,
+                                )
+                            }
+                        }
+                    }
                 }
             }
         }

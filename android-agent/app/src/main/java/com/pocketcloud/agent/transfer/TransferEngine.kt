@@ -64,6 +64,7 @@ class TransferEngine(
         val fileName = PathSanitizer.sanitizeName(msg.optString("fileName", "upload.bin"), "upload.bin")
         val totalSize = msg.optLong("totalSize", 0L)
         val expectedSha256 = msg.optString("expectedSha256", "").takeIf { it.isNotBlank() && it != "null" }
+        val resumeRequested = msg.optBoolean("resume", false)
 
         val adapter = adapters[volumeKey] ?: throw IllegalArgumentException("Unknown volume: $volumeKey")
         val status = adapter.probeStatus()
@@ -72,13 +73,42 @@ class TransferEngine(
         }
         adapter.resolveDirectory(targetDir) // validate target directory exists
 
+        activeUploads.remove(transferId)?.let { prev ->
+            runCatching {
+                prev.outputStream.flush()
+                prev.outputStream.close()
+            }
+        }
+
         val tmpDir = adapter.getOrCreateTempDir()
         val partName = "${PathSanitizer.sanitizeName(transferId)}.part"
-        tmpDir.findFile(partName)?.delete()
-        val tempDoc = tmpDir.createFile("application/octet-stream", partName)
-            ?: throw IllegalStateException("Cannot create temporary upload file")
+        val existingPart = if (resumeRequested) tmpDir.findFile(partName) else null
+        val digest = MessageDigest.getInstance("SHA-256")
+        var initialOffset = 0L
+        val tempDoc: DocumentFile
+        val outStream: OutputStream
 
-        val outStream = adapter.openOutputStream(tempDoc, append = false)
+        if (existingPart != null && existingPart.length() > 0L && (totalSize <= 0L || existingPart.length() <= totalSize)) {
+            var hashedBytes = 0L
+            val buf = ByteArray(64 * 1024)
+            context.contentResolver.openInputStream(existingPart.uri)?.use { input ->
+                while (true) {
+                    val n = input.read(buf)
+                    if (n < 0) break
+                    digest.update(buf, 0, n)
+                    hashedBytes += n
+                }
+            }
+            initialOffset = hashedBytes
+            tempDoc = existingPart
+            outStream = adapter.openOutputStream(tempDoc, append = true)
+        } else {
+            tmpDir.findFile(partName)?.delete()
+            tempDoc = tmpDir.createFile("application/octet-stream", partName)
+                ?: throw IllegalStateException("Cannot create temporary upload file")
+            outStream = adapter.openOutputStream(tempDoc, append = false)
+        }
+
         cancelled.remove(transferId)
 
         activeUploads[transferId] = ActiveUpload(
@@ -90,7 +120,8 @@ class TransferEngine(
             desiredName = fileName,
             totalSize = totalSize,
             expectedSha256 = expectedSha256?.lowercase(),
-            digest = MessageDigest.getInstance("SHA-256"),
+            digest = digest,
+            bytesReceived = initialOffset,
         )
 
         upsertRecord(
@@ -99,7 +130,7 @@ class TransferEngine(
                 direction = "upload",
                 fileName = fileName,
                 volumeKey = volumeKey,
-                bytesTransferred = 0L,
+                bytesTransferred = initialOffset,
                 totalSize = totalSize,
                 status = "transferring",
             )
@@ -107,7 +138,7 @@ class TransferEngine(
 
         return JSONObject().apply {
             put("transferId", transferId)
-            put("offset", 0L)
+            put("offset", initialOffset)
         }
     }
 

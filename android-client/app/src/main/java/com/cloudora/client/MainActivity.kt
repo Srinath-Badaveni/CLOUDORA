@@ -267,14 +267,13 @@ class MainActivity : ComponentActivity() {
             )
             UploadNotificationHelper.postProgress(this@MainActivity, UploadProgressTracker.state.value)
 
-            val existing = CloudApiClient.listFiles(
+            val existing = CloudApiClient.listAllEntriesInDir(
                 serverUrl = serverUrl,
                 cookie = cookie,
                 deviceId = resolvedDeviceId,
                 volumeKey = resolvedVolumeKey,
                 path = target.third,
-                forceRefresh = true,
-            ).getOrNull()?.first
+            ).getOrNull()
                 ?.filter { !it.isDir }
                 ?.associate { it.name to it.size }
                 ?: emptyMap()

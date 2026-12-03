@@ -7,6 +7,7 @@ import okhttp3.OkHttpClient
 import okhttp3.Request
 import okhttp3.RequestBody.Companion.toRequestBody
 import org.json.JSONObject
+import java.io.IOException
 import java.io.InputStream
 import java.net.URLEncoder
 import java.security.MessageDigest
@@ -46,10 +47,26 @@ data class RemoteEntryDto(
 
 object CloudApiClient {
     val http: OkHttpClient = OkHttpClient.Builder()
-        .connectTimeout(20, TimeUnit.SECONDS)
-        .readTimeout(60, TimeUnit.SECONDS)
-        .writeTimeout(60, TimeUnit.SECONDS)
+        .connectTimeout(25, TimeUnit.SECONDS)
+        .readTimeout(90, TimeUnit.SECONDS)
+        .writeTimeout(90, TimeUnit.SECONDS)
+        .retryOnConnectionFailure(true)
         .build()
+
+    private fun <T> withNetworkRetry(maxAttempts: Int = 3, block: () -> T): T {
+        var lastErr: Throwable? = null
+        for (attempt in 0 until maxAttempts) {
+            try {
+                return block()
+            } catch (err: IOException) {
+                lastErr = err
+                if (attempt < maxAttempts - 1) {
+                    Thread.sleep(1000L * (attempt + 1))
+                }
+            }
+        }
+        throw lastErr ?: IOException("Network request failed")
+    }
 
     private val listEtagCache = ConcurrentHashMap<String, Pair<String, Pair<List<RemoteEntryDto>, Boolean>>>()
 
@@ -133,53 +150,89 @@ object CloudApiClient {
         recursive: Boolean = false,
         category: String = "all",
         forceRefresh: Boolean = false,
+        page: Int = 1,
+        pageSize: Int = 200,
     ): Result<Pair<List<RemoteEntryDto>, Boolean>> {
         val base = serverUrl.trim().trimEnd('/')
+        val safePage = page.coerceAtLeast(1)
+        val safePageSize = pageSize.coerceIn(1, 500)
         val url = "$base/api/files/list?deviceId=${enc(deviceId)}&volumeKey=${enc(volumeKey)}" +
             "&path=${enc(path)}&search=${enc(search)}&sortBy=${enc(sortBy)}&sortOrder=${enc(sortOrder)}" +
-            "&recursive=$recursive&category=${enc(category)}&forceRefresh=$forceRefresh&pageSize=200"
+            "&recursive=$recursive&category=${enc(category)}&forceRefresh=$forceRefresh&page=$safePage&pageSize=$safePageSize"
         return runCatching {
             val cached = if (!forceRefresh) listEtagCache[url] else null
             val reqBuilder = Request.Builder().url(url).header("Cookie", cookie).get()
             if (cached != null) {
                 reqBuilder.header("If-None-Match", cached.first)
             }
-            http.newCall(reqBuilder.build()).execute().use { resp ->
-                if (resp.code == 304 && cached != null) {
-                    return@runCatching cached.second
-                }
-                val json = JSONObject(resp.body?.string() ?: "{}")
-                if (!resp.isSuccessful) throw IllegalStateException(json.optString("error", "List failed (${resp.code})"))
-                if (json.optBoolean("volumeUnavailable", false)) {
-                    throw IllegalStateException(json.optString("volumeError", "Volume unavailable"))
-                }
-                val stale = json.optBoolean("stale", false)
-                val arr = json.optJSONArray("entries")
-                val list = mutableListOf<RemoteEntryDto>()
-                if (arr != null) {
-                    for (i in 0 until arr.length()) {
-                        val e = arr.getJSONObject(i)
-                        list.add(
-                            RemoteEntryDto(
-                                name = e.getString("name"),
-                                relativePath = e.getString("relativePath"),
-                                volumeKey = e.optString("volumeKey", volumeKey),
-                                isDir = e.optBoolean("isDir", false),
-                                size = e.optLong("size", 0L),
-                                modifiedAt = e.optString("modifiedAt", ""),
-                                mimeCategory = e.optString("mimeCategory", "file"),
-                            )
-                        )
+            withNetworkRetry {
+                http.newCall(reqBuilder.build()).execute().use { resp ->
+                    if (resp.code == 304 && cached != null) {
+                        return@use cached.second
                     }
+                    val json = JSONObject(resp.body?.string() ?: "{}")
+                    if (!resp.isSuccessful) throw IllegalStateException(json.optString("error", "List failed (${resp.code})"))
+                    if (json.optBoolean("volumeUnavailable", false)) {
+                        throw IllegalStateException(json.optString("volumeError", "Volume unavailable"))
+                    }
+                    val stale = json.optBoolean("stale", false)
+                    val arr = json.optJSONArray("entries")
+                    val list = mutableListOf<RemoteEntryDto>()
+                    if (arr != null) {
+                        for (i in 0 until arr.length()) {
+                            val e = arr.getJSONObject(i)
+                            list.add(
+                                RemoteEntryDto(
+                                    name = e.getString("name"),
+                                    relativePath = e.getString("relativePath"),
+                                    volumeKey = e.optString("volumeKey", volumeKey),
+                                    isDir = e.optBoolean("isDir", false),
+                                    size = e.optLong("size", 0L),
+                                    modifiedAt = e.optString("modifiedAt", ""),
+                                    mimeCategory = e.optString("mimeCategory", "file"),
+                                )
+                            )
+                        }
+                    }
+                    val result = Pair(list, stale)
+                    val etag = resp.header("ETag")
+                    if (!etag.isNullOrBlank()) {
+                        listEtagCache[url] = Pair(etag, result)
+                    }
+                    result
                 }
-                val result = Pair(list, stale)
-                val etag = resp.header("ETag")
-                if (!etag.isNullOrBlank()) {
-                    listEtagCache[url] = Pair(etag, result)
-                }
-                result
             }
         }
+    }
+
+    fun listAllEntriesInDir(
+        serverUrl: String,
+        cookie: String,
+        deviceId: String,
+        volumeKey: String,
+        path: String,
+    ): Result<List<RemoteEntryDto>> = runCatching {
+        val all = mutableListOf<RemoteEntryDto>()
+        var page = 1
+        while (page <= 25) {
+            val (entries, stale) = listFiles(
+                serverUrl = serverUrl,
+                cookie = cookie,
+                deviceId = deviceId,
+                volumeKey = volumeKey,
+                path = path,
+                sortBy = "name",
+                sortOrder = "asc",
+                forceRefresh = true,
+                page = page,
+                pageSize = 500,
+            ).getOrThrow()
+            if (stale) throw IllegalStateException("Agent device is offline or stale")
+            all.addAll(entries)
+            if (entries.size < 500) break
+            page++
+        }
+        all
     }
 
     fun ensureFolderExists(
@@ -475,17 +528,19 @@ object CloudApiClient {
                 .post(initJson.toString().toRequestBody("application/json".toMediaType()))
                 .build()
 
-            return http.newCall(initReq).execute().use { resp ->
-                val raw = resp.body?.string().orEmpty()
-                val body = runCatching { JSONObject(raw.ifBlank { "{}" }) }.getOrNull() ?: JSONObject()
-                if (!resp.isSuccessful) {
-                    throw IllegalStateException(body.optString("error", "Upload init failed (${resp.code})"))
+            return withNetworkRetry {
+                http.newCall(initReq).execute().use { resp ->
+                    val raw = resp.body?.string().orEmpty()
+                    val body = runCatching { JSONObject(raw.ifBlank { "{}" }) }.getOrNull() ?: JSONObject()
+                    if (!resp.isSuccessful) {
+                        throw IllegalStateException(body.optString("error", "Upload init failed (${resp.code})"))
+                    }
+                    Triple(
+                        body.getString("transferId"),
+                        body.optLong("offset", 0L).coerceIn(0L, resolvedTotalSize),
+                        body.optInt("chunkSize", 4 * 1024 * 1024).coerceAtLeast(64 * 1024),
+                    )
                 }
-                Triple(
-                    body.getString("transferId"),
-                    body.optLong("offset", 0L).coerceIn(0L, resolvedTotalSize),
-                    body.optInt("chunkSize", 4 * 1024 * 1024).coerceAtLeast(64 * 1024),
-                )
             }
         }
 
@@ -578,15 +633,17 @@ object CloudApiClient {
             .header("Cookie", cookie)
             .post(JSONObject().put("transferId", transferId).toString().toRequestBody("application/json".toMediaType()))
             .build()
-        http.newCall(finishReq).execute().use { resp ->
-            if (!resp.isSuccessful) {
-                val raw = resp.body?.string().orEmpty()
-                val errMsg = runCatching { JSONObject(raw).optString("error") }.getOrNull()
-                    ?.takeIf { it.isNotBlank() }
-                if (resp.code in 400..499 && transferKey != null && prefs != null) {
-                    prefs.clearPendingUpload(transferKey)
+        withNetworkRetry {
+            http.newCall(finishReq).execute().use { resp ->
+                if (!resp.isSuccessful) {
+                    val raw = resp.body?.string().orEmpty()
+                    val errMsg = runCatching { JSONObject(raw).optString("error") }.getOrNull()
+                        ?.takeIf { it.isNotBlank() }
+                    if (resp.code in 400..499 && transferKey != null && prefs != null) {
+                        prefs.clearPendingUpload(transferKey)
+                    }
+                    throw IllegalStateException(errMsg ?: "Finish failed (${resp.code})")
                 }
-                throw IllegalStateException(errMsg ?: "Finish failed (${resp.code})")
             }
         }
         if (transferKey != null && prefs != null) {

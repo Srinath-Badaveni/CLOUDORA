@@ -134,6 +134,13 @@ class FolderBackupWorker(
             if (progressState.lastError != null) {
                 lastError = progressState.lastError
             }
+            if (progressState.networkPaused) {
+                val msg = "Paused: Network/DNS unavailable (auto-resume queued)"
+                prefs.setSummary(msg)
+                UploadProgressTracker.finishSession(summaryMessage = msg, lastError = lastError)
+                UploadNotificationHelper.postCompleted(applicationContext, UploadProgressTracker.state.value)
+                return Result.retry()
+            }
         }
 
         val volLabel = if (activeVolumeKey == "microsd") "SD Card" else "Internal"
@@ -156,7 +163,20 @@ class FolderBackupWorker(
         var completedBytes: Long = 0L,
         var lastNotifyMs: Long = 0L,
         var lastError: String? = null,
+        var consecutiveNetworkErrors: Int = 0,
+        var networkPaused: Boolean = false,
     )
+
+    private fun isNetworkError(err: Throwable?): Boolean {
+        if (err is java.io.IOException) return true
+        val msg = err?.message.orEmpty()
+        return msg.contains("Unable to resolve host", ignoreCase = true) ||
+            msg.contains("No address associated with hostname", ignoreCase = true) ||
+            msg.contains("Failed to connect", ignoreCase = true) ||
+            msg.contains("timeout", ignoreCase = true) ||
+            msg.contains("Connection reset", ignoreCase = true) ||
+            msg.contains("offline", ignoreCase = true)
+    }
 
     private fun scanLocalFiles(sources: List<android.net.Uri>): List<UploadFileEntry> {
         val entries = mutableListOf<UploadFileEntry>()
@@ -205,12 +225,22 @@ class FolderBackupWorker(
         var skipped = 0
         var failed = 0
 
-        val existing = dirCache.getOrPut(remoteDirPath) {
-            CloudApiClient.listFiles(base, cookie, deviceId, volumeKey, remoteDirPath)
-                .getOrNull()?.first
-                ?.filter { !it.isDir }
-                ?.associate { it.name to it.size }
-                ?: emptyMap()
+        val existingRes = if (dirCache.containsKey(remoteDirPath)) {
+            Result.success(dirCache[remoteDirPath]!!)
+        } else {
+            CloudApiClient.listAllEntriesInDir(base, cookie, deviceId, volumeKey, remoteDirPath)
+                .map { list ->
+                    list.filter { !it.isDir }.associate { it.name to it.size }
+                }.also { res ->
+                    res.getOrNull()?.let { dirCache[remoteDirPath] = it }
+                }
+        }
+        val existing = existingRes.getOrElse { err ->
+            progressState.lastError = err.message ?: "Failed listing remote folder"
+            if (isNetworkError(err)) {
+                progressState.networkPaused = true
+            }
+            return Triple(uploaded, skipped, failed)
         }
 
         for (child in localDir.listFiles()) {
@@ -230,12 +260,22 @@ class FolderBackupWorker(
                 uploaded += sub.first
                 skipped += sub.second
                 failed += sub.third
+                if (progressState.networkPaused) break
             } else if (child.isFile) {
                 val fileId = child.uri.toString()
                 val size = child.length().coerceAtLeast(0L)
+                val transferKey = prefs.buildTransferKey(
+                    deviceId = deviceId,
+                    volumeKey = volumeKey,
+                    targetDir = remoteDirPath,
+                    fileName = name,
+                    totalSize = size,
+                    sourceUri = fileId,
+                )
                 progressState.processedFiles++
-                if (existing[name] == size) {
+                if (existing[name] == size || (existing.containsKey(name) && prefs.isFileCommitted(transferKey))) {
                     skipped++
+                    prefs.markFileCommitted(transferKey)
                     progressState.completedBytes += size
                     UploadProgressTracker.updateFileProgress(
                         fileId = fileId,
@@ -289,13 +329,24 @@ class FolderBackupWorker(
                 progressState.completedBytes += size
                 if (res.isSuccess) {
                     uploaded++
+                    progressState.consecutiveNetworkErrors = 0
                     val resumedFrom = res.getOrNull()?.resumedFromBytes ?: 0L
                     UploadProgressTracker.recordFileOutcome(fileId = fileId, fileName = name, uploaded = true, resumedFromBytes = resumedFrom)
                 } else {
                     failed++
-                    val errMsg = res.exceptionOrNull()?.message ?: "Upload failed"
+                    val err = res.exceptionOrNull()
+                    val errMsg = err?.message ?: "Upload failed"
                     progressState.lastError = errMsg
                     UploadProgressTracker.recordFileOutcome(fileId = fileId, fileName = name, failed = true, error = errMsg)
+                    if (isNetworkError(err)) {
+                        progressState.consecutiveNetworkErrors++
+                        if (progressState.consecutiveNetworkErrors >= 3) {
+                            progressState.networkPaused = true
+                            break
+                        }
+                    } else {
+                        progressState.consecutiveNetworkErrors = 0
+                    }
                 }
             }
         }

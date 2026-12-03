@@ -3,13 +3,22 @@ import React from 'react';
 interface CardProps extends React.HTMLAttributes<HTMLDivElement> {
   variant?: 'default' | 'compact' | 'elevated';
   elevated?: boolean;
+  interactive?: boolean;
 }
 
-export const Card: React.FC<CardProps> = ({ variant = 'default', elevated = false, className = '', children, ...rest }) => {
+export const Card: React.FC<CardProps> = ({
+  variant = 'default',
+  elevated = false,
+  interactive = false,
+  className = '',
+  children,
+  ...rest
+}) => {
   const compactClass = variant === 'compact' ? 'c-card--compact' : '';
   const elevatedClass = variant === 'elevated' || elevated ? 'c-card--elevated' : '';
+  const interactiveClass = interactive ? 'c-card--interactive' : '';
   return (
-    <div className={`c-card ${compactClass} ${elevatedClass} ${className}`.trim()} {...rest}>
+    <div className={`c-card ${compactClass} ${elevatedClass} ${interactiveClass} ${className}`.trim()} {...rest}>
       {children}
     </div>
   );

@@ -1,8 +1,8 @@
 import React, { Suspense, lazy, useCallback, useEffect, useState } from 'react';
 import {
-  ArrowUpDown, ChevronLeft, ChevronRight, Download, FolderOpen, Home,
-  LayoutDashboard, LogOut, Moon, RefreshCw, Search, Settings, Share2,
-  Smartphone, Sun, User as UserIcon, Wifi, WifiOff,
+  ArrowUpDown, ChevronLeft, ChevronRight, Clock, Download, FileText, FolderOpen, Home,
+  Image as ImageIcon, LayoutDashboard, LogOut, Moon, RefreshCw, Search, Settings, Share2,
+  Smartphone, Sun, Upload, User as UserIcon, Video, Wifi, WifiOff,
 } from 'lucide-react';
 import { apiFetch } from './api/client';
 import { Button, IconButton } from './components/Button';
@@ -38,7 +38,7 @@ type Tab =
   | 'profile';
 
 const TAB_TITLES: Record<Tab, string> = {
-  dashboard: 'Dashboard',
+  dashboard: 'Overview',
   files: 'My Files',
   internal: 'Internal Storage',
   microsd: 'SD Card',
@@ -177,9 +177,13 @@ export const App: React.FC = () => {
   }
 
   const navItems: { id: Tab; label: string; icon: React.ReactNode }[] = [
-    { id: 'dashboard', label: 'Dashboard', icon: <LayoutDashboard size={18} strokeWidth={1.75} /> },
+    { id: 'dashboard', label: 'Overview', icon: <LayoutDashboard size={18} strokeWidth={1.75} /> },
     { id: 'files', label: 'My Files', icon: <FolderOpen size={18} strokeWidth={1.75} /> },
-    { id: 'transfers', label: 'Transfers', icon: <ArrowUpDown size={18} strokeWidth={1.75} /> },
+    { id: 'photos', label: 'Photos', icon: <ImageIcon size={18} strokeWidth={1.75} /> },
+    { id: 'videos', label: 'Videos', icon: <Video size={18} strokeWidth={1.75} /> },
+    { id: 'documents', label: 'Docs & PDFs', icon: <FileText size={18} strokeWidth={1.75} /> },
+    { id: 'recent', label: 'Recent', icon: <Clock size={18} strokeWidth={1.75} /> },
+    { id: 'transfers', label: 'Uploads', icon: <ArrowUpDown size={18} strokeWidth={1.75} /> },
     { id: 'shares', label: 'Shared', icon: <Share2 size={18} strokeWidth={1.75} /> },
     { id: 'devices', label: 'Devices', icon: <Smartphone size={18} strokeWidth={1.75} /> },
     { id: 'settings', label: 'Settings', icon: <Settings size={18} strokeWidth={1.75} /> },
@@ -295,7 +299,29 @@ export const App: React.FC = () => {
             <span className="c-kbd">Ctrl K</span>
           </button>
 
-          <div style={{ display: 'flex', alignItems: 'center', gap: 12, position: 'relative' }}>
+          <div style={{ display: 'flex', alignItems: 'center', gap: 10, position: 'relative' }}>
+            <Button
+              variant="primary"
+              size="sm"
+              disabled={!primaryDevice || primaryDevice.status !== 'online'}
+              onClick={() => {
+                setTab('files');
+                setPendingCmdAction({ type: 'upload', nonce: Date.now() });
+              }}
+            >
+              <Upload size={14} strokeWidth={1.75} />
+              Upload
+            </Button>
+
+            <IconButton
+              aria-label={`Theme: ${themeLabel}`}
+              title={`Theme: ${themeLabel}`}
+              onClick={cycleTheme}
+              style={{ width: 36, height: 36 }}
+            >
+              {themeMode === 'light' ? <Sun size={16} strokeWidth={1.75} /> : <Moon size={16} strokeWidth={1.75} />}
+            </IconButton>
+
             {primaryDevice && (
               <StatusPill tone={primaryDevice.status === 'online' ? 'ok' : 'danger'} dot>
                 {primaryDevice.status === 'online' ? <Wifi size={12} strokeWidth={1.75} /> : <WifiOff size={12} strokeWidth={1.75} />}
@@ -421,8 +447,10 @@ export const App: React.FC = () => {
           )}
 
           <Suspense fallback={<PageFallback />}>
+            <div key={tab} className="c-page-enter">
             {tab === 'dashboard' && (
               <DashboardPage
+                userName={user.displayName || user.email}
                 devices={devices}
                 recentFiles={recentFiles}
                 transfers={transfers}
@@ -433,6 +461,11 @@ export const App: React.FC = () => {
                 onOpenVolume={(deviceId, volume) => {
                   setFilesTarget({ deviceId, volume });
                   setTab('files');
+                }}
+                onOpenCategory={(cat) => setTab(cat)}
+                onUploadShortcut={() => {
+                  setTab('files');
+                  setPendingCmdAction({ type: 'upload', nonce: Date.now() });
                 }}
                 onGoDevices={() => setTab('devices')}
               />
@@ -490,6 +523,7 @@ export const App: React.FC = () => {
                 <DevicesPage devices={devices} onReload={loadData} />
               </div>
             )}
+            </div>
           </Suspense>
         </main>
       </div>

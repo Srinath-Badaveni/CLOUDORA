@@ -1,7 +1,7 @@
 import React, { useEffect, useState } from 'react';
 import {
-  Download, Eye, File, FileText, Folder, Image as ImageIcon,
-  MoreHorizontal, Move, Pencil, Play, Share2, Trash2, Video,
+  Archive, Download, Eye, File, FileText, Image as ImageIcon,
+  MoreHorizontal, Move, Music, Pencil, Play, Share2, Trash2, Video,
 } from 'lucide-react';
 import { formatBytes } from '../api/client';
 import { FileEntry } from '../types';
@@ -17,14 +17,37 @@ export function isVideoEntry(entry: FileEntry): boolean {
   return !entry.isDir && (entry.mimeCategory === 'video' || VIDEO_EXTS.test(entry.name));
 }
 
+export const CrystalFolderIllustration: React.FC<{ size?: number }> = ({ size = 44 }) => (
+  <svg width={size} height={size} viewBox="0 0 48 48" fill="none" aria-hidden="true">
+    <defs>
+      <linearGradient id="cfBack" x1="6" y1="8" x2="42" y2="38" gradientUnits="userSpaceOnUse">
+        <stop offset="0%" stopColor="#6366F1" />
+        <stop offset="100%" stopColor="#8B5CF6" />
+      </linearGradient>
+      <linearGradient id="cfFront" x1="4" y1="16" x2="44" y2="42" gradientUnits="userSpaceOnUse">
+        <stop offset="0%" stopColor="#818CF8" stopOpacity="0.92" />
+        <stop offset="100%" stopColor="#22D3EE" stopOpacity="0.78" />
+      </linearGradient>
+    </defs>
+    <path
+      d="M5 13C5 10.2386 7.23858 8 10 8H18.3431C19.6692 8 20.9409 8.52678 21.8787 9.46447L24.4142 12H38C40.7614 12 43 14.2386 43 17V35C43 37.7614 40.7614 40 38 40H10C7.23858 40 5 37.7614 5 35V13Z"
+      fill="url(#cfBack)"
+    />
+    <rect x="7" y="16" width="34" height="22" rx="4" fill="url(#cfFront)" stroke="rgba(255,255,255,0.45)" strokeWidth="1" />
+    <path d="M11 21H25" stroke="rgba(255,255,255,0.55)" strokeWidth="2" strokeLinecap="round" />
+  </svg>
+);
+
 export function EntryTypeIcon({ entry, size = 20 }: { entry: FileEntry; size?: number }) {
-  if (entry.isDir) return <Folder size={size} strokeWidth={1.75} color="var(--accent)" />;
-  if (isImageEntry(entry)) return <ImageIcon size={size} strokeWidth={1.75} color="var(--ok)" />;
-  if (isVideoEntry(entry)) return <Video size={size} strokeWidth={1.75} color="var(--accent-2)" />;
-  if (entry.mimeCategory === 'pdf') return <FileText size={size} strokeWidth={1.75} color="var(--danger)" />;
+  if (entry.isDir) return <CrystalFolderIllustration size={size + 4} />;
+  if (isImageEntry(entry)) return <ImageIcon size={size} strokeWidth={1.75} color="#34D399" />;
+  if (isVideoEntry(entry)) return <Video size={size} strokeWidth={1.75} color="#22D3EE" />;
+  if (entry.mimeCategory === 'pdf') return <FileText size={size} strokeWidth={1.75} color="#FB7185" />;
   if (entry.mimeCategory === 'text' || entry.mimeCategory === 'document') {
-    return <FileText size={size} strokeWidth={1.75} color="var(--warn)" />;
+    return <FileText size={size} strokeWidth={1.75} color="#FBBF24" />;
   }
+  if (entry.mimeCategory === 'audio') return <Music size={size} strokeWidth={1.75} color="#A78BFA" />;
+  if (entry.mimeCategory === 'archive') return <Archive size={size} strokeWidth={1.75} color="#818CF8" />;
   return <File size={size} strokeWidth={1.75} color="var(--muted)" />;
 }
 

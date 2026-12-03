@@ -1204,7 +1204,9 @@ export const FilesPage: React.FC<Props> = ({
               position: 'fixed',
               inset: 0,
               zIndex: 1000,
-              background: '#0d1117',
+              background: 'rgba(8, 11, 22, 0.92)',
+              backdropFilter: 'blur(24px) saturate(160%)',
+              WebkitBackdropFilter: 'blur(24px) saturate(160%)',
               display: 'flex',
               flexDirection: 'column',
             }}
@@ -1217,7 +1219,9 @@ export const FilesPage: React.FC<Props> = ({
                 justifyContent: 'space-between',
                 gap: 12,
                 padding: '12px 16px',
-                background: 'var(--surface)',
+                background: 'var(--surface-strong)',
+                backdropFilter: 'blur(24px) saturate(170%)',
+                WebkitBackdropFilter: 'blur(24px) saturate(170%)',
                 borderBottom: '1px solid var(--border)',
               }}
             >

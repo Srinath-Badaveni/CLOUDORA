@@ -2,16 +2,17 @@ export type ThemeMode = 'system' | 'dark' | 'light';
 
 export const cloudoraTokens = {
   dark: {
-    bg: '#0C0A14',
-    surface: '#14111F',
-    surface2: '#1C1830',
-    surface3: '#251F3D',
-    border: '#2E2750',
-    accent: '#7C6CFF',
-    accent2: '#22D3EE',
-    accentGrad: 'linear-gradient(135deg, #7C6CFF, #22D3EE)',
-    text: '#F4F2FF',
-    muted: '#9A94B8',
+    bg: '#080B16',
+    surface: 'rgba(25, 32, 58, 0.48)',
+    surface2: 'rgba(34, 43, 76, 0.56)',
+    surface3: 'rgba(48, 59, 102, 0.68)',
+    border: 'rgba(255, 255, 255, 0.12)',
+    accent: '#818CF8',
+    accent2: '#A78BFA',
+    cyan: '#22D3EE',
+    accentGrad: 'linear-gradient(135deg, #818CF8, #A78BFA)',
+    text: '#F8FAFC',
+    muted: '#94A3B8',
     ok: '#34D399',
     okSoft: 'rgba(52, 211, 153, 0.14)',
     warn: '#FBBF24',
@@ -20,16 +21,17 @@ export const cloudoraTokens = {
     dangerSoft: 'rgba(251, 113, 133, 0.14)',
   },
   light: {
-    bg: '#F7F6FD',
-    surface: '#FFFFFF',
-    surface2: '#EEEBFA',
-    surface3: '#E4DFF7',
-    border: '#DDD8F2',
-    accent: '#5B4BEA',
-    accent2: '#0891B2',
-    accentGrad: 'linear-gradient(135deg, #5B4BEA, #0891B2)',
-    text: '#17142B',
-    muted: '#5E5980',
+    bg: '#F5F8FF',
+    surface: 'rgba(255, 255, 255, 0.48)',
+    surface2: 'rgba(255, 255, 255, 0.68)',
+    surface3: 'rgba(238, 242, 255, 0.85)',
+    border: 'rgba(255, 255, 255, 0.65)',
+    accent: '#6366F1',
+    accent2: '#8B5CF6',
+    cyan: '#0891B2',
+    accentGrad: 'linear-gradient(135deg, #6366F1, #8B5CF6)',
+    text: '#0F172A',
+    muted: '#64748B',
     ok: '#059669',
     okSoft: 'rgba(5, 150, 105, 0.12)',
     warn: '#B45309',
@@ -38,8 +40,8 @@ export const cloudoraTokens = {
     dangerSoft: 'rgba(225, 29, 72, 0.12)',
   },
   radii: {
-    card: 20,
-    control: 14,
+    card: 18,
+    control: 12,
     pill: 999,
   },
   spacing: {
@@ -57,11 +59,13 @@ export const cloudoraTokens = {
       regular: 400,
       medium: 500,
       semibold: 600,
+      bold: 700,
+      extrabold: 800,
     },
   },
   motion: {
-    fastMs: 150,
-    normalMs: 220,
+    fastMs: 160,
+    normalMs: 240,
     easing: 'cubic-bezier(0.22, 1, 0.36, 1)',
   },
 } as const;
@@ -80,19 +84,17 @@ export function applyThemeMode(mode: ThemeMode): 'dark' | 'light' {
   try {
     localStorage.setItem('cloudora_theme', mode);
   } catch {
-    // ignore
+    // ignore storage errors
   }
-  const prefersLight =
+  const prefersDark =
     typeof window !== 'undefined' &&
     window.matchMedia &&
-    window.matchMedia('(prefers-color-scheme: light)').matches;
-  const resolved: 'dark' | 'light' = mode === 'system' ? (prefersLight ? 'light' : 'dark') : mode;
+    window.matchMedia('(prefers-color-scheme: dark)').matches;
+  const resolved: 'dark' | 'light' = mode === 'system' ? (prefersDark ? 'dark' : 'light') : mode;
   if (typeof document !== 'undefined') {
-    document.documentElement.dataset.theme = resolved;
+    document.documentElement.setAttribute('data-theme', resolved);
     const meta = document.querySelector('meta[name="theme-color"]');
-    if (meta) {
-      meta.setAttribute('content', resolved === 'light' ? cloudoraTokens.light.bg : cloudoraTokens.dark.bg);
-    }
+    if (meta) meta.setAttribute('content', resolved === 'dark' ? '#080B16' : '#F5F8FF');
   }
   return resolved;
 }

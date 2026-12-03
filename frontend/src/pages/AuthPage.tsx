@@ -128,7 +128,7 @@ export const AuthPage: React.FC<Props> = ({ onAuthed }) => {
         alignItems: 'center',
         justifyContent: 'center',
         padding: 20,
-        background: 'var(--bg)',
+        background: 'transparent',
         position: 'relative',
       }}
     >

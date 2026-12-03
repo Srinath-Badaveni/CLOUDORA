@@ -1137,7 +1137,7 @@ class MainActivity : ComponentActivity() {
                             Text(progress.mode, style = MaterialTheme.typography.bodySmall, color = palette.muted)
                         }
                     }
-                    StatusBadge(
+                    StatusPill(
                         text = when {
                             progress.active -> "Running"
                             progress.failedCount > 0 || !progress.lastError.isNullOrBlank() -> "Issues"
@@ -1150,6 +1150,7 @@ class MainActivity : ComponentActivity() {
                             progress.uploadedCount > 0 || progress.skippedCount > 0 -> StatusTone.Ok
                             else -> StatusTone.Muted
                         },
+                        showDot = true,
                     )
                 }
             }
@@ -1162,7 +1163,7 @@ class MainActivity : ComponentActivity() {
                         verticalAlignment = Alignment.CenterVertically,
                     ) {
                         Text("Overall Progress", style = MaterialTheme.typography.titleMedium, color = palette.text)
-                        Text("$overallPct%", style = TabularStyle(MaterialTheme.typography.titleMedium), color = palette.accent)
+                        Text("$overallPct%", style = MaterialTheme.typography.titleMedium.merge(TabularStyle), color = palette.accent)
                     }
                     Spacer(Modifier.height(CloudoraSpacing.xs))
                     GlassProgressIndicator(progress = progress.overallProgress, height = 10.dp)
@@ -1173,13 +1174,13 @@ class MainActivity : ComponentActivity() {
                     ) {
                         Text(
                             text = "${formatCompactBytes(progress.overallBytesUploaded)} / ${formatCompactBytes(progress.overallTotalBytes)}",
-                            style = TabularStyle(MaterialTheme.typography.bodySmall),
+                            style = MaterialTheme.typography.bodySmall.merge(TabularStyle),
                             color = palette.muted,
                         )
                         if (progress.totalFiles > 0) {
                             Text(
                                 text = "${progress.fileIndex.coerceAtMost(progress.totalFiles)} / ${progress.totalFiles} files",
-                                style = TabularStyle(MaterialTheme.typography.bodySmall),
+                                style = MaterialTheme.typography.bodySmall.merge(TabularStyle),
                                 color = palette.muted,
                             )
                         }
@@ -1232,15 +1233,15 @@ class MainActivity : ComponentActivity() {
                     GlassCard(modifier = Modifier.weight(1f), contentPadding = PaddingValues(12.dp)) {
                         Text("Committed", style = MaterialTheme.typography.labelSmall, color = palette.muted)
                         val sub = if (progress.resumedCount > 0) " (${progress.resumedCount} resumed)" else ""
-                        Text("${progress.uploadedCount}$sub", style = TabularStyle(MaterialTheme.typography.titleMedium), color = palette.ok)
+                        Text("${progress.uploadedCount}$sub", style = MaterialTheme.typography.titleMedium.merge(TabularStyle), color = palette.ok)
                     }
                     GlassCard(modifier = Modifier.weight(1f), contentPadding = PaddingValues(12.dp)) {
                         Text("Skipped", style = MaterialTheme.typography.labelSmall, color = palette.muted)
-                        Text("${progress.skippedCount}", style = TabularStyle(MaterialTheme.typography.titleLarge), color = palette.text)
+                        Text("${progress.skippedCount}", style = MaterialTheme.typography.titleLarge.merge(TabularStyle), color = palette.text)
                     }
                     GlassCard(modifier = Modifier.weight(1f), contentPadding = PaddingValues(12.dp)) {
                         Text("Failed", style = MaterialTheme.typography.labelSmall, color = palette.muted)
-                        Text("${progress.failedCount}", style = TabularStyle(MaterialTheme.typography.titleLarge), color = palette.danger)
+                        Text("${progress.failedCount}", style = MaterialTheme.typography.titleLarge.merge(TabularStyle), color = palette.danger)
                     }
                 }
             }

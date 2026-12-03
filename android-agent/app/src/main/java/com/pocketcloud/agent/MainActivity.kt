@@ -367,7 +367,17 @@ class MainActivity : ComponentActivity() {
                                     }
                                 },
                             )
-                            1 -> DashboardScreen(uiState)
+                            1 -> DashboardScreen(
+                                state = uiState,
+                                activeTransfers = transfers.count { it.status == "transferring" },
+                                onStartService = { AgentForegroundService.start(this@MainActivity) },
+                                onStopService = { AgentForegroundService.stop(this@MainActivity) },
+                                onReconnect = { AgentForegroundService.sharedClient?.reconnectNow() ?: AgentForegroundService.start(this@MainActivity) },
+                                onRefreshStorage = { refreshStorageStatuses() },
+                                onOpenStorage = { selectedTab = 2 },
+                                onOpenService = { selectedTab = 3 },
+                                onOpenTransfers = { selectedTab = 4 },
+                            )
                             2 -> {
                                 var backupEnabled by remember { mutableStateOf(credentialStore.isBackupEnabled()) }
                                 var backupTarget by remember { mutableStateOf(credentialStore.getBackupTargetVolume()) }

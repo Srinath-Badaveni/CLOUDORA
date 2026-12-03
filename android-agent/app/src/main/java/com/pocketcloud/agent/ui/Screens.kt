@@ -14,6 +14,7 @@ import android.webkit.WebViewClient
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
+import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
@@ -87,7 +88,7 @@ fun PairingScreen(
             .fillMaxSize()
             .verticalScroll(rememberScrollState())
             .padding(CloudoraSpacing.md),
-        verticalArrangement = Arrangement.spacedBy(CloudoraSpacing.md),
+        verticalArrangement = Arrangement.spacedBy(CloudoraSpacing.xs),
     ) {
         CloudoraCard {
             Row(
@@ -201,7 +202,17 @@ fun PairingScreen(
 }
 
 @Composable
-fun DashboardScreen(state: AgentUiState) {
+fun DashboardScreen(
+    state: AgentUiState,
+    activeTransfers: Int = 0,
+    onStartService: () -> Unit = {},
+    onStopService: () -> Unit = {},
+    onReconnect: () -> Unit = {},
+    onRefreshStorage: () -> Unit = {},
+    onOpenStorage: () -> Unit = {},
+    onOpenService: () -> Unit = {},
+    onOpenTransfers: () -> Unit = {},
+) {
     val palette = CloudoraTheme.palette
     val isConnected = state.connectionState.contains("Connected", ignoreCase = true) ||
         state.connectionState.contains("Online", ignoreCase = true)
@@ -211,53 +222,63 @@ fun DashboardScreen(state: AgentUiState) {
     LazyColumn(
         modifier = Modifier.fillMaxSize().padding(horizontal = CloudoraSpacing.md),
         contentPadding = PaddingValues(top = 0.dp, bottom = CloudoraSpacing.md),
-        verticalArrangement = Arrangement.spacedBy(CloudoraSpacing.md),
+        verticalArrangement = Arrangement.spacedBy(CloudoraSpacing.xs),
     ) {
         item {
-            Text("Device Dashboard", style = MaterialTheme.typography.headlineSmall, color = palette.text)
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.SpaceBetween,
+                verticalAlignment = Alignment.CenterVertically,
+            ) {
+                Text("Agent Command Center", style = MaterialTheme.typography.headlineSmall, color = palette.text)
+                StatusPill(
+                    text = if (isConnected) "Online" else "Offline",
+                    tone = if (isConnected) StatusTone.Ok else StatusTone.Danger,
+                    showDot = true,
+                )
+            }
         }
 
-        // Hero Connection Card
+        // Hero Connection, Metrics & Controlling Actions Card
         item {
-            CloudoraCard {
+            CloudoraCard(contentPadding = PaddingValues(12.dp)) {
                 Row(
                     modifier = Modifier.fillMaxWidth(),
                     verticalAlignment = Alignment.CenterVertically,
-                    horizontalArrangement = Arrangement.spacedBy(CloudoraSpacing.md),
+                    horizontalArrangement = Arrangement.spacedBy(CloudoraSpacing.sm),
                 ) {
                     Box(
                         modifier = Modifier
-                            .size(52.dp)
+                            .size(40.dp)
                             .clip(CircleShape)
                             .background(if (isConnected) palette.okSoft else palette.dangerSoft),
                         contentAlignment = Alignment.Center,
                     ) {
                         Box(
                             modifier = Modifier
-                                .size(18.dp)
+                                .size(14.dp)
                                 .clip(CircleShape)
                                 .background(if (isConnected) palette.ok else palette.danger),
                         )
                     }
-                    Column(modifier = Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(4.dp)) {
+                    Column(modifier = Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(2.dp)) {
                         Text(state.deviceName, style = MaterialTheme.typography.titleMedium, color = palette.text)
-                        Row(horizontalArrangement = Arrangement.spacedBy(CloudoraSpacing.xs)) {
+                        Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
                             StatusPill(
                                 text = state.connectionState,
                                 tone = if (isConnected) StatusTone.Ok else StatusTone.Danger,
-                                showDot = true,
                             )
                             StatusPill(
-                                text = if (state.isServiceRunning) "Service Active" else "Stopped",
+                                text = if (state.isServiceRunning) "Service Running" else "Stopped",
                                 tone = if (state.isServiceRunning) StatusTone.Accent else StatusTone.Muted,
                             )
                         }
                     }
                 }
 
-                Spacer(Modifier.height(CloudoraSpacing.md))
+                Spacer(Modifier.height(8.dp))
                 HorizontalDivider(color = palette.border)
-                Spacer(Modifier.height(CloudoraSpacing.sm))
+                Spacer(Modifier.height(8.dp))
 
                 Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween) {
                     DashMetric(label = "Heartbeat", value = state.lastHeartbeat, modifier = Modifier.weight(1f))
@@ -271,9 +292,14 @@ fun DashboardScreen(state: AgentUiState) {
                         value = state.batteryTempC?.let { "$it °C" } ?: "—",
                         modifier = Modifier.weight(1f),
                     )
+                    DashMetric(
+                        label = "Transfers",
+                        value = activeTransfers.toString(),
+                        modifier = Modifier.weight(0.8f),
+                    )
                 }
 
-                Spacer(Modifier.height(CloudoraSpacing.sm))
+                Spacer(Modifier.height(6.dp))
                 Text(
                     text = "Server: ${state.serverUrl.ifBlank { "Not configured" }}",
                     style = MaterialTheme.typography.bodySmall,
@@ -282,13 +308,40 @@ fun DashboardScreen(state: AgentUiState) {
                     overflow = TextOverflow.Ellipsis,
                 )
                 Text(
-                    text = "Device ID: ${state.deviceId.ifBlank { "Not paired" }} · Agent v${BuildConfig.VERSION_NAME}",
+                    text = "ID: ${state.deviceId.ifBlank { "Not paired" }} · v${BuildConfig.VERSION_NAME} · Retries: ${state.reconnectAttempt}",
                     style = MaterialTheme.typography.bodySmall,
                     color = palette.muted,
                 )
 
+                Spacer(Modifier.height(8.dp))
+                Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                    CloudoraButton(
+                        text = if (state.isServiceRunning) "Stop" else "Start",
+                        variant = if (state.isServiceRunning) ButtonVariant.Secondary else ButtonVariant.Primary,
+                        onClick = if (state.isServiceRunning) onStopService else onStartService,
+                        enabled = state.isPaired,
+                        height = 38.dp,
+                        modifier = Modifier.weight(1f),
+                    )
+                    CloudoraButton(
+                        text = "Reconnect",
+                        variant = ButtonVariant.Secondary,
+                        onClick = onReconnect,
+                        enabled = state.isPaired,
+                        height = 38.dp,
+                        modifier = Modifier.weight(1f),
+                    )
+                    CloudoraButton(
+                        text = "Sync Disk",
+                        variant = ButtonVariant.Secondary,
+                        onClick = onRefreshStorage,
+                        height = 38.dp,
+                        modifier = Modifier.weight(1f),
+                    )
+                }
+
                 state.lastError?.let { err ->
-                    Spacer(Modifier.height(CloudoraSpacing.xs))
+                    Spacer(Modifier.height(6.dp))
                     Surface(
                         shape = ControlShape,
                         color = palette.dangerSoft,
@@ -296,24 +349,60 @@ fun DashboardScreen(state: AgentUiState) {
                         modifier = Modifier.fillMaxWidth(),
                     ) {
                         Text(
-                            text = "Last Error: $err",
+                            text = "Error: $err",
                             color = palette.danger,
                             style = MaterialTheme.typography.bodySmall,
-                            modifier = Modifier.padding(CloudoraSpacing.sm),
+                            modifier = Modifier.padding(8.dp),
                         )
                     }
                 }
             }
         }
 
-        // Storage Rings for Internal & microSD
+        // Storage Rings for Internal & microSD + Quick Tab Shortcuts
         item {
             Row(
                 modifier = Modifier.fillMaxWidth(),
-                horizontalArrangement = Arrangement.spacedBy(CloudoraSpacing.sm),
+                horizontalArrangement = Arrangement.spacedBy(CloudoraSpacing.xs),
             ) {
-                VolumeRingMiniCard(title = "Internal", volume = internalVol, modifier = Modifier.weight(1f))
-                VolumeRingMiniCard(title = "microSD", volume = microSdVol, modifier = Modifier.weight(1f))
+                VolumeRingMiniCard(
+                    title = "Internal",
+                    volume = internalVol,
+                    modifier = Modifier.weight(1f),
+                    onClick = onOpenStorage,
+                )
+                VolumeRingMiniCard(
+                    title = "microSD",
+                    volume = microSdVol,
+                    modifier = Modifier.weight(1f),
+                    onClick = onOpenStorage,
+                )
+            }
+        }
+
+        item {
+            Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                CloudoraButton(
+                    text = "Storage & Backup",
+                    variant = ButtonVariant.Secondary,
+                    onClick = onOpenStorage,
+                    height = 40.dp,
+                    modifier = Modifier.weight(1f),
+                )
+                CloudoraButton(
+                    text = "Service & Updates",
+                    variant = ButtonVariant.Secondary,
+                    onClick = onOpenService,
+                    height = 40.dp,
+                    modifier = Modifier.weight(1f),
+                )
+                CloudoraButton(
+                    text = "Transfers",
+                    variant = ButtonVariant.Secondary,
+                    onClick = onOpenTransfers,
+                    height = 40.dp,
+                    modifier = Modifier.weight(1f),
+                )
             }
         }
     }
@@ -336,21 +425,26 @@ private fun DashMetric(label: String, value: String, modifier: Modifier = Modifi
 }
 
 @Composable
-private fun VolumeRingMiniCard(title: String, volume: VolumeStatus?, modifier: Modifier = Modifier) {
+private fun VolumeRingMiniCard(
+    title: String,
+    volume: VolumeStatus?,
+    modifier: Modifier = Modifier,
+    onClick: () -> Unit = {},
+) {
     val palette = CloudoraTheme.palette
     val pct = if (volume != null && volume.totalBytes > 0) {
         ((volume.usedBytes * 100) / volume.totalBytes).toInt().coerceIn(0, 100)
     } else {
         0
     }
-    CloudoraCard(modifier = modifier) {
+    CloudoraCard(modifier = modifier.clickable(onClick = onClick), contentPadding = PaddingValues(12.dp)) {
         Column(
             modifier = Modifier.fillMaxWidth(),
             horizontalAlignment = Alignment.CenterHorizontally,
-            verticalArrangement = Arrangement.spacedBy(CloudoraSpacing.xs),
+            verticalArrangement = Arrangement.spacedBy(4.dp),
         ) {
-            Text(title, style = MaterialTheme.typography.titleMedium, color = palette.text)
-            StorageRing(percent = pct, size = 78.dp, strokeWidth = 7.dp, label = "$title $pct% used")
+            Text(title, style = MaterialTheme.typography.titleSmall, color = palette.text)
+            StorageRing(percent = pct, size = 68.dp, strokeWidth = 6.dp, label = "$title $pct% used")
             if (volume != null && volume.totalBytes > 0) {
                 Text(
                     "${formatBytes(volume.availableBytes)} free",
@@ -359,11 +453,11 @@ private fun VolumeRingMiniCard(title: String, volume: VolumeStatus?, modifier: M
                 )
                 Text(
                     "of ${formatBytes(volume.totalBytes)}",
-                    style = MaterialTheme.typography.bodySmall.merge(TabularStyle),
+                    style = MaterialTheme.typography.labelSmall.merge(TabularStyle),
                     color = palette.muted,
                 )
             } else {
-                Text("Not probed", style = MaterialTheme.typography.bodySmall, color = palette.muted)
+                Text(volume?.status ?: "Not probed", style = MaterialTheme.typography.bodySmall, color = palette.muted)
             }
         }
     }
@@ -389,7 +483,7 @@ fun StorageScreen(
     LazyColumn(
         modifier = Modifier.fillMaxSize().padding(horizontal = CloudoraSpacing.md),
         contentPadding = PaddingValues(top = 0.dp, bottom = CloudoraSpacing.md),
-        verticalArrangement = Arrangement.spacedBy(CloudoraSpacing.md),
+        verticalArrangement = Arrangement.spacedBy(CloudoraSpacing.xs),
     ) {
         item {
             Row(
@@ -571,7 +665,7 @@ fun ServiceScreen(
     LazyColumn(
         modifier = Modifier.fillMaxSize().padding(horizontal = CloudoraSpacing.md),
         contentPadding = PaddingValues(top = 0.dp, bottom = CloudoraSpacing.md),
-        verticalArrangement = Arrangement.spacedBy(CloudoraSpacing.md),
+        verticalArrangement = Arrangement.spacedBy(CloudoraSpacing.xs),
     ) {
         item {
             Text("Agent Service", style = MaterialTheme.typography.headlineSmall, color = palette.text)
@@ -899,7 +993,7 @@ fun ClientSyncScreen(
     LazyColumn(
         modifier = Modifier.fillMaxSize().padding(horizontal = CloudoraSpacing.md),
         contentPadding = PaddingValues(top = 0.dp, bottom = CloudoraSpacing.md),
-        verticalArrangement = Arrangement.spacedBy(CloudoraSpacing.md),
+        verticalArrangement = Arrangement.spacedBy(CloudoraSpacing.xs),
     ) {
         item {
             Text("Sync This Phone -> Redmi", style = MaterialTheme.typography.headlineSmall, color = palette.text)

@@ -5,11 +5,11 @@ import android.content.Intent
 import android.graphics.Bitmap
 import android.graphics.BitmapFactory
 import android.media.MediaMetadataRetriever
+import android.media.MediaPlayer
 import android.net.Uri
 import android.view.ViewGroup
 import android.webkit.MimeTypeMap
 import android.widget.FrameLayout
-import android.widget.MediaController
 import android.widget.VideoView
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
@@ -17,6 +17,7 @@ import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.horizontalScroll
+import androidx.compose.foundation.interaction.MutableInteractionSource
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.grid.GridCells
@@ -1110,33 +1111,9 @@ fun LocalVaultScreen(
                                 }
                             }
                             currentItem.mimeCategory == "video" -> {
-                                val filePath = decryptedFile!!.absolutePath
-                                AndroidView(
-                                    factory = { ctx ->
-                                        FrameLayout(ctx).apply {
-                                            layoutParams = ViewGroup.LayoutParams(
-                                                ViewGroup.LayoutParams.MATCH_PARENT,
-                                                ViewGroup.LayoutParams.MATCH_PARENT,
-                                            )
-                                            val vv = VideoView(ctx).apply {
-                                                layoutParams = FrameLayout.LayoutParams(
-                                                    ViewGroup.LayoutParams.MATCH_PARENT,
-                                                    ViewGroup.LayoutParams.MATCH_PARENT,
-                                                    android.view.Gravity.CENTER,
-                                                )
-                                                val controller = MediaController(ctx)
-                                                controller.setAnchorView(this)
-                                                setMediaController(controller)
-                                                setVideoPath(filePath)
-                                                setOnPreparedListener { mp ->
-                                                    mp.isLooping = false
-                                                    start()
-                                                }
-                                            }
-                                            addView(vv)
-                                        }
-                                    },
-                                    modifier = Modifier.fillMaxSize(),
+                                VaultVideoPlayer(
+                                    filePath = decryptedFile!!.absolutePath,
+                                    isActivePage = pagerState.currentPage == page,
                                 )
                             }
                         }
@@ -1180,6 +1157,187 @@ fun LocalVaultScreen(
                         IconButton(onClick = { mediaViewerOpen = false }) {
                             Icon(Icons.Rounded.Close, contentDescription = "Close", tint = Color.White)
                         }
+                    }
+                }
+            }
+        }
+    }
+}
+
+private fun formatMediaMs(ms: Int): String {
+    val totalSec = (ms / 1000).coerceAtLeast(0)
+    val mins = totalSec / 60
+    val secs = totalSec % 60
+    return String.format("%d:%02d", mins, secs)
+}
+
+@Composable
+private fun VaultVideoPlayer(
+    filePath: String,
+    isActivePage: Boolean,
+) {
+    var videoViewRef by remember { mutableStateOf<VideoView?>(null) }
+    var mediaPlayerRef by remember { mutableStateOf<MediaPlayer?>(null) }
+    var isPlaying by remember { mutableStateOf(false) }
+    var isMuted by remember { mutableStateOf(false) }
+    var durationMs by remember { mutableIntStateOf(0) }
+    var currentMs by remember { mutableIntStateOf(0) }
+    var isSeeking by remember { mutableStateOf(false) }
+    var showControls by remember { mutableStateOf(true) }
+
+    LaunchedEffect(isActivePage, videoViewRef) {
+        val vv = videoViewRef ?: return@LaunchedEffect
+        if (!isActivePage && vv.isPlaying) {
+            vv.pause()
+            isPlaying = false
+        }
+    }
+
+    LaunchedEffect(isPlaying, isSeeking, videoViewRef) {
+        while (isPlaying && !isSeeking) {
+            val vv = videoViewRef
+            if (vv != null) {
+                currentMs = vv.currentPosition.coerceAtLeast(0)
+            }
+            kotlinx.coroutines.delay(300L)
+        }
+    }
+
+    Box(
+        modifier = Modifier
+            .fillMaxSize()
+            .clickable(
+                interactionSource = remember { MutableInteractionSource() },
+                indication = null,
+            ) { showControls = !showControls },
+        contentAlignment = Alignment.Center,
+    ) {
+        AndroidView(
+            factory = { ctx ->
+                FrameLayout(ctx).apply {
+                    layoutParams = ViewGroup.LayoutParams(
+                        ViewGroup.LayoutParams.MATCH_PARENT,
+                        ViewGroup.LayoutParams.MATCH_PARENT,
+                    )
+                    val vv = VideoView(ctx).apply {
+                        layoutParams = FrameLayout.LayoutParams(
+                            ViewGroup.LayoutParams.MATCH_PARENT,
+                            ViewGroup.LayoutParams.MATCH_PARENT,
+                            android.view.Gravity.CENTER,
+                        )
+                        setVideoPath(filePath)
+                        setOnPreparedListener { mp ->
+                            mediaPlayerRef = mp
+                            mp.isLooping = false
+                            durationMs = mp.duration.coerceAtLeast(0)
+                            if (isActivePage) {
+                                start()
+                                isPlaying = true
+                            }
+                        }
+                        setOnCompletionListener {
+                            isPlaying = false
+                            currentMs = durationMs
+                            showControls = true
+                        }
+                    }
+                    videoViewRef = vv
+                    addView(vv)
+                }
+            },
+            modifier = Modifier.fillMaxSize(),
+        )
+
+        if (showControls) {
+            Column(
+                modifier = Modifier
+                    .align(Alignment.BottomCenter)
+                    .fillMaxWidth()
+                    .background(Color.Black.copy(alpha = 0.65f))
+                    .padding(horizontal = 14.dp, vertical = 12.dp),
+            ) {
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                ) {
+                    Text(
+                        formatMediaMs(currentMs),
+                        color = Color.White,
+                        style = MaterialTheme.typography.labelSmall,
+                    )
+                    Slider(
+                        value = currentMs.toFloat().coerceIn(0f, durationMs.coerceAtLeast(1).toFloat()),
+                        onValueChange = {
+                            isSeeking = true
+                            currentMs = it.toInt()
+                        },
+                        onValueChangeFinished = {
+                            videoViewRef?.seekTo(currentMs)
+                            isSeeking = false
+                        },
+                        valueRange = 0f..durationMs.coerceAtLeast(1).toFloat(),
+                        modifier = Modifier.weight(1f),
+                    )
+                    Text(
+                        formatMediaMs(durationMs),
+                        color = Color.White,
+                        style = MaterialTheme.typography.labelSmall,
+                    )
+                }
+
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.SpaceEvenly,
+                    verticalAlignment = Alignment.CenterVertically,
+                ) {
+                    IconButton(onClick = {
+                        val vv = videoViewRef ?: return@IconButton
+                        val target = (vv.currentPosition - 10_000).coerceAtLeast(0)
+                        vv.seekTo(target)
+                        currentMs = target
+                    }) {
+                        Icon(Icons.Rounded.Replay10, contentDescription = "Rewind 10s", tint = Color.White)
+                    }
+
+                    IconButton(onClick = {
+                        val vv = videoViewRef ?: return@IconButton
+                        if (vv.isPlaying) {
+                            vv.pause()
+                            isPlaying = false
+                        } else {
+                            vv.start()
+                            isPlaying = true
+                        }
+                    }) {
+                        Icon(
+                            imageVector = if (isPlaying) Icons.Rounded.Pause else Icons.Rounded.PlayArrow,
+                            contentDescription = if (isPlaying) "Pause" else "Play",
+                            tint = Color.White,
+                            modifier = Modifier.size(34.dp),
+                        )
+                    }
+
+                    IconButton(onClick = {
+                        val vv = videoViewRef ?: return@IconButton
+                        val target = (vv.currentPosition + 10_000).coerceAtMost(durationMs.coerceAtLeast(0))
+                        vv.seekTo(target)
+                        currentMs = target
+                    }) {
+                        Icon(Icons.Rounded.Forward10, contentDescription = "Forward 10s", tint = Color.White)
+                    }
+
+                    IconButton(onClick = {
+                        val mp = mediaPlayerRef ?: return@IconButton
+                        isMuted = !isMuted
+                        val vol = if (isMuted) 0f else 1f
+                        mp.setVolume(vol, vol)
+                    }) {
+                        Icon(
+                            imageVector = if (isMuted) Icons.Rounded.VolumeOff else Icons.Rounded.VolumeUp,
+                            contentDescription = if (isMuted) "Unmute" else "Mute",
+                            tint = Color.White,
+                        )
                     }
                 }
             }

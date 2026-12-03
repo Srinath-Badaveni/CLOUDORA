@@ -37,7 +37,7 @@ async function assertDeviceOwnership(deviceId, userId) {
 
 function mapCacheRowToDto(r, online) {
   return {
-    entryId: r.entry_id || r.id,
+    entryId: r.entry_id || r.relative_path || r.id,
     parentId: r.parent_id || "root",
     volumeKey: r.volume_key,
     isDir: Boolean(r.is_dir),
@@ -385,20 +385,25 @@ router.post("/move", requireAuth, async (req, res) => {
 
 router.delete("/", requireAuth, async (req, res) => {
   try {
-    const { deviceId, volumeKey = "internal", entryId } = req.body || {};
-    if (!deviceId || !entryId) {
+    const { deviceId, volumeKey = "internal", entryId, path: legacyPath } = req.body || {};
+    const targetKey = entryId || legacyPath;
+    if (!deviceId || !targetKey) {
       return res.status(400).json({ error: "deviceId and entryId are required" });
     }
     await assertDeviceOwnership(deviceId, req.session.userId);
 
     const cacheCol = await col("file_metadata_cache");
-    const id = `${deviceId}:${volumeKey}:${entryId}`;
-    const existing = await cacheCol.findOne({ id });
+    const id = `${deviceId}:${volumeKey}:${targetKey}`;
+    const existing =
+      (await cacheCol.findOne({ id })) ||
+      (await cacheCol.findOne({ device_id: deviceId, volume_key: volumeKey, relative_path: String(targetKey) })) ||
+      (await cacheCol.findOne({ id: String(targetKey), device_id: deviceId }));
+
     if (!existing) {
       return res.status(404).json({ error: "Entry not found" });
     }
 
-    if (!existing.is_dir && existing.relative_path && isDeviceConnected(deviceId)) {
+    if (existing.relative_path && isDeviceConnected(deviceId)) {
       await sendDeviceRpc(deviceId, {
         type: MSG.DELETE_FILE,
         volumeKey,
@@ -406,10 +411,22 @@ router.delete("/", requireAuth, async (req, res) => {
       }).catch(() => {});
     }
 
-    await cacheCol.deleteOne({ id });
+    await cacheCol.deleteOne({ id: existing.id });
+    if (existing.is_dir && existing.entry_id) {
+      await cacheCol.deleteMany({ device_id: deviceId, volume_key: volumeKey, parent_id: existing.entry_id });
+    }
+    if (existing.is_dir && existing.relative_path) {
+      const escaped = String(existing.relative_path).replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+      await cacheCol.deleteMany({
+        device_id: deviceId,
+        volume_key: volumeKey,
+        relative_path: { $regex: `^${escaped}/` },
+      });
+    }
+
     const thumbsCol = await col("file_thumbnails");
-    await thumbsCol.deleteOne({ id });
-    thumbCache.delete(id);
+    await thumbsCol.deleteOne({ id: existing.id });
+    thumbCache.delete(existing.id);
 
     const devicesCol = await col("devices");
     await devicesCol.updateOne({ id: deviceId }, { $inc: { catalog_version: 1 } });
@@ -419,10 +436,10 @@ router.delete("/", requireAuth, async (req, res) => {
       deviceId,
       eventType: "E2EE_ENTRY_DELETED",
       ipAddress: req.ip,
-      details: { volumeKey, entryId },
+      details: { volumeKey, entryId: existing.entry_id || "legacy" },
     });
 
-    return res.json({ ok: true, entryId });
+    return res.json({ ok: true, entryId: existing.entry_id || targetKey });
   } catch (err) {
     return res.status(err.status || 500).json({ error: err.message || "Failed to delete" });
   }

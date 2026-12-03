@@ -709,7 +709,15 @@ class MainActivity : ComponentActivity() {
                                     onDelete = { item ->
                                         val ck = cookie ?: return@NativeCloudBrowserScreen
                                         lifecycleScope.launch(Dispatchers.IO) {
-                                            CloudApiClient.deleteEntry(serverUrl, ck, cloudState.activeDeviceId, cloudState.activeVolume, item.relativePath)
+                                            CloudApiClient.deleteEntry(
+                                                serverUrl,
+                                                ck,
+                                                cloudState.activeDeviceId,
+                                                cloudState.activeVolume,
+                                                item.relativePath,
+                                                entryId = item.entryId,
+                                                encryptionVersion = item.encryptionVersion,
+                                            )
                                             withContext(Dispatchers.Main) { cloudViewModel.reloadCloud(serverUrl, ck, prefs) }
                                         }
                                     },

@@ -442,16 +442,24 @@ object CloudApiClient {
         deviceId: String,
         volumeKey: String,
         path: String,
+        entryId: String = "",
+        encryptionVersion: String = "legacy",
     ): Result<Unit> {
         val base = serverUrl.trim().trimEnd('/')
         return runCatching {
-            val vrk = com.cloudora.client.crypto.E2eeCrypto.activeVrk
-                ?: throw IllegalStateException("E2EE Vault locked")
-            val entryId = com.cloudora.client.crypto.E2eeCrypto.computeBlindIndex(vrk, path.trim('/'))
+            val resolvedEntryId = when {
+                entryId.isNotBlank() -> entryId
+                encryptionVersion != "e2ee-v1" -> path.trim('/')
+                else -> {
+                    val vrk = com.cloudora.client.crypto.E2eeCrypto.activeVrk
+                        ?: throw IllegalStateException("E2EE Vault locked")
+                    com.cloudora.client.crypto.E2eeCrypto.computeBlindIndex(vrk, path.trim('/'))
+                }
+            }
             val json = JSONObject().apply {
                 put("deviceId", deviceId)
                 put("volumeKey", volumeKey)
-                put("entryId", entryId)
+                put("entryId", resolvedEntryId)
             }
             val req = Request.Builder()
                 .url("$base/api/files")

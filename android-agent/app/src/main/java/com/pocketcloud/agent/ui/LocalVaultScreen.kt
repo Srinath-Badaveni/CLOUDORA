@@ -68,6 +68,7 @@ fun LocalVaultScreen(
 
     var email by remember { mutableStateOf(credentialStore.getClientEmail()) }
     var password by remember { mutableStateOf("") }
+    var vaultServerUrl by remember(serverUrl) { mutableStateOf(serverUrl.ifBlank { credentialStore.getServerUrl() }) }
     var recoveryKey by remember { mutableStateOf("") }
     var localPassphrase by remember { mutableStateOf("") }
     var busy by remember { mutableStateOf(false) }
@@ -276,6 +277,14 @@ fun LocalVaultScreen(
                         Spacer(Modifier.height(8.dp))
                         if (credentialStore.getClientCookie().isNullOrBlank()) {
                             OutlinedTextField(
+                                value = vaultServerUrl,
+                                onValueChange = { vaultServerUrl = it },
+                                label = { Text("Server URL (https://...)") },
+                                singleLine = true,
+                                modifier = Modifier.fillMaxWidth(),
+                            )
+                            Spacer(Modifier.height(6.dp))
+                            OutlinedTextField(
                                 value = email,
                                 onValueChange = { email = it },
                                 label = { Text("Account Email") },
@@ -322,7 +331,13 @@ fun LocalVaultScreen(
                                 errorMsg = ""
                                 scope.launch(Dispatchers.IO) {
                                     runCatching {
-                                        val base = serverUrl.trim().trimEnd('/')
+                                        val rawUrl = vaultServerUrl.trim().trimEnd('/')
+                                        val parsedUri = android.net.Uri.parse(rawUrl)
+                                        val host = parsedUri.host ?: throw IllegalStateException("Invalid Server URL: $rawUrl")
+                                        val isLocal = host == "localhost" || host == "127.0.0.1" || host.startsWith("192.168.") || host.startsWith("10.")
+                                        val scheme = if (!isLocal && parsedUri.scheme.equals("http", ignoreCase = true)) "https" else (parsedUri.scheme ?: "https")
+                                        val portPart = if (parsedUri.port > 0) ":${parsedUri.port}" else ""
+                                        val base = "$scheme://$host$portPart"
                                         var cookie = credentialStore.getClientCookie().orEmpty()
                                         if (cookie.isBlank()) {
                                             val loginJson = JSONObject().apply {
@@ -334,7 +349,7 @@ fun LocalVaultScreen(
                                                 .post(loginJson.toString().toRequestBody("application/json".toMediaType()))
                                                 .build()
                                             http.newCall(loginReq).execute().use { resp ->
-                                                if (!resp.isSuccessful) throw IllegalStateException("Login failed (${resp.code})")
+                                                if (!resp.isSuccessful) throw IllegalStateException("Login failed (${resp.code}) at $base/api/auth/login")
                                                 cookie = resp.headers("Set-Cookie")
                                                     .firstOrNull { it.startsWith("cloudora.sid=") }
                                                     ?.substringBefore(";")

@@ -2,9 +2,13 @@ package com.pocketcloud.agent.ui
 
 import android.app.DatePickerDialog
 import android.content.Intent
+import android.graphics.Bitmap
 import android.graphics.BitmapFactory
+import android.media.MediaMetadataRetriever
 import android.net.Uri
+import android.view.ViewGroup
 import android.webkit.MimeTypeMap
+import android.widget.FrameLayout
 import android.widget.MediaController
 import android.widget.VideoView
 import androidx.activity.compose.rememberLauncherForActivityResult
@@ -23,13 +27,16 @@ import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.pager.HorizontalPager
 import androidx.compose.foundation.pager.rememberPagerState
 import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.rounded.*
 import androidx.compose.material3.*
 import androidx.compose.runtime.*
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.ImageBitmap
 import androidx.compose.ui.graphics.asImageBitmap
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.platform.LocalContext
@@ -93,6 +100,7 @@ object AgentVaultSession {
         vrk?.fill(0)
         vrk = null
         File(cacheDir, "vault_previews").deleteRecursively()
+        File(cacheDir, "vault_thumbs").deleteRecursively()
     }
 }
 
@@ -254,6 +262,44 @@ fun LocalVaultScreen(
                 }
             }
             outFile
+        }
+
+    suspend fun loadOrCreateGridThumb(item: VaultFileEntry, activeVrk: ByteArray): ImageBitmap? =
+        withContext(Dispatchers.IO) {
+            if (item.mimeCategory != "image" && item.mimeCategory != "video") return@withContext null
+            val thumbDir = File(context.cacheDir, "vault_thumbs").apply { if (!exists()) mkdirs() }
+            val thumbFile = File(thumbDir, "${item.entryId}.jpg")
+            if (thumbFile.exists() && thumbFile.length() > 0L) {
+                return@withContext BitmapFactory.decodeFile(thumbFile.absolutePath)?.asImageBitmap()
+            }
+            val decrypted = decryptItemToCacheFile(item, activeVrk)
+            val rawBmp: Bitmap? = if (item.mimeCategory == "image") {
+                val opts = BitmapFactory.Options().apply { inJustDecodeBounds = true }
+                BitmapFactory.decodeFile(decrypted.absolutePath, opts)
+                var sample = 1
+                while (opts.outWidth / sample > 320 || opts.outHeight / sample > 320) sample *= 2
+                BitmapFactory.decodeFile(decrypted.absolutePath, BitmapFactory.Options().apply { inSampleSize = sample })
+            } else {
+                val mmr = MediaMetadataRetriever()
+                try {
+                    mmr.setDataSource(decrypted.absolutePath)
+                    mmr.getFrameAtTime(0) ?: mmr.frameAtTime
+                } catch (_: Throwable) {
+                    null
+                } finally {
+                    runCatching { mmr.release() }
+                }
+            }
+            val bmp = rawBmp ?: return@withContext null
+            val ratio = minOf(1f, 220f / maxOf(bmp.width, bmp.height).coerceAtLeast(1))
+            val scaled = if (ratio < 1f) {
+                Bitmap.createScaledBitmap(bmp, (bmp.width * ratio).toInt().coerceAtLeast(1), (bmp.height * ratio).toInt().coerceAtLeast(1), true)
+            } else bmp
+            if (scaled != bmp) bmp.recycle()
+            runCatching {
+                thumbFile.outputStream().use { scaled.compress(Bitmap.CompressFormat.JPEG, 72, it) }
+            }
+            scaled.asImageBitmap()
         }
 
     fun openDecryptedFile(item: VaultFileEntry, currentList: List<VaultFileEntry>) {
@@ -709,10 +755,10 @@ fun LocalVaultScreen(
     }
 
     LazyVerticalGrid(
-        columns = if (isGridView) GridCells.Adaptive(minSize = 156.dp) else GridCells.Fixed(1),
-        modifier = Modifier.fillMaxSize().padding(horizontal = CloudoraSpacing.md, vertical = CloudoraSpacing.sm),
-        verticalArrangement = Arrangement.spacedBy(CloudoraSpacing.sm),
-        horizontalArrangement = Arrangement.spacedBy(CloudoraSpacing.sm),
+        columns = if (isGridView) GridCells.Fixed(4) else GridCells.Fixed(1),
+        modifier = Modifier.fillMaxSize().padding(horizontal = if (isGridView) 6.dp else CloudoraSpacing.md, vertical = CloudoraSpacing.sm),
+        verticalArrangement = Arrangement.spacedBy(if (isGridView) 4.dp else CloudoraSpacing.sm),
+        horizontalArrangement = Arrangement.spacedBy(if (isGridView) 4.dp else CloudoraSpacing.sm),
     ) {
         item(span = { GridItemSpan(maxLineSpan) }) {
             val hasActiveFilters = selectedCategory != "all" || dateFilter != "any" || sortMode != "newest"
@@ -869,65 +915,79 @@ fun LocalVaultScreen(
 
         items(filteredItems, key = { "${it.volumeKey}:${it.entryId}:${it.isDir}" }) { item ->
             if (isGridView) {
-                CloudoraCard(
-                    modifier = if (item.isDir) {
-                        Modifier.fillMaxWidth().clickable {
-                            currentFolderPath = item.relativePath
-                            search = ""
-                        }
-                    } else {
-                        Modifier.fillMaxWidth()
-                    },
-                ) {
-                    Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                        Row(
-                            modifier = Modifier.fillMaxWidth(),
-                            horizontalArrangement = Arrangement.SpaceBetween,
-                            verticalAlignment = Alignment.CenterVertically,
+                if (item.isDir) {
+                    Box(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .aspectRatio(1f)
+                            .clip(RoundedCornerShape(8.dp))
+                            .background(palette.surface2)
+                            .clickable {
+                                currentFolderPath = item.relativePath
+                                search = ""
+                            }
+                            .padding(6.dp),
+                        contentAlignment = Alignment.Center,
+                    ) {
+                        Column(
+                            horizontalAlignment = Alignment.CenterHorizontally,
+                            verticalArrangement = Arrangement.Center,
                         ) {
                             Icon(
-                                imageVector = categoryIcon(item),
-                                contentDescription = null,
-                                tint = if (item.isDir) palette.accent else palette.muted,
-                                modifier = Modifier.size(28.dp),
+                                imageVector = Icons.Rounded.Folder,
+                                contentDescription = item.name,
+                                tint = palette.accent,
+                                modifier = Modifier.size(30.dp),
                             )
-                            if (!item.isDir) {
-                                StatusPill(text = item.mimeCategory.uppercase(), tone = StatusTone.Muted)
-                            }
+                            Spacer(Modifier.height(4.dp))
+                            Text(
+                                item.name,
+                                style = MaterialTheme.typography.labelSmall,
+                                color = palette.text,
+                                maxLines = 2,
+                                overflow = TextOverflow.Ellipsis,
+                            )
                         }
-                        Text(
-                            item.name,
-                            style = MaterialTheme.typography.titleSmall,
-                            color = palette.text,
-                            maxLines = 2,
-                            overflow = TextOverflow.Ellipsis,
-                            fontWeight = FontWeight.SemiBold,
-                        )
-                        Text(
-                            if (item.isDir) "Folder · ${item.volumeKey}" else "${formatBytes(item.size)} · ${item.volumeKey}",
-                            style = MaterialTheme.typography.bodySmall,
-                            color = palette.muted,
-                        )
-                        if (!item.isDir) {
-                            Row(
-                                modifier = Modifier.fillMaxWidth(),
-                                horizontalArrangement = Arrangement.spacedBy(6.dp),
-                            ) {
-                                CloudoraButton(
-                                    text = "Save",
-                                    variant = ButtonVariant.Secondary,
-                                    modifier = Modifier.weight(1f),
-                                    onClick = {
-                                        pendingSaveItem = item
-                                        saveFileLauncher.launch(item.name)
-                                    },
-                                )
-                                CloudoraButton(
-                                    text = "Open",
-                                    modifier = Modifier.weight(1f),
-                                    onClick = { openDecryptedFile(item, filteredItems) },
+                    }
+                } else {
+                    val activeKey = vrk
+                    var thumbBmp by remember(item.entryId) { mutableStateOf<ImageBitmap?>(null) }
+                    LaunchedEffect(item.entryId, activeKey) {
+                        if (activeKey != null && (item.mimeCategory == "image" || item.mimeCategory == "video")) {
+                            thumbBmp = runCatching { loadOrCreateGridThumb(item, activeKey) }.getOrNull()
+                        }
+                    }
+                    Box(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .aspectRatio(1f)
+                            .clip(RoundedCornerShape(8.dp))
+                            .background(palette.surface2)
+                            .clickable { openDecryptedFile(item, filteredItems) },
+                        contentAlignment = Alignment.Center,
+                    ) {
+                        if (thumbBmp != null) {
+                            Image(
+                                bitmap = thumbBmp!!,
+                                contentDescription = item.name,
+                                contentScale = ContentScale.Crop,
+                                modifier = Modifier.fillMaxSize(),
+                            )
+                            if (item.mimeCategory == "video") {
+                                Icon(
+                                    imageVector = Icons.Rounded.PlayCircleFilled,
+                                    contentDescription = "Play video",
+                                    tint = Color.White.copy(alpha = 0.9f),
+                                    modifier = Modifier.size(28.dp),
                                 )
                             }
+                        } else {
+                            Icon(
+                                imageVector = categoryIcon(item),
+                                contentDescription = item.name,
+                                tint = palette.muted,
+                                modifier = Modifier.size(26.dp),
+                            )
                         }
                     }
                 }
@@ -1007,7 +1067,7 @@ fun LocalVaultScreen(
         )
         Dialog(
             onDismissRequest = { mediaViewerOpen = false },
-            properties = DialogProperties(usePlatformDefaultWidth = false),
+            properties = DialogProperties(usePlatformDefaultWidth = false, decorFitsSystemWindows = false),
         ) {
             Box(modifier = Modifier.fillMaxSize().background(Color.Black)) {
                 HorizontalPager(
@@ -1053,15 +1113,27 @@ fun LocalVaultScreen(
                                 val filePath = decryptedFile!!.absolutePath
                                 AndroidView(
                                     factory = { ctx ->
-                                        VideoView(ctx).apply {
-                                            val controller = MediaController(ctx)
-                                            controller.setAnchorView(this)
-                                            setMediaController(controller)
-                                            setVideoPath(filePath)
-                                            setOnPreparedListener { mp ->
-                                                mp.isLooping = false
-                                                start()
+                                        FrameLayout(ctx).apply {
+                                            layoutParams = ViewGroup.LayoutParams(
+                                                ViewGroup.LayoutParams.MATCH_PARENT,
+                                                ViewGroup.LayoutParams.MATCH_PARENT,
+                                            )
+                                            val vv = VideoView(ctx).apply {
+                                                layoutParams = FrameLayout.LayoutParams(
+                                                    ViewGroup.LayoutParams.MATCH_PARENT,
+                                                    ViewGroup.LayoutParams.MATCH_PARENT,
+                                                    android.view.Gravity.CENTER,
+                                                )
+                                                val controller = MediaController(ctx)
+                                                controller.setAnchorView(this)
+                                                setMediaController(controller)
+                                                setVideoPath(filePath)
+                                                setOnPreparedListener { mp ->
+                                                    mp.isLooping = false
+                                                    start()
+                                                }
                                             }
+                                            addView(vv)
                                         }
                                     },
                                     modifier = Modifier.fillMaxSize(),

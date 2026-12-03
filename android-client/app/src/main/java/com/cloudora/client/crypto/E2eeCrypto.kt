@@ -1,0 +1,134 @@
+package com.cloudora.client.crypto
+
+import android.util.Base64
+import com.goterl.lazysodium.LazySodiumAndroid
+import com.goterl.lazysodium.SodiumAndroid
+import com.goterl.lazysodium.interfaces.AEAD
+import com.goterl.lazysodium.interfaces.GenericHash
+import com.goterl.lazysodium.interfaces.SecretStream
+import org.json.JSONObject
+import java.security.SecureRandom
+
+object E2eeCrypto {
+    private val sodium = LazySodiumAndroid(SodiumAndroid())
+    private val rng = SecureRandom()
+
+    const val E2EE_VERSION = "e2ee-v1"
+    const val PLAIN_CHUNK_SIZE = 4 * 1024 * 1024
+    const val SECRETSTREAM_ABYTES = SecretStream.ABYTES
+
+    fun toB64Url(bytes: ByteArray): String =
+        Base64.encodeToString(bytes, Base64.URL_SAFE or Base64.NO_WRAP or Base64.NO_PADDING)
+
+    fun fromB64Url(str: String): ByteArray =
+        Base64.decode(str, Base64.URL_SAFE or Base64.NO_WRAP or Base64.NO_PADDING)
+
+    fun randomBytes(len: Int): ByteArray = ByteArray(len).also { rng.nextBytes(it) }
+
+    fun generateFileKey(): ByteArray {
+        val key = ByteArray(SecretStream.KEYBYTES)
+        sodium.cryptoSecretStreamKeygen(key)
+        return key
+    }
+
+    fun deriveSubkey(vrk: ByteArray, subkeyId: Long, context8: String): ByteArray {
+        val out = ByteArray(32)
+        val ctx = context8.toByteArray(Charsets.UTF_8)
+        require(ctx.size == 8) { "KDF context must be 8 bytes" }
+        sodium.cryptoKdfDeriveFromKey(out, out.size, subkeyId, ctx, vrk)
+        return out
+    }
+
+    fun computeBlindIndex(vrk: ByteArray, normalizedPath: String): String {
+        val indexKey = deriveSubkey(vrk, 2L, "CLDRINDX")
+        val out = ByteArray(GenericHash.BYTES)
+        val msg = normalizedPath.toByteArray(Charsets.UTF_8)
+        sodium.cryptoGenericHash(out, out.size, msg, msg.size.toLong(), indexKey, indexKey.size)
+        return out.joinToString("") { "%02x".format(it) }
+    }
+
+    fun aeadEncrypt(key: ByteArray, plaintext: ByteArray, aad: String): String {
+        val nonce = randomBytes(AEAD.XCHACHA20POLY1305_IETF_NPUBBYTES)
+        val ct = ByteArray(plaintext.size + AEAD.XCHACHA20POLY1305_IETF_ABYTES)
+        val ctLen = longArrayOf(0L)
+        val adBytes = aad.toByteArray(Charsets.UTF_8)
+        val ok = sodium.cryptoAeadXChaCha20Poly1305IetfEncrypt(
+            ct,
+            ctLen,
+            plaintext,
+            plaintext.size.toLong(),
+            adBytes,
+            adBytes.size.toLong(),
+            null,
+            nonce,
+            key,
+        )
+        check(ok) { "AEAD encryption failed" }
+        val packed = ByteArray(nonce.size + ctLen[0].toInt())
+        System.arraycopy(nonce, 0, packed, 0, nonce.size)
+        System.arraycopy(ct, 0, packed, nonce.size, ctLen[0].toInt())
+        return toB64Url(packed)
+    }
+
+    fun encryptMetadata(
+        vrk: ByteArray,
+        name: String,
+        relativePath: String,
+        parentPath: String,
+        mimeCategory: String,
+        size: Long,
+        modifiedAtIso: String,
+        entryId: String,
+    ): String {
+        val metaKey = deriveSubkey(vrk, 1L, "CLDRMETA")
+        val json = JSONObject().apply {
+            put("name", name)
+            put("relativePath", relativePath)
+            put("parentPath", parentPath)
+            put("mimeCategory", mimeCategory)
+            put("size", size)
+            put("modifiedAt", modifiedAtIso)
+        }.toString().toByteArray(Charsets.UTF_8)
+        return aeadEncrypt(metaKey, json, "meta:$entryId")
+    }
+
+    fun wrapFileKey(vrk: ByteArray, fek: ByteArray, fileId: String, keyVersion: Int): String {
+        val wrapKey = deriveSubkey(vrk, 4L, "CLDRFEKW")
+        return aeadEncrypt(wrapKey, fek, "fek:$fileId:v$keyVersion")
+    }
+
+    class EncryptStream(
+        private val fek: ByteArray,
+        private val fileId: String,
+        private val keyVersion: Int,
+    ) {
+        private val state = SecretStream.State()
+        val header = ByteArray(SecretStream.HEADERBYTES)
+        val headerB64: String
+
+        init {
+            val ok = sodium.cryptoSecretStreamInitPush(state, header, fek)
+            check(ok) { "Failed to init secretstream push" }
+            headerB64 = toB64Url(header)
+        }
+
+        fun encryptChunk(plain: ByteArray, plainLen: Int, chunkIndex: Int, isFinal: Boolean): ByteArray {
+            val ad = "chunk:$fileId:v$keyVersion:$chunkIndex".toByteArray(Charsets.UTF_8)
+            val ct = ByteArray(plainLen + SecretStream.ABYTES)
+            val ctLen = longArrayOf(0L)
+            val tag = if (isFinal) SecretStream.TAG_FINAL else SecretStream.TAG_MESSAGE
+            val ok = sodium.cryptoSecretStreamPush(
+                state,
+                ct,
+                ctLen,
+                plain,
+                plainLen.toLong(),
+                ad,
+                ad.size.toLong(),
+                tag,
+            )
+            check(ok) { "Failed to encrypt chunk $chunkIndex" }
+            return ct.copyOf(ctLen[0].toInt())
+        }
+    }
+}

@@ -491,8 +491,31 @@ object CloudApiClient {
         val cleanVolume = volumeKey.ifBlank { "internal" }
         val cleanTargetDir = targetDir.trim('/')
 
+        val (vrk, keyVersion) = prefs?.getVaultKey()
+            ?: throw IllegalStateException("E2EE Vault locked: unlock or pair your vault key before uploading")
+
         val (fileSha256, measuredSize) = computeUriSha256AndSize(context, sourceUri)
         val resolvedTotalSize = if (measuredSize > 0L) measuredSize else totalSize.coerceAtLeast(0L)
+        val fileId = com.cloudora.client.crypto.E2eeCrypto.toB64Url(
+            com.cloudora.client.crypto.E2eeCrypto.randomBytes(16)
+        )
+        val fek = com.cloudora.client.crypto.E2eeCrypto.generateFileKey()
+        val encStream = com.cloudora.client.crypto.E2eeCrypto.EncryptStream(fek, fileId, keyVersion)
+        val parentId = if (cleanTargetDir.isBlank()) "root" else com.cloudora.client.crypto.E2eeCrypto.computeBlindIndex(vrk, cleanTargetDir)
+        val relPath = if (cleanTargetDir.isBlank()) safeName else "$cleanTargetDir/$safeName"
+        val encryptedMeta = com.cloudora.client.crypto.E2eeCrypto.encryptMetadata(
+            vrk = vrk,
+            name = safeName,
+            relativePath = relPath,
+            parentPath = cleanTargetDir,
+            mimeCategory = "file",
+            size = resolvedTotalSize,
+            modifiedAtIso = java.time.Instant.now().toString(),
+            entryId = fileId,
+        )
+        val wrappedFek = com.cloudora.client.crypto.E2eeCrypto.wrapFileKey(vrk, fek, fileId, keyVersion)
+        val numChunks = if (resolvedTotalSize == 0L) 1L else (resolvedTotalSize + com.cloudora.client.crypto.E2eeCrypto.PLAIN_CHUNK_SIZE - 1) / com.cloudora.client.crypto.E2eeCrypto.PLAIN_CHUNK_SIZE
+        val expectedCipherSize = resolvedTotalSize + numChunks * com.cloudora.client.crypto.E2eeCrypto.SECRETSTREAM_ABYTES
 
         val transferKey = prefs?.buildTransferKey(
             deviceId = deviceId,
@@ -513,10 +536,14 @@ object CloudApiClient {
             val initJson = JSONObject().apply {
                 put("deviceId", deviceId)
                 put("volumeKey", cleanVolume)
-                put("targetDir", cleanTargetDir)
-                put("fileName", safeName)
-                put("totalSize", resolvedTotalSize)
-                put("sha256", fileSha256)
+                put("fileId", fileId)
+                put("parentId", parentId)
+                put("encryptionVersion", com.cloudora.client.crypto.E2eeCrypto.E2EE_VERSION)
+                put("wrappedFek", wrappedFek)
+                put("streamHeader", encStream.headerB64)
+                put("encryptedMeta", encryptedMeta)
+                put("keyVersion", keyVersion)
+                put("totalSize", expectedCipherSize)
                 if (usePending != null) {
                     put("transferId", usePending.transferId)
                     put("resume", true)
@@ -563,14 +590,15 @@ object CloudApiClient {
         }
         onProgress(serverOffset, resolvedTotalSize)
 
-        val buffer = ByteArray(chunkSize)
+        val buffer = ByteArray(com.cloudora.client.crypto.E2eeCrypto.PLAIN_CHUNK_SIZE)
         var uploadedBytes = serverOffset
         context.contentResolver.openInputStream(sourceUri)?.use { input ->
             if (serverOffset > 0L) {
                 skipFully(input, serverOffset)
             }
+            var plainOffset = 0L
             var offset = serverOffset
-            var chunkIdx = (serverOffset / chunkSize.toLong()).toInt()
+            var chunkIdx = 0
             while (true) {
                 var readTotal = 0
                 while (readTotal < buffer.size) {
@@ -579,12 +607,14 @@ object CloudApiClient {
                     readTotal += n
                 }
                 if (readTotal <= 0) break
+                val isFinal = (plainOffset + readTotal) >= resolvedTotalSize
+                val cipherBytes = encStream.encryptChunk(buffer, readTotal, chunkIdx, isFinal)
 
                 val chunkUrl = "$base/api/transfers/upload/chunk?transferId=${enc(transferId)}&offset=$offset&chunkIndex=$chunkIdx"
                 val chunkReq = Request.Builder()
                     .url(chunkUrl)
                     .header("Cookie", cookie)
-                    .post(buffer.toRequestBody("application/octet-stream".toMediaType(), 0, readTotal))
+                    .post(cipherBytes.toRequestBody("application/octet-stream".toMediaType(), 0, cipherBytes.size))
                     .build()
                 var chunkErr: Throwable? = null
                 for (attempt in 0..2) {
@@ -617,8 +647,9 @@ object CloudApiClient {
                     }
                 }
                 if (chunkErr != null) throw chunkErr
-                offset += readTotal
-                uploadedBytes = offset
+                plainOffset += readTotal
+                offset += cipherBytes.size
+                uploadedBytes = plainOffset
                 chunkIdx++
                 if (transferKey != null && prefs != null) {
                     prefs.savePendingUpload(transferKey, PendingUploadRecord(transferId, offset, fileSha256))

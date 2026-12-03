@@ -179,6 +179,14 @@ export async function initSchema() {
 
   await db.collection('audit_logs').createIndex({ created_at: -1 });
 
+  await db.collection('device_keys').createIndex({ device_id: 1 }, { unique: true });
+  await db.collection('device_keys').createIndex({ user_id: 1 });
+
+  await db.collection('vault_envelopes').createIndex({ target_device_id: 1, key_version: 1 }, { unique: true });
+  await db.collection('vault_envelopes').createIndex({ user_id: 1 });
+
+  await db.collection('recovery_envelopes').createIndex({ user_id: 1 }, { unique: true });
+
   // Reset any stale online devices to offline on server boot
   await db.collection('devices').updateMany({ status: 'online' }, { $set: { status: 'offline' } });
 }

@@ -1,20 +1,18 @@
 import crypto from "crypto";
-import argon2 from "argon2";
 import { Router } from "express";
 import { col } from "../db/mongo.js";
 import { requireAuth } from "../middleware/auth.js";
 import { logAudit } from "../utils/audit.js";
-import { decryptSecret, encryptSecret } from "../utils/cryptoBox.js";
-import { isDeviceConnected, requestDeviceIndexSync, sendDeviceRpc } from "../ws/agentHub.js";
+import { isDeviceConnected, sendDeviceRpc } from "../ws/agentHub.js";
 import { MSG } from "../ws/protocol.js";
 
 const router = Router();
 const thumbCache = new Map();
 const MAX_THUMB_CACHE = 400;
 
-function putThumbCache(key, buf) {
+function putThumbCache(key, data) {
   if (thumbCache.has(key)) thumbCache.delete(key);
-  thumbCache.set(key, buf);
+  thumbCache.set(key, data);
   if (thumbCache.size > MAX_THUMB_CACHE) {
     const oldest = thumbCache.keys().next().value;
     if (oldest) thumbCache.delete(oldest);
@@ -37,475 +35,98 @@ async function assertDeviceOwnership(deviceId, userId) {
   return dev;
 }
 
-function validateRelativePathParam(p = "") {
-  if (
-    typeof p !== "string" ||
-    p.includes("\0") ||
-    p.includes("..") ||
-    p.includes("\\")
-  ) {
-    const err = new Error("Invalid path");
-    err.status = 400;
-    throw err;
-  }
-  return p.replace(/^\/+/, "");
-}
-
-async function updateMetadataCache(deviceId, volumeKey, parentPath, entries) {
-  const cacheCol = await col("file_metadata_cache");
-  await cacheCol.deleteMany({
-    device_id: deviceId,
-    volume_key: volumeKey,
-    parent_path: parentPath,
-  });
-
-  const now = new Date();
-  for (const e of entries) {
-    const id = `${deviceId}:${volumeKey}:${e.relativePath}`;
-    await cacheCol.updateOne(
-      { id },
-      {
-        $set: {
-          id,
-          device_id: deviceId,
-          volume_key: volumeKey,
-          relative_path: e.relativePath,
-          parent_path: parentPath,
-          name: e.name,
-          is_dir: Boolean(e.isDir),
-          size: Number(e.size || 0),
-          modified_at: e.modifiedAt ? new Date(e.modifiedAt) : now,
-          mime_category: e.mimeCategory || "file",
-          cached_at: now,
-        },
-      },
-      { upsert: true },
-    );
-  }
-}
-
-function matchesCategory(entry, category = "all") {
-  if (!category || category === "all") return true;
-  if (entry.isDir) return false;
-  if (category === "document") {
-    return ["pdf", "text", "document"].includes(entry.mimeCategory);
-  }
-  return entry.mimeCategory === category;
-}
-
-function sortFileEntries(entries, sortBy = "name", sortOrder = "asc") {
-  const mult = sortOrder === "desc" ? -1 : 1;
-  return [...entries].sort((a, b) => {
-    const dirDiff = (a.isDir ? 0 : 1) - (b.isDir ? 0 : 1);
-    if (dirDiff !== 0) return dirDiff;
-    if (sortBy === "size") return (Number(a.size || 0) - Number(b.size || 0)) * mult;
-    if (sortBy === "modifiedAt" || sortBy === "date") {
-      return (new Date(a.modifiedAt || 0).getTime() - new Date(b.modifiedAt || 0).getTime()) * mult;
-    }
-    if (sortBy === "type") {
-      return String(a.mimeCategory || "").localeCompare(String(b.mimeCategory || "")) * mult;
-    }
-    return String(a.name || "").localeCompare(String(b.name || ""), undefined, { sensitivity: "base" }) * mult;
-  });
-}
-
-async function listRecursiveOnline(deviceId, volumeKey, rootPath, search, category, sortBy, sortOrder) {
-  const queue = [rootPath];
-  const visited = new Set();
-  const collected = [];
-  let volumeStatus = "unknown";
-  const MAX_DIRS = 250;
-  const MAX_FILES = 10000;
-  const searchLower = String(search || "").trim().toLowerCase();
-
-  while (queue.length > 0 && visited.size < MAX_DIRS && collected.length < MAX_FILES) {
-    const batch = [];
-    while (batch.length < 3 && queue.length > 0 && visited.size + batch.length < MAX_DIRS) {
-      const next = queue.shift();
-      if (!visited.has(next)) {
-        visited.add(next);
-        batch.push(next);
-      }
-    }
-    if (batch.length === 0) break;
-
-    const results = await Promise.all(
-      batch.map((dirPath) =>
-        sendDeviceRpc(deviceId, {
-          type: MSG.LIST_FILES,
-          volumeKey,
-          path: dirPath,
-          search: "",
-          sortBy: "name",
-          sortOrder: "asc",
-          page: 1,
-          pageSize: 500,
-        }).then((rpcRes) => ({ dirPath, rpcRes })),
-      ),
-    );
-
-    for (const { dirPath, rpcRes } of results) {
-      if (rpcRes.status !== "ok") {
-        const errMsg = rpcRes.error || "Failed to list files";
-        if (dirPath === rootPath && /not mounted|not accessible|permission/i.test(errMsg)) {
-          return { volumeUnavailable: true, volumeError: errMsg, entries: [], volumeStatus: "permission_required" };
-        }
-        continue;
-      }
-      if (rpcRes.volumeStatus) volumeStatus = rpcRes.volumeStatus;
-      const dirEntries = rpcRes.entries || [];
-      await updateMetadataCache(deviceId, volumeKey, dirPath, dirEntries);
-
-      for (const e of dirEntries) {
-        if (e.isDir) {
-          if (e.relativePath && !visited.has(e.relativePath)) {
-            queue.push(e.relativePath);
-          }
-        } else if (matchesCategory(e, category)) {
-          if (!searchLower || String(e.name || "").toLowerCase().includes(searchLower)) {
-            collected.push(e);
-            if (collected.length >= MAX_FILES) break;
-          }
-        }
-      }
-    }
-  }
-
+function mapCacheRowToDto(r, online) {
   return {
-    volumeUnavailable: false,
-    entries: sortFileEntries(collected, sortBy, sortOrder),
-    volumeStatus,
+    entryId: r.entry_id || r.id,
+    parentId: r.parent_id || "root",
+    volumeKey: r.volume_key,
+    isDir: Boolean(r.is_dir),
+    size: Number(r.size || 0),
+    modifiedAt: r.modified_at,
+    encryptionVersion: r.encryption_version || "legacy",
+    keyVersion: Number(r.key_version || 1),
+    wrappedFek: r.wrapped_fek || null,
+    streamHeader: r.stream_header || null,
+    encryptedMeta: r.encrypted_meta || null,
+    // Legacy read-only fallback fields (never populated for e2ee-v1 entries)
+    name: r.encryption_version === "e2ee-v1" ? undefined : r.name,
+    relativePath: r.encryption_version === "e2ee-v1" ? undefined : r.relative_path,
+    mimeCategory: r.encryption_version === "e2ee-v1" ? undefined : r.mime_category,
+    available: online,
   };
 }
 
+// List opaque E2EE metadata entries for a device/volume (server never sees plaintext names/paths)
 router.get("/list", requireAuth, async (req, res) => {
   try {
     const {
       deviceId,
       volumeKey = "internal",
-      path = "",
-      search = "",
-      sortBy = "name",
-      sortOrder = "asc",
-      page = "1",
-      pageSize = "100",
+      parentId = "root",
       recursive = "false",
-      category = "all",
+      page = "1",
+      pageSize = "200",
       forceRefresh = "false",
     } = req.query;
-    if (!deviceId || !["internal", "microsd"].includes(volumeKey)) {
-      return res
-        .status(400)
-        .json({
-          error: "Valid deviceId and volumeKey (internal|microsd) are required",
-        });
+
+    if (!deviceId || !["internal", "microsd"].includes(String(volumeKey))) {
+      return res.status(400).json({
+        error: "Valid deviceId and volumeKey (internal|microsd) are required",
+      });
     }
 
-    const dev = await assertDeviceOwnership(deviceId, req.session.userId);
-    const cleanPath = validateRelativePathParam(String(path));
+    const dev = await assertDeviceOwnership(String(deviceId), req.session.userId);
+    const online = isDeviceConnected(String(deviceId));
     const isRecursive = String(recursive) === "true";
-    const bypassCache = String(forceRefresh) === "true";
-    const online = isDeviceConnected(deviceId);
     const pageNum = Math.max(1, Number(page) || 1);
-    const limitNum = Math.min(500, Math.max(1, Number(pageSize) || 100));
+    const limitNum = Math.min(500, Math.max(1, Number(pageSize) || 200));
     const catalogVersion = Number(dev.catalog_version || 1);
-    const etag = `W/"${deviceId}:${volumeKey}:${cleanPath}:${isRecursive}:${category}:${pageNum}:${limitNum}:${sortBy}:${sortOrder}:${search}:${catalogVersion}"`;
-    if (!bypassCache && req.headers["if-none-match"] === etag) {
+    const etag = `W/"${deviceId}:${volumeKey}:${parentId}:${isRecursive}:${pageNum}:${limitNum}:${catalogVersion}"`;
+
+    if (String(forceRefresh) !== "true" && req.headers["if-none-match"] === etag) {
       return res.status(304).end();
     }
     res.set("ETag", etag);
     res.set("Cache-Control", "private, max-age=0, must-revalidate");
+
     const cacheCol = await col("file_metadata_cache");
+    const filter = isRecursive
+      ? { device_id: String(deviceId), volume_key: String(volumeKey) }
+      : { device_id: String(deviceId), volume_key: String(volumeKey), parent_id: String(parentId) };
 
-    if (isRecursive) {
-      const hasIndexed = Boolean(dev.last_indexed_at?.[volumeKey]) ||
-        (await cacheCol.countDocuments({ device_id: deviceId, volume_key: volumeKey }, { limit: 1 })) > 0;
-
-      if (!bypassCache && (hasIndexed || !online)) {
-        const rows = await cacheCol
-          .find({
-            device_id: deviceId,
-            volume_key: volumeKey,
-            is_dir: false,
-          })
-          .toArray();
-        const searchLower = String(search).trim().toLowerCase();
-        const prefix = cleanPath ? `${cleanPath}/` : "";
-        const allEntries = sortFileEntries(
-          rows
-            .filter((r) => !prefix || String(r.relative_path || "").startsWith(prefix))
-            .filter((r) => !searchLower || String(r.name || "").toLowerCase().includes(searchLower))
-            .map((r) => ({
-              name: r.name,
-              relativePath: r.relative_path,
-              volumeKey: r.volume_key,
-              isDir: false,
-              size: Number(r.size),
-              modifiedAt: r.modified_at,
-              mimeCategory: r.mime_category,
-              available: online,
-            }))
-            .filter((e) => matchesCategory(e, String(category))),
-          String(sortBy),
-          String(sortOrder),
-        );
-        const startIdx = (pageNum - 1) * limitNum;
-        const paged = allEntries.slice(startIdx, startIdx + limitNum);
-        const lastIndexedMs = dev.last_indexed_at?.[volumeKey] ? new Date(dev.last_indexed_at[volumeKey]).getTime() : 0;
-        if (online && Date.now() - lastIndexedMs > 60000) {
-          requestDeviceIndexSync(deviceId, volumeKey);
-        }
-        return res.json({
-          stale: !online,
-          fromCache: true,
-          deviceOnline: online,
-          volumeKey,
-          path: cleanPath,
-          recursive: true,
-          entries: paged,
-          totalCount: allEntries.length,
-          hasMore: startIdx + paged.length < allEntries.length,
-          volumeStatus: online ? "writable" : "offline",
-        });
-      }
-
-      if (online) {
-        const rec = await listRecursiveOnline(
-          deviceId,
-          volumeKey,
-          cleanPath,
-          String(search),
-          String(category),
-          String(sortBy),
-          String(sortOrder),
-        );
-        if (rec.volumeUnavailable) {
-          return res.json({
-            stale: false,
-            deviceOnline: true,
-            volumeUnavailable: true,
-            volumeError: rec.volumeError,
-            volumeKey,
-            path: cleanPath,
-            recursive: true,
-            entries: [],
-            totalCount: 0,
-            hasMore: false,
-            volumeStatus: rec.volumeStatus,
-          });
-        }
-        const startIdx = (pageNum - 1) * limitNum;
-        const paged = rec.entries.slice(startIdx, startIdx + limitNum);
-        requestDeviceIndexSync(deviceId, volumeKey);
-        return res.json({
-          stale: false,
-          deviceOnline: true,
-          volumeKey,
-          path: cleanPath,
-          recursive: true,
-          entries: paged,
-          totalCount: rec.entries.length,
-          hasMore: startIdx + paged.length < rec.entries.length,
-          volumeStatus: rec.volumeStatus,
-        });
-      }
-    }
-
-    // Non-recursive cache-first path
-    if (!bypassCache && !search && pageNum === 1) {
-      const cachedRows = await cacheCol
-        .find({
-          device_id: deviceId,
-          volume_key: volumeKey,
-          parent_path: cleanPath,
-        })
-        .toArray();
-      if (cachedRows.length > 0) {
-        const entries = sortFileEntries(
-          cachedRows.map((r) => ({
-            name: r.name,
-            relativePath: r.relative_path,
-            volumeKey: r.volume_key,
-            isDir: Boolean(r.is_dir),
-            size: Number(r.size),
-            modifiedAt: r.modified_at,
-            mimeCategory: r.mime_category,
-            available: online,
-          })),
-          String(sortBy),
-          String(sortOrder),
-        );
-        const newestCacheMs = Math.max(...cachedRows.map((r) => new Date(r.cached_at || 0).getTime()));
-        if (online && Date.now() - newestCacheMs > 45000) {
-          // Background refresh without blocking the UI
-          sendDeviceRpc(deviceId, {
-            type: MSG.LIST_FILES,
-            volumeKey,
-            path: cleanPath,
-            search: "",
-            sortBy: "name",
-            sortOrder: "asc",
-            page: 1,
-            pageSize: 250,
-          })
-            .then((rpcRes) => {
-              if (rpcRes?.status === "ok") {
-                return updateMetadataCache(deviceId, volumeKey, cleanPath, rpcRes.entries || []);
-              }
-            })
-            .catch(() => {});
-        }
-        return res.json({
-          stale: !online,
-          fromCache: true,
-          deviceOnline: online,
-          volumeKey,
-          path: cleanPath,
-          entries,
-          totalCount: entries.length,
-          hasMore: false,
-          volumeStatus: online ? "writable" : "offline",
-        });
-      }
-    }
-
-    if (isDeviceConnected(deviceId)) {
-      const rpcRes = await sendDeviceRpc(deviceId, {
-        type: MSG.LIST_FILES,
-        volumeKey,
-        path: cleanPath,
-        search: String(search),
-        sortBy: String(sortBy),
-        sortOrder: String(sortOrder),
-        page: Number(page) || 1,
-        pageSize: Number(pageSize) || 100,
-      });
-
-      if (rpcRes.status !== "ok") {
-        const errMsg = rpcRes.error || "Failed to list files";
-        if (/not mounted|not accessible|permission/i.test(errMsg)) {
-          return res.json({
-            stale: false,
-            deviceOnline: true,
-            volumeUnavailable: true,
-            volumeError: errMsg,
-            volumeKey,
-            path: cleanPath,
-            entries: [],
-            totalCount: 0,
-            volumeStatus: "permission_required",
-          });
-        }
-        return res
-          .status(400)
-          .json({ error: errMsg, errorCode: rpcRes.errorCode });
-      }
-
-      if (!search && (Number(page) || 1) === 1) {
-        await updateMetadataCache(
-          deviceId,
-          volumeKey,
-          cleanPath,
-          rpcRes.entries || [],
-        );
-      }
-
-      return res.json({
-        stale: false,
-        deviceOnline: true,
-        volumeKey,
-        path: rpcRes.path ?? cleanPath,
-        entries: rpcRes.entries || [],
-        totalCount: rpcRes.totalCount || 0,
-        volumeStatus: rpcRes.volumeStatus || "unknown",
-      });
-    }
-
-    const rows = await cacheCol
-      .find({
-        device_id: deviceId,
-        volume_key: volumeKey,
-        parent_path: cleanPath,
-      })
-      .sort({ is_dir: -1, name: 1 })
-      .toArray();
-
-    const searchLower = String(search).trim().toLowerCase();
-    const entries = rows
-      .filter((r) => !searchLower || r.name.toLowerCase().includes(searchLower))
-      .map((r) => ({
-        name: r.name,
-        relativePath: r.relative_path,
-        volumeKey: r.volume_key,
-        isDir: r.is_dir,
-        size: Number(r.size),
-        modifiedAt: r.modified_at,
-        mimeCategory: r.mime_category,
-        available: false,
-      }));
+    const rows = await cacheCol.find(filter).sort({ is_dir: -1, modified_at: -1 }).toArray();
+    const startIdx = (pageNum - 1) * limitNum;
+    const paged = rows.slice(startIdx, startIdx + limitNum).map((r) => mapCacheRowToDto(r, online));
 
     return res.json({
-      stale: true,
-      deviceOnline: false,
-      volumeKey,
-      path: cleanPath,
-      entries,
-      totalCount: entries.length,
-      volumeStatus: "offline",
+      stale: !online,
+      fromCache: true,
+      deviceOnline: online,
+      volumeKey: String(volumeKey),
+      parentId: String(parentId),
+      recursive: isRecursive,
+      entries: paged,
+      totalCount: rows.length,
+      hasMore: startIdx + paged.length < rows.length,
+      volumeStatus: online ? "writable" : "offline",
     });
   } catch (err) {
-    return res
-      .status(err.status || 500)
-      .json({ error: err.message || "Failed to list files" });
+    return res.status(err.status || 500).json({ error: err.message || "Failed to list files" });
   }
 });
 
-router.get("/thumbnail", requireAuth, async (req, res) => {
+// Upload encrypted thumbnail (opaque ciphertext; backend never receives plaintext image)
+router.post("/thumbnail", requireAuth, async (req, res) => {
   try {
-    const { deviceId, volumeKey = "internal", path = "" } = req.query;
-    if (!deviceId || !["internal", "microsd"].includes(volumeKey) || !path) {
-      return res.status(400).json({ error: "deviceId, volumeKey, and path are required" });
+    const { deviceId, volumeKey = "internal", entryId, encryptedThumb } = req.body || {};
+    if (!deviceId || !entryId || !encryptedThumb) {
+      return res.status(400).json({ error: "deviceId, entryId, and encryptedThumb are required" });
     }
     await assertDeviceOwnership(String(deviceId), req.session.userId);
-    const cleanPath = validateRelativePathParam(String(path));
-    const cacheKey = `${deviceId}:${volumeKey}:${cleanPath}`;
-    const cached = thumbCache.get(cacheKey);
-    if (cached) {
-      res.set("Cache-Control", "private, max-age=86400");
-      return res.type("image/jpeg").send(cached);
-    }
+    const cacheKey = `${deviceId}:${volumeKey}:${entryId}`;
+    putThumbCache(cacheKey, String(encryptedThumb));
 
     const thumbsCol = await col("file_thumbnails");
-    const dbThumb = await thumbsCol.findOne({ id: cacheKey });
-    if (dbThumb?.data_base64) {
-      const buf = Buffer.from(dbThumb.data_base64, "base64");
-      putThumbCache(cacheKey, buf);
-      res.set("Cache-Control", "private, max-age=86400");
-      return res.type(dbThumb.mime_type || "image/jpeg").send(buf);
-    }
-
-    if (!isDeviceConnected(String(deviceId))) {
-      return res.status(503).json({ error: "Device is offline" });
-    }
-
-    const rpcRes = await sendDeviceRpc(
-      String(deviceId),
-      {
-        type: MSG.GET_THUMBNAIL,
-        volumeKey: String(volumeKey),
-        path: cleanPath,
-        maxSize: 240,
-      },
-      15000,
-    );
-
-    if (rpcRes.status !== "ok" || !rpcRes.dataBase64) {
-      return res.status(404).json({ error: rpcRes.error || "Thumbnail unavailable" });
-    }
-
-    const mimeType = rpcRes.mimeType || "image/jpeg";
-    const buf = Buffer.from(rpcRes.dataBase64, "base64");
-    putThumbCache(cacheKey, buf);
     await thumbsCol.updateOne(
       { id: cacheKey },
       {
@@ -513,16 +134,43 @@ router.get("/thumbnail", requireAuth, async (req, res) => {
           id: cacheKey,
           device_id: String(deviceId),
           volume_key: String(volumeKey),
-          relative_path: cleanPath,
-          mime_type: mimeType,
-          data_base64: rpcRes.dataBase64,
+          entry_id: String(entryId),
+          encrypted_thumb: String(encryptedThumb),
+          encryption_version: "e2ee-v1",
           updated_at: new Date(),
         },
       },
-      { upsert: true },
+      { upsert: true }
     );
+    return res.status(201).json({ ok: true });
+  } catch (err) {
+    return res.status(err.status || 500).json({ error: err.message || "Failed to store encrypted thumbnail" });
+  }
+});
+
+// Fetch encrypted thumbnail ciphertext
+router.get("/thumbnail", requireAuth, async (req, res) => {
+  try {
+    const { deviceId, volumeKey = "internal", entryId } = req.query;
+    if (!deviceId || !["internal", "microsd"].includes(String(volumeKey)) || !entryId) {
+      return res.status(400).json({ error: "deviceId, volumeKey, and entryId are required" });
+    }
+    await assertDeviceOwnership(String(deviceId), req.session.userId);
+    const cacheKey = `${deviceId}:${volumeKey}:${entryId}`;
+    const cached = thumbCache.get(cacheKey);
+    if (cached) {
+      res.set("Cache-Control", "private, max-age=86400");
+      return res.json({ encryptedThumb: cached, encryptionVersion: "e2ee-v1" });
+    }
+
+    const thumbsCol = await col("file_thumbnails");
+    const dbThumb = await thumbsCol.findOne({ id: cacheKey });
+    if (!dbThumb?.encrypted_thumb) {
+      return res.status(404).json({ error: "Thumbnail unavailable" });
+    }
+    putThumbCache(cacheKey, dbThumb.encrypted_thumb);
     res.set("Cache-Control", "private, max-age=86400");
-    return res.type(mimeType).send(buf);
+    return res.json({ encryptedThumb: dbThumb.encrypted_thumb, encryptionVersion: "e2ee-v1" });
   } catch (err) {
     return res.status(err.status || 500).json({ error: err.message || "Thumbnail failed" });
   }
@@ -531,35 +179,19 @@ router.get("/thumbnail", requireAuth, async (req, res) => {
 router.get("/recent", requireAuth, async (req, res) => {
   try {
     const devicesCol = await col("devices");
-    const userDevices = await devicesCol
-      .find({ user_id: req.session.userId })
-      .toArray();
+    const userDevices = await devicesCol.find({ user_id: req.session.userId }).toArray();
     const deviceMap = new Map(userDevices.map((d) => [d.id, d.device_name]));
-    const deviceIds = Array.from(deviceMap.keys());
-
-    if (deviceIds.length === 0) {
-      return res.json({ files: [] });
-    }
+    if (deviceMap.size === 0) return res.json({ files: [] });
 
     const cacheCol = await col("file_metadata_cache");
-    const allRows = await cacheCol
-      .find({ is_dir: false })
-      .sort({ modified_at: -1 })
-      .limit(30)
-      .toArray();
+    const allRows = await cacheCol.find({ is_dir: false }).sort({ modified_at: -1 }).limit(30).toArray();
     const files = allRows
       .filter((r) => deviceMap.has(r.device_id))
       .slice(0, 12)
       .map((r) => ({
         deviceId: r.device_id,
         deviceName: deviceMap.get(r.device_id),
-        volumeKey: r.volume_key,
-        relativePath: r.relative_path,
-        name: r.name,
-        size: Number(r.size),
-        modifiedAt: r.modified_at,
-        mimeCategory: r.mime_category,
-        available: isDeviceConnected(r.device_id),
+        ...mapCacheRowToDto(r, isDeviceConnected(r.device_id)),
       }));
 
     return res.json({ files });
@@ -568,211 +200,206 @@ router.get("/recent", requireAuth, async (req, res) => {
   }
 });
 
+// Create E2EE encrypted folder metadata (zero plaintext folder names on server)
 router.post("/folder", requireAuth, async (req, res) => {
   try {
-    const {
-      deviceId,
-      volumeKey = "internal",
-      parentPath = "",
-      name,
-    } = req.body || {};
-    if (!deviceId || !name)
-      return res.status(400).json({ error: "deviceId and name are required" });
-    await assertDeviceOwnership(deviceId, req.session.userId);
-    const cleanParent = validateRelativePathParam(parentPath);
-
-    const rpcRes = await sendDeviceRpc(deviceId, {
-      type: MSG.CREATE_FOLDER,
-      volumeKey,
-      parentPath: cleanParent,
-      name: String(name),
-    });
-    if (rpcRes.status !== "ok") {
-      return res
-        .status(400)
-        .json({ error: rpcRes.error || "Failed to create folder" });
+    const { deviceId, volumeKey = "internal", parentId = "root", entryId, encryptedMeta } = req.body || {};
+    if (!deviceId || !entryId || !encryptedMeta) {
+      return res.status(400).json({ error: "deviceId, entryId, and encryptedMeta are required" });
     }
+    await assertDeviceOwnership(deviceId, req.session.userId);
+
+    const now = new Date();
+    const cacheCol = await col("file_metadata_cache");
+    const id = `${deviceId}:${volumeKey}:${entryId}`;
+    await cacheCol.updateOne(
+      { id },
+      {
+        $set: {
+          id,
+          device_id: deviceId,
+          volume_key: volumeKey,
+          entry_id: String(entryId),
+          parent_id: String(parentId),
+          is_dir: true,
+          size: 0,
+          modified_at: now,
+          encryption_version: "e2ee-v1",
+          encrypted_meta: String(encryptedMeta),
+          cached_at: now,
+        },
+      },
+      { upsert: true }
+    );
+
+    const devicesCol = await col("devices");
+    await devicesCol.updateOne({ id: deviceId }, { $inc: { catalog_version: 1 } });
 
     await logAudit({
       userId: req.session.userId,
       deviceId,
-      eventType: "FOLDER_CREATED",
+      eventType: "E2EE_FOLDER_CREATED",
       ipAddress: req.ip,
-      details: { volumeKey, path: rpcRes.relativePath },
+      details: { volumeKey, entryId },
     });
 
-    return res.status(201).json(rpcRes);
+    return res.status(201).json({ ok: true, entryId, parentId, volumeKey });
   } catch (err) {
-    return res
-      .status(err.status || 500)
-      .json({ error: err.message || "Failed to create folder" });
+    return res.status(err.status || 500).json({ error: err.message || "Failed to create folder" });
   }
 });
 
+// Update encrypted metadata on rename (zero plaintext names on server)
 router.post("/rename", requireAuth, async (req, res) => {
   try {
-    const { deviceId, volumeKey = "internal", path, newName } = req.body || {};
-    if (!deviceId || !path || !newName) {
-      return res
-        .status(400)
-        .json({ error: "deviceId, path, and newName are required" });
+    const { deviceId, volumeKey = "internal", entryId, encryptedMeta } = req.body || {};
+    if (!deviceId || !entryId || !encryptedMeta) {
+      return res.status(400).json({ error: "deviceId, entryId, and encryptedMeta are required" });
     }
     await assertDeviceOwnership(deviceId, req.session.userId);
-    const cleanPath = validateRelativePathParam(path);
 
-    const rpcRes = await sendDeviceRpc(deviceId, {
-      type: MSG.RENAME_FILE,
-      volumeKey,
-      path: cleanPath,
-      newName: String(newName),
-    });
-    if (rpcRes.status !== "ok") {
-      return res
-        .status(400)
-        .json({ error: rpcRes.error || "Failed to rename" });
+    const cacheCol = await col("file_metadata_cache");
+    const id = `${deviceId}:${volumeKey}:${entryId}`;
+    const result = await cacheCol.updateOne(
+      { id },
+      { $set: { encrypted_meta: String(encryptedMeta), modified_at: new Date() } }
+    );
+    if (result.matchedCount === 0) {
+      return res.status(404).json({ error: "Entry not found" });
     }
+
+    const devicesCol = await col("devices");
+    await devicesCol.updateOne({ id: deviceId }, { $inc: { catalog_version: 1 } });
 
     await logAudit({
       userId: req.session.userId,
       deviceId,
-      eventType: "FILE_RENAMED",
+      eventType: "E2EE_ENTRY_RENAMED",
       ipAddress: req.ip,
-      details: { volumeKey, oldPath: cleanPath, newPath: rpcRes.newPath },
+      details: { volumeKey, entryId },
     });
 
-    return res.json(rpcRes);
+    return res.json({ ok: true, entryId });
   } catch (err) {
-    return res
-      .status(err.status || 500)
-      .json({ error: err.message || "Failed to rename" });
+    return res.status(err.status || 500).json({ error: err.message || "Failed to rename" });
   }
 });
 
+// Move E2EE entry by updating opaque parent_id and encrypted_meta
 router.post("/move", requireAuth, async (req, res) => {
   try {
-    const {
-      deviceId,
-      volumeKey = "internal",
-      sourcePath,
-      targetDirPath = "",
-    } = req.body || {};
-    if (!deviceId || !sourcePath) {
-      return res
-        .status(400)
-        .json({ error: "deviceId and sourcePath are required" });
+    const { deviceId, volumeKey = "internal", entryId, targetParentId = "root", encryptedMeta } = req.body || {};
+    if (!deviceId || !entryId || !encryptedMeta) {
+      return res.status(400).json({ error: "deviceId, entryId, and encryptedMeta are required" });
     }
     await assertDeviceOwnership(deviceId, req.session.userId);
-    const cleanSource = validateRelativePathParam(sourcePath);
-    const cleanTarget = validateRelativePathParam(targetDirPath);
 
-    const rpcRes = await sendDeviceRpc(deviceId, {
-      type: MSG.MOVE_FILE,
-      volumeKey,
-      sourcePath: cleanSource,
-      targetDirPath: cleanTarget,
-    });
-    if (rpcRes.status !== "ok") {
-      return res.status(400).json({ error: rpcRes.error || "Failed to move" });
+    const cacheCol = await col("file_metadata_cache");
+    const id = `${deviceId}:${volumeKey}:${entryId}`;
+    const result = await cacheCol.updateOne(
+      { id },
+      {
+        $set: {
+          parent_id: String(targetParentId),
+          encrypted_meta: String(encryptedMeta),
+          modified_at: new Date(),
+        },
+      }
+    );
+    if (result.matchedCount === 0) {
+      return res.status(404).json({ error: "Entry not found" });
     }
+
+    const devicesCol = await col("devices");
+    await devicesCol.updateOne({ id: deviceId }, { $inc: { catalog_version: 1 } });
 
     await logAudit({
       userId: req.session.userId,
       deviceId,
-      eventType: "FILE_MOVED",
+      eventType: "E2EE_ENTRY_MOVED",
       ipAddress: req.ip,
-      details: { volumeKey, oldPath: cleanSource, newPath: rpcRes.newPath },
+      details: { volumeKey, entryId },
     });
 
-    return res.json(rpcRes);
+    return res.json({ ok: true, entryId });
   } catch (err) {
-    return res
-      .status(err.status || 500)
-      .json({ error: err.message || "Failed to move" });
+    return res.status(err.status || 500).json({ error: err.message || "Failed to move" });
   }
 });
 
 router.delete("/", requireAuth, async (req, res) => {
   try {
-    const { deviceId, volumeKey = "internal", path } = req.body || {};
-    if (!deviceId || !path) {
-      return res.status(400).json({ error: "deviceId and path are required" });
+    const { deviceId, volumeKey = "internal", entryId } = req.body || {};
+    if (!deviceId || !entryId) {
+      return res.status(400).json({ error: "deviceId and entryId are required" });
     }
     await assertDeviceOwnership(deviceId, req.session.userId);
-    const cleanPath = validateRelativePathParam(path);
-
-    const rpcRes = await sendDeviceRpc(deviceId, {
-      type: MSG.DELETE_FILE,
-      volumeKey,
-      path: cleanPath,
-    });
-    if (rpcRes.status !== "ok") {
-      return res
-        .status(400)
-        .json({ error: rpcRes.error || "Failed to delete" });
-    }
 
     const cacheCol = await col("file_metadata_cache");
-    await cacheCol.deleteMany({
-      device_id: deviceId,
-      volume_key: volumeKey,
-      $or: [
-        { relative_path: cleanPath },
-        {
-          relative_path: {
-            $regex: `^${cleanPath.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")}/`,
-          },
-        },
-      ],
-    });
+    const id = `${deviceId}:${volumeKey}:${entryId}`;
+    const existing = await cacheCol.findOne({ id });
+    if (!existing) {
+      return res.status(404).json({ error: "Entry not found" });
+    }
+
+    if (!existing.is_dir && existing.relative_path && isDeviceConnected(deviceId)) {
+      await sendDeviceRpc(deviceId, {
+        type: MSG.DELETE_FILE,
+        volumeKey,
+        path: existing.relative_path,
+      }).catch(() => {});
+    }
+
+    await cacheCol.deleteOne({ id });
+    const thumbsCol = await col("file_thumbnails");
+    await thumbsCol.deleteOne({ id });
+    thumbCache.delete(id);
+
+    const devicesCol = await col("devices");
+    await devicesCol.updateOne({ id: deviceId }, { $inc: { catalog_version: 1 } });
 
     await logAudit({
       userId: req.session.userId,
       deviceId,
-      eventType: "FILE_DELETED",
+      eventType: "E2EE_ENTRY_DELETED",
       ipAddress: req.ip,
-      details: { volumeKey, path: cleanPath },
+      details: { volumeKey, entryId },
     });
 
-    return res.json(rpcRes);
+    return res.json({ ok: true, entryId });
   } catch (err) {
-    return res
-      .status(err.status || 500)
-      .json({ error: err.message || "Failed to delete" });
+    return res.status(err.status || 500).json({ error: err.message || "Failed to delete" });
   }
 });
 
+// Zero-knowledge share link creation: server stores ONLY encrypted metadata & wrapped share FEK
 router.post("/share", requireAuth, async (req, res) => {
   try {
     const {
       deviceId,
       volumeKey = "internal",
-      path,
-      fileName,
+      fileId,
+      wrappedShareFek,
+      encryptedShareMeta,
+      kdfSalt = null,
+      authVerifier,
       expiresInHours = 24,
-      passcode,
       maxDownloads = 10,
     } = req.body || {};
-    if (!deviceId || !path || !fileName) {
-      return res
-        .status(400)
-        .json({ error: "deviceId, path, and fileName are required" });
+    if (!deviceId || !fileId || !wrappedShareFek || !encryptedShareMeta || !authVerifier) {
+      return res.status(400).json({
+        error: "deviceId, fileId, wrappedShareFek, encryptedShareMeta, and authVerifier are required",
+      });
     }
     await assertDeviceOwnership(deviceId, req.session.userId);
-    const cleanPath = validateRelativePathParam(path);
+
+    const cacheCol = await col("file_metadata_cache");
+    const fileDoc = await cacheCol.findOne({ id: `${deviceId}:${volumeKey}:${fileId}` });
+    const storagePath = fileDoc?.relative_path || `.cloudora-vault/${fileId}.clde`;
+
     const token = crypto.randomBytes(24).toString("base64url");
     const hours = Math.min(24 * 30, Math.max(1, Number(expiresInHours) || 24));
     const expiresAt = new Date(Date.now() + hours * 3600 * 1000);
-
-    const rawPasscode =
-      typeof passcode === "string" && passcode.trim().length >= 4
-        ? passcode.trim()
-        : crypto.randomBytes(6).toString("base64url");
-    const passcodeHash = await argon2.hash(rawPasscode, {
-      type: argon2.argon2id,
-      memoryCost: 19456,
-      timeCost: 2,
-      parallelism: 1,
-    });
 
     const sharesCol = await col("shared_links");
     await sharesCol.insertOne({
@@ -780,9 +407,13 @@ router.post("/share", requireAuth, async (req, res) => {
       user_id: req.session.userId,
       device_id: deviceId,
       volume_key: volumeKey,
-      relative_path_enc: encryptSecret(cleanPath),
-      file_name_enc: encryptSecret(String(fileName)),
-      passcode_hash: passcodeHash,
+      file_id: String(fileId),
+      storage_path: storagePath,
+      wrapped_share_fek: String(wrappedShareFek),
+      encrypted_share_meta: String(encryptedShareMeta),
+      kdf_salt: kdfSalt ? String(kdfSalt) : null,
+      auth_verifier: String(authVerifier),
+      encryption_version: "e2ee-v1",
       max_downloads: Math.min(100, Math.max(1, Number(maxDownloads) || 10)),
       download_count: 0,
       expires_at: expiresAt,
@@ -793,41 +424,31 @@ router.post("/share", requireAuth, async (req, res) => {
     await logAudit({
       userId: req.session.userId,
       deviceId,
-      eventType: "SHARE_LINK_CREATED",
+      eventType: "E2EE_SHARE_CREATED",
       ipAddress: req.ip,
-      details: {
-        volumeKey,
-        expiresAt: expiresAt.toISOString(),
-        encrypted: true,
-      },
+      details: { volumeKey, fileId, expiresAt: expiresAt.toISOString() },
     });
 
     return res.status(201).json({
       token,
-      passcode: rawPasscode,
       expiresAt: expiresAt.toISOString(),
     });
   } catch (err) {
-    return res
-      .status(err.status || 500)
-      .json({ error: err.message || "Failed to create share link" });
+    return res.status(err.status || 500).json({ error: err.message || "Failed to create share link" });
   }
 });
 
 router.get("/shares", requireAuth, async (req, res) => {
   try {
     const sharesCol = await col("shared_links");
-    const rows = await sharesCol
-      .find({ user_id: req.session.userId })
-      .sort({ created_at: -1 })
-      .toArray();
+    const rows = await sharesCol.find({ user_id: req.session.userId }).sort({ created_at: -1 }).toArray();
     const shares = rows.map((r) => ({
       token: r.token,
       device_id: r.device_id,
       volume_key: r.volume_key,
-      file_name: r.file_name_enc
-        ? decryptSecret(r.file_name_enc)
-        : r.file_name || "Encrypted File",
+      file_id: r.file_id || null,
+      encrypted_share_meta: r.encrypted_share_meta || null,
+      encryption_version: r.encryption_version || "e2ee-v1",
       download_count: r.download_count || 0,
       max_downloads: r.max_downloads || 10,
       expires_at: r.expires_at,
@@ -845,10 +466,9 @@ router.delete("/shares/:token", requireAuth, async (req, res) => {
     const sharesCol = await col("shared_links");
     const result = await sharesCol.updateOne(
       { token: req.params.token, user_id: req.session.userId },
-      { $set: { revoked_at: new Date() } },
+      { $set: { revoked_at: new Date() } }
     );
-    if (result.matchedCount === 0)
-      return res.status(404).json({ error: "Share link not found" });
+    if (result.matchedCount === 0) return res.status(404).json({ error: "Share link not found" });
     return res.json({ ok: true });
   } catch {
     return res.status(500).json({ error: "Failed to revoke share link" });

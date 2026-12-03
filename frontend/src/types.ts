@@ -33,7 +33,23 @@ export interface Device {
   volumes: StorageVolume[];
 }
 
+export interface DeviceKeyPublic {
+  deviceId: string;
+  deviceName: string;
+  deviceType: string;
+  boxPublicKey: string;
+  signPublicKey: string;
+  fingerprint: string;
+  status: 'trusted' | 'pending_approval' | 'revoked';
+  keyVersion: number;
+  approvedBy: string | null;
+  createdAt: string;
+  revokedAt: string | null;
+}
+
 export interface FileEntry {
+  entryId?: string;
+  parentId?: string;
   name: string;
   relativePath: string;
   volumeKey: 'internal' | 'microsd';
@@ -42,6 +58,11 @@ export interface FileEntry {
   modifiedAt: string;
   mimeCategory: string;
   available: boolean;
+  encryptionVersion?: 'e2ee-v1' | 'legacy';
+  keyVersion?: number;
+  wrappedFek?: string | null;
+  streamHeader?: string | null;
+  encryptedMeta?: string | null;
 }
 
 export interface TransferRecord {
@@ -49,8 +70,10 @@ export interface TransferRecord {
   device_id: string;
   volume_key: 'internal' | 'microsd';
   direction: 'upload' | 'download';
-  file_name: string;
-  relative_path: string;
+  file_id?: string;
+  file_name?: string;
+  relative_path?: string;
+  encryption_version?: string;
   total_size: number;
   bytes_transferred: number;
   sha256: string | null;
@@ -63,8 +86,13 @@ export interface ShareLink {
   token: string;
   device_id: string;
   volume_key: 'internal' | 'microsd';
-  relative_path: string;
-  file_name: string;
+  file_id?: string | null;
+  encrypted_share_meta?: string | null;
+  encryption_version?: string;
+  relative_path?: string;
+  file_name?: string;
+  download_count?: number;
+  max_downloads?: number;
   expires_at: string | null;
   revoked_at: string | null;
   created_at: string;

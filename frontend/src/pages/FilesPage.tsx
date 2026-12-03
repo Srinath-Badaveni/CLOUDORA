@@ -5,6 +5,24 @@ import {
   SlidersHorizontal, Trash2, Upload, X, XCircle,
 } from 'lucide-react';
 import { apiFetch, formatBytes } from '../api/client';
+import {
+  computeBlindIndex,
+  createDecryptStream,
+  createEncryptStream,
+  createZeroKnowledgeShare,
+  decryptMetadata,
+  E2EE_VERSION,
+  encryptMetadata,
+  encryptThumbnail,
+  generateFileKey,
+  getSodium,
+  PLAIN_CHUNK_SIZE,
+  SECRETSTREAM_ABYTES,
+  toB64,
+  unwrapFileKey,
+  wrapFileKey,
+} from '../crypto/e2ee';
+import { useVault } from '../crypto/vaultContext';
 import { BottomSheet } from '../components/BottomSheet';
 import { Button, IconButton } from '../components/Button';
 import { Card, StatusPill } from '../components/Card';
@@ -99,7 +117,9 @@ export const FilesPage: React.FC<Props> = ({
   const [autoRetry, setAutoRetry] = useState<boolean>(() => localStorage.getItem('cloudora_auto_retry') !== 'false');
   const [isDragging, setIsDragging] = useState(false);
   const [previewEntry, setPreviewEntry] = useState<FileEntry | null>(null);
+  const [previewBlobUrl, setPreviewBlobUrl] = useState<string | null>(null);
   const [previewText, setPreviewText] = useState<string>('');
+  const { status: vaultStatus, vrk, keyVersion } = useVault();
   const [previewSheets, setPreviewSheets] = useState<{ name: string; rows: string[][] }[]>([]);
   const [activeSheetIdx, setActiveSheetIdx] = useState(0);
   const [sheetLoading, setSheetLoading] = useState(false);
@@ -174,19 +194,20 @@ export const FilesPage: React.FC<Props> = ({
 
   const loadFiles = useCallback(async (forceRefresh = false) => {
     if (!deviceId) return;
+    if (vaultStatus !== 'unlocked' || !vrk) {
+      setEntries([]);
+      return;
+    }
     setLoading(true);
     setError('');
     try {
       const isCategoryFiltered = activeCategory !== 'all';
+      const parentId = !isCategoryFiltered && currentPath ? await computeBlindIndex(vrk, currentPath) : 'root';
       const qs = new URLSearchParams({
         deviceId,
         volumeKey,
-        path: isCategoryFiltered ? '' : currentPath,
-        search: debouncedSearch,
-        sortBy,
-        sortOrder,
-        recursive: isCategoryFiltered ? 'true' : 'false',
-        category: activeCategory,
+        parentId,
+        recursive: isCategoryFiltered || Boolean(debouncedSearch.trim()) ? 'true' : 'false',
         pageSize: '200',
         ...(forceRefresh ? { forceRefresh: 'true' } : {}),
       });
@@ -199,7 +220,32 @@ export const FilesPage: React.FC<Props> = ({
       if (data.volumeUnavailable && data.volumeError) {
         setError(data.volumeError);
       }
-      let list = data.entries || [];
+      const decrypted: FileEntry[] = [];
+      for (const raw of data.entries || []) {
+        if (raw.encryptionVersion === 'e2ee-v1' && raw.encryptedMeta && raw.entryId) {
+          try {
+            const meta = await decryptMetadata(vrk, raw.encryptedMeta, raw.entryId);
+            decrypted.push({
+              ...raw,
+              name: meta.name,
+              relativePath: meta.relativePath,
+              mimeCategory: meta.mimeCategory,
+              size: meta.size,
+              modifiedAt: meta.modifiedAt || raw.modifiedAt,
+            });
+          } catch {
+            // Skip entries encrypted under a rotated key this device cannot unwrap
+          }
+        } else if (raw.name && raw.relativePath) {
+          decrypted.push(raw);
+        }
+      }
+
+      let list = decrypted;
+      if (debouncedSearch.trim()) {
+        const q = debouncedSearch.trim().toLowerCase();
+        list = list.filter((e) => e.name.toLowerCase().includes(q));
+      }
       if (isCategoryFiltered) {
         list = list.filter((e) => {
           if (e.isDir) return false;
@@ -218,6 +264,17 @@ export const FilesPage: React.FC<Props> = ({
           return dateFilterMode === 'exact' ? localYmd === gotoDate : localYmd <= gotoDate;
         });
       }
+      const mult = sortOrder === 'desc' ? -1 : 1;
+      list = [...list].sort((a, b) => {
+        const dirDiff = (a.isDir ? 0 : 1) - (b.isDir ? 0 : 1);
+        if (dirDiff !== 0) return dirDiff;
+        if (sortBy === 'size') return (a.size - b.size) * mult;
+        if (sortBy === 'modifiedAt') {
+          return (new Date(a.modifiedAt || 0).getTime() - new Date(b.modifiedAt || 0).getTime()) * mult;
+        }
+        if (sortBy === 'type') return a.mimeCategory.localeCompare(b.mimeCategory) * mult;
+        return a.name.localeCompare(b.name, undefined, { sensitivity: 'base' }) * mult;
+      });
       setEntries(list);
       setStale(Boolean(data.stale));
       setSelected(new Set());
@@ -226,7 +283,7 @@ export const FilesPage: React.FC<Props> = ({
     } finally {
       setLoading(false);
     }
-  }, [deviceId, volumeKey, currentPath, debouncedSearch, sortBy, sortOrder, activeCategory, gotoDate, dateFilterMode]);
+  }, [deviceId, volumeKey, currentPath, debouncedSearch, sortBy, sortOrder, activeCategory, gotoDate, dateFilterMode, vaultStatus, vrk]);
 
   useEffect(() => {
     loadFiles();
@@ -239,16 +296,82 @@ export const FilesPage: React.FC<Props> = ({
     setUploadJobs((prev) => prev.map((j) => (j.id === jobId ? { ...j, ...patch } : j)));
   };
 
+  const createEncryptedThumbIfImage = async (file: File, fileId: string) => {
+    if (!vrk || !file.type.startsWith('image/')) return;
+    try {
+      const bmp = await createImageBitmap(file);
+      const max = 240;
+      const ratio = Math.min(1, max / Math.max(bmp.width, bmp.height));
+      const w = Math.max(1, Math.round(bmp.width * ratio));
+      const h = Math.max(1, Math.round(bmp.height * ratio));
+      const canvas = document.createElement('canvas');
+      canvas.width = w;
+      canvas.height = h;
+      const ctx = canvas.getContext('2d');
+      if (!ctx) return;
+      ctx.drawImage(bmp, 0, 0, w, h);
+      bmp.close();
+      const blob = await new Promise<Blob | null>((r) => canvas.toBlob(r, 'image/jpeg', 0.72));
+      if (!blob) return;
+      const bytes = new Uint8Array(await blob.arrayBuffer());
+      const encryptedThumb = await encryptThumbnail(vrk, bytes, fileId);
+      await apiFetch('/api/files/thumbnail', {
+        method: 'POST',
+        body: JSON.stringify({ deviceId, volumeKey, entryId: fileId, encryptedThumb }),
+      });
+    } catch {
+      // ignore non-critical thumbnail failure
+    }
+  };
+
+  const inferCategory = (name: string): string => {
+    if (IMAGE_PREVIEW_EXTS.test(name)) return 'image';
+    if (VIDEO_PREVIEW_EXTS.test(name)) return 'video';
+    if (AUDIO_EXTS.test(name)) return 'audio';
+    if (/\.pdf$/i.test(name)) return 'pdf';
+    if (TEXT_LIKE_EXTS.test(name) || SPREADSHEET_EXTS.test(name)) return 'text';
+    return 'file';
+  };
+
   const runChunkedUpload = async (job: UploadJob) => {
+    if (vaultStatus !== 'unlocked' || !vrk) {
+      updateJob(job.id, { status: 'failed', error: 'Vault locked: unlock E2EE vault before uploading' });
+      showToast('Unlock E2EE vault before uploading files', 'danger');
+      return;
+    }
+
     pausedJobsRef.current.delete(job.id);
     updateJob(job.id, { status: 'uploading', error: undefined });
 
     let transferId = job.transferId;
-    let offset = job.offset;
+    let plainOffset = job.offset;
     let chunkIndex = job.chunkIndex;
-    let chunkSize = job.chunkSize;
+    const plainChunkSize = PLAIN_CHUNK_SIZE;
 
     try {
+      const s = await getSodium();
+      const fileId = toB64(s.randombytes_buf(16));
+      const fek = await generateFileKey();
+      const stream = await createEncryptStream(fek, fileId, keyVersion);
+      const relPath = currentPath ? `${currentPath}/${job.file.name}` : job.file.name;
+      const parentId = currentPath ? await computeBlindIndex(vrk, currentPath) : 'root';
+      const encryptedMeta = await encryptMetadata(
+        vrk,
+        {
+          name: job.file.name,
+          relativePath: relPath,
+          parentPath: currentPath,
+          mimeCategory: inferCategory(job.file.name),
+          size: job.file.size,
+          modifiedAt: new Date(job.file.lastModified || Date.now()).toISOString(),
+        },
+        fileId
+      );
+      const wrappedFek = await wrapFileKey(vrk, fek, fileId, keyVersion);
+
+      const numChunks = job.file.size === 0 ? 1 : Math.ceil(job.file.size / plainChunkSize);
+      const expectedCipherSize = job.file.size + numChunks * SECRETSTREAM_ABYTES;
+
       if (!transferId) {
         const initRes = await apiFetch<{ transferId: string; offset: number; chunkSize: number }>(
           '/api/transfers/upload/init',
@@ -257,26 +380,34 @@ export const FilesPage: React.FC<Props> = ({
             body: JSON.stringify({
               deviceId,
               volumeKey,
-              targetDir: currentPath,
-              fileName: job.file.name,
-              totalSize: job.file.size,
+              fileId,
+              parentId,
+              encryptionVersion: E2EE_VERSION,
+              wrappedFek,
+              streamHeader: stream.headerB64,
+              encryptedMeta,
+              keyVersion,
+              totalSize: expectedCipherSize,
             }),
           }
         );
         transferId = initRes.transferId;
-        offset = initRes.offset || 0;
-        chunkSize = initRes.chunkSize || 4 * 1024 * 1024;
-        updateJob(job.id, { transferId, offset, chunkSize });
+        plainOffset = 0;
+        chunkIndex = 0;
+        updateJob(job.id, { transferId, offset: 0, chunkSize: plainChunkSize });
       }
 
-      while (offset < job.file.size || (job.file.size === 0 && chunkIndex === 0)) {
+      let cipherOffset = 0;
+      while (plainOffset < job.file.size || (job.file.size === 0 && chunkIndex === 0)) {
         if (pausedJobsRef.current.has(job.id)) {
-          updateJob(job.id, { status: 'paused', offset, chunkIndex, transferId });
+          updateJob(job.id, { status: 'paused', offset: plainOffset, chunkIndex, transferId });
           return;
         }
 
-        const end = Math.min(job.file.size, offset + chunkSize);
-        const slice = job.file.slice(offset, end);
+        const end = Math.min(job.file.size, plainOffset + plainChunkSize);
+        const isFinal = end >= job.file.size;
+        const plainBuf = new Uint8Array(await job.file.slice(plainOffset, end).arrayBuffer());
+        const cipherBytes = stream.encryptChunk(plainBuf, chunkIndex, isFinal);
         const t0 = performance.now();
 
         let attempts = 0;
@@ -289,14 +420,14 @@ export const FilesPage: React.FC<Props> = ({
           try {
             const qs = new URLSearchParams({
               transferId,
-              offset: String(offset),
+              offset: String(cipherOffset),
               chunkIndex: String(chunkIndex),
             });
             const resp = await fetch(`/api/transfers/upload/chunk?${qs.toString()}`, {
               method: 'POST',
               credentials: 'include',
               headers: { 'Content-Type': 'application/octet-stream' },
-              body: slice,
+              body: new Uint8Array(cipherBytes),
             });
             if (!resp.ok) {
               const d = await resp.json().catch(() => ({}));
@@ -316,10 +447,11 @@ export const FilesPage: React.FC<Props> = ({
         }
 
         const dtSec = Math.max(0.05, (performance.now() - t0) / 1000);
-        const speedBps = slice.size / dtSec;
-        offset = end;
+        const speedBps = cipherBytes.length / dtSec;
+        plainOffset = end;
+        cipherOffset += cipherBytes.length;
         chunkIndex += 1;
-        updateJob(job.id, { offset, chunkIndex, speedBps, transferId });
+        updateJob(job.id, { offset: plainOffset, chunkIndex, speedBps, transferId });
         if (job.file.size === 0) break;
       }
 
@@ -328,13 +460,14 @@ export const FilesPage: React.FC<Props> = ({
         body: JSON.stringify({ transferId }),
       });
 
+      await createEncryptedThumbIfImage(job.file, fileId);
       updateJob(job.id, { status: 'completed', offset: job.file.size, speedBps: 0 });
-      showToast(`Uploaded ${job.file.name}`, 'ok');
+      showToast(`Encrypted & uploaded ${job.file.name}`, 'ok');
       loadFiles();
     } catch (err) {
       updateJob(job.id, {
         status: 'failed',
-        offset,
+        offset: plainOffset,
         chunkIndex,
         transferId,
         speedBps: 0,
@@ -378,26 +511,57 @@ export const FilesPage: React.FC<Props> = ({
   const submitCreateFolder = async (e: React.FormEvent) => {
     e.preventDefault();
     const name = newFolderName.trim();
-    if (!name) return;
+    if (!name || !vrk) return;
     setNewFolderOpen(false);
+    const parentId = currentPath ? await computeBlindIndex(vrk, currentPath) : 'root';
+    const relPath = currentPath ? `${currentPath}/${name}` : name;
+    const entryId = await computeBlindIndex(vrk, relPath);
+    const encryptedMeta = await encryptMetadata(
+      vrk,
+      {
+        name,
+        relativePath: relPath,
+        parentPath: currentPath,
+        mimeCategory: 'folder',
+        size: 0,
+        modifiedAt: new Date().toISOString(),
+      },
+      entryId
+    );
     await apiFetch('/api/files/folder', {
       method: 'POST',
-      body: JSON.stringify({ deviceId, volumeKey, parentPath: currentPath, name }),
+      body: JSON.stringify({ deviceId, volumeKey, parentId, entryId, encryptedMeta }),
     });
-    showToast(`Created folder "${name}"`, 'ok');
+    showToast(`Created encrypted folder "${name}"`, 'ok');
     loadFiles();
   };
 
   const submitRename = async (e: React.FormEvent) => {
     e.preventDefault();
-    if (!renameTarget) return;
+    if (!renameTarget || !vrk) return;
     const newName = renameValue.trim();
     const target = renameTarget;
     setRenameTarget(null);
-    if (!newName || newName === target.name) return;
+    if (!newName || newName === target.name || !target.entryId) return;
+    const parentPath = target.relativePath.includes('/')
+      ? target.relativePath.slice(0, target.relativePath.lastIndexOf('/'))
+      : '';
+    const newRel = parentPath ? `${parentPath}/${newName}` : newName;
+    const encryptedMeta = await encryptMetadata(
+      vrk,
+      {
+        name: newName,
+        relativePath: newRel,
+        parentPath,
+        mimeCategory: target.isDir ? 'folder' : inferCategory(newName),
+        size: target.size,
+        modifiedAt: new Date().toISOString(),
+      },
+      target.entryId!
+    );
     await apiFetch('/api/files/rename', {
       method: 'POST',
-      body: JSON.stringify({ deviceId, volumeKey, path: target.relativePath, newName }),
+      body: JSON.stringify({ deviceId, volumeKey, entryId: target.entryId, encryptedMeta }),
     });
     showToast(`Renamed to "${newName}"`, 'ok');
     loadFiles();
@@ -405,12 +569,27 @@ export const FilesPage: React.FC<Props> = ({
 
   const submitMove = async (e: React.FormEvent) => {
     e.preventDefault();
-    if (!moveTarget) return;
+    if (!moveTarget || !vrk || !moveTarget.entryId) return;
     const target = moveTarget;
+    const dstDir = moveValue.trim().replace(/^\/+|\/+$/g, '');
     setMoveTarget(null);
+    const targetParentId = dstDir ? await computeBlindIndex(vrk, dstDir) : 'root';
+    const newRel = dstDir ? `${dstDir}/${target.name}` : target.name;
+    const encryptedMeta = await encryptMetadata(
+      vrk,
+      {
+        name: target.name,
+        relativePath: newRel,
+        parentPath: dstDir,
+        mimeCategory: target.mimeCategory,
+        size: target.size,
+        modifiedAt: new Date().toISOString(),
+      },
+      target.entryId!
+    );
     await apiFetch('/api/files/move', {
       method: 'POST',
-      body: JSON.stringify({ deviceId, volumeKey, sourcePath: target.relativePath, targetDirPath: moveValue.trim() }),
+      body: JSON.stringify({ deviceId, volumeKey, entryId: target.entryId, targetParentId, encryptedMeta }),
     });
     showToast(`Moved "${target.name}"`, 'ok');
     loadFiles();
@@ -421,9 +600,11 @@ export const FilesPage: React.FC<Props> = ({
     const paths = deleteTargets;
     setDeleteTargets(null);
     for (const p of paths) {
+      const target = entries.find((e) => e.relativePath === p);
+      if (!target?.entryId) continue;
       await apiFetch('/api/files', {
         method: 'DELETE',
-        body: JSON.stringify({ deviceId, volumeKey, path: p }),
+        body: JSON.stringify({ deviceId, volumeKey, entryId: target.entryId }),
       });
     }
     showToast(`Deleted ${paths.length} item(s)`, 'info');
@@ -436,42 +617,125 @@ export const FilesPage: React.FC<Props> = ({
     const customPass = sharePasscode.trim();
     setShareTargets(null);
     setSharePasscode('');
-    if (!targets || targets.length === 0) return;
+    if (!targets || targets.length === 0 || !vrk) return;
 
     const links: string[] = [];
     for (const f of targets) {
-      const res = await apiFetch<{ token: string; passcode: string }>('/api/files/share', {
+      if (!f.entryId || !f.wrappedFek || !f.streamHeader) continue;
+      const keyVer = f.keyVersion || 1;
+      const fek = await unwrapFileKey(vrk, f.wrappedFek, f.entryId, keyVer);
+      const zk = await createZeroKnowledgeShare(
+        fek,
+        { name: f.name, mimeCategory: f.mimeCategory, size: f.size },
+        f.streamHeader,
+        f.entryId,
+        keyVer,
+        customPass || undefined
+      );
+      const res = await apiFetch<{ token: string }>('/api/files/share', {
         method: 'POST',
         body: JSON.stringify({
           deviceId,
           volumeKey,
-          path: f.relativePath,
-          fileName: f.name,
+          fileId: f.entryId,
+          wrappedShareFek: zk.wrappedShareFek,
+          encryptedShareMeta: zk.encryptedShareMeta,
+          kdfSalt: zk.kdfSalt,
+          authVerifier: zk.authVerifier,
           expiresInHours: 24,
-          ...(customPass ? { passcode: customPass } : {}),
         }),
       });
-      links.push(`Cloudora Encrypted Share\nFile: ${f.name}\nLink: ${window.location.origin}/api/share/${res.token}\nPasscode: ${res.passcode}`);
+      const frag = zk.shareSecretB64 ? `#k=${zk.shareSecretB64}` : '';
+      const url = `${window.location.origin}/#/share/${res.token}${frag}`;
+      links.push(
+        `Cloudora Zero-Knowledge Share\nFile: ${f.name}\nLink: ${url}${customPass ? `\nPasscode: ${customPass}` : ''}`
+      );
     }
     const text = links.join('\n\n');
     if (navigator.share) {
       try {
-        await navigator.share({ title: targets.length === 1 ? targets[0].name : `${targets.length} Cloudora encrypted files`, text });
+        await navigator.share({ title: targets.length === 1 ? targets[0].name : `${targets.length} Cloudora E2EE files`, text });
         return;
       } catch {
         // fallback to clipboard
       }
     }
     await navigator.clipboard.writeText(text);
-    showToast(`Encrypted share link${targets.length > 1 ? 's' : ''} + passcode copied to clipboard`, 'ok');
+    showToast(`Zero-knowledge share link${targets.length > 1 ? 's' : ''} copied to clipboard`, 'ok');
   };
+
+  const fetchAndDecryptEntry = useCallback(
+    async (entry: FileEntry): Promise<Blob> => {
+      if (!vrk || !entry.entryId || !entry.wrappedFek || !entry.streamHeader) {
+        throw new Error('Vault locked or missing E2EE key envelope');
+      }
+      const qs = new URLSearchParams({
+        deviceId,
+        volumeKey,
+        fileId: entry.entryId,
+      });
+      const resp = await fetch(`/api/transfers/download?${qs.toString()}`, { credentials: 'include' });
+      if (!resp.ok) {
+        const d = await resp.json().catch(() => ({}));
+        throw new Error(d.error || `Download failed (${resp.status})`);
+      }
+      const cipherBytes = new Uint8Array(await resp.arrayBuffer());
+      const keyVer = entry.keyVersion || 1;
+      const fek = await unwrapFileKey(vrk, entry.wrappedFek, entry.entryId, keyVer);
+      const stream = await createDecryptStream(fek, entry.streamHeader, entry.entryId, keyVer);
+
+      const cipherChunkMax = PLAIN_CHUNK_SIZE + SECRETSTREAM_ABYTES;
+      const plainParts: BlobPart[] = [];
+      let offset = 0;
+      let chunkIndex = 0;
+      while (offset < cipherBytes.length) {
+        const end = Math.min(cipherBytes.length, offset + cipherChunkMax);
+        const slice = cipherBytes.subarray(offset, end);
+        const { plaintext } = stream.decryptChunk(slice, chunkIndex);
+        plainParts.push(new Uint8Array(plaintext));
+        offset = end;
+        chunkIndex += 1;
+      }
+      if (!stream.isFinalized()) {
+        throw new Error('Ciphertext truncated: missing authenticated TAG_FINAL');
+      }
+      const mime =
+        entry.mimeCategory === 'image'
+          ? 'image/*'
+          : entry.mimeCategory === 'pdf'
+          ? 'application/pdf'
+          : 'application/octet-stream';
+      return new Blob(plainParts, { type: mime });
+    },
+    [deviceId, volumeKey, vrk]
+  );
+
+  const handleDownloadEntry = useCallback(
+    async (entry: FileEntry) => {
+      try {
+        showToast(`Decrypting ${entry.name}...`, 'info');
+        const blob = await fetchAndDecryptEntry(entry);
+        const url = URL.createObjectURL(blob);
+        const a = document.createElement('a');
+        a.href = url;
+        a.download = entry.name;
+        document.body.appendChild(a);
+        a.click();
+        document.body.removeChild(a);
+        setTimeout(() => URL.revokeObjectURL(url), 10000);
+      } catch (err) {
+        showToast(err instanceof Error ? err.message : 'Decryption failed', 'danger');
+      }
+    },
+    [fetchAndDecryptEntry, showToast]
+  );
 
   const downloadUrl = useCallback(
     (entry: FileEntry, preview = false) => {
       const qs = new URLSearchParams({
         deviceId,
         volumeKey,
-        path: entry.relativePath,
+        fileId: entry.entryId || entry.relativePath,
         ...(preview ? { preview: '1' } : {}),
       });
       return `/api/transfers/download?${qs.toString()}`;
@@ -490,13 +754,7 @@ export const FilesPage: React.FC<Props> = ({
 
   const handleBulkDownload = async () => {
     for (let i = 0; i < selectedFiles.length; i += 1) {
-      const f = selectedFiles[i];
-      const a = document.createElement('a');
-      a.href = downloadUrl(f);
-      a.download = f.name;
-      document.body.appendChild(a);
-      a.click();
-      document.body.removeChild(a);
+      await handleDownloadEntry(selectedFiles[i]);
       if (i < selectedFiles.length - 1) {
         await new Promise((r) => setTimeout(r, 400));
       }
@@ -521,42 +779,46 @@ export const FilesPage: React.FC<Props> = ({
 
   const openPreview = useCallback(
     async (entry: FileEntry) => {
+      if (previewBlobUrl) {
+        URL.revokeObjectURL(previewBlobUrl);
+        setPreviewBlobUrl(null);
+      }
       setPreviewEntry(entry);
       setPreviewText('');
       setPreviewSheets([]);
       setActiveSheetIdx(0);
       setSheetError('');
-      if (isSpreadsheetEntry(entry)) {
-        setSheetLoading(true);
-        try {
-          const qs = new URLSearchParams({ deviceId, volumeKey, path: entry.relativePath, preview: '1' });
-          const res = await fetch(`/api/transfers/download?${qs.toString()}`, { credentials: 'include' });
-          if (!res.ok) throw new Error(`Failed to load spreadsheet (${res.status})`);
-          const buf = await res.arrayBuffer();
-          const XLSX = await import('xlsx');
-          const wb = XLSX.read(buf, { type: 'array' });
-          const parsed = wb.SheetNames.map((name) => {
-            const ws = wb.Sheets[name];
-            const rawRows = XLSX.utils.sheet_to_json<unknown[]>(ws, { header: 1, defval: '' });
-            const rows = rawRows.slice(0, 500).map((r) =>
-              (Array.isArray(r) ? r : []).slice(0, 50).map((cell) => String(cell ?? ''))
-            );
-            return { name, rows };
-          });
-          setPreviewSheets(parsed);
-        } catch (err) {
-          setSheetError(err instanceof Error ? err.message : 'Unable to parse spreadsheet');
-        } finally {
-          setSheetLoading(false);
+      try {
+        const blob = await fetchAndDecryptEntry(entry);
+        if (isSpreadsheetEntry(entry)) {
+          setSheetLoading(true);
+          try {
+            const buf = await blob.arrayBuffer();
+            const XLSX = await import('xlsx');
+            const wb = XLSX.read(buf, { type: 'array' });
+            const parsed = wb.SheetNames.map((name) => {
+              const ws = wb.Sheets[name];
+              const rawRows = XLSX.utils.sheet_to_json<unknown[]>(ws, { header: 1, defval: '' });
+              const rows = rawRows.slice(0, 500).map((r) =>
+                (Array.isArray(r) ? r : []).slice(0, 50).map((cell) => String(cell ?? ''))
+              );
+              return { name, rows };
+            });
+            setPreviewSheets(parsed);
+          } finally {
+            setSheetLoading(false);
+          }
+        } else if (isTextLikeEntry(entry)) {
+          const txt = await blob.text();
+          setPreviewText(txt.slice(0, 80000));
+        } else {
+          setPreviewBlobUrl(URL.createObjectURL(blob));
         }
-      } else if (isTextLikeEntry(entry)) {
-        const qs = new URLSearchParams({ deviceId, volumeKey, path: entry.relativePath, preview: '1' });
-        const res = await fetch(`/api/transfers/download?${qs.toString()}`, { credentials: 'include' });
-        const txt = await res.text();
-        setPreviewText(txt.slice(0, 80000));
+      } catch (err) {
+        setSheetError(err instanceof Error ? err.message : 'Unable to decrypt preview');
       }
     },
-    [deviceId, volumeKey]
+    [fetchAndDecryptEntry, previewBlobUrl]
   );
 
   const handleOpenEntry = useCallback(
@@ -1111,7 +1373,7 @@ export const FilesPage: React.FC<Props> = ({
                         entry={e}
                         isOnline={isOnline}
                         selected={selected.has(e.relativePath)}
-                        downloadUrl={downloadUrl(e)}
+                        onDownload={handleDownloadEntry}
                         onToggleSelect={handleToggleSelect}
                         onOpen={handleOpenEntry}
                         onShare={handleShareEntry}
@@ -1134,7 +1396,7 @@ export const FilesPage: React.FC<Props> = ({
                     entry={e}
                     isOnline={isOnline}
                     selected={selected.has(e.relativePath)}
-                    downloadUrl={downloadUrl(e)}
+                    onDownload={handleDownloadEntry}
                     onToggleSelect={handleToggleSelect}
                     onOpen={handleOpenEntry}
                     onShare={handleShareEntry}
@@ -1180,8 +1442,7 @@ export const FilesPage: React.FC<Props> = ({
                           deviceId={deviceId}
                           isOnline={isOnline}
                           selected={selected.has(e.relativePath)}
-                          downloadUrl={downloadUrl(e)}
-                          previewUrl={downloadUrl(e, true)}
+                          onDownload={handleDownloadEntry}
                           onToggleSelect={handleToggleSelect}
                           onOpen={handleOpenEntry}
                           onShare={handleShareEntry}
@@ -1216,8 +1477,7 @@ export const FilesPage: React.FC<Props> = ({
                         deviceId={deviceId}
                         isOnline={isOnline}
                         selected={selected.has(e.relativePath)}
-                        downloadUrl={downloadUrl(e)}
-                        previewUrl={downloadUrl(e, true)}
+                        onDownload={handleDownloadEntry}
                         onToggleSelect={handleToggleSelect}
                         onOpen={handleOpenEntry}
                         onShare={handleShareEntry}
@@ -1304,10 +1564,10 @@ export const FilesPage: React.FC<Props> = ({
                   Next
                   <ChevronRight size={16} strokeWidth={1.75} />
                 </Button>
-                <a href={downloadUrl(previewEntry)} className="c-btn c-btn--primary c-btn--sm">
+                <Button variant="primary" size="sm" onClick={() => handleDownloadEntry(previewEntry)}>
                   <Download size={14} strokeWidth={1.75} />
-                  Download
-                </a>
+                  Decrypt &amp; Download
+                </Button>
               </div>
             </div>
 
@@ -1351,45 +1611,35 @@ export const FilesPage: React.FC<Props> = ({
                 </button>
               )}
 
-              {isImagePreview(previewEntry) && (
+              {isImagePreview(previewEntry) && previewBlobUrl && (
                 <img
-                  src={downloadUrl(previewEntry, true)}
+                  src={previewBlobUrl}
                   alt={previewEntry.name}
                   style={{ maxWidth: '100%', maxHeight: '100%', objectFit: 'contain', borderRadius: 8 }}
                 />
               )}
-              {isVideoPreview(previewEntry) && (
+              {isVideoPreview(previewEntry) && previewBlobUrl && (
                 <video
                   key={previewEntry.relativePath}
-                  src={downloadUrl(previewEntry, true)}
+                  src={previewBlobUrl}
                   controls
                   autoPlay
                   style={{ maxWidth: '100%', maxHeight: '100%', width: '100%', borderRadius: 8 }}
                 />
               )}
-              {isAudioEntry(previewEntry) && (
+              {isAudioEntry(previewEntry) && previewBlobUrl && (
                 <Card elevated style={{ maxWidth: 460, width: '100%', textAlign: 'center', display: 'flex', flexDirection: 'column', gap: 14 }}>
                   <div style={{ fontWeight: 600, fontSize: '1rem' }}>{previewEntry.name}</div>
-                  <audio key={previewEntry.relativePath} src={downloadUrl(previewEntry, true)} controls autoPlay style={{ width: '100%' }} />
+                  <audio key={previewEntry.relativePath} src={previewBlobUrl} controls autoPlay style={{ width: '100%' }} />
                 </Card>
               )}
-              {isPdfEntry(previewEntry) && (
+              {isPdfEntry(previewEntry) && previewBlobUrl && (
                 <div style={{ width: '100%', height: '100%', display: 'flex', flexDirection: 'column', gap: 10 }}>
                   <iframe
-                    src={downloadUrl(previewEntry, true)}
+                    src={previewBlobUrl}
                     title={previewEntry.name}
                     style={{ width: '100%', flex: 1, minHeight: 0, border: 'none', borderRadius: 8, background: '#fff' }}
                   />
-                  <div style={{ display: 'flex', justifyContent: 'center' }}>
-                    <a
-                      href={downloadUrl(previewEntry, true)}
-                      target="_blank"
-                      rel="noopener noreferrer"
-                      className="c-btn c-btn--secondary c-btn--sm"
-                    >
-                      Open PDF in New Tab
-                    </a>
-                  </div>
                 </div>
               )}
               {isSpreadsheetEntry(previewEntry) && (

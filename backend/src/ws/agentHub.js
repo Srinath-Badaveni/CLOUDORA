@@ -438,11 +438,16 @@ export function createAgentWss() {
         if (['internal', 'microsd'].includes(volumeKey) && batch.length > 0) {
           const cacheCol = await col('file_metadata_cache');
           const now = new Date();
-          const ops = batch.map((e) => {
+          const ops = [];
+          for (const e of batch) {
             const rel = String(e.relativePath || '').replace(/^\/+/, '');
+            // Never overwrite E2EE vault metadata or store plaintext names for .clde objects
+            if (rel.startsWith('.cloudora-vault/') || rel.endsWith('.clde')) {
+              continue;
+            }
             const parent = rel.includes('/') ? rel.slice(0, rel.lastIndexOf('/')) : '';
             const id = `${authedDeviceId}:${volumeKey}:${rel}`;
-            return {
+            ops.push({
               updateOne: {
                 filter: { id },
                 update: {
@@ -450,6 +455,8 @@ export function createAgentWss() {
                     id,
                     device_id: authedDeviceId,
                     volume_key: volumeKey,
+                    entry_id: rel,
+                    parent_id: parent || 'root',
                     relative_path: rel,
                     parent_path: parent,
                     name: String(e.name || ''),
@@ -457,14 +464,15 @@ export function createAgentWss() {
                     size: Number(e.size || 0),
                     modified_at: e.modifiedAt ? new Date(e.modifiedAt) : now,
                     mime_category: String(e.mimeCategory || 'file'),
+                    encryption_version: 'legacy',
                     cached_at: now,
                     sync_id: syncId,
                   },
                 },
                 upsert: true,
               },
-            };
-          });
+            });
+          }
           if (ops.length > 0) {
             await cacheCol.bulkWrite(ops, { ordered: false });
           }
@@ -480,6 +488,7 @@ export function createAgentWss() {
           await cacheCol.deleteMany({
             device_id: authedDeviceId,
             volume_key: volumeKey,
+            encryption_version: { $ne: 'e2ee-v1' },
             sync_id: { $ne: syncId },
           });
           const devicesCol = await col('devices');

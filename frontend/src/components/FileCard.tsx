@@ -3,7 +3,10 @@ import {
   Archive, Download, Eye, File, FileText, Image as ImageIcon,
   MoreHorizontal, Move, Music, Pencil, Play, Share2, Trash2, Video,
 } from 'lucide-react';
+import { Lock } from 'lucide-react';
 import { formatBytes } from '../api/client';
+import { decryptThumbnail } from '../crypto/e2ee';
+import { useVault } from '../crypto/vaultContext';
 import { FileEntry } from '../types';
 
 const IMAGE_EXTS = /\.(jpe?g|png|gif|webp|bmp|svg|avif|heic|heif)$/i;
@@ -56,8 +59,7 @@ interface FileCardProps {
   deviceId: string;
   isOnline: boolean;
   selected: boolean;
-  downloadUrl: string;
-  previewUrl: string;
+  onDownload: (entry: FileEntry) => void;
   onToggleSelect: (path: string, checked: boolean) => void;
   onOpen: (entry: FileEntry) => void;
   onShare: (entry: FileEntry) => void;
@@ -73,8 +75,7 @@ export const FileCard: React.FC<FileCardProps> = React.memo(
     deviceId,
     isOnline,
     selected,
-    downloadUrl,
-    previewUrl,
+    onDownload,
     onToggleSelect,
     onOpen,
     onShare,
@@ -86,15 +87,41 @@ export const FileCard: React.FC<FileCardProps> = React.memo(
     const isImage = isImageEntry(entry);
     const isVideo = isVideoEntry(entry);
     const isMedia = isImage || isVideo;
-
-    const thumbSrc = `/api/files/thumbnail?deviceId=${encodeURIComponent(deviceId)}&volumeKey=${encodeURIComponent(entry.volumeKey)}&path=${encodeURIComponent(entry.relativePath)}`;
-    const [imgStage, setImgStage] = useState<'thumb' | 'preview' | 'failed'>('thumb');
+    const { vrk } = useVault();
+    const [thumbObjUrl, setThumbObjUrl] = useState<string | null>(null);
+    const [imgStage, setImgStage] = useState<'thumb' | 'failed'>('thumb');
 
     useEffect(() => {
+      let cancelled = false;
+      let createdUrl: string | null = null;
+      if (!isMedia || !vrk || !entry.entryId || entry.encryptionVersion !== 'e2ee-v1') {
+        setThumbObjUrl(null);
+        return;
+      }
       setImgStage('thumb');
-    }, [thumbSrc, isOnline]);
-
-    const activeSrc = imgStage === 'thumb' ? thumbSrc : previewUrl;
+      const qs = new URLSearchParams({
+        deviceId,
+        volumeKey: entry.volumeKey,
+        entryId: entry.entryId,
+      });
+      fetch(`/api/files/thumbnail?${qs.toString()}`, { credentials: 'include' })
+        .then(async (r) => {
+          if (!r.ok) throw new Error('no thumb');
+          const d = await r.json();
+          if (!d.encryptedThumb) throw new Error('empty');
+          const bytes = await decryptThumbnail(vrk, d.encryptedThumb, entry.entryId!);
+          const blob = new Blob([new Uint8Array(bytes)], { type: 'image/jpeg' });
+          createdUrl = URL.createObjectURL(blob);
+          if (!cancelled) setThumbObjUrl(createdUrl);
+        })
+        .catch(() => {
+          if (!cancelled) setImgStage('failed');
+        });
+      return () => {
+        cancelled = true;
+        if (createdUrl) URL.revokeObjectURL(createdUrl);
+      };
+    }, [deviceId, entry.volumeKey, entry.entryId, entry.encryptionVersion, isMedia, vrk]);
 
     return (
       <article className={`c-file-card ${selected ? 'is-selected' : ''}`}>
@@ -129,25 +156,38 @@ export const FileCard: React.FC<FileCardProps> = React.memo(
             }}
           />
 
-          {isMedia && isOnline && imgStage !== 'failed' ? (
+          {isMedia && thumbObjUrl && imgStage !== 'failed' ? (
             <img
-              src={activeSrc}
+              src={thumbObjUrl}
               alt={entry.name}
               width={240}
               height={180}
               loading="lazy"
               decoding="async"
               sizes="(max-width: 600px) 160px, 240px"
-              onError={() => {
-                if (imgStage === 'thumb' && isImage) {
-                  setImgStage('preview');
-                } else {
-                  setImgStage('failed');
-                }
-              }}
+              onError={() => setImgStage('failed')}
             />
           ) : (
             <EntryTypeIcon entry={entry} size={42} />
+          )}
+          {entry.encryptionVersion === 'e2ee-v1' && (
+            <span
+              title="End-to-End Encrypted"
+              style={{
+                position: 'absolute',
+                top: 10,
+                right: 10,
+                zIndex: 5,
+                background: 'rgba(12, 10, 20, 0.72)',
+                borderRadius: 6,
+                padding: '3px 5px',
+                display: 'inline-flex',
+                alignItems: 'center',
+                color: '#34D399',
+              }}
+            >
+              <Lock size={11} strokeWidth={2} />
+            </span>
           )}
 
           {isVideo && (
@@ -202,14 +242,15 @@ export const FileCard: React.FC<FileCardProps> = React.memo(
                   >
                     <Eye size={14} strokeWidth={1.75} />
                   </button>
-                  <a
-                    href={downloadUrl}
+                  <button
+                    type="button"
                     aria-label="Download"
-                    title="Download"
+                    title="Decrypt & Download"
+                    onClick={() => onDownload(entry)}
                     style={hoverIconBtnStyle}
                   >
                     <Download size={14} strokeWidth={1.75} />
-                  </a>
+                  </button>
                   <button
                     type="button"
                     aria-label="Share"

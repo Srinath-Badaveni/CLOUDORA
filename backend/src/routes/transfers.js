@@ -1,5 +1,4 @@
 import crypto from 'crypto';
-import path from 'path';
 import { Router } from 'express';
 import { col } from '../db/mongo.js';
 import { requireAuth } from '../middleware/auth.js';
@@ -15,69 +14,8 @@ import {
 import { MSG } from '../ws/protocol.js';
 
 const router = Router();
-const CHUNK_SIZE = 4 * 1024 * 1024;
-
-const MIME_MAP = {
-  '.png': 'image/png',
-  '.jpg': 'image/jpeg',
-  '.jpeg': 'image/jpeg',
-  '.gif': 'image/gif',
-  '.webp': 'image/webp',
-  '.bmp': 'image/bmp',
-  '.svg': 'image/svg+xml',
-  '.avif': 'image/avif',
-  '.heic': 'image/heic',
-  '.mp4': 'video/mp4',
-  '.webm': 'video/webm',
-  '.mkv': 'video/x-matroska',
-  '.mov': 'video/quicktime',
-  '.avi': 'video/x-msvideo',
-  '.3gp': 'video/3gpp',
-  '.mp3': 'audio/mpeg',
-  '.wav': 'audio/wav',
-  '.ogg': 'audio/ogg',
-  '.m4a': 'audio/mp4',
-  '.flac': 'audio/flac',
-  '.aac': 'audio/aac',
-  '.pdf': 'application/pdf',
-  '.txt': 'text/plain; charset=utf-8',
-  '.log': 'text/plain; charset=utf-8',
-  '.md': 'text/markdown; charset=utf-8',
-  '.json': 'application/json; charset=utf-8',
-  '.csv': 'text/csv; charset=utf-8',
-  '.xml': 'application/xml; charset=utf-8',
-  '.yaml': 'text/plain; charset=utf-8',
-  '.yml': 'text/plain; charset=utf-8',
-  '.html': 'text/html; charset=utf-8',
-  '.htm': 'text/html; charset=utf-8',
-  '.css': 'text/css; charset=utf-8',
-  '.js': 'text/javascript; charset=utf-8',
-  '.ts': 'text/plain; charset=utf-8',
-  '.tsx': 'text/plain; charset=utf-8',
-  '.jsx': 'text/plain; charset=utf-8',
-  '.kt': 'text/plain; charset=utf-8',
-  '.java': 'text/plain; charset=utf-8',
-  '.py': 'text/plain; charset=utf-8',
-  '.sh': 'text/plain; charset=utf-8',
-  '.sql': 'text/plain; charset=utf-8',
-  '.ini': 'text/plain; charset=utf-8',
-  '.conf': 'text/plain; charset=utf-8',
-  '.doc': 'application/msword',
-  '.docx': 'application/vnd.openxmlformats-officedocument.wordprocessingml.document',
-  '.xls': 'application/vnd.ms-excel',
-  '.xlsx': 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet',
-  '.ppt': 'application/vnd.ms-powerpoint',
-  '.pptx': 'application/vnd.openxmlformats-officedocument.presentationml.presentation',
-  '.zip': 'application/zip',
-  '.rar': 'application/vnd.rar',
-  '.7z': 'application/x-7z-compressed',
-  '.apk': 'application/vnd.android.package-archive',
-};
-
-function getMimeType(filename) {
-  const ext = path.extname(filename).toLowerCase();
-  return MIME_MAP[ext] || 'application/octet-stream';
-}
+// 4 MiB plaintext chunk + 17B crypto_secretstream_xchacha20poly1305 overhead = 4,194,321 bytes
+const CHUNK_SIZE = 4 * 1024 * 1024 + 17;
 
 router.get('/', requireAuth, async (req, res) => {
   try {
@@ -93,19 +31,28 @@ router.get('/', requireAuth, async (req, res) => {
   }
 });
 
+// Single-stream E2EE upload endpoint (ciphertext only)
 router.post('/upload', requireAuth, async (req, res) => {
   const deviceId = String(req.query.deviceId || '');
   const volumeKey = String(req.query.volumeKey || 'internal');
-  const targetDir = String(req.query.targetDir || '').replace(/^\/+/, '');
-  const fileName = String(req.query.fileName || 'upload.bin');
+  const fileId = String(req.query.fileId || '');
+  const parentId = String(req.query.parentId || 'root');
+  const encryptionVersion = String(req.query.encryptionVersion || req.headers['x-cloudora-e2ee'] || '');
+  const wrappedFek = String(req.headers['x-cloudora-wrapped-fek'] || req.query.wrappedFek || '');
+  const streamHeader = String(req.headers['x-cloudora-stream-header'] || req.query.streamHeader || '');
+  const encryptedMeta = String(req.headers['x-cloudora-encrypted-meta'] || req.query.encryptedMeta || '');
+  const keyVersion = Number(req.headers['x-cloudora-key-version'] || req.query.keyVersion || 1);
   const totalSize = Number(req.headers['content-length'] || req.query.totalSize || 0);
   const expectedSha256 = req.query.sha256 ? String(req.query.sha256).toLowerCase() : null;
 
   if (!deviceId || !['internal', 'microsd'].includes(volumeKey)) {
     return res.status(400).json({ error: 'Valid deviceId and volumeKey are required' });
   }
-  if (targetDir.includes('..') || targetDir.includes('\0')) {
-    return res.status(400).json({ error: 'Invalid targetDir' });
+  if (encryptionVersion !== 'e2ee-v1' || !fileId || !wrappedFek || !streamHeader || !encryptedMeta) {
+    return res.status(400).json({ error: 'E2EE envelope required: plaintext uploads are forbidden' });
+  }
+  if (!/^[a-zA-Z0-9_-]{8,128}$/.test(fileId)) {
+    return res.status(400).json({ error: 'Invalid opaque fileId' });
   }
 
   const devicesCol = await col('devices');
@@ -115,6 +62,7 @@ router.post('/upload', requireAuth, async (req, res) => {
   if (!isDeviceConnected(deviceId)) return res.status(503).json({ error: 'Device is offline' });
 
   const transferId = crypto.randomUUID();
+  const opaqueStorageName = `${fileId}.clde`;
   const transfersCol = await col('transfers');
   await transfersCol.insertOne({
     id: transferId,
@@ -122,8 +70,13 @@ router.post('/upload', requireAuth, async (req, res) => {
     device_id: deviceId,
     volume_key: volumeKey,
     direction: 'upload',
-    file_name: fileName,
-    relative_path: targetDir,
+    file_id: fileId,
+    parent_id: parentId,
+    encryption_version: 'e2ee-v1',
+    key_version: keyVersion,
+    wrapped_fek: wrappedFek,
+    stream_header: streamHeader,
+    encrypted_meta: encryptedMeta,
     total_size: totalSize,
     bytes_transferred: 0,
     sha256: null,
@@ -138,8 +91,8 @@ router.post('/upload', requireAuth, async (req, res) => {
       type: MSG.UPLOAD_START,
       transferId,
       volumeKey,
-      targetDir,
-      fileName,
+      targetDir: '.cloudora-vault',
+      fileName: opaqueStorageName,
       totalSize,
       expectedSha256,
       chunkSize: CHUNK_SIZE,
@@ -199,6 +152,32 @@ router.post('/upload', requireAuth, async (req, res) => {
       throw new Error(completeAck.error || 'Device failed to finalize file');
     }
 
+    const cacheCol = await col('file_metadata_cache');
+    const now = new Date();
+    await cacheCol.updateOne(
+      { id: `${deviceId}:${volumeKey}:${fileId}` },
+      {
+        $set: {
+          id: `${deviceId}:${volumeKey}:${fileId}`,
+          device_id: deviceId,
+          volume_key: volumeKey,
+          entry_id: fileId,
+          parent_id: parentId,
+          relative_path: completeAck.relativePath,
+          is_dir: false,
+          size: Number(completeAck.size || totalSize),
+          modified_at: now,
+          encryption_version: 'e2ee-v1',
+          key_version: keyVersion,
+          wrapped_fek: wrappedFek,
+          stream_header: streamHeader,
+          encrypted_meta: encryptedMeta,
+          cached_at: now,
+        },
+      },
+      { upsert: true }
+    );
+
     await transfersCol.updateOne(
       { id: transferId },
       {
@@ -206,9 +185,8 @@ router.post('/upload', requireAuth, async (req, res) => {
           status: 'completed',
           bytes_transferred: completeAck.size,
           sha256: completeAck.sha256,
-          relative_path: completeAck.relativePath,
-          file_name: completeAck.fileName,
-          updated_at: new Date(),
+          storage_path: completeAck.relativePath,
+          updated_at: now,
         },
       }
     );
@@ -216,18 +194,19 @@ router.post('/upload', requireAuth, async (req, res) => {
     await logAudit({
       userId: req.session.userId,
       deviceId,
-      eventType: 'FILE_UPLOADED',
+      eventType: 'E2EE_FILE_UPLOADED',
       ipAddress: req.ip,
-      details: { volumeKey, path: completeAck.relativePath, size: completeAck.size, sha256: completeAck.sha256 },
+      details: { volumeKey, fileId, keyVersion, size: completeAck.size },
     });
 
     return res.status(201).json({
       ok: true,
       transferId,
-      fileName: completeAck.fileName,
+      fileId,
       relativePath: completeAck.relativePath,
       size: completeAck.size,
       sha256: completeAck.sha256,
+      encryptionVersion: 'e2ee-v1',
     });
   } catch (err) {
     await transfersCol.updateOne(
@@ -238,14 +217,21 @@ router.post('/upload', requireAuth, async (req, res) => {
   }
 });
 
-export async function streamFileFromDevice({ res, userId, deviceId, volumeKey, relPath, preview = false, ip }) {
+export async function streamFileFromDevice({
+  res,
+  userId,
+  deviceId,
+  volumeKey,
+  relPath,
+  fileId = null,
+  e2eeMeta = null,
+  ip,
+}) {
   if (!isDeviceConnected(deviceId)) {
     return res.status(503).json({ error: 'Device is offline' });
   }
 
   const transferId = crypto.randomUUID();
-  const fileName = path.basename(relPath);
-  const mime = getMimeType(fileName);
   const transfersCol = await col('transfers');
 
   await transfersCol.insertOne({
@@ -254,8 +240,8 @@ export async function streamFileFromDevice({ res, userId, deviceId, volumeKey, r
     device_id: deviceId,
     volume_key: volumeKey,
     direction: 'download',
-    file_name: fileName,
-    relative_path: relPath,
+    file_id: fileId || 'opaque',
+    encryption_version: e2eeMeta ? 'e2ee-v1' : 'legacy',
     total_size: 0,
     bytes_transferred: 0,
     sha256: null,
@@ -275,13 +261,18 @@ export async function streamFileFromDevice({ res, userId, deviceId, volumeKey, r
       onChunk: (header, payload) => {
         if (!headersSent) {
           headersSent = true;
-          res.setHeader('Content-Type', mime);
+          res.setHeader('Content-Type', 'application/octet-stream');
           if (header.totalSize) {
             res.setHeader('Content-Length', String(header.totalSize));
           }
-          const disposition = preview ? 'inline' : 'attachment';
-          res.setHeader('Content-Disposition', `${disposition}; filename="${encodeURIComponent(fileName)}"`);
           res.setHeader('X-Content-Type-Options', 'nosniff');
+          if (e2eeMeta) {
+            res.setHeader('X-Cloudora-E2EE', 'e2ee-v1');
+            res.setHeader('X-Cloudora-File-Id', e2eeMeta.fileId || '');
+            res.setHeader('X-Cloudora-Wrapped-Fek', e2eeMeta.wrappedFek || '');
+            res.setHeader('X-Cloudora-Stream-Header', e2eeMeta.streamHeader || '');
+            res.setHeader('X-Cloudora-Key-Version', String(e2eeMeta.keyVersion || 1));
+          }
         }
         bytesSent += payload.length;
         res.write(payload);
@@ -289,7 +280,7 @@ export async function streamFileFromDevice({ res, userId, deviceId, volumeKey, r
       onComplete: async (msg) => {
         cleanup();
         if (!headersSent) {
-          res.setHeader('Content-Type', mime);
+          res.setHeader('Content-Type', 'application/octet-stream');
           res.setHeader('Content-Length', '0');
         }
         res.end();
@@ -309,9 +300,9 @@ export async function streamFileFromDevice({ res, userId, deviceId, volumeKey, r
         await logAudit({
           userId,
           deviceId,
-          eventType: 'FILE_DOWNLOADED',
+          eventType: 'E2EE_FILE_DOWNLOADED',
           ipAddress: ip,
-          details: { volumeKey, path: relPath, size: finalBytes },
+          details: { volumeKey, fileId: fileId || 'opaque', size: finalBytes },
         });
         resolve();
       },
@@ -350,13 +341,13 @@ export async function streamFileFromDevice({ res, userId, deviceId, volumeKey, r
 router.get('/download', requireAuth, async (req, res) => {
   const deviceId = String(req.query.deviceId || '');
   const volumeKey = String(req.query.volumeKey || 'internal');
-  const relPath = String(req.query.path || '').replace(/^\/+/, '');
-  const preview = req.query.preview === '1' || req.query.preview === 'true';
+  const fileId = String(req.query.fileId || '');
+  const rawPath = String(req.query.path || '').replace(/^\/+/, '');
 
-  if (!deviceId || !relPath || !['internal', 'microsd'].includes(volumeKey)) {
-    return res.status(400).json({ error: 'deviceId, volumeKey, and path are required' });
+  if (!deviceId || !['internal', 'microsd'].includes(volumeKey) || (!fileId && !rawPath)) {
+    return res.status(400).json({ error: 'deviceId, volumeKey, and fileId (or path) are required' });
   }
-  if (relPath.includes('..') || relPath.includes('\0')) {
+  if (rawPath.includes('..') || rawPath.includes('\0')) {
     return res.status(400).json({ error: 'Invalid path' });
   }
 
@@ -365,13 +356,35 @@ router.get('/download', requireAuth, async (req, res) => {
   if (!own) return res.status(404).json({ error: 'Device not found' });
   if (own.status === 'revoked') return res.status(403).json({ error: 'Device revoked' });
 
+  let storagePath = rawPath;
+  let e2eeMeta = null;
+
+  if (fileId) {
+    const cacheCol = await col('file_metadata_cache');
+    const cached = await cacheCol.findOne({ id: `${deviceId}:${volumeKey}:${fileId}` });
+    if (cached) {
+      storagePath = cached.relative_path || `.cloudora-vault/${fileId}.clde`;
+      if (cached.encryption_version === 'e2ee-v1') {
+        e2eeMeta = {
+          fileId: cached.entry_id,
+          wrappedFek: cached.wrapped_fek,
+          streamHeader: cached.stream_header,
+          keyVersion: cached.key_version || 1,
+        };
+      }
+    } else if (!storagePath) {
+      storagePath = `.cloudora-vault/${fileId}.clde`;
+    }
+  }
+
   return streamFileFromDevice({
     res,
     userId: req.session.userId,
     deviceId,
     volumeKey,
-    relPath,
-    preview,
+    relPath: storagePath,
+    fileId: fileId || null,
+    e2eeMeta,
     ip: req.ip,
   });
 });
@@ -391,26 +404,35 @@ router.post('/:id/cancel', requireAuth, async (req, res) => {
   }
 });
 
-// Resumable chunked upload endpoints for large files (Browser -> 4MB HTTP chunks -> Render -> WS -> Redmi)
+// Resumable E2EE chunked upload endpoints (Ciphertext only: Client -> Relay -> Storage Agent)
 router.post('/upload/init', requireAuth, async (req, res) => {
   try {
     const {
       deviceId,
       volumeKey = 'internal',
-      targetDir = '',
-      fileName = 'upload.bin',
+      fileId,
+      parentId = 'root',
+      encryptionVersion,
+      wrappedFek,
+      streamHeader,
+      encryptedMeta,
+      keyVersion = 1,
       totalSize = 0,
       sha256 = null,
       transferId: requestedTransferId = null,
       resume = false,
     } = req.body || {};
+
     if (!deviceId || !['internal', 'microsd'].includes(volumeKey)) {
       return res.status(400).json({ error: 'Valid deviceId and volumeKey are required' });
     }
-    const cleanDir = String(targetDir).replace(/^\/+/, '');
-    if (cleanDir.includes('..') || cleanDir.includes('\0')) {
-      return res.status(400).json({ error: 'Invalid targetDir' });
+    if (encryptionVersion !== 'e2ee-v1' || !fileId || !wrappedFek || !streamHeader || !encryptedMeta) {
+      return res.status(400).json({ error: 'E2EE envelope required: plaintext uploads are forbidden' });
     }
+    if (!/^[a-zA-Z0-9_-]{8,128}$/.test(String(fileId))) {
+      return res.status(400).json({ error: 'Invalid opaque fileId' });
+    }
+
     const devicesCol = await col('devices');
     const own = await devicesCol.findOne({ id: deviceId, user_id: req.session.userId });
     if (!own) return res.status(404).json({ error: 'Device not found' });
@@ -437,6 +459,8 @@ router.post('/upload/init', requireAuth, async (req, res) => {
       }
     }
 
+    const opaqueStorageName = `${fileId}.clde`;
+
     if (!transferId) {
       transferId = crypto.randomUUID();
       await transfersCol.insertOne({
@@ -445,8 +469,13 @@ router.post('/upload/init', requireAuth, async (req, res) => {
         device_id: deviceId,
         volume_key: volumeKey,
         direction: 'upload',
-        file_name: String(fileName),
-        relative_path: cleanDir,
+        file_id: String(fileId),
+        parent_id: String(parentId),
+        encryption_version: 'e2ee-v1',
+        key_version: Number(keyVersion),
+        wrapped_fek: String(wrappedFek),
+        stream_header: String(streamHeader),
+        encrypted_meta: String(encryptedMeta),
         total_size: Number(totalSize || 0),
         bytes_transferred: 0,
         sha256: sha256 ? String(sha256).toLowerCase() : null,
@@ -461,8 +490,8 @@ router.post('/upload/init', requireAuth, async (req, res) => {
       type: MSG.UPLOAD_START,
       transferId,
       volumeKey,
-      targetDir: cleanDir,
-      fileName: String(fileName),
+      targetDir: '.cloudora-vault',
+      fileName: opaqueStorageName,
       totalSize: Number(totalSize || 0),
       expectedSha256: sha256 ? String(sha256).toLowerCase() : null,
       chunkSize: CHUNK_SIZE,
@@ -475,6 +504,7 @@ router.post('/upload/init', requireAuth, async (req, res) => {
 
     return res.status(201).json({
       transferId,
+      fileId: String(fileId),
       offset: startAck.offset || 0,
       chunkSize: CHUNK_SIZE,
       resumed: Boolean((startAck.offset || 0) > 0),
@@ -553,6 +583,32 @@ router.post('/upload/finish', requireAuth, async (req, res) => {
       throw new Error(completeAck.error || 'Device failed to finalize file');
     }
 
+    const now = new Date();
+    const cacheCol = await col('file_metadata_cache');
+    await cacheCol.updateOne(
+      { id: `${tr.device_id}:${tr.volume_key}:${tr.file_id}` },
+      {
+        $set: {
+          id: `${tr.device_id}:${tr.volume_key}:${tr.file_id}`,
+          device_id: tr.device_id,
+          volume_key: tr.volume_key,
+          entry_id: tr.file_id,
+          parent_id: tr.parent_id || 'root',
+          relative_path: completeAck.relativePath,
+          is_dir: false,
+          size: Number(completeAck.size || tr.total_size),
+          modified_at: now,
+          encryption_version: 'e2ee-v1',
+          key_version: tr.key_version || 1,
+          wrapped_fek: tr.wrapped_fek,
+          stream_header: tr.stream_header,
+          encrypted_meta: tr.encrypted_meta,
+          cached_at: now,
+        },
+      },
+      { upsert: true }
+    );
+
     await transfersCol.updateOne(
       { id: transferId },
       {
@@ -560,9 +616,8 @@ router.post('/upload/finish', requireAuth, async (req, res) => {
           status: 'completed',
           bytes_transferred: completeAck.size,
           sha256: completeAck.sha256,
-          relative_path: completeAck.relativePath,
-          file_name: completeAck.fileName,
-          updated_at: new Date(),
+          storage_path: completeAck.relativePath,
+          updated_at: now,
         },
       }
     );
@@ -570,18 +625,19 @@ router.post('/upload/finish', requireAuth, async (req, res) => {
     await logAudit({
       userId: req.session.userId,
       deviceId: tr.device_id,
-      eventType: 'FILE_UPLOADED',
+      eventType: 'E2EE_FILE_UPLOADED',
       ipAddress: req.ip,
-      details: { volumeKey: tr.volume_key, path: completeAck.relativePath, size: completeAck.size, sha256: completeAck.sha256 },
+      details: { volumeKey: tr.volume_key, fileId: tr.file_id, keyVersion: tr.key_version, size: completeAck.size },
     });
 
     return res.status(201).json({
       ok: true,
       transferId,
-      fileName: completeAck.fileName,
+      fileId: tr.file_id,
       relativePath: completeAck.relativePath,
       size: completeAck.size,
       sha256: completeAck.sha256,
+      encryptionVersion: 'e2ee-v1',
     });
   } catch (err) {
     await transfersCol.updateOne(

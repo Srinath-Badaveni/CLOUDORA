@@ -1,7 +1,7 @@
 import React, { Suspense, lazy, useCallback, useEffect, useState } from 'react';
 import {
   ArrowUpDown, ChevronLeft, ChevronRight, Clock, Download, FolderOpen, Home,
-  LayoutDashboard, LogOut, Moon, RefreshCw, Search, Settings, Share2,
+  LayoutDashboard, Lock, LogOut, Moon, RefreshCw, Search, Settings, Share2, ShieldCheck,
   Smartphone, Sun, Upload, User as UserIcon, Wifi, WifiOff,
 } from 'lucide-react';
 import { apiFetch } from './api/client';
@@ -9,8 +9,11 @@ import { Button, IconButton } from './components/Button';
 import { Card, StatusPill } from './components/Card';
 import { CommandPalette } from './components/CommandPalette';
 import { Skeleton } from './components/Skeleton';
+import { VaultBanner } from './components/VaultBanner';
+import { useVault, VaultProvider } from './crypto/vaultContext';
 import { usePwa } from './hooks/usePwa';
 import { AuthPage } from './pages/AuthPage';
+import { ShareUnlockPage } from './pages/ShareUnlockPage';
 import { applyThemeMode, getInitialThemeMode, ThemeMode } from './tokens';
 import { Device, FileEntry, TransferRecord, User } from './types';
 
@@ -63,7 +66,31 @@ const PageFallback: React.FC = () => (
   </Card>
 );
 
+const E2eeStatusPill: React.FC = () => {
+  const { status } = useVault();
+  if (status === 'unlocked') {
+    return (
+      <StatusPill tone="ok">
+        <ShieldCheck size={12} strokeWidth={1.75} />
+        E2EE Active
+      </StatusPill>
+    );
+  }
+  return (
+    <StatusPill tone={status === 'revoked' ? 'danger' : 'warn'}>
+      <Lock size={12} strokeWidth={1.75} />
+      {status === 'pending_approval' ? 'Pending Approval' : status === 'revoked' ? 'Revoked' : 'Vault Locked'}
+    </StatusPill>
+  );
+};
+
 export const App: React.FC = () => {
+  const hashRoute = window.location.hash || '';
+  if (hashRoute.startsWith('#/share/')) {
+    const raw = hashRoute.slice('#/share/'.length);
+    const [tokenPart, fragPart] = raw.split('#k=');
+    return <ShareUnlockPage token={decodeURIComponent(tokenPart || '')} fragmentSecret={fragPart || ''} />;
+  }
   const [user, setUser] = useState<User | null>(null);
   const [checkingAuth, setCheckingAuth] = useState(true);
   const [tab, setTab] = useState<Tab>('dashboard');
@@ -175,6 +202,88 @@ export const App: React.FC = () => {
   if (!user) {
     return <AuthPage onAuthed={(u) => setUser(u)} />;
   }
+
+  return (
+    <VaultProvider userId={user.id}>
+      <AppAuthed
+        user={user}
+        setUser={setUser}
+        tab={tab}
+        setTab={setTab}
+        railCollapsed={railCollapsed}
+        setRailCollapsed={setRailCollapsed}
+        cmdOpen={cmdOpen}
+        setCmdOpen={setCmdOpen}
+        avatarMenuOpen={avatarMenuOpen}
+        setAvatarMenuOpen={setAvatarMenuOpen}
+        themeMode={themeMode}
+        cycleTheme={cycleTheme}
+        handleSetTheme={handleSetTheme}
+        pendingCmdAction={pendingCmdAction}
+        setPendingCmdAction={setPendingCmdAction}
+        devices={devices}
+        recentFiles={recentFiles}
+        transfers={transfers}
+        filesTarget={filesTarget}
+        setFilesTarget={setFilesTarget}
+        loadData={loadData}
+        handleLogout={handleLogout}
+        pwa={pwa}
+      />
+    </VaultProvider>
+  );
+};
+
+interface AppAuthedProps {
+  user: User;
+  setUser: React.Dispatch<React.SetStateAction<User | null>>;
+  tab: Tab;
+  setTab: React.Dispatch<React.SetStateAction<Tab>>;
+  railCollapsed: boolean;
+  setRailCollapsed: React.Dispatch<React.SetStateAction<boolean>>;
+  cmdOpen: boolean;
+  setCmdOpen: React.Dispatch<React.SetStateAction<boolean>>;
+  avatarMenuOpen: boolean;
+  setAvatarMenuOpen: React.Dispatch<React.SetStateAction<boolean>>;
+  themeMode: ThemeMode;
+  cycleTheme: () => void;
+  handleSetTheme: (next: ThemeMode) => void;
+  pendingCmdAction: { type: 'upload' | 'new-folder'; nonce: number } | null;
+  setPendingCmdAction: React.Dispatch<React.SetStateAction<{ type: 'upload' | 'new-folder'; nonce: number } | null>>;
+  devices: Device[];
+  recentFiles: (FileEntry & { deviceName?: string })[];
+  transfers: TransferRecord[];
+  filesTarget: { deviceId?: string; volume: 'internal' | 'microsd' };
+  setFilesTarget: React.Dispatch<React.SetStateAction<{ deviceId?: string; volume: 'internal' | 'microsd' }>>;
+  loadData: () => Promise<void>;
+  handleLogout: () => Promise<void>;
+  pwa: ReturnType<typeof usePwa>;
+}
+
+const AppAuthed: React.FC<AppAuthedProps> = ({
+  user,
+  tab,
+  setTab,
+  railCollapsed,
+  setRailCollapsed,
+  cmdOpen,
+  setCmdOpen,
+  avatarMenuOpen,
+  setAvatarMenuOpen,
+  themeMode,
+  cycleTheme,
+  handleSetTheme,
+  pendingCmdAction,
+  setPendingCmdAction,
+  devices,
+  recentFiles,
+  transfers,
+  filesTarget,
+  setFilesTarget,
+  loadData,
+  handleLogout,
+  pwa,
+}) => {
 
   const navItems: { id: Tab; label: string; icon: React.ReactNode }[] = [
     { id: 'dashboard', label: 'Overview', icon: <LayoutDashboard size={18} strokeWidth={1.75} /> },
@@ -319,6 +428,8 @@ export const App: React.FC = () => {
               {themeMode === 'light' ? <Sun size={16} strokeWidth={1.75} /> : <Moon size={16} strokeWidth={1.75} />}
             </IconButton>
 
+            <E2eeStatusPill />
+
             {primaryDevice && (
               <StatusPill tone={primaryDevice.status === 'online' ? 'ok' : 'danger'} dot>
                 {primaryDevice.status === 'online' ? <Wifi size={12} strokeWidth={1.75} /> : <WifiOff size={12} strokeWidth={1.75} />}
@@ -409,6 +520,8 @@ export const App: React.FC = () => {
             <IconButton aria-label="Search" onClick={() => setCmdOpen(true)} style={{ width: 36, height: 36 }}>
               <Search size={16} strokeWidth={1.75} />
             </IconButton>
+            <E2eeStatusPill />
+
             {primaryDevice && (
               <StatusPill tone={primaryDevice.status === 'online' ? 'ok' : 'danger'} dot>
                 {primaryDevice.status}
@@ -442,6 +555,8 @@ export const App: React.FC = () => {
               </Button>
             </Card>
           )}
+
+          <VaultBanner />
 
           <Suspense fallback={<PageFallback />}>
             <div key={tab} className="c-page-enter">

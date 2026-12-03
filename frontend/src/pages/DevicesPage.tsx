@@ -1,5 +1,6 @@
-import React, { useState } from 'react';
-import { Check, Copy, Plus, RefreshCw, ShieldAlert, Smartphone, Trash2 } from 'lucide-react';
+import React, { useEffect, useState } from 'react';
+import { Check, Copy, KeyRound, Plus, QrCode, RefreshCw, ShieldAlert, ShieldCheck, Smartphone, Trash2 } from 'lucide-react';
+import QRCode from 'qrcode';
 import { apiFetch, formatBytes, formatTime } from '../api/client';
 import { BottomSheet } from '../components/BottomSheet';
 import { Button, IconButton } from '../components/Button';
@@ -7,6 +8,7 @@ import { Card, StatusPill } from '../components/Card';
 import { EmptyState } from '../components/EmptyState';
 import { ProgressBar } from '../components/StorageRing';
 import { useToast } from '../components/Toast';
+import { useVault } from '../crypto/vaultContext';
 import { Device } from '../types';
 
 interface Props {
@@ -20,7 +22,24 @@ export const DevicesPage: React.FC<Props> = ({ devices, onReload }) => {
   const [copied, setCopied] = useState(false);
   const [error, setError] = useState('');
   const [confirmAction, setConfirmAction] = useState<{ type: 'revoke' | 'delete'; device: Device } | null>(null);
+  const [qrDataUrl, setQrDataUrl] = useState<string>('');
   const { showToast } = useToast();
+  const { status: vaultStatus, identity, keyDevices, keyVersion, approveDevice, revokeAndRotate } = useVault();
+
+  useEffect(() => {
+    if (!identity) return;
+    const payload = JSON.stringify({
+      type: 'cloudora-e2ee-identity-v1',
+      deviceId: identity.deviceId,
+      fingerprint: identity.fingerprint,
+      boxPublicKey: identity.boxPublicKey,
+      signPublicKey: identity.signPublicKey,
+      origin: window.location.origin,
+    });
+    QRCode.toDataURL(payload, { width: 160, margin: 1 })
+      .then(setQrDataUrl)
+      .catch(() => {});
+  }, [identity]);
 
   const handlePair = async (e: React.FormEvent) => {
     e.preventDefault();
@@ -228,6 +247,97 @@ export const DevicesPage: React.FC<Props> = ({ devices, onReload }) => {
           </Card>
         ))
       )}
+
+      <Card>
+        <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', flexWrap: 'wrap', gap: 10, marginBottom: 12 }}>
+          <div style={{ display: 'flex', alignItems: 'center', gap: 8 }}>
+            <KeyRound size={18} color="var(--accent)" />
+            <h3 style={{ margin: 0, fontSize: 'var(--text-base)', fontWeight: 600 }}>
+              E2EE Cryptographic Device Identities (Key v{keyVersion})
+            </h3>
+          </div>
+          <StatusPill tone={vaultStatus === 'unlocked' ? 'ok' : 'warn'}>
+            {vaultStatus === 'unlocked' ? 'Vault Unlocked' : vaultStatus}
+          </StatusPill>
+        </div>
+
+        {identity && (
+          <div style={{ display: 'flex', gap: 16, flexWrap: 'wrap', alignItems: 'center', marginBottom: 16, padding: 12, background: 'var(--surface-2)', borderRadius: 10 }}>
+            {qrDataUrl && (
+              <img src={qrDataUrl} alt="Device E2EE QR Identity" width={110} height={110} style={{ borderRadius: 8, background: '#fff', padding: 4 }} />
+            )}
+            <div style={{ flex: 1, minWidth: 220 }}>
+              <div style={{ fontSize: 'var(--text-xs)', color: 'var(--muted)', display: 'flex', alignItems: 'center', gap: 6 }}>
+                <QrCode size={13} /> This Device Safety Fingerprint (Verify before approving)
+              </div>
+              <div style={{ fontFamily: 'monospace', fontSize: 'var(--text-sm)', fontWeight: 600, marginTop: 4, wordBreak: 'break-all' }}>
+                {identity.fingerprint}
+              </div>
+              <div style={{ fontSize: 'var(--text-xs)', color: 'var(--muted)', marginTop: 4 }}>
+                Device ID: <code>{identity.deviceId}</code>
+              </div>
+            </div>
+          </div>
+        )}
+
+        <div style={{ display: 'flex', flexDirection: 'column', gap: 8 }}>
+          {keyDevices.map((kd) => (
+            <div
+              key={kd.deviceId}
+              style={{
+                display: 'flex',
+                justifyContent: 'space-between',
+                alignItems: 'center',
+                flexWrap: 'wrap',
+                gap: 10,
+                padding: '10px 12px',
+                borderRadius: 10,
+                border: '1px solid var(--border)',
+                background: 'var(--surface)',
+              }}
+            >
+              <div>
+                <div style={{ display: 'flex', alignItems: 'center', gap: 8 }}>
+                  <strong style={{ fontSize: 'var(--text-sm)' }}>{kd.deviceName}</strong>
+                  <StatusPill tone={kd.status === 'trusted' ? 'ok' : kd.status === 'revoked' ? 'danger' : 'warn'} dot>
+                    {kd.status}
+                  </StatusPill>
+                  {kd.deviceId === identity?.deviceId && <StatusPill tone="muted">This Device</StatusPill>}
+                </div>
+                <div style={{ fontSize: 'var(--text-xs)', color: 'var(--muted)', fontFamily: 'monospace', marginTop: 3 }}>
+                  FP: {kd.fingerprint} · v{kd.keyVersion}
+                </div>
+              </div>
+              <div style={{ display: 'flex', gap: 8 }}>
+                {kd.status === 'pending_approval' && vaultStatus === 'unlocked' && (
+                  <Button
+                    variant="primary"
+                    size="sm"
+                    onClick={async () => {
+                      await approveDevice(kd);
+                      showToast(`Approved ${kd.deviceName} & wrapped Vault Key`, 'ok');
+                    }}
+                  >
+                    <ShieldCheck size={14} /> Approve &amp; Wrap Key
+                  </Button>
+                )}
+                {kd.status !== 'revoked' && kd.deviceId !== identity?.deviceId && vaultStatus === 'unlocked' && (
+                  <Button
+                    variant="danger"
+                    size="sm"
+                    onClick={async () => {
+                      await revokeAndRotate(kd.deviceId);
+                      showToast(`Revoked ${kd.deviceName} & rotated Vault Key`, 'info');
+                    }}
+                  >
+                    <ShieldAlert size={14} /> Revoke &amp; Rotate
+                  </Button>
+                )}
+              </div>
+            </div>
+          ))}
+        </div>
+      </Card>
 
       <BottomSheet
         open={Boolean(confirmAction)}

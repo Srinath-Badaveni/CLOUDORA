@@ -14,6 +14,8 @@ const { MicroSdStorageAdapter } = await import('../../android-storage-agent/src/
 const { TransferManager } = await import('../../android-storage-agent/src/transferManager.js');
 const { decodeBinaryFrame, UnsafePathError, safeResolveInside } = await import('../../android-storage-agent/src/utils/pathSecurity.js');
 const { default: WebSocket } = await import('ws');
+const { default: sodium } = await import('libsodium-wrappers-sumo');
+await sodium.ready;
 
 async function runTests() {
   const tmpRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'pocketcloud-test-'));
@@ -146,50 +148,86 @@ async function runTests() {
     assert.equal(devices[0].volumes.length, 2);
     assert.equal(devices[0].volumes[0].writable, true);
 
-    // 7. Create folder on microSD
+    // 7. Create E2EE encrypted folder on microSD metadata
     const folderRes = await fetch(`${baseUrl}/api/files/folder`, {
       method: 'POST',
       headers: { 'Content-Type': 'application/json', Cookie: cookie },
-      body: JSON.stringify({ deviceId, volumeKey: 'microsd', parentPath: '', name: 'Photos' }),
+      body: JSON.stringify({
+        deviceId,
+        volumeKey: 'microsd',
+        parentId: 'root',
+        entryId: 'opaque-folder-photos',
+        encryptedMeta: 'opaque-cipher-meta-folder',
+      }),
     });
     assert.equal(folderRes.status, 201);
-    assert.ok(fs.existsSync(path.join(microSdDir, 'Photos')));
 
-    // 8. Stream upload a 512 KB file to microSD/Photos and verify physical file + SHA-256
-    const payloadBuf = crypto.randomBytes(512 * 1024);
-    const expectedSha = crypto.createHash('sha256').update(payloadBuf).digest('hex');
-
-    const upRes = await fetch(
-      `${baseUrl}/api/transfers/upload?deviceId=${deviceId}&volumeKey=microsd&targetDir=Photos&fileName=sample.bin&sha256=${expectedSha}`,
+    // 8. Verify plaintext upload is REJECTED (never silently falls back)
+    const plainRejectRes = await fetch(
+      `${baseUrl}/api/transfers/upload?deviceId=${deviceId}&volumeKey=microsd&fileName=secret.txt`,
       {
         method: 'POST',
         headers: { Cookie: cookie, 'Content-Type': 'application/octet-stream' },
-        body: payloadBuf,
+        body: Buffer.from('plaintext-secret'),
+      }
+    );
+    assert.equal(plainRejectRes.status, 400);
+
+    // 9. Stream upload an E2EE-encrypted 512 KB file to microSD (.cloudora-vault) and verify opaque ciphertext + SHA-256
+    const payloadBuf = crypto.randomBytes(512 * 1024);
+    const fek = sodium.crypto_secretstream_xchacha20poly1305_keygen();
+    const { state: encState, header } = sodium.crypto_secretstream_xchacha20poly1305_init_push(fek);
+    const fileId = 'file_test_512k';
+    const cipherBuf = Buffer.from(
+      sodium.crypto_secretstream_xchacha20poly1305_push(
+        encState,
+        payloadBuf,
+        sodium.from_string(`chunk:${fileId}:v1:0`),
+        sodium.crypto_secretstream_xchacha20poly1305_TAG_FINAL
+      )
+    );
+    const cipherSha = crypto.createHash('sha256').update(cipherBuf).digest('hex');
+
+    const upRes = await fetch(
+      `${baseUrl}/api/transfers/upload?deviceId=${deviceId}&volumeKey=microsd&fileId=${fileId}&encryptionVersion=e2ee-v1&wrappedFek=wrappedFekB64&streamHeader=${encodeURIComponent(Buffer.from(header).toString('base64url'))}&encryptedMeta=encMetaB64&sha256=${cipherSha}`,
+      {
+        method: 'POST',
+        headers: { Cookie: cookie, 'Content-Type': 'application/octet-stream' },
+        body: cipherBuf,
       }
     );
     assert.equal(upRes.status, 201);
     const upData = await upRes.json();
-    assert.equal(upData.sha256, expectedSha);
-    assert.ok(fs.existsSync(path.join(microSdDir, 'Photos', 'sample.bin')));
+    assert.equal(upData.sha256, cipherSha);
+    assert.ok(fs.existsSync(path.join(microSdDir, '.cloudora-vault', `${fileId}.clde`)));
 
-    // 9. Stream download and verify exact bytes & SHA-256
+    // 10. Stream download ciphertext and decrypt + verify exact plaintext SHA-256
+    const expectedPlainSha = crypto.createHash('sha256').update(payloadBuf).digest('hex');
     const dlRes = await fetch(
-      `${baseUrl}/api/transfers/download?deviceId=${deviceId}&volumeKey=microsd&path=Photos/sample.bin`,
+      `${baseUrl}/api/transfers/download?deviceId=${deviceId}&volumeKey=microsd&fileId=${fileId}`,
       { headers: { Cookie: cookie } }
     );
     assert.equal(dlRes.status, 200);
-    const dlBuf = Buffer.from(await dlRes.arrayBuffer());
-    const dlSha = crypto.createHash('sha256').update(dlBuf).digest('hex');
-    assert.equal(dlSha, expectedSha);
+    const dlCipher = new Uint8Array(await dlRes.arrayBuffer());
+    const decState = sodium.crypto_secretstream_xchacha20poly1305_init_pull(header, fek);
+    const decRes = sodium.crypto_secretstream_xchacha20poly1305_pull(
+      decState,
+      dlCipher,
+      sodium.from_string(`chunk:${fileId}:v1:0`)
+    );
+    assert.ok(decRes);
+    assert.equal(decRes.tag, sodium.crypto_secretstream_xchacha20poly1305_TAG_FINAL);
+    const dlSha = crypto.createHash('sha256').update(Buffer.from(decRes.message)).digest('hex');
+    assert.equal(dlSha, expectedPlainSha);
 
-    // 10. Path traversal check
+    // 11. Path traversal check
     assert.throws(() => safeResolveInside(microSdDir, '../../etc/passwd'), UnsafePathError);
-    const travRes = await fetch(`${baseUrl}/api/files/list?deviceId=${deviceId}&volumeKey=microsd&path=../secret`, {
+    const travRes = await fetch(`${baseUrl}/api/transfers/download?deviceId=${deviceId}&volumeKey=microsd&path=../secret`, {
       headers: { Cookie: cookie },
     });
     assert.equal(travRes.status, 400);
 
-    // 11. Device revocation
+    // 12. Device revocation
     const revRes = await fetch(`${baseUrl}/api/devices/${deviceId}/revoke`, {
       method: 'POST',
       headers: { Cookie: cookie },

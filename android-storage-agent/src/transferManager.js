@@ -23,7 +23,7 @@ export class TransferManager {
     return this.activeUploads.size;
   }
 
-  startUpload({ transferId, volumeKey, targetDir = '', fileName, totalSize, expectedSha256 = null, offset = 0 }) {
+  startUpload({ transferId, volumeKey, targetDir = '', fileName, totalSize, expectedSha256 = null, offset = 0, resume = false }) {
     if (this.activeUploads.size >= this.maxConcurrent && !this.activeUploads.has(transferId)) {
       throw new Error(`Max concurrent transfers (${this.maxConcurrent}) reached`);
     }
@@ -38,7 +38,11 @@ export class TransferManager {
       throw new Error(`${adapter.label} is not writable (status: ${status.status})`);
     }
 
-    const { absPath: finalDirAbs } = safeResolveInside(root, targetDir, { mustExist: true });
+    const isVaultDir = targetDir === '.cloudora-vault';
+    const { absPath: finalDirAbs } = safeResolveInside(root, targetDir, { mustExist: !isVaultDir });
+    if (isVaultDir && !fs.existsSync(finalDirAbs)) {
+      fs.mkdirSync(finalDirAbs, { recursive: true });
+    }
     if (!fs.lstatSync(finalDirAbs).isDirectory()) {
       throw new Error('Target upload path is not a directory');
     }
@@ -50,9 +54,10 @@ export class TransferManager {
     let currentBytes = 0;
     const hash = crypto.createHash('sha256');
 
-    if (offset > 0 && fs.existsSync(tempPath)) {
+    const effectiveOffset = offset > 0 ? offset : (resume ? this.getResumeOffset(transferId, volumeKey) : 0);
+    if (effectiveOffset > 0 && fs.existsSync(tempPath)) {
       const existingSize = fs.statSync(tempPath).size;
-      if (existingSize === offset) {
+      if (existingSize === effectiveOffset) {
         // Re-hash existing .part prefix so final SHA-256 matches full file
         const buf = Buffer.allocUnsafe(Math.min(1024 * 1024, existingSize || 1));
         const rfd = fs.openSync(tempPath, 'r');

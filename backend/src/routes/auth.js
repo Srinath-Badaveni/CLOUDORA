@@ -153,7 +153,20 @@ router.post('/login', authLimiter, async (req, res) => {
           error: 'Two-factor authentication code required',
         });
       }
-      const secret = decryptSecret(user.totp_secret_enc);
+      let secret;
+      try {
+        secret = decryptSecret(user.totp_secret_enc);
+      } catch {
+        await logAudit({
+          userId: user.id,
+          eventType: 'LOGIN_2FA_SECRET_UNREADABLE',
+          ipAddress: req.ip,
+        });
+        return res.status(409).json({
+          error:
+            'Stored 2FA secret cannot be decrypted because SESSION_SECRET changed. Restore the original SESSION_SECRET or set PREVIOUS_SESSION_SECRET in .env.',
+        });
+      }
       if (!verifyTotp(secret, totpCode)) {
         await logAudit({
           userId: user.id,
@@ -309,7 +322,20 @@ router.post('/2fa/disable', requireAuth, async (req, res) => {
     if (!passOk) return res.status(401).json({ error: 'Invalid password' });
 
     if (user.totp_enabled && user.totp_secret_enc) {
-      const secret = decryptSecret(user.totp_secret_enc);
+      let secret;
+      try {
+        secret = decryptSecret(user.totp_secret_enc);
+      } catch {
+        await logAudit({
+          userId: user.id,
+          eventType: 'LOGIN_2FA_SECRET_UNREADABLE',
+          ipAddress: req.ip,
+        });
+        return res.status(409).json({
+          error:
+            'Stored 2FA secret cannot be decrypted because SESSION_SECRET changed. Restore the original SESSION_SECRET or set PREVIOUS_SESSION_SECRET in .env.',
+        });
+      }
       if (!verifyTotp(secret, code)) {
         return res.status(401).json({ error: 'Invalid 2FA code' });
       }

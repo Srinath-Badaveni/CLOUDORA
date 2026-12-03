@@ -9,7 +9,7 @@ interface FileRowProps {
   entry: FileEntry;
   isOnline: boolean;
   selected: boolean;
-  downloadUrl: string;
+  onDownload: (entry: FileEntry) => void;
   onToggleSelect: (path: string, checked: boolean) => void;
   onOpen: (entry: FileEntry) => void;
   onShare: (entry: FileEntry) => void;
@@ -24,7 +24,7 @@ export const FileRow: React.FC<FileRowProps> = React.memo(
     entry,
     isOnline,
     selected,
-    downloadUrl,
+    onDownload,
     onToggleSelect,
     onOpen,
     onShare,
@@ -119,15 +119,15 @@ export const FileRow: React.FC<FileRowProps> = React.memo(
                   </IconButton>
                 )}
                 {!entry.isDir && (
-                  <a
-                    href={downloadUrl}
+                  <IconButton
+                    variant="ghost"
                     aria-label={`Download ${entry.name}`}
-                    title="Download"
-                    className="c-icon-btn c-icon-btn--ghost"
+                    title="Decrypt & Download"
+                    onClick={() => onDownload(entry)}
                     style={{ width: 30, height: 30 }}
                   >
                     <Download size={14} strokeWidth={1.75} />
-                  </a>
+                  </IconButton>
                 )}
                 {!entry.isDir && (
                   <IconButton variant="ghost" aria-label={`Share ${entry.name}`} title="Share" onClick={() => onShare(entry)} style={{ width: 30, height: 30 }}>

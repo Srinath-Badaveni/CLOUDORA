@@ -157,4 +157,23 @@ class ClientPrefs(context: Context) {
             prefs.edit().putStringSet("committed_files_ledger", set).apply()
         }
     }
+
+    fun saveVaultKey(vrkB64: String, keyVersion: Int) {
+        prefs.edit()
+            .putString("e2ee_vrk_b64", vrkB64)
+            .putInt("e2ee_key_version", keyVersion)
+            .apply()
+    }
+
+    fun getVaultKey(): Pair<ByteArray, Int>? {
+        val b64 = prefs.getString("e2ee_vrk_b64", null) ?: return null
+        val ver = prefs.getInt("e2ee_key_version", 1)
+        return runCatching {
+            com.cloudora.client.crypto.E2eeCrypto.fromB64Url(b64) to ver
+        }.getOrNull()
+    }
+
+    fun clearVaultKey() {
+        prefs.edit().remove("e2ee_vrk_b64").remove("e2ee_key_version").apply()
+    }
 }

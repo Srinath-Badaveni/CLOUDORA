@@ -518,14 +518,38 @@ object CloudApiClient {
         deviceId: String,
         volumeKey: String,
         path: String,
+        entryId: String = "",
+        encryptionVersion: String = "legacy",
     ): Result<ByteArray> {
         val base = serverUrl.trim().trimEnd('/')
-        val url = "$base/api/transfers/download?deviceId=${enc(deviceId)}&volumeKey=${enc(volumeKey)}&path=${enc(path)}&preview=1"
+        val url = if (encryptionVersion == "e2ee-v1" && entryId.isNotBlank()) {
+            "$base/api/transfers/download?deviceId=${enc(deviceId)}&volumeKey=${enc(volumeKey)}&fileId=${enc(entryId)}"
+        } else {
+            "$base/api/transfers/download?deviceId=${enc(deviceId)}&volumeKey=${enc(volumeKey)}&path=${enc(path)}&preview=1"
+        }
         return runCatching {
             val req = Request.Builder().url(url).header("Cookie", cookie).get().build()
             http.newCall(req).execute().use { resp ->
                 if (!resp.isSuccessful) throw IllegalStateException("Preview failed (${resp.code})")
-                resp.body?.bytes() ?: ByteArray(0)
+                val rawBytes = resp.body?.bytes() ?: ByteArray(0)
+                if (resp.header("X-Cloudora-E2EE") == "e2ee-v1") {
+                    val vrk = com.cloudora.client.crypto.E2eeCrypto.activeVrk
+                        ?: throw IllegalStateException("E2EE Vault locked: unlock your vault to preview")
+                    val fId = resp.header("X-Cloudora-File-Id").orEmpty().ifBlank { entryId }
+                    val wFek = resp.header("X-Cloudora-Wrapped-Fek").orEmpty()
+                    val sHdr = resp.header("X-Cloudora-Stream-Header").orEmpty()
+                    val kVer = resp.header("X-Cloudora-Key-Version")?.toIntOrNull() ?: 1
+                    com.cloudora.client.crypto.E2eeCrypto.decryptFileBytes(
+                        vrk = vrk,
+                        wrappedFekB64 = wFek,
+                        streamHeaderB64 = sHdr,
+                        fileId = fId,
+                        keyVersion = kVer,
+                        cipherBytes = rawBytes,
+                    )
+                } else {
+                    rawBytes
+                }
             }
         }
     }
@@ -538,14 +562,41 @@ object CloudApiClient {
         volumeKey: String,
         path: String,
         destUri: Uri,
+        entryId: String = "",
+        encryptionVersion: String = "legacy",
     ): Result<Long> {
         val base = serverUrl.trim().trimEnd('/')
-        val url = "$base/api/transfers/download?deviceId=${enc(deviceId)}&volumeKey=${enc(volumeKey)}&path=${enc(path)}"
+        val url = if (encryptionVersion == "e2ee-v1" && entryId.isNotBlank()) {
+            "$base/api/transfers/download?deviceId=${enc(deviceId)}&volumeKey=${enc(volumeKey)}&fileId=${enc(entryId)}"
+        } else {
+            "$base/api/transfers/download?deviceId=${enc(deviceId)}&volumeKey=${enc(volumeKey)}&path=${enc(path)}"
+        }
         return runCatching {
             val req = Request.Builder().url(url).header("Cookie", cookie).get().build()
             http.newCall(req).execute().use { resp ->
                 if (!resp.isSuccessful) throw IllegalStateException("Download failed (${resp.code})")
                 val body = resp.body ?: throw IllegalStateException("Empty body")
+                if (resp.header("X-Cloudora-E2EE") == "e2ee-v1") {
+                    val vrk = com.cloudora.client.crypto.E2eeCrypto.activeVrk
+                        ?: throw IllegalStateException("E2EE Vault locked: unlock your vault to download")
+                    val fId = resp.header("X-Cloudora-File-Id").orEmpty().ifBlank { entryId }
+                    val wFek = resp.header("X-Cloudora-Wrapped-Fek").orEmpty()
+                    val sHdr = resp.header("X-Cloudora-Stream-Header").orEmpty()
+                    val kVer = resp.header("X-Cloudora-Key-Version")?.toIntOrNull() ?: 1
+                    val cipherBytes = body.bytes()
+                    val plainBytes = com.cloudora.client.crypto.E2eeCrypto.decryptFileBytes(
+                        vrk = vrk,
+                        wrappedFekB64 = wFek,
+                        streamHeaderB64 = sHdr,
+                        fileId = fId,
+                        keyVersion = kVer,
+                        cipherBytes = cipherBytes,
+                    )
+                    context.contentResolver.openOutputStream(destUri)?.use { out ->
+                        out.write(plainBytes)
+                    } ?: throw IllegalStateException("Cannot write destination file")
+                    return@use plainBytes.size.toLong()
+                }
                 var total = 0L
                 context.contentResolver.openOutputStream(destUri)?.use { out ->
                     body.byteStream().use { input ->

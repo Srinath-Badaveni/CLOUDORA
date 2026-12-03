@@ -403,6 +403,8 @@ class MainActivity : ComponentActivity() {
                     entry.volumeKey,
                     entry.relativePath,
                     destUri,
+                    entryId = entry.entryId,
+                    encryptionVersion = entry.encryptionVersion,
                 )
             }
         }
@@ -544,7 +546,15 @@ class MainActivity : ComponentActivity() {
                     previewLoading = true
                     lifecycleScope.launch(Dispatchers.IO) {
                         if (isImg || isTxt) {
-                            val res = CloudApiClient.fetchPreviewBytes(serverUrl, ck, cloudState.activeDeviceId, cloudState.activeVolume, item.relativePath)
+                            val res = CloudApiClient.fetchPreviewBytes(
+                                serverUrl,
+                                ck,
+                                cloudState.activeDeviceId,
+                                cloudState.activeVolume,
+                                item.relativePath,
+                                entryId = item.entryId,
+                                encryptionVersion = item.encryptionVersion,
+                            )
                             withContext(Dispatchers.Main) {
                                 previewLoading = false
                                 res.onSuccess { previewBytes = it }.onFailure { previewError = it.message }
@@ -561,6 +571,8 @@ class MainActivity : ComponentActivity() {
                                 item.volumeKey,
                                 item.relativePath,
                                 Uri.fromFile(dest),
+                                entryId = item.entryId,
+                                encryptionVersion = item.encryptionVersion,
                             )
                             withContext(Dispatchers.Main) {
                                 previewLoading = false
@@ -846,6 +858,8 @@ class MainActivity : ComponentActivity() {
                                                     entry.volumeKey,
                                                     entry.relativePath,
                                                     doc.uri,
+                                                    entryId = entry.entryId,
+                                                    encryptionVersion = entry.encryptionVersion,
                                                 )
                                             }
                                             return@CloudoraButton

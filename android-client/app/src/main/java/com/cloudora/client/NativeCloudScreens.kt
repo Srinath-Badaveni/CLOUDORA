@@ -325,9 +325,9 @@ fun HomeDashboardScreen(
     val isOnline = activeDevice?.status == "online"
     val internalVol = activeDevice?.volumes?.firstOrNull { it.volumeKey == "internal" }
     val sdVol = activeDevice?.volumes?.firstOrNull { it.volumeKey == "microsd" }
-    val totalBytes = activeDevice?.volumes?.filter { it.readable }?.sumOf { it.totalBytes } ?: 0L
-    val usedBytes = activeDevice?.volumes?.filter { it.readable }?.sumOf { it.usedBytes } ?: 0L
-    val availBytes = activeDevice?.volumes?.filter { it.readable }?.sumOf { it.availableBytes } ?: 0L
+    val totalBytes = activeDevice?.volumes?.filter { it.status == "writable" || it.status == "readable" || it.status == "mounted" }?.sumOf { it.totalBytes } ?: 0L
+    val usedBytes = activeDevice?.volumes?.filter { it.status == "writable" || it.status == "readable" || it.status == "mounted" }?.sumOf { it.usedBytes } ?: 0L
+    val availBytes = activeDevice?.volumes?.filter { it.status == "writable" || it.status == "readable" || it.status == "mounted" }?.sumOf { it.availableBytes } ?: 0L
     val usedPct = if (totalBytes > 0) ((usedBytes * 100) / totalBytes).toInt().coerceIn(0, 100) else 0
     val displayName = userEmail.substringBefore('@').ifBlank { "Cloudora" }.replaceFirstChar { it.uppercase() }
     val recentFiles = remember(entries) { entries.filter { !it.isDir }.take(6) }
@@ -506,7 +506,7 @@ fun HomeDashboardScreen(
                     Spacer(Modifier.height(CloudoraSpacing.xs))
                     Text("SD Card", style = MaterialTheme.typography.titleSmall, color = palette.text, fontWeight = FontWeight.SemiBold)
                     Text(
-                        text = sdVol?.let { if (it.readable) "${fmtBytes(it.availableBytes)} free" else it.status } ?: "Not selected",
+                        text = sdVol?.let { if (it.status == "writable" || it.status == "readable" || it.status == "mounted") "${fmtBytes(it.availableBytes)} free" else it.status } ?: "Not selected",
                         style = MaterialTheme.typography.labelSmall.merge(TabularStyle),
                         color = palette.muted,
                     )

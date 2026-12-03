@@ -551,16 +551,44 @@ class MainActivity : ComponentActivity() {
                     )
                     previewLoading = true
                     lifecycleScope.launch(Dispatchers.IO) {
+                        com.cloudora.client.crypto.MediaCacheManager.pruneExpired(cacheDir)
+                        if (isImg) {
+                            val cached = com.cloudora.client.crypto.MediaCacheManager.getCachedFile(
+                                cacheDir,
+                                cloudState.activeDeviceId,
+                                item,
+                            )
+                            if (cached != null) {
+                                val cachedBytes = runCatching { cached.readBytes() }.getOrNull()
+                                if (cachedBytes != null && cachedBytes.isNotEmpty()) {
+                                    withContext(Dispatchers.Main) {
+                                        previewLoading = false
+                                        previewBytes = cachedBytes
+                                    }
+                                    return@launch
+                                }
+                            }
+                        }
                         if (isImg || isTxt) {
                             val res = CloudApiClient.fetchPreviewBytes(
                                 serverUrl,
                                 ck,
                                 cloudState.activeDeviceId,
-                                cloudState.activeVolume,
+                                item.volumeKey.ifBlank { cloudState.activeVolume },
                                 item.relativePath,
                                 entryId = item.entryId,
                                 encryptionVersion = item.encryptionVersion,
                             )
+                            if (isImg) {
+                                res.onSuccess { fetched ->
+                                    com.cloudora.client.crypto.MediaCacheManager.putBytes(
+                                        cacheDir,
+                                        cloudState.activeDeviceId,
+                                        item,
+                                        fetched,
+                                    )
+                                }
+                            }
                             withContext(Dispatchers.Main) {
                                 previewLoading = false
                                 res.onSuccess { previewBytes = it }.onFailure { previewError = it.message }

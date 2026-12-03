@@ -1564,9 +1564,14 @@ private fun ClientStreamingVideoPlayer(
     deviceId: String,
 ) {
     val context = androidx.compose.ui.platform.LocalContext.current
-    var streamUrl by remember(entry.entryId, entry.relativePath) { mutableStateOf<String?>(null) }
+    var retryNonce by remember(entry.entryId, entry.relativePath) { mutableIntStateOf(0) }
+    var cachedFilePath by remember(entry.entryId, entry.relativePath, retryNonce) { mutableStateOf<String?>(null) }
+    var streamUrl by remember(entry.entryId, entry.relativePath, retryNonce) { mutableStateOf<String?>(null) }
+    var bufferedBytes by remember(entry.entryId, entry.relativePath, retryNonce) { mutableLongStateOf(0L) }
+    var streamError by remember(entry.entryId, entry.relativePath, retryNonce) { mutableStateOf<String?>(null) }
+    var waitingForComplete by remember(entry.entryId, entry.relativePath, retryNonce) { mutableStateOf(false) }
 
-    val proxy = remember(entry.entryId, entry.relativePath, serverUrl, cookie, deviceId) {
+    val proxy = remember(entry.entryId, entry.relativePath, serverUrl, cookie, deviceId, retryNonce) {
         com.cloudora.client.crypto.E2eeVideoStreamProxy(
             serverUrl = serverUrl,
             cookie = cookie,
@@ -1580,8 +1585,49 @@ private fun ClientStreamingVideoPlayer(
     }
 
     LaunchedEffect(proxy) {
-        streamUrl = kotlinx.coroutines.withContext(kotlinx.coroutines.Dispatchers.IO) {
-            proxy.start(context.cacheDir)
+        val existingCache = kotlinx.coroutines.withContext(kotlinx.coroutines.Dispatchers.IO) {
+            com.cloudora.client.crypto.MediaCacheManager.pruneExpired(context.cacheDir)
+            com.cloudora.client.crypto.MediaCacheManager.getCachedFile(context.cacheDir, deviceId, entry)
+        }
+        if (existingCache != null) {
+            cachedFilePath = existingCache.absolutePath
+            return@LaunchedEffect
+        }
+
+        val url = kotlinx.coroutines.withContext(kotlinx.coroutines.Dispatchers.IO) {
+            proxy.start(context.cacheDir) { completedTemp ->
+                com.cloudora.client.crypto.MediaCacheManager.promoteFile(
+                    context.cacheDir,
+                    deviceId,
+                    entry,
+                    completedTemp,
+                )
+            }
+        }
+        streamUrl = url
+
+        while (cachedFilePath == null) {
+            val err = proxy.getError()
+            if (err != null) {
+                streamError = err
+                break
+            }
+            bufferedBytes = proxy.getWrittenBytes()
+            if (proxy.isUpstreamDone() && bufferedBytes == 0L) {
+                streamError = "Video stream returned no data"
+                break
+            }
+            if (proxy.isUpstreamDone() && waitingForComplete) {
+                val promoted = kotlinx.coroutines.withContext(kotlinx.coroutines.Dispatchers.IO) {
+                    com.cloudora.client.crypto.MediaCacheManager.getCachedFile(context.cacheDir, deviceId, entry)
+                }
+                if (promoted != null) {
+                    cachedFilePath = promoted.absolutePath
+                    waitingForComplete = false
+                    break
+                }
+            }
+            kotlinx.coroutines.delay(200L)
         }
     }
 
@@ -1593,20 +1639,83 @@ private fun ClientStreamingVideoPlayer(
         }
     }
 
+    val readyLocal = cachedFilePath
     val activeUrl = streamUrl
-    if (activeUrl == null) {
-        Box(modifier = Modifier.fillMaxSize().background(Color.Black), contentAlignment = Alignment.Center) {
-            CircularProgressIndicator(color = Color.White)
+    when {
+        streamError != null -> {
+            Box(modifier = Modifier.fillMaxSize().background(Color.Black), contentAlignment = Alignment.Center) {
+                Column(
+                    horizontalAlignment = Alignment.CenterHorizontally,
+                    verticalArrangement = Arrangement.spacedBy(CloudoraSpacing.sm),
+                    modifier = Modifier.padding(CloudoraSpacing.md),
+                ) {
+                    Text(
+                        text = "Video failed: $streamError",
+                        color = Color(0xFFFF6B6B),
+                        style = MaterialTheme.typography.bodyMedium,
+                    )
+                    Button(onClick = { retryNonce++ }) {
+                        Text("Retry")
+                    }
+                }
+            }
         }
-    } else {
-        ClientVideoPlayer(filePath = activeUrl)
+        readyLocal != null -> {
+            key(readyLocal) {
+                ClientVideoPlayer(
+                    filePath = readyLocal,
+                    onPlaybackError = {
+                        runCatching { File(readyLocal).delete() }
+                        cachedFilePath = null
+                        retryNonce++
+                    },
+                )
+            }
+        }
+        activeUrl != null && bufferedBytes > 0L && !waitingForComplete -> {
+            key(activeUrl) {
+                ClientVideoPlayer(
+                    filePath = activeUrl,
+                    onPlaybackError = {
+                        if (!proxy.isUpstreamDone()) {
+                            waitingForComplete = true
+                        } else {
+                            streamError = it
+                        }
+                    },
+                )
+            }
+        }
+        else -> {
+            Box(modifier = Modifier.fillMaxSize().background(Color.Black), contentAlignment = Alignment.Center) {
+                Column(
+                    horizontalAlignment = Alignment.CenterHorizontally,
+                    verticalArrangement = Arrangement.spacedBy(CloudoraSpacing.sm),
+                ) {
+                    CircularProgressIndicator(color = Color.White)
+                    val totalText = if (entry.size > 0L) " / ${fmtBytes(entry.size)}" else ""
+                    val msg = if (waitingForComplete) {
+                        "Finalizing video (${fmtBytes(bufferedBytes)}$totalText)..."
+                    } else if (bufferedBytes > 0L) {
+                        "Buffering (${fmtBytes(bufferedBytes)}$totalText)..."
+                    } else {
+                        "Connecting to device..."
+                    }
+                    Text(msg, color = Color.White.copy(alpha = 0.85f), style = MaterialTheme.typography.bodySmall)
+                }
+            }
+        }
     }
 }
 
 @Composable
-private fun ClientVideoPlayer(filePath: String) {
+private fun ClientVideoPlayer(
+    filePath: String,
+    onPlaybackError: ((String) -> Unit)? = null,
+) {
     var videoViewRef by remember(filePath) { mutableStateOf<VideoView?>(null) }
     var mediaPlayerRef by remember(filePath) { mutableStateOf<MediaPlayer?>(null) }
+    var isPrepared by remember(filePath) { mutableStateOf(false) }
     var isPlaying by remember(filePath) { mutableStateOf(false) }
     var isMuted by remember(filePath) { mutableStateOf(false) }
     var durationMs by remember(filePath) { mutableIntStateOf(0) }
@@ -1649,6 +1758,7 @@ private fun ClientVideoPlayer(filePath: String) {
                             mediaPlayerRef = mp
                             mp.isLooping = false
                             durationMs = mp.duration.coerceAtLeast(0)
+                            isPrepared = true
                             start()
                             isPlaying = true
                         }
@@ -1657,6 +1767,10 @@ private fun ClientVideoPlayer(filePath: String) {
                             currentMs = durationMs
                             showControls = true
                         }
+                        setOnErrorListener { _, what, extra ->
+                            onPlaybackError?.invoke("MediaPlayer error ($what/$extra)")
+                            true
+                        }
                     }
                     videoViewRef = vv
                     addView(vv)
@@ -1664,6 +1778,10 @@ private fun ClientVideoPlayer(filePath: String) {
             },
             modifier = Modifier.fillMaxSize(),
         )
+
+        if (!isPrepared) {
+            CircularProgressIndicator(color = Color.White)
+        }
 
         if (showControls) {
             Column(

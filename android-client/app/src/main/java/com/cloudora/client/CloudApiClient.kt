@@ -591,19 +591,35 @@ object CloudApiClient {
                     val wFek = resp.header("X-Cloudora-Wrapped-Fek").orEmpty()
                     val sHdr = resp.header("X-Cloudora-Stream-Header").orEmpty()
                     val kVer = resp.header("X-Cloudora-Key-Version")?.toIntOrNull() ?: 1
-                    val cipherBytes = body.bytes()
-                    val plainBytes = com.cloudora.client.crypto.E2eeCrypto.decryptFileBytes(
+                    val decStream = com.cloudora.client.crypto.E2eeCrypto.DecryptStream(
                         vrk = vrk,
                         wrappedFekB64 = wFek,
                         streamHeaderB64 = sHdr,
                         fileId = fId,
                         keyVersion = kVer,
-                        cipherBytes = cipherBytes,
                     )
+                    val encChunkSize = com.cloudora.client.crypto.E2eeCrypto.PLAIN_CHUNK_SIZE + 17
+                    val buf = ByteArray(encChunkSize)
+                    var chunkIdx = 0
+                    var totalPlain = 0L
                     context.contentResolver.openOutputStream(destUri)?.use { out ->
-                        out.write(plainBytes)
+                        body.byteStream().use { input ->
+                            while (true) {
+                                var readTotal = 0
+                                while (readTotal < buf.size) {
+                                    val n = input.read(buf, readTotal, buf.size - readTotal)
+                                    if (n < 0) break
+                                    readTotal += n
+                                }
+                                if (readTotal <= 0) break
+                                val plain = decStream.decryptChunk(buf, readTotal, chunkIdx)
+                                out.write(plain)
+                                totalPlain += plain.size
+                                chunkIdx++
+                            }
+                        }
                     } ?: throw IllegalStateException("Cannot write destination file")
-                    return@use plainBytes.size.toLong()
+                    return@use totalPlain
                 }
                 var total = 0L
                 context.contentResolver.openOutputStream(destUri)?.use { out ->

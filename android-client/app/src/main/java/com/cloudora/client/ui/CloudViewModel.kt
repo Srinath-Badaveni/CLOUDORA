@@ -18,6 +18,8 @@ import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
+import okhttp3.MediaType.Companion.toMediaType
+import okhttp3.ResponseBody.Companion.toResponseBody
 import java.io.File
 
 @Immutable
@@ -165,12 +167,7 @@ fun buildCloudoraImageLoader(context: Context, cookieProvider: () -> String?): I
                         }.getOrNull()
                         if (plainBytes != null) {
                             return@addInterceptor resp.newBuilder()
-                                .body(
-                                    okhttp3.ResponseBody.create(
-                                        okhttp3.MediaType.parse("image/jpeg"),
-                                        plainBytes,
-                                    )
-                                )
+                                .body(plainBytes.toResponseBody("image/jpeg".toMediaType()))
                                 .header("Content-Type", "image/jpeg")
                                 .build()
                         }
@@ -194,12 +191,7 @@ fun buildCloudoraImageLoader(context: Context, cookieProvider: () -> String?): I
                         }.getOrNull()
                         if (plainBytes != null) {
                             return@addInterceptor resp.newBuilder()
-                                .body(
-                                    okhttp3.ResponseBody.create(
-                                        okhttp3.MediaType.parse("image/*"),
-                                        plainBytes,
-                                    )
-                                )
+                                .body(plainBytes.toResponseBody("image/*".toMediaType()))
                                 .header("Content-Type", "image/*")
                                 .build()
                         }

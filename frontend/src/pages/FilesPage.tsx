@@ -40,6 +40,27 @@ interface UploadJob {
   error?: string;
 }
 
+const TEXT_LIKE_EXTS = /\.(txt|md|csv|json|log|xml|yaml|yml|html|htm|css|js|ts|tsx|jsx|py|kt|java|sql|sh|ini|conf)$/i;
+const AUDIO_EXTS = /\.(mp3|wav|ogg|m4a|flac|aac)$/i;
+const IMAGE_PREVIEW_EXTS = /\.(jpe?g|png|gif|webp|bmp|svg|avif|heic|heif)$/i;
+const VIDEO_PREVIEW_EXTS = /\.(mp4|mkv|webm|mov|avi|m4v|3gp)$/i;
+
+function isTextLikeEntry(e: FileEntry): boolean {
+  return !e.isDir && (e.mimeCategory === 'text' || TEXT_LIKE_EXTS.test(e.name));
+}
+function isAudioEntry(e: FileEntry): boolean {
+  return !e.isDir && (e.mimeCategory === 'audio' || AUDIO_EXTS.test(e.name));
+}
+function isPdfEntry(e: FileEntry): boolean {
+  return !e.isDir && (e.mimeCategory === 'pdf' || /\.pdf$/i.test(e.name));
+}
+function isImagePreview(e: FileEntry): boolean {
+  return !e.isDir && (e.mimeCategory === 'image' || IMAGE_PREVIEW_EXTS.test(e.name));
+}
+function isVideoPreview(e: FileEntry): boolean {
+  return !e.isDir && (e.mimeCategory === 'video' || VIDEO_PREVIEW_EXTS.test(e.name));
+}
+
 type SortBy = 'name' | 'size' | 'modifiedAt' | 'type';
 
 export const FilesPage: React.FC<Props> = ({
@@ -494,11 +515,11 @@ export const FilesPage: React.FC<Props> = ({
     async (entry: FileEntry) => {
       setPreviewEntry(entry);
       setPreviewText('');
-      if (entry.mimeCategory === 'text') {
+      if (isTextLikeEntry(entry)) {
         const qs = new URLSearchParams({ deviceId, volumeKey, path: entry.relativePath, preview: '1' });
         const res = await fetch(`/api/transfers/download?${qs.toString()}`, { credentials: 'include' });
         const txt = await res.text();
-        setPreviewText(txt.slice(0, 50000));
+        setPreviewText(txt.slice(0, 80000));
       }
     },
     [deviceId, volumeKey]
@@ -1296,14 +1317,14 @@ export const FilesPage: React.FC<Props> = ({
                 </button>
               )}
 
-              {previewEntry.mimeCategory === 'image' && (
+              {isImagePreview(previewEntry) && (
                 <img
                   src={downloadUrl(previewEntry, true)}
                   alt={previewEntry.name}
                   style={{ maxWidth: '100%', maxHeight: '100%', objectFit: 'contain', borderRadius: 8 }}
                 />
               )}
-              {previewEntry.mimeCategory === 'video' && (
+              {isVideoPreview(previewEntry) && (
                 <video
                   key={previewEntry.relativePath}
                   src={downloadUrl(previewEntry, true)}
@@ -1312,14 +1333,32 @@ export const FilesPage: React.FC<Props> = ({
                   style={{ maxWidth: '100%', maxHeight: '100%', width: '100%', borderRadius: 8 }}
                 />
               )}
-              {previewEntry.mimeCategory === 'pdf' && (
-                <iframe
-                  src={downloadUrl(previewEntry, true)}
-                  title={previewEntry.name}
-                  style={{ width: '100%', height: '100%', border: 'none', borderRadius: 8, background: '#fff' }}
-                />
+              {isAudioEntry(previewEntry) && (
+                <Card elevated style={{ maxWidth: 460, width: '100%', textAlign: 'center', display: 'flex', flexDirection: 'column', gap: 14 }}>
+                  <div style={{ fontWeight: 600, fontSize: '1rem' }}>{previewEntry.name}</div>
+                  <audio key={previewEntry.relativePath} src={downloadUrl(previewEntry, true)} controls autoPlay style={{ width: '100%' }} />
+                </Card>
               )}
-              {previewEntry.mimeCategory === 'text' && (
+              {isPdfEntry(previewEntry) && (
+                <div style={{ width: '100%', height: '100%', display: 'flex', flexDirection: 'column', gap: 10 }}>
+                  <iframe
+                    src={downloadUrl(previewEntry, true)}
+                    title={previewEntry.name}
+                    style={{ width: '100%', flex: 1, minHeight: 0, border: 'none', borderRadius: 8, background: '#fff' }}
+                  />
+                  <div style={{ display: 'flex', justifyContent: 'center' }}>
+                    <a
+                      href={downloadUrl(previewEntry, true)}
+                      target="_blank"
+                      rel="noopener noreferrer"
+                      className="c-btn c-btn--secondary c-btn--sm"
+                    >
+                      Open PDF in New Tab
+                    </a>
+                  </div>
+                </div>
+              )}
+              {isTextLikeEntry(previewEntry) && (
                 <pre
                   style={{
                     width: '100%',
@@ -1332,20 +1371,39 @@ export const FilesPage: React.FC<Props> = ({
                     overflow: 'auto',
                     fontSize: '0.85rem',
                     margin: 0,
+                    whiteSpace: 'pre-wrap',
+                    wordBreak: 'break-word',
                   }}
                 >
-                  {previewText || 'Loading text...'}
+                  {previewText || 'Loading...'}
                 </pre>
               )}
-              {!['image', 'video', 'pdf', 'text'].includes(previewEntry.mimeCategory) && (
-                <div style={{ textAlign: 'center', color: 'var(--muted)' }}>
-                  <p>Preview not available for this file type.</p>
-                  <a href={downloadUrl(previewEntry)} className="c-btn c-btn--primary">
-                    <Download size={16} strokeWidth={1.75} />
-                    Download File
-                  </a>
-                </div>
-              )}
+              {!isImagePreview(previewEntry) &&
+                !isVideoPreview(previewEntry) &&
+                !isAudioEntry(previewEntry) &&
+                !isPdfEntry(previewEntry) &&
+                !isTextLikeEntry(previewEntry) && (
+                  <Card elevated style={{ maxWidth: 440, width: '100%', textAlign: 'center', display: 'flex', flexDirection: 'column', gap: 12, alignItems: 'center' }}>
+                    <div style={{ fontWeight: 600, fontSize: '1rem', wordBreak: 'break-word' }}>{previewEntry.name}</div>
+                    <div style={{ color: 'var(--muted)', fontSize: '0.85rem' }}>
+                      {formatBytes(previewEntry.size)} · {previewEntry.mimeCategory.toUpperCase()}
+                    </div>
+                    <div style={{ display: 'flex', gap: 10, flexWrap: 'wrap', justifyContent: 'center' }}>
+                      <a
+                        href={downloadUrl(previewEntry, true)}
+                        target="_blank"
+                        rel="noopener noreferrer"
+                        className="c-btn c-btn--secondary"
+                      >
+                        Open in Browser
+                      </a>
+                      <a href={downloadUrl(previewEntry)} className="c-btn c-btn--primary">
+                        <Download size={16} strokeWidth={1.75} />
+                        Download File
+                      </a>
+                    </div>
+                  </Card>
+                )}
 
               {hasNext && (
                 <button

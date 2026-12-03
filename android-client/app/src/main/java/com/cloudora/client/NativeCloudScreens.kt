@@ -1,7 +1,11 @@
 package com.cloudora.client
 
+import android.graphics.Bitmap
 import android.graphics.BitmapFactory
+import android.graphics.pdf.PdfRenderer
 import android.net.Uri
+import android.os.ParcelFileDescriptor
+import java.io.File
 import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.Image
@@ -1278,6 +1282,7 @@ private fun SheetActionRow(
 fun NativePreviewDialog(
     entry: RemoteEntryDto,
     bytes: ByteArray?,
+    localFile: File? = null,
     loading: Boolean,
     error: String?,
     currentIndex: Int = 0,
@@ -1286,10 +1291,19 @@ fun NativePreviewDialog(
     hasNext: Boolean = false,
     onPrev: () -> Unit = {},
     onNext: () -> Unit = {},
+    onOpenExternal: (File) -> Unit = {},
     onDownload: () -> Unit,
     onDismiss: () -> Unit,
 ) {
     val palette = CloudoraTheme.palette
+    val ext = remember(entry.name) { entry.name.substringAfterLast('.', "").lowercase() }
+    val isImage = entry.mimeCategory == "image" || ext in setOf("png", "jpg", "jpeg", "gif", "webp", "bmp", "heic", "heif", "avif")
+    val isPdf = entry.mimeCategory == "pdf" || ext == "pdf"
+    val isText = entry.mimeCategory == "text" || ext in setOf(
+        "txt", "md", "csv", "json", "log", "xml", "yaml", "yml",
+        "html", "htm", "css", "js", "ts", "tsx", "jsx", "py", "kt", "java", "sql", "sh", "ini", "conf"
+    )
+
     Dialog(
         onDismissRequest = onDismiss,
         properties = DialogProperties(usePlatformDefaultWidth = false),
@@ -1328,6 +1342,11 @@ fun NativePreviewDialog(
                                 )
                             }
                         }
+                        if (localFile != null) {
+                            IconButton(onClick = { onOpenExternal(localFile) }) {
+                                Icon(Icons.Rounded.OpenInNew, contentDescription = "Open with App", tint = palette.accent2)
+                            }
+                        }
                         IconButton(onClick = onDownload) {
                             Icon(Icons.Rounded.Download, contentDescription = "Save to Phone", tint = palette.accent)
                         }
@@ -1343,10 +1362,16 @@ fun NativePreviewDialog(
                     contentAlignment = Alignment.Center,
                 ) {
                     if (loading) {
-                        CircularProgressIndicator(color = palette.accent)
+                        Column(
+                            horizontalAlignment = Alignment.CenterHorizontally,
+                            verticalArrangement = Arrangement.spacedBy(CloudoraSpacing.sm),
+                        ) {
+                            CircularProgressIndicator(color = palette.accent)
+                            Text("Loading ${entry.name}...", style = MaterialTheme.typography.bodySmall, color = palette.muted)
+                        }
                     } else if (error != null) {
                         Text(error, color = palette.danger, style = MaterialTheme.typography.bodyMedium)
-                    } else if (bytes != null && entry.mimeCategory == "image") {
+                    } else if (bytes != null && isImage) {
                         val bmp = remember(bytes) { BitmapFactory.decodeByteArray(bytes, 0, bytes.size) }
                         if (bmp != null) {
                             Image(
@@ -1358,7 +1383,7 @@ fun NativePreviewDialog(
                         } else {
                             Text("Could not decode image preview.", color = palette.muted)
                         }
-                    } else if (bytes != null && entry.mimeCategory == "text") {
+                    } else if (bytes != null && isText) {
                         Box(
                             modifier = Modifier
                                 .fillMaxSize()
@@ -1368,10 +1393,82 @@ fun NativePreviewDialog(
                                 .padding(CloudoraSpacing.md),
                         ) {
                             Text(
-                                String(bytes.take(16000).toByteArray(), Charsets.UTF_8),
+                                String(bytes.take(64000).toByteArray(), Charsets.UTF_8),
                                 style = MaterialTheme.typography.bodySmall,
                                 color = palette.text,
                             )
+                        }
+                    } else if (localFile != null && isPdf) {
+                        val pdfPages = remember(localFile.absolutePath) {
+                            runCatching {
+                                val pfd = ParcelFileDescriptor.open(localFile, ParcelFileDescriptor.MODE_READ_ONLY)
+                                val renderer = PdfRenderer(pfd)
+                                val out = mutableListOf<Bitmap>()
+                                val maxPages = renderer.pageCount.coerceAtMost(30)
+                                for (i in 0 until maxPages) {
+                                    renderer.openPage(i).use { page ->
+                                        val w = (page.width * 2).coerceIn(600, 1440)
+                                        val h = (page.height * (w.toFloat() / page.width.coerceAtLeast(1))).toInt().coerceAtLeast(1)
+                                        val bmp = Bitmap.createBitmap(w, h, Bitmap.Config.ARGB_8888)
+                                        bmp.eraseColor(android.graphics.Color.WHITE)
+                                        page.render(bmp, null, null, PdfRenderer.Page.RENDER_MODE_FOR_DISPLAY)
+                                        out.add(bmp)
+                                    }
+                                }
+                                renderer.close()
+                                pfd.close()
+                                out
+                            }.getOrNull()
+                        }
+                        if (!pdfPages.isNullOrEmpty()) {
+                            LazyColumn(
+                                modifier = Modifier.fillMaxSize(),
+                                verticalArrangement = Arrangement.spacedBy(CloudoraSpacing.sm),
+                            ) {
+                                items(pdfPages.size) { idx ->
+                                    Image(
+                                        bitmap = pdfPages[idx].asImageBitmap(),
+                                        contentDescription = "Page ${idx + 1}",
+                                        modifier = Modifier.fillMaxWidth().clip(ControlShape),
+                                        contentScale = ContentScale.FillWidth,
+                                    )
+                                }
+                            }
+                        } else {
+                            GlassCard(elevated = true) {
+                                Text("Could not render PDF inline.", color = palette.muted)
+                                Spacer(Modifier.height(CloudoraSpacing.sm))
+                                GlassButton(
+                                    text = "Open with PDF App",
+                                    leadingIcon = Icons.Rounded.OpenInNew,
+                                    onClick = { onOpenExternal(localFile) },
+                                )
+                            }
+                        }
+                    } else if (localFile != null) {
+                        GlassCard(elevated = true, modifier = Modifier.fillMaxWidth().padding(horizontal = CloudoraSpacing.md)) {
+                            Column(
+                                modifier = Modifier.fillMaxWidth(),
+                                horizontalAlignment = Alignment.CenterHorizontally,
+                                verticalArrangement = Arrangement.spacedBy(CloudoraSpacing.sm),
+                            ) {
+                                CategoryIconBadge(isDir = false, category = entry.mimeCategory, large = true)
+                                Text(entry.name, style = MaterialTheme.typography.titleMedium, color = palette.text, maxLines = 2, overflow = TextOverflow.Ellipsis)
+                                Text("${fmtBytes(entry.size)} · Ready to open", style = MaterialTheme.typography.bodySmall, color = palette.muted)
+                                Row(horizontalArrangement = Arrangement.spacedBy(CloudoraSpacing.sm)) {
+                                    GlassButton(
+                                        text = "Open with App",
+                                        leadingIcon = Icons.Rounded.OpenInNew,
+                                        onClick = { onOpenExternal(localFile) },
+                                    )
+                                    GlassButton(
+                                        text = "Save",
+                                        variant = ButtonVariant.Secondary,
+                                        leadingIcon = Icons.Rounded.Download,
+                                        onClick = onDownload,
+                                    )
+                                }
+                            }
                         }
                     } else {
                         Column(

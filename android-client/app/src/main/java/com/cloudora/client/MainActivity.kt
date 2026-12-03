@@ -4,6 +4,8 @@ import android.content.Intent
 import android.net.Uri
 import android.os.Bundle
 import android.provider.OpenableColumns
+import android.webkit.MimeTypeMap
+import androidx.core.content.FileProvider
 import androidx.activity.ComponentActivity
 import androidx.activity.compose.BackHandler
 import androidx.activity.compose.setContent
@@ -351,26 +353,64 @@ class MainActivity : ComponentActivity() {
 
                 var previewEntry by remember { mutableStateOf<RemoteEntryDto?>(null) }
                 var previewBytes by remember { mutableStateOf<ByteArray?>(null) }
+                var previewLocalFile by remember { mutableStateOf<File?>(null) }
                 var previewLoading by remember { mutableStateOf(false) }
                 var previewError by remember { mutableStateOf<String?>(null) }
                 var downloadPrompt by remember { mutableStateOf<RemoteEntryDto?>(null) }
 
+                fun openFileWithSystemApp(file: File, fileName: String) {
+                    runCatching {
+                        val ext = fileName.substringAfterLast('.', "").lowercase()
+                        val mime = MimeTypeMap.getSingleton().getMimeTypeFromExtension(ext) ?: "*/*"
+                        val uri = FileProvider.getUriForFile(this@MainActivity, "${packageName}.fileprovider", file)
+                        val intent = Intent(Intent.ACTION_VIEW).apply {
+                            setDataAndType(uri, mime)
+                            addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION or Intent.FLAG_ACTIVITY_NEW_TASK)
+                        }
+                        startActivity(Intent.createChooser(intent, "Open $fileName"))
+                    }.onFailure { err ->
+                        previewError = "No app found to open this file: ${err.message}"
+                    }
+                }
+
                 fun openPreviewItem(item: RemoteEntryDto) {
                     previewEntry = item
                     previewBytes = null
+                    previewLocalFile = null
                     previewError = null
-                    if (item.mimeCategory == "image" || item.mimeCategory == "text") {
-                        previewLoading = true
-                        val ck = cookie ?: return
-                        lifecycleScope.launch(Dispatchers.IO) {
+                    val ck = cookie ?: return
+                    val ext = item.name.substringAfterLast('.', "").lowercase()
+                    val isImg = item.mimeCategory == "image" || ext in setOf("png", "jpg", "jpeg", "gif", "webp", "bmp", "heic", "heif", "avif")
+                    val isTxt = item.mimeCategory == "text" || ext in setOf(
+                        "txt", "md", "csv", "json", "log", "xml", "yaml", "yml",
+                        "html", "htm", "css", "js", "ts", "tsx", "jsx", "py", "kt", "java", "sql", "sh", "ini", "conf"
+                    )
+                    previewLoading = true
+                    lifecycleScope.launch(Dispatchers.IO) {
+                        if (isImg || isTxt) {
                             val res = CloudApiClient.fetchPreviewBytes(serverUrl, ck, cloudState.activeDeviceId, cloudState.activeVolume, item.relativePath)
                             withContext(Dispatchers.Main) {
                                 previewLoading = false
                                 res.onSuccess { previewBytes = it }.onFailure { previewError = it.message }
                             }
+                        } else {
+                            val dir = File(cacheDir, "previews").apply { if (!exists()) mkdirs() }
+                            val safeName = item.name.replace(Regex("[^a-zA-Z0-9._-]"), "_")
+                            val dest = File(dir, safeName)
+                            val res = CloudApiClient.downloadToUri(
+                                this@MainActivity,
+                                serverUrl,
+                                ck,
+                                cloudState.activeDeviceId,
+                                item.volumeKey,
+                                item.relativePath,
+                                Uri.fromFile(dest),
+                            )
+                            withContext(Dispatchers.Main) {
+                                previewLoading = false
+                                res.onSuccess { previewLocalFile = dest }.onFailure { previewError = it.message }
+                            }
                         }
-                    } else {
-                        previewLoading = false
                     }
                 }
 
@@ -582,6 +622,7 @@ class MainActivity : ComponentActivity() {
                     NativePreviewDialog(
                         entry = entry,
                         bytes = previewBytes,
+                        localFile = previewLocalFile,
                         loading = previewLoading,
                         error = previewError,
                         currentIndex = if (currentIdx >= 0) currentIdx else 0,
@@ -590,6 +631,7 @@ class MainActivity : ComponentActivity() {
                         hasNext = hasNext,
                         onPrev = { if (hasPrev) openPreviewItem(previewFiles[currentIdx - 1]) },
                         onNext = { if (hasNext) openPreviewItem(previewFiles[currentIdx + 1]) },
+                        onOpenExternal = { file -> openFileWithSystemApp(file, entry.name) },
                         onDownload = {
                             previewEntry = null
                             downloadPrompt = entry

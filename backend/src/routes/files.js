@@ -160,17 +160,61 @@ router.post("/thumbnail", requireAuth, async (req, res) => {
   }
 });
 
-// Fetch encrypted thumbnail ciphertext
+// Fetch encrypted thumbnail ciphertext (or legacy thumbnail by path for pre-E2EE files)
 router.get("/thumbnail", requireAuth, async (req, res) => {
   try {
-    const { deviceId, volumeKey = "internal", entryId } = req.query;
-    if (!deviceId || !["internal", "microsd"].includes(String(volumeKey)) || !entryId) {
-      return res.status(400).json({ error: "deviceId, volumeKey, and entryId are required" });
+    const { deviceId, volumeKey = "internal", entryId, path: legacyPath } = req.query;
+    if (!deviceId || !["internal", "microsd"].includes(String(volumeKey)) || (!entryId && !legacyPath)) {
+      return res.status(400).json({ error: "deviceId, volumeKey, and entryId (or path) are required" });
     }
     await assertDeviceOwnership(String(deviceId), req.session.userId);
+
+    // Legacy pre-E2EE thumbnail path
+    if (!entryId && legacyPath) {
+      const cleanPath = String(legacyPath).replace(/^\/+/, "");
+      if (cleanPath.includes("..") || cleanPath.includes("\0")) {
+        return res.status(400).json({ error: "Invalid path" });
+      }
+      const legKey = `${deviceId}:${volumeKey}:${cleanPath}`;
+      const cachedLeg = thumbCache.get(legKey);
+      if (Buffer.isBuffer(cachedLeg)) {
+        res.set("Cache-Control", "private, max-age=86400");
+        return res.type("image/jpeg").send(cachedLeg);
+      }
+      const thumbsCol = await col("file_thumbnails");
+      const dbLeg = await thumbsCol.findOne({ id: legKey });
+      if (dbLeg?.data_base64) {
+        const buf = Buffer.from(dbLeg.data_base64, "base64");
+        putThumbCache(legKey, buf);
+        res.set("Cache-Control", "private, max-age=86400");
+        return res.type(dbLeg.mime_type || "image/jpeg").send(buf);
+      }
+      if (!isDeviceConnected(String(deviceId))) {
+        return res.status(503).json({ error: "Device is offline" });
+      }
+      const rpcRes = await sendDeviceRpc(
+        String(deviceId),
+        { type: MSG.GET_THUMBNAIL, volumeKey: String(volumeKey), path: cleanPath, maxSize: 240 },
+        15000
+      );
+      if (rpcRes.status !== "ok" || !rpcRes.dataBase64) {
+        return res.status(404).json({ error: rpcRes.error || "Thumbnail unavailable" });
+      }
+      const mimeType = rpcRes.mimeType || "image/jpeg";
+      const buf = Buffer.from(rpcRes.dataBase64, "base64");
+      putThumbCache(legKey, buf);
+      await thumbsCol.updateOne(
+        { id: legKey },
+        { $set: { id: legKey, device_id: String(deviceId), volume_key: String(volumeKey), data_base64: rpcRes.dataBase64, mime_type: mimeType, updated_at: new Date() } },
+        { upsert: true }
+      );
+      res.set("Cache-Control", "private, max-age=86400");
+      return res.type(mimeType).send(buf);
+    }
+
     const cacheKey = `${deviceId}:${volumeKey}:${entryId}`;
     const cached = thumbCache.get(cacheKey);
-    if (cached) {
+    if (typeof cached === "string") {
       res.set("Cache-Control", "private, max-age=86400");
       return res.json({ encryptedThumb: cached, encryptionVersion: "e2ee-v1" });
     }

@@ -5,7 +5,14 @@ import {
 } from 'lucide-react';
 import { Lock } from 'lucide-react';
 import { formatBytes } from '../api/client';
-import { decryptThumbnail } from '../crypto/e2ee';
+import {
+  createDecryptStream,
+  decryptThumbnail,
+  encryptThumbnail,
+  PLAIN_CHUNK_SIZE,
+  SECRETSTREAM_ABYTES,
+  unwrapFileKey,
+} from '../crypto/e2ee';
 import { useVault } from '../crypto/vaultContext';
 import { FileEntry } from '../types';
 
@@ -94,10 +101,28 @@ export const FileCard: React.FC<FileCardProps> = React.memo(
     useEffect(() => {
       let cancelled = false;
       let createdUrl: string | null = null;
-      if (!isMedia || !vrk || !entry.entryId || entry.encryptionVersion !== 'e2ee-v1') {
+      if (!isMedia) {
         setThumbObjUrl(null);
         return;
       }
+
+      // Legacy pre-E2EE file thumbnail
+      if (entry.encryptionVersion !== 'e2ee-v1') {
+        if (!isOnline) {
+          setThumbObjUrl(null);
+          return;
+        }
+        setImgStage('thumb');
+        const legacyUrl = `/api/files/thumbnail?deviceId=${encodeURIComponent(deviceId)}&volumeKey=${encodeURIComponent(entry.volumeKey)}&path=${encodeURIComponent(entry.relativePath)}`;
+        setThumbObjUrl(legacyUrl);
+        return;
+      }
+
+      if (!vrk || !entry.entryId) {
+        setThumbObjUrl(null);
+        return;
+      }
+
       setImgStage('thumb');
       const qs = new URLSearchParams({
         deviceId,
@@ -106,13 +131,76 @@ export const FileCard: React.FC<FileCardProps> = React.memo(
       });
       fetch(`/api/files/thumbnail?${qs.toString()}`, { credentials: 'include' })
         .then(async (r) => {
-          if (!r.ok) throw new Error('no thumb');
-          const d = await r.json();
-          if (!d.encryptedThumb) throw new Error('empty');
-          const bytes = await decryptThumbnail(vrk, d.encryptedThumb, entry.entryId!);
-          const blob = new Blob([new Uint8Array(bytes)], { type: 'image/jpeg' });
-          createdUrl = URL.createObjectURL(blob);
-          if (!cancelled) setThumbObjUrl(createdUrl);
+          if (r.ok) {
+            const d = await r.json();
+            if (!d.encryptedThumb) throw new Error('empty');
+            const bytes = await decryptThumbnail(vrk, d.encryptedThumb, entry.entryId!);
+            const blob = new Blob([new Uint8Array(bytes)], { type: 'image/jpeg' });
+            createdUrl = URL.createObjectURL(blob);
+            if (!cancelled) setThumbObjUrl(createdUrl);
+            return;
+          }
+
+          // On-demand local thumbnail generation for E2EE images missing a cached thumbnail
+          if (
+            r.status === 404 &&
+            isImage &&
+            isOnline &&
+            entry.size <= 12 * 1024 * 1024 &&
+            entry.wrappedFek &&
+            entry.streamHeader
+          ) {
+            const dlQs = new URLSearchParams({
+              deviceId,
+              volumeKey: entry.volumeKey,
+              fileId: entry.entryId!,
+            });
+            const dlResp = await fetch(`/api/transfers/download?${dlQs.toString()}`, { credentials: 'include' });
+            if (!dlResp.ok) throw new Error('no image');
+            const cipherBytes = new Uint8Array(await dlResp.arrayBuffer());
+            const keyVer = entry.keyVersion || 1;
+            const fek = await unwrapFileKey(vrk, entry.wrappedFek, entry.entryId!, keyVer);
+            const stream = await createDecryptStream(fek, entry.streamHeader, entry.entryId!, keyVer);
+            const maxC = PLAIN_CHUNK_SIZE + SECRETSTREAM_ABYTES;
+            const parts: BlobPart[] = [];
+            for (let off = 0, idx = 0; off < cipherBytes.length; off += maxC, idx++) {
+              const slice = cipherBytes.subarray(off, Math.min(cipherBytes.length, off + maxC));
+              const { plaintext } = stream.decryptChunk(slice, idx);
+              parts.push(new Uint8Array(plaintext));
+            }
+            if (!stream.isFinalized()) throw new Error('truncated');
+            const imgBlob = new Blob(parts, { type: 'image/*' });
+            const bmp = await createImageBitmap(imgBlob);
+            const ratio = Math.min(1, 240 / Math.max(bmp.width, bmp.height));
+            const canvas = document.createElement('canvas');
+            canvas.width = Math.max(1, Math.round(bmp.width * ratio));
+            canvas.height = Math.max(1, Math.round(bmp.height * ratio));
+            const ctx = canvas.getContext('2d');
+            if (!ctx) throw new Error('no canvas');
+            ctx.drawImage(bmp, 0, 0, canvas.width, canvas.height);
+            bmp.close();
+            const thumbBlob = await new Promise<Blob | null>((res) => canvas.toBlob(res, 'image/jpeg', 0.72));
+            if (!thumbBlob) throw new Error('no blob');
+            createdUrl = URL.createObjectURL(thumbBlob);
+            if (!cancelled) setThumbObjUrl(createdUrl);
+
+            const thumbBytes = new Uint8Array(await thumbBlob.arrayBuffer());
+            const encryptedThumb = await encryptThumbnail(vrk, thumbBytes, entry.entryId!);
+            fetch('/api/files/thumbnail', {
+              method: 'POST',
+              credentials: 'include',
+              headers: { 'Content-Type': 'application/json' },
+              body: JSON.stringify({
+                deviceId,
+                volumeKey: entry.volumeKey,
+                entryId: entry.entryId,
+                encryptedThumb,
+              }),
+            }).catch(() => {});
+            return;
+          }
+
+          throw new Error('no thumb');
         })
         .catch(() => {
           if (!cancelled) setImgStage('failed');
@@ -121,7 +209,21 @@ export const FileCard: React.FC<FileCardProps> = React.memo(
         cancelled = true;
         if (createdUrl) URL.revokeObjectURL(createdUrl);
       };
-    }, [deviceId, entry.volumeKey, entry.entryId, entry.encryptionVersion, isMedia, vrk]);
+    }, [
+      deviceId,
+      entry.volumeKey,
+      entry.entryId,
+      entry.relativePath,
+      entry.encryptionVersion,
+      entry.size,
+      entry.wrappedFek,
+      entry.streamHeader,
+      entry.keyVersion,
+      isMedia,
+      isImage,
+      isOnline,
+      vrk,
+    ]);
 
     return (
       <article className={`c-file-card ${selected ? 'is-selected' : ''}`}>

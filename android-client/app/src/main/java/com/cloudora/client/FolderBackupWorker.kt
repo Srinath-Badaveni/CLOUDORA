@@ -112,7 +112,7 @@ class FolderBackupWorker(
             if (mkRoot.isFailure) {
                 failed++
                 lastError = mkRoot.exceptionOrNull()?.message
-                UploadProgressTracker.recordFileOutcome(folderName, failed = true, error = lastError)
+                UploadProgressTracker.recordFileOutcome(fileName = folderName, failed = true, error = lastError)
                 continue
             }
             val remoteFolder = if (baseParent.isNotEmpty()) "$baseParent/$folderName" else folderName
@@ -223,7 +223,7 @@ class FolderBackupWorker(
                 if (mkSub.isFailure) {
                     failed++
                     progressState.lastError = mkSub.exceptionOrNull()?.message
-                    UploadProgressTracker.recordFileOutcome(name, failed = true, error = progressState.lastError)
+                    UploadProgressTracker.recordFileOutcome(fileName = name, failed = true, error = progressState.lastError)
                     continue
                 }
                 val sub = syncDirectoryRecursive(base, cookie, deviceId, volumeKey, child, subRemote, dirCache, progressState, prefs)

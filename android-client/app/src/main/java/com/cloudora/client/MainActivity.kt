@@ -633,7 +633,6 @@ class MainActivity : ComponentActivity() {
                                         onUploadCompleteCallback = { cloudViewModel.reloadCloud(serverUrl, cookie, prefs) }
                                         nativeUploadPicker.launch(arrayOf("*/*"))
                                     },
-                                    onOpenProgress = { selectedTab = 4 },
                                     onOpenBackup = { selectedTab = 2 },
                                     onOpenProfile = { selectedTab = 3 },
                                     onOpenProgress = { selectedTab = 4 },

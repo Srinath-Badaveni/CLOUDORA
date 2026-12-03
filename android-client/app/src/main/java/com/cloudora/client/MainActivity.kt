@@ -538,6 +538,12 @@ class MainActivity : ComponentActivity() {
                     previewError = null
                     val ck = cookie ?: return
                     val ext = item.name.substringAfterLast('.', "").lowercase()
+                    val isVid = item.mimeCategory == "video" || ext in setOf("mp4", "mkv", "webm", "mov", "avi", "3gp", "m4v")
+                    if (isVid) {
+                        // Video streams chunk-by-chunk via E2eeVideoStreamProxy instead of downloading the whole file upfront
+                        previewLoading = false
+                        return
+                    }
                     val isImg = item.mimeCategory == "image" || ext in setOf("png", "jpg", "jpeg", "gif", "webp", "bmp", "heic", "heif", "avif")
                     val isTxt = item.mimeCategory == "text" || ext in setOf(
                         "txt", "md", "csv", "json", "log", "xml", "yaml", "yml",
@@ -822,6 +828,9 @@ class MainActivity : ComponentActivity() {
                         totalCount = previewFiles.size,
                         hasPrev = hasPrev,
                         hasNext = hasNext,
+                        serverUrl = serverUrl,
+                        cookie = cookie ?: "",
+                        deviceId = cloudState.activeDeviceId,
                         onPrev = { if (hasPrev) openPreviewItem(previewFiles[currentIdx - 1]) },
                         onNext = { if (hasNext) openPreviewItem(previewFiles[currentIdx + 1]) },
                         onOpenExternal = { file -> openFileWithSystemApp(file, entry.name) },

@@ -253,6 +253,7 @@ export async function streamFileFromDevice({
 
   let headersSent = false;
   let bytesSent = 0;
+  let finished = false;
 
   return new Promise((resolve) => {
     const cleanup = () => unregisterDownloadStream(transferId);
@@ -278,6 +279,7 @@ export async function streamFileFromDevice({
         res.write(payload);
       },
       onComplete: async (msg) => {
+        finished = true;
         cleanup();
         if (!headersSent) {
           res.setHeader('Content-Type', 'application/octet-stream');
@@ -307,6 +309,7 @@ export async function streamFileFromDevice({
         resolve();
       },
       onError: async (err) => {
+        finished = true;
         cleanup();
         await transfersCol.updateOne(
           { id: transferId },
@@ -321,7 +324,13 @@ export async function streamFileFromDevice({
       },
     });
 
-    res.on('close', cleanup);
+    res.on('close', () => {
+      cleanup();
+      if (!finished && isDeviceConnected(deviceId)) {
+        sendDeviceRpc(deviceId, { type: MSG.TRANSFER_CANCEL, transferId }, 5000).catch(() => {});
+      }
+      resolve();
+    });
 
     sendDeviceRpc(
       deviceId,

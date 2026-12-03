@@ -154,6 +154,46 @@ object E2eeCrypto {
         return aeadDecrypt(thumbKey, packedB64, "thumb:$entryId")
     }
 
+    class DecryptStream(
+        vrk: ByteArray,
+        wrappedFekB64: String,
+        streamHeaderB64: String,
+        private val fileId: String,
+        private val keyVersion: Int,
+    ) {
+        private val state = SecretStream.State()
+        var finalized: Boolean = false
+            private set
+
+        init {
+            val wrapKey = deriveSubkey(vrk, 4L, "CLDRFEKW")
+            val fek = aeadDecrypt(wrapKey, wrappedFekB64, "fek:$fileId:v$keyVersion")
+            val header = fromB64Url(streamHeaderB64)
+            require(header.size == SecretStream.HEADERBYTES) { "Invalid secretstream header" }
+            check(sodium.cryptoSecretStreamInitPull(state, header, fek)) { "Init pull failed" }
+        }
+
+        fun decryptChunk(cipherChunk: ByteArray, len: Int, chunkIndex: Int): ByteArray {
+            val plain = ByteArray(len - SecretStream.ABYTES)
+            val plainLen = longArrayOf(0L)
+            val tag = ByteArray(1)
+            val ad = "chunk:$fileId:v$keyVersion:$chunkIndex".toByteArray(Charsets.UTF_8)
+            val ok = sodium.cryptoSecretStreamPull(
+                state,
+                plain,
+                plainLen,
+                tag,
+                cipherChunk,
+                len.toLong(),
+                ad,
+                ad.size.toLong(),
+            )
+            check(ok) { "Chunk $chunkIndex authentication failed" }
+            if (tag[0] == SecretStream.TAG_FINAL) finalized = true
+            return plain.copyOf(plainLen[0].toInt())
+        }
+    }
+
     fun decryptFileBytes(
         vrk: ByteArray,
         wrappedFekB64: String,

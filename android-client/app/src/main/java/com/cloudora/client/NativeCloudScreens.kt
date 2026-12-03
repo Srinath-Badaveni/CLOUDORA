@@ -3,8 +3,12 @@ package com.cloudora.client
 import android.graphics.Bitmap
 import android.graphics.BitmapFactory
 import android.graphics.pdf.PdfRenderer
+import android.media.MediaPlayer
 import android.net.Uri
 import android.os.ParcelFileDescriptor
+import android.view.ViewGroup
+import android.widget.FrameLayout
+import android.widget.VideoView
 import java.io.File
 import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.foundation.BorderStroke
@@ -12,7 +16,9 @@ import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
+import androidx.compose.foundation.gestures.detectHorizontalDragGestures
 import androidx.compose.foundation.horizontalScroll
+import androidx.compose.foundation.interaction.MutableInteractionSource
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.grid.GridCells
@@ -46,9 +52,11 @@ import androidx.compose.ui.input.key.KeyEventType
 import androidx.compose.ui.input.key.key
 import androidx.compose.ui.input.key.onKeyEvent
 import androidx.compose.ui.input.key.type
+import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.res.painterResource
+import androidx.compose.ui.viewinterop.AndroidView
 import java.time.Instant
 import java.time.LocalDate
 import java.time.ZoneId
@@ -1307,6 +1315,9 @@ fun NativePreviewDialog(
     totalCount: Int = 1,
     hasPrev: Boolean = false,
     hasNext: Boolean = false,
+    serverUrl: String = "",
+    cookie: String = "",
+    deviceId: String = "",
     onPrev: () -> Unit = {},
     onNext: () -> Unit = {},
     onOpenExternal: (File) -> Unit = {},
@@ -1316,6 +1327,7 @@ fun NativePreviewDialog(
     val palette = CloudoraTheme.palette
     val ext = remember(entry.name) { entry.name.substringAfterLast('.', "").lowercase() }
     val isImage = entry.mimeCategory == "image" || ext in setOf("png", "jpg", "jpeg", "gif", "webp", "bmp", "heic", "heif", "avif")
+    val isVideo = entry.mimeCategory == "video" || ext in setOf("mp4", "mkv", "webm", "mov", "avi", "3gp", "m4v")
     val isPdf = entry.mimeCategory == "pdf" || ext == "pdf"
     val isText = entry.mimeCategory == "text" || ext in setOf(
         "txt", "md", "csv", "json", "log", "xml", "yaml", "yml",
@@ -1371,12 +1383,26 @@ fun NativePreviewDialog(
                     }
                 }
 
-                // Full-screen Content Stage
+                // Full-screen Content Stage (swipe left/right to navigate)
                 Box(
                     modifier = Modifier
                         .weight(1f)
                         .fillMaxWidth()
-                        .padding(CloudoraSpacing.sm),
+                        .pointerInput(entry.relativePath, hasPrev, hasNext) {
+                            var dragTotal = 0f
+                            detectHorizontalDragGestures(
+                                onDragStart = { dragTotal = 0f },
+                                onDragEnd = {
+                                    if (dragTotal < -90f && hasNext) onNext()
+                                    else if (dragTotal > 90f && hasPrev) onPrev()
+                                    dragTotal = 0f
+                                },
+                                onHorizontalDrag = { _, dragAmount ->
+                                    dragTotal += dragAmount
+                                },
+                            )
+                        }
+                        .padding(if (isVideo || isImage) 0.dp else CloudoraSpacing.sm),
                     contentAlignment = Alignment.Center,
                 ) {
                     if (loading) {
@@ -1415,6 +1441,19 @@ fun NativePreviewDialog(
                                 style = MaterialTheme.typography.bodySmall,
                                 color = palette.text,
                             )
+                        }
+                    } else if (isVideo && serverUrl.startsWith("http") && cookie.isNotBlank() && deviceId.isNotBlank()) {
+                        key("${entry.entryId}:${entry.relativePath}") {
+                            ClientStreamingVideoPlayer(
+                                entry = entry,
+                                serverUrl = serverUrl,
+                                cookie = cookie,
+                                deviceId = deviceId,
+                            )
+                        }
+                    } else if (localFile != null && isVideo) {
+                        key(localFile.absolutePath) {
+                            ClientVideoPlayer(filePath = localFile.absolutePath)
                         }
                     } else if (localFile != null && isPdf) {
                         val pdfPages = remember(localFile.absolutePath) {
@@ -1507,31 +1546,195 @@ fun NativePreviewDialog(
                     }
                 }
 
-                // Bottom Forward / Backward Navigation Bar
-                Surface(color = palette.surface) {
-                    Row(
-                        modifier = Modifier
-                            .fillMaxWidth()
-                            .navigationBarsPadding()
-                            .padding(horizontal = CloudoraSpacing.md, vertical = CloudoraSpacing.sm),
-                        horizontalArrangement = Arrangement.SpaceBetween,
-                        verticalAlignment = Alignment.CenterVertically,
-                    ) {
-                        CloudoraButton(
-                            text = "Prev",
-                            variant = ButtonVariant.Secondary,
-                            leadingIcon = Icons.Rounded.ChevronLeft,
-                            enabled = hasPrev,
-                            onClick = onPrev,
-                            height = 44.dp,
+            }
+        }
+    }
+}
+
+private fun formatClientMediaMs(ms: Int): String {
+    val totalSec = (ms / 1000).coerceAtLeast(0)
+    return String.format("%d:%02d", totalSec / 60, totalSec % 60)
+}
+
+@Composable
+private fun ClientStreamingVideoPlayer(
+    entry: RemoteEntryDto,
+    serverUrl: String,
+    cookie: String,
+    deviceId: String,
+) {
+    var streamUrl by remember(entry.entryId, entry.relativePath) { mutableStateOf<String?>(null) }
+
+    DisposableEffect(entry.entryId, entry.relativePath, serverUrl, cookie, deviceId) {
+        val proxy = com.cloudora.client.crypto.E2eeVideoStreamProxy(
+            serverUrl = serverUrl,
+            cookie = cookie,
+            deviceId = deviceId,
+            volumeKey = entry.volumeKey,
+            path = entry.relativePath,
+            entryId = entry.entryId,
+            encryptionVersion = entry.encryptionVersion,
+            plainSize = entry.size,
+        )
+        streamUrl = proxy.start()
+        onDispose {
+            // Immediately aborts active OkHttp Call + closes socket + triggers TRANSFER_CANCEL on agent
+            proxy.stop()
+            streamUrl = null
+        }
+    }
+
+    val activeUrl = streamUrl
+    if (activeUrl == null) {
+        Box(modifier = Modifier.fillMaxSize().background(Color.Black), contentAlignment = Alignment.Center) {
+            CircularProgressIndicator(color = Color.White)
+        }
+    } else {
+        ClientVideoPlayer(filePath = activeUrl)
+    }
+}
+
+@Composable
+private fun ClientVideoPlayer(filePath: String) {
+    var videoViewRef by remember(filePath) { mutableStateOf<VideoView?>(null) }
+    var mediaPlayerRef by remember(filePath) { mutableStateOf<MediaPlayer?>(null) }
+    var isPlaying by remember(filePath) { mutableStateOf(false) }
+    var isMuted by remember(filePath) { mutableStateOf(false) }
+    var durationMs by remember(filePath) { mutableIntStateOf(0) }
+    var currentMs by remember(filePath) { mutableIntStateOf(0) }
+    var isSeeking by remember(filePath) { mutableStateOf(false) }
+    var showControls by remember(filePath) { mutableStateOf(true) }
+
+    LaunchedEffect(isPlaying, isSeeking, videoViewRef) {
+        while (isPlaying && !isSeeking) {
+            videoViewRef?.let { currentMs = it.currentPosition.coerceAtLeast(0) }
+            kotlinx.coroutines.delay(300L)
+        }
+    }
+
+    Box(
+        modifier = Modifier
+            .fillMaxSize()
+            .background(Color.Black)
+            .clickable(
+                interactionSource = remember { MutableInteractionSource() },
+                indication = null,
+            ) { showControls = !showControls },
+        contentAlignment = Alignment.Center,
+    ) {
+        AndroidView(
+            factory = { ctx ->
+                FrameLayout(ctx).apply {
+                    layoutParams = ViewGroup.LayoutParams(
+                        ViewGroup.LayoutParams.MATCH_PARENT,
+                        ViewGroup.LayoutParams.MATCH_PARENT,
+                    )
+                    val vv = VideoView(ctx).apply {
+                        layoutParams = FrameLayout.LayoutParams(
+                            ViewGroup.LayoutParams.MATCH_PARENT,
+                            ViewGroup.LayoutParams.MATCH_PARENT,
+                            android.view.Gravity.CENTER,
                         )
-                        CloudoraButton(
-                            text = "Next",
-                            variant = ButtonVariant.Secondary,
-                            leadingIcon = Icons.Rounded.ChevronRight,
-                            enabled = hasNext,
-                            onClick = onNext,
-                            height = 44.dp,
+                        setVideoPath(filePath)
+                        setOnPreparedListener { mp ->
+                            mediaPlayerRef = mp
+                            mp.isLooping = false
+                            durationMs = mp.duration.coerceAtLeast(0)
+                            start()
+                            isPlaying = true
+                        }
+                        setOnCompletionListener {
+                            isPlaying = false
+                            currentMs = durationMs
+                            showControls = true
+                        }
+                    }
+                    videoViewRef = vv
+                    addView(vv)
+                }
+            },
+            modifier = Modifier.fillMaxSize(),
+        )
+
+        if (showControls) {
+            Column(
+                modifier = Modifier
+                    .align(Alignment.BottomCenter)
+                    .fillMaxWidth()
+                    .background(Color.Black.copy(alpha = 0.65f))
+                    .navigationBarsPadding()
+                    .padding(horizontal = 14.dp, vertical = 12.dp),
+            ) {
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                ) {
+                    Text(formatClientMediaMs(currentMs), color = Color.White, style = MaterialTheme.typography.labelSmall)
+                    Slider(
+                        value = currentMs.toFloat().coerceIn(0f, durationMs.coerceAtLeast(1).toFloat()),
+                        onValueChange = {
+                            isSeeking = true
+                            currentMs = it.toInt()
+                        },
+                        onValueChangeFinished = {
+                            videoViewRef?.seekTo(currentMs)
+                            isSeeking = false
+                        },
+                        valueRange = 0f..durationMs.coerceAtLeast(1).toFloat(),
+                        modifier = Modifier.weight(1f),
+                    )
+                    Text(formatClientMediaMs(durationMs), color = Color.White, style = MaterialTheme.typography.labelSmall)
+                }
+
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.SpaceEvenly,
+                    verticalAlignment = Alignment.CenterVertically,
+                ) {
+                    IconButton(onClick = {
+                        val vv = videoViewRef ?: return@IconButton
+                        val target = (vv.currentPosition - 10_000).coerceAtLeast(0)
+                        vv.seekTo(target)
+                        currentMs = target
+                    }) {
+                        Icon(Icons.Rounded.Replay10, contentDescription = "Rewind 10s", tint = Color.White)
+                    }
+                    IconButton(onClick = {
+                        val vv = videoViewRef ?: return@IconButton
+                        if (vv.isPlaying) {
+                            vv.pause()
+                            isPlaying = false
+                        } else {
+                            vv.start()
+                            isPlaying = true
+                        }
+                    }) {
+                        Icon(
+                            imageVector = if (isPlaying) Icons.Rounded.Pause else Icons.Rounded.PlayArrow,
+                            contentDescription = if (isPlaying) "Pause" else "Play",
+                            tint = Color.White,
+                            modifier = Modifier.size(34.dp),
+                        )
+                    }
+                    IconButton(onClick = {
+                        val vv = videoViewRef ?: return@IconButton
+                        val target = (vv.currentPosition + 10_000).coerceAtMost(durationMs.coerceAtLeast(0))
+                        vv.seekTo(target)
+                        currentMs = target
+                    }) {
+                        Icon(Icons.Rounded.Forward10, contentDescription = "Forward 10s", tint = Color.White)
+                    }
+                    IconButton(onClick = {
+                        val mp = mediaPlayerRef ?: return@IconButton
+                        isMuted = !isMuted
+                        val vol = if (isMuted) 0f else 1f
+                        mp.setVolume(vol, vol)
+                    }) {
+                        Icon(
+                            imageVector = if (isMuted) Icons.Rounded.VolumeOff else Icons.Rounded.VolumeUp,
+                            contentDescription = if (isMuted) "Unmute" else "Mute",
+                            tint = Color.White,
                         )
                     }
                 }

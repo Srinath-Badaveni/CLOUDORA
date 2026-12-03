@@ -763,6 +763,7 @@ fun NativeCloudBrowserScreen(
                     containerColor = palette.accent,
                     contentColor = Color.White,
                     shape = PillShape,
+                    modifier = Modifier.navigationBarsPadding().padding(bottom = 84.dp),
                 )
             }
         },

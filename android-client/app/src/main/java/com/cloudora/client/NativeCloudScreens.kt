@@ -322,6 +322,7 @@ fun HomeDashboardScreen(
     onUploadClick: () -> Unit,
     onOpenBackup: () -> Unit,
     onOpenProfile: () -> Unit,
+    onOpenProgress: (() -> Unit)? = null,
     onRefresh: () -> Unit,
 ) {
     val palette = CloudoraTheme.palette
@@ -392,7 +393,7 @@ fun HomeDashboardScreen(
 
         if (!uploadStatus.isNullOrBlank()) {
             item {
-                GlassUploadPanel(statusText = uploadStatus)
+                GlassUploadPanel(statusText = uploadStatus, onOpenProgress = onOpenProgress)
             }
         }
 
@@ -601,6 +602,7 @@ fun NativeCloudBrowserScreen(
     uploadStatus: String?,
     onRefresh: () -> Unit,
     onUploadClick: () -> Unit,
+    onOpenProgress: (() -> Unit)? = null,
     onCreateFolder: (String) -> Unit,
     onPreview: (RemoteEntryDto) -> Unit,
     onDownload: (RemoteEntryDto) -> Unit,
@@ -927,7 +929,7 @@ fun NativeCloudBrowserScreen(
                 }
             }
 
-            GlassUploadPanel(statusText = uploadStatus)
+            GlassUploadPanel(statusText = uploadStatus, onOpenProgress = onOpenProgress)
 
             if (stale) {
                 CloudoraToastBanner(

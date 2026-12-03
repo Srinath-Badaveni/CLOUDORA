@@ -428,6 +428,7 @@ fun GlassNavigationBar(
 fun GlassUploadPanel(
     statusText: String?,
     onDismiss: (() -> Unit)? = null,
+    onOpenProgress: (() -> Unit)? = null,
     modifier: Modifier = Modifier,
 ) {
     val palette = CloudoraTheme.palette
@@ -470,6 +471,14 @@ fun GlassUploadPanel(
                         color = palette.accent,
                         trackColor = palette.surface3,
                     )
+                }
+                if (onOpenProgress != null) {
+                    TextButton(
+                        onClick = onOpenProgress,
+                        contentPadding = PaddingValues(horizontal = 8.dp, vertical = 2.dp),
+                    ) {
+                        Text("Progress", style = MaterialTheme.typography.labelSmall, color = palette.accent)
+                    }
                 }
                 if (onDismiss != null) {
                     IconButton(onClick = onDismiss, modifier = Modifier.size(28.dp)) {

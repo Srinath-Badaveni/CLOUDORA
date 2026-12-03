@@ -17,6 +17,25 @@ import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.update
 import java.util.Locale
 
+enum class UploadFileStatus {
+    PENDING,
+    UPLOADING,
+    COMMITTED,
+    SKIPPED,
+    FAILED,
+}
+
+data class UploadFileEntry(
+    val id: String,
+    val name: String,
+    val relativePath: String = "",
+    val totalBytes: Long = 0L,
+    val uploadedBytes: Long = 0L,
+    val status: UploadFileStatus = UploadFileStatus.PENDING,
+    val resumedFromBytes: Long = 0L,
+    val error: String? = null,
+)
+
 data class UploadProgressSnapshot(
     val active: Boolean = false,
     val mode: String = "Upload",
@@ -33,6 +52,7 @@ data class UploadProgressSnapshot(
     val failedCount: Int = 0,
     val statusMessage: String = "No active upload or backup.",
     val lastError: String? = null,
+    val files: List<UploadFileEntry> = emptyList(),
     val recentItems: List<String> = emptyList(),
     val updatedAtMs: Long = 0L,
 ) {
@@ -54,7 +74,12 @@ object UploadProgressTracker {
     private val _state = MutableStateFlow(UploadProgressSnapshot())
     val state: StateFlow<UploadProgressSnapshot> = _state.asStateFlow()
 
-    fun startSession(mode: String, totalFiles: Int, totalBytes: Long) {
+    fun startSession(
+        mode: String,
+        totalFiles: Int,
+        totalBytes: Long,
+        files: List<UploadFileEntry> = emptyList(),
+    ) {
         _state.value = UploadProgressSnapshot(
             active = true,
             mode = mode,
@@ -71,6 +96,7 @@ object UploadProgressTracker {
             failedCount = 0,
             statusMessage = "$mode started",
             lastError = null,
+            files = files,
             recentItems = emptyList(),
             updatedAtMs = System.currentTimeMillis(),
         )
@@ -87,6 +113,7 @@ object UploadProgressTracker {
     }
 
     fun updateFileProgress(
+        fileId: String = "",
         fileName: String,
         fileIndex: Int,
         fileUploadedBytes: Long,
@@ -97,6 +124,22 @@ object UploadProgressTracker {
             val overallDone = (completedBytesBeforeFile + fileUploadedBytes).coerceAtLeast(0L)
             val newOverallTotal = maxOf(cur.overallTotalBytes, overallDone)
             val pct = if (newOverallTotal > 0L) ((overallDone * 100L) / newOverallTotal).toInt().coerceIn(0, 100) else 0
+            val updatedFiles = if (fileId.isNotBlank() && cur.files.isNotEmpty()) {
+                cur.files.map { entry ->
+                    if (entry.id == fileId) {
+                        entry.copy(
+                            uploadedBytes = fileUploadedBytes.coerceAtLeast(0L),
+                            totalBytes = maxOf(entry.totalBytes, fileTotalBytes.coerceAtLeast(0L)),
+                            status = UploadFileStatus.UPLOADING,
+                            error = null,
+                        )
+                    } else {
+                        entry
+                    }
+                }
+            } else {
+                cur.files
+            }
             cur.copy(
                 active = true,
                 currentFile = fileName,
@@ -106,12 +149,14 @@ object UploadProgressTracker {
                 overallBytesUploaded = overallDone,
                 overallTotalBytes = newOverallTotal,
                 statusMessage = "${cur.mode}: $fileName ($pct%)",
+                files = updatedFiles,
                 updatedAtMs = System.currentTimeMillis(),
             )
         }
     }
 
     fun recordFileOutcome(
+        fileId: String = "",
         fileName: String,
         uploaded: Boolean = false,
         resumedFromBytes: Long = 0L,
@@ -127,12 +172,35 @@ object UploadProgressTracker {
                 failed -> "Failed: $fileName${if (!error.isNullOrBlank()) " — $error" else ""}"
                 else -> fileName
             }
+            val nextStatus = when {
+                uploaded -> UploadFileStatus.COMMITTED
+                skipped -> UploadFileStatus.SKIPPED
+                failed -> UploadFileStatus.FAILED
+                else -> UploadFileStatus.PENDING
+            }
+            val updatedFiles = if (fileId.isNotBlank() && cur.files.isNotEmpty()) {
+                cur.files.map { entry ->
+                    if (entry.id == fileId) {
+                        entry.copy(
+                            uploadedBytes = if (uploaded || skipped) entry.totalBytes else entry.uploadedBytes,
+                            status = nextStatus,
+                            resumedFromBytes = resumedFromBytes,
+                            error = error,
+                        )
+                    } else {
+                        entry
+                    }
+                }
+            } else {
+                cur.files
+            }
             cur.copy(
                 uploadedCount = cur.uploadedCount + if (uploaded) 1 else 0,
                 resumedCount = cur.resumedCount + if (uploaded && resumedFromBytes > 0L) 1 else 0,
                 skippedCount = cur.skippedCount + if (skipped) 1 else 0,
                 failedCount = cur.failedCount + if (failed) 1 else 0,
                 lastError = error ?: cur.lastError,
+                files = updatedFiles,
                 recentItems = (listOf(label) + cur.recentItems).take(25),
                 updatedAtMs = System.currentTimeMillis(),
             )

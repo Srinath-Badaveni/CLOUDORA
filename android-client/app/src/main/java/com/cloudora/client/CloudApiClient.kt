@@ -190,13 +190,20 @@ object CloudApiClient {
         parentPath: String,
         folderName: String,
     ): Result<Unit> {
-        val listRes = listFiles(serverUrl, cookie, deviceId, volumeKey, parentPath)
+        val listRes = listFiles(serverUrl, cookie, deviceId, volumeKey, parentPath, forceRefresh = true)
         val (existing, stale) = listRes.getOrElse { return Result.failure(it) }
         if (stale) {
             return Result.failure(IllegalStateException("Agent device is offline or stale"))
         }
         if (existing.any { it.isDir && it.name == folderName }) return Result.success(Unit)
-        return createFolder(serverUrl, cookie, deviceId, volumeKey, parentPath, folderName)
+        val created = createFolder(serverUrl, cookie, deviceId, volumeKey, parentPath, folderName)
+        if (created.isFailure) {
+            val msg = created.exceptionOrNull()?.message.orEmpty()
+            if (msg.contains("already exists", ignoreCase = true) || msg.contains("exists", ignoreCase = true)) {
+                return Result.success(Unit)
+            }
+        }
+        return created
     }
 
     fun createFolder(
@@ -445,37 +452,56 @@ object CloudApiClient {
         val pending = transferKey?.let { prefs.getPendingUpload(it) }
             ?.takeIf { it.sha256.isBlank() || it.sha256.equals(fileSha256, ignoreCase = true) }
 
-        val initJson = JSONObject().apply {
-            put("deviceId", deviceId)
-            put("volumeKey", cleanVolume)
-            put("targetDir", cleanTargetDir)
-            put("fileName", safeName)
-            put("totalSize", resolvedTotalSize)
-            put("sha256", fileSha256)
-            if (pending != null) {
-                put("transferId", pending.transferId)
-                put("resume", true)
-            }
-        }
-        val initReq = Request.Builder()
-            .url("$base/api/transfers/upload/init")
-            .header("Cookie", cookie)
-            .post(initJson.toString().toRequestBody("application/json".toMediaType()))
-            .build()
-
         var transferId = ""
         var serverOffset = 0L
         var chunkSize = 4 * 1024 * 1024
-        http.newCall(initReq).execute().use { resp ->
-            val raw = resp.body?.string().orEmpty()
-            val body = runCatching { JSONObject(raw.ifBlank { "{}" }) }.getOrNull() ?: JSONObject()
-            if (!resp.isSuccessful) {
-                throw IllegalStateException(body.optString("error", "Upload init failed (${resp.code})"))
+
+        fun callInit(usePending: PendingUploadRecord?): Triple<String, Long, Int> {
+            val initJson = JSONObject().apply {
+                put("deviceId", deviceId)
+                put("volumeKey", cleanVolume)
+                put("targetDir", cleanTargetDir)
+                put("fileName", safeName)
+                put("totalSize", resolvedTotalSize)
+                put("sha256", fileSha256)
+                if (usePending != null) {
+                    put("transferId", usePending.transferId)
+                    put("resume", true)
+                }
             }
-            transferId = body.getString("transferId")
-            serverOffset = body.optLong("offset", 0L).coerceIn(0L, resolvedTotalSize)
-            chunkSize = body.optInt("chunkSize", 4 * 1024 * 1024).coerceAtLeast(64 * 1024)
+            val initReq = Request.Builder()
+                .url("$base/api/transfers/upload/init")
+                .header("Cookie", cookie)
+                .post(initJson.toString().toRequestBody("application/json".toMediaType()))
+                .build()
+
+            return http.newCall(initReq).execute().use { resp ->
+                val raw = resp.body?.string().orEmpty()
+                val body = runCatching { JSONObject(raw.ifBlank { "{}" }) }.getOrNull() ?: JSONObject()
+                if (!resp.isSuccessful) {
+                    throw IllegalStateException(body.optString("error", "Upload init failed (${resp.code})"))
+                }
+                Triple(
+                    body.getString("transferId"),
+                    body.optLong("offset", 0L).coerceIn(0L, resolvedTotalSize),
+                    body.optInt("chunkSize", 4 * 1024 * 1024).coerceAtLeast(64 * 1024),
+                )
+            }
         }
+
+        val initTriple = try {
+            callInit(pending)
+        } catch (err: Throwable) {
+            if (pending != null) {
+                if (transferKey != null && prefs != null) prefs.clearPendingUpload(transferKey)
+                callInit(null)
+            } else {
+                throw err
+            }
+        }
+        transferId = initTriple.first
+        serverOffset = initTriple.second
+        chunkSize = initTriple.third
 
         if (transferKey != null && prefs != null) {
             prefs.savePendingUpload(transferKey, PendingUploadRecord(transferId, serverOffset, fileSha256))
@@ -505,14 +531,37 @@ object CloudApiClient {
                     .header("Cookie", cookie)
                     .post(buffer.toRequestBody("application/octet-stream".toMediaType(), 0, readTotal))
                     .build()
-                http.newCall(chunkReq).execute().use { resp ->
-                    if (!resp.isSuccessful) {
-                        val raw = resp.body?.string().orEmpty()
-                        val errMsg = runCatching { JSONObject(raw).optString("error") }.getOrNull()
-                            ?.takeIf { it.isNotBlank() }
-                        throw IllegalStateException(errMsg ?: "Chunk $chunkIdx failed (${resp.code})")
+                var chunkErr: Throwable? = null
+                for (attempt in 0..2) {
+                    val ok = runCatching {
+                        http.newCall(chunkReq).execute().use { resp ->
+                            if (!resp.isSuccessful) {
+                                val raw = resp.body?.string().orEmpty()
+                                val errMsg = runCatching { JSONObject(raw).optString("error") }.getOrNull()
+                                    ?.takeIf { it.isNotBlank() }
+                                val msg = errMsg ?: "Chunk $chunkIdx failed (${resp.code})"
+                                if (resp.code in 400..499) {
+                                    throw IllegalStateException("NO_RETRY:$msg")
+                                }
+                                throw IllegalStateException(msg)
+                            }
+                        }
+                    }
+                    if (ok.isSuccess) {
+                        chunkErr = null
+                        break
+                    }
+                    val err = ok.exceptionOrNull()!!
+                    val rawMsg = err.message.orEmpty()
+                    if (rawMsg.startsWith("NO_RETRY:")) {
+                        throw IllegalStateException(rawMsg.removePrefix("NO_RETRY:"))
+                    }
+                    chunkErr = err
+                    if (attempt < 2) {
+                        Thread.sleep(700L * (attempt + 1))
                     }
                 }
+                if (chunkErr != null) throw chunkErr
                 offset += readTotal
                 uploadedBytes = offset
                 chunkIdx++

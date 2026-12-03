@@ -248,10 +248,22 @@ class MainActivity : ComponentActivity() {
 
             val metas = uris.map { queryUriMeta(it) }
             val totalBytes = metas.sumOf { it.second.coerceAtLeast(0L) }
+            val initialEntries = uris.mapIndexed { idx, uri ->
+                val (name, size) = metas[idx]
+                val rel = if (target.third.isNotBlank()) "${target.third.trim('/')}/$name" else name
+                UploadFileEntry(
+                    id = uri.toString(),
+                    name = name,
+                    relativePath = rel,
+                    totalBytes = size.coerceAtLeast(0L),
+                    status = UploadFileStatus.PENDING,
+                )
+            }
             UploadProgressTracker.startSession(
                 mode = "Upload",
                 totalFiles = uris.size,
                 totalBytes = totalBytes,
+                files = initialEntries,
             )
             UploadNotificationHelper.postProgress(this@MainActivity, UploadProgressTracker.state.value)
 
@@ -261,6 +273,7 @@ class MainActivity : ComponentActivity() {
                 deviceId = resolvedDeviceId,
                 volumeKey = resolvedVolumeKey,
                 path = target.third,
+                forceRefresh = true,
             ).getOrNull()?.first
                 ?.filter { !it.isDir }
                 ?.associate { it.name to it.size }
@@ -274,6 +287,7 @@ class MainActivity : ComponentActivity() {
             var lastNotifyMs = 0L
 
             for ((idx, uri) in uris.withIndex()) {
+                val fileId = uri.toString()
                 val (name, size) = metas[idx]
                 val safeSize = size.coerceAtLeast(0L)
                 val bytesBefore = completedBytes
@@ -282,18 +296,20 @@ class MainActivity : ComponentActivity() {
                     skippedCount++
                     completedBytes += safeSize
                     UploadProgressTracker.updateFileProgress(
+                        fileId = fileId,
                         fileName = name,
                         fileIndex = idx + 1,
                         fileUploadedBytes = safeSize,
                         fileTotalBytes = safeSize,
                         completedBytesBeforeFile = bytesBefore,
                     )
-                    UploadProgressTracker.recordFileOutcome(name, skipped = true)
+                    UploadProgressTracker.recordFileOutcome(fileId = fileId, fileName = name, skipped = true)
                     UploadNotificationHelper.postProgress(this@MainActivity, UploadProgressTracker.state.value)
                     continue
                 }
 
                 UploadProgressTracker.updateFileProgress(
+                    fileId = fileId,
                     fileName = name,
                     fileIndex = idx + 1,
                     fileUploadedBytes = 0L,
@@ -318,6 +334,7 @@ class MainActivity : ComponentActivity() {
                     prefs = prefs,
                     onProgress = { fileDone, fileTotal ->
                         UploadProgressTracker.updateFileProgress(
+                            fileId = fileId,
                             fileName = name,
                             fileIndex = idx + 1,
                             fileUploadedBytes = fileDone,
@@ -339,11 +356,11 @@ class MainActivity : ComponentActivity() {
                 if (res.isSuccess) {
                     uploadedCount++
                     val resumedFrom = res.getOrNull()?.resumedFromBytes ?: 0L
-                    UploadProgressTracker.recordFileOutcome(name, uploaded = true, resumedFromBytes = resumedFrom)
+                    UploadProgressTracker.recordFileOutcome(fileId = fileId, fileName = name, uploaded = true, resumedFromBytes = resumedFrom)
                 } else {
                     failedCount++
                     lastError = res.exceptionOrNull()?.message ?: "Upload failed"
-                    UploadProgressTracker.recordFileOutcome(name, failed = true, error = lastError)
+                    UploadProgressTracker.recordFileOutcome(fileId = fileId, fileName = name, failed = true, error = lastError)
                 }
             }
 
@@ -616,8 +633,10 @@ class MainActivity : ComponentActivity() {
                                         onUploadCompleteCallback = { cloudViewModel.reloadCloud(serverUrl, cookie, prefs) }
                                         nativeUploadPicker.launch(arrayOf("*/*"))
                                     },
+                                    onOpenProgress = { selectedTab = 4 },
                                     onOpenBackup = { selectedTab = 2 },
                                     onOpenProfile = { selectedTab = 3 },
+                                    onOpenProgress = { selectedTab = 4 },
                                     onRefresh = { cloudViewModel.reloadCloud(serverUrl, cookie, prefs, forceRefresh = true) },
                                 )
                             }
@@ -645,6 +664,7 @@ class MainActivity : ComponentActivity() {
                                         onUploadCompleteCallback = { cloudViewModel.reloadCloud(serverUrl, cookie, prefs) }
                                         nativeUploadPicker.launch(arrayOf("*/*"))
                                     },
+                                    onOpenProgress = { selectedTab = 4 },
                                     onCreateFolder = { name ->
                                         val ck = cookie ?: return@NativeCloudBrowserScreen
                                         lifecycleScope.launch(Dispatchers.IO) {
@@ -1263,6 +1283,91 @@ class MainActivity : ComponentActivity() {
                         variant = ButtonVariant.Secondary,
                         modifier = Modifier.weight(1f),
                     )
+                }
+            }
+
+            if (progress.files.isNotEmpty()) {
+                item {
+                    Text(
+                        text = "Folder & Selected Files (${progress.files.size})",
+                        style = MaterialTheme.typography.titleMedium,
+                        color = palette.text,
+                        modifier = Modifier.padding(top = CloudoraSpacing.xs),
+                    )
+                }
+                items(progress.files.size, key = { idx -> progress.files[idx].id }) { idx ->
+                    val f = progress.files[idx]
+                    val fPct = if (f.totalBytes > 0L) ((f.uploadedBytes * 100L) / f.totalBytes).toInt().coerceIn(0, 100) else 0
+                    val fProg = if (f.totalBytes > 0L) (f.uploadedBytes.toFloat() / f.totalBytes.toFloat()).coerceIn(0f, 1f) else 0f
+                    GlassCard(contentPadding = PaddingValues(12.dp)) {
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            horizontalArrangement = Arrangement.SpaceBetween,
+                            verticalAlignment = Alignment.CenterVertically,
+                        ) {
+                            Column(modifier = Modifier.weight(1f).padding(end = CloudoraSpacing.xs)) {
+                                Text(
+                                    text = f.name,
+                                    style = MaterialTheme.typography.bodyMedium,
+                                    color = palette.text,
+                                    maxLines = 1,
+                                    overflow = TextOverflow.Ellipsis,
+                                )
+                                if (f.relativePath.isNotBlank() && f.relativePath != f.name) {
+                                    Text(
+                                        text = f.relativePath,
+                                        style = MaterialTheme.typography.labelSmall,
+                                        color = palette.muted,
+                                        maxLines = 1,
+                                        overflow = TextOverflow.Ellipsis,
+                                    )
+                                }
+                            }
+                            StatusPill(
+                                text = when (f.status) {
+                                    UploadFileStatus.PENDING -> "Pending"
+                                    UploadFileStatus.UPLOADING -> "$fPct%"
+                                    UploadFileStatus.COMMITTED -> if (f.resumedFromBytes > 0L) "Resumed" else "Committed"
+                                    UploadFileStatus.SKIPPED -> "Skipped"
+                                    UploadFileStatus.FAILED -> "Failed"
+                                },
+                                tone = when (f.status) {
+                                    UploadFileStatus.PENDING -> StatusTone.Muted
+                                    UploadFileStatus.UPLOADING -> StatusTone.Accent
+                                    UploadFileStatus.COMMITTED -> StatusTone.Ok
+                                    UploadFileStatus.SKIPPED -> StatusTone.Warn
+                                    UploadFileStatus.FAILED -> StatusTone.Danger
+                                },
+                                showDot = f.status == UploadFileStatus.UPLOADING,
+                            )
+                        }
+                        Spacer(Modifier.height(6.dp))
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            horizontalArrangement = Arrangement.SpaceBetween,
+                        ) {
+                            Text(
+                                text = "${formatCompactBytes(f.uploadedBytes)} / ${formatCompactBytes(f.totalBytes)}",
+                                style = MaterialTheme.typography.labelSmall.merge(TabularStyle),
+                                color = palette.muted,
+                            )
+                        }
+                        if (f.status == UploadFileStatus.UPLOADING || f.status == UploadFileStatus.COMMITTED) {
+                            Spacer(Modifier.height(6.dp))
+                            GlassProgressIndicator(
+                                progress = if (f.status == UploadFileStatus.COMMITTED) 1f else fProg,
+                                height = 5.dp,
+                            )
+                        }
+                        if (!f.error.isNullOrBlank()) {
+                            Spacer(Modifier.height(4.dp))
+                            Text(
+                                text = f.error!!,
+                                style = MaterialTheme.typography.labelSmall,
+                                color = palette.danger,
+                            )
+                        }
+                    }
                 }
             }
 

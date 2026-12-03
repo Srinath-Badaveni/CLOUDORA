@@ -15,7 +15,10 @@ class FolderBackupWorker(
         val prefs = ClientPrefs(applicationContext)
         val base = prefs.getServerUrl().trimEnd('/')
         val cookie = prefs.getCookie() ?: run {
-            prefs.setSummary("Not signed in — open Cloud or Auto-Backup and sign in.")
+            val msg = "Not signed in — open Cloud or Auto-Backup and sign in."
+            prefs.setSummary(msg)
+            UploadProgressTracker.startSession("Auto-Backup", 0, 0L)
+            UploadProgressTracker.finishSession(msg, lastError = msg)
             return Result.success()
         }
         val deviceId = prefs.getTargetDevice()
@@ -24,27 +27,49 @@ class FolderBackupWorker(
         val sources = prefs.getSourceUris()
 
         if (base.isBlank() || sources.isEmpty()) {
-            prefs.setSummary("Missing source folders.")
+            val msg = "Missing source folders."
+            prefs.setSummary(msg)
+            UploadProgressTracker.startSession("Auto-Backup", 0, 0L)
+            UploadProgressTracker.finishSession(msg, lastError = msg)
             return Result.success()
         }
 
+        val preScanFiles = scanLocalFiles(sources)
+        val totalScanBytes = preScanFiles.sumOf { it.totalBytes }
+        UploadProgressTracker.startSession(
+            mode = "Auto-Backup",
+            totalFiles = preScanFiles.size,
+            totalBytes = totalScanBytes,
+            files = preScanFiles,
+        )
+        UploadNotificationHelper.postProgress(applicationContext, UploadProgressTracker.state.value)
+
         // Verify Redmi is online; auto-fallback to active device if old deviceId was removed
         val devices = CloudApiClient.getDevices(base, cookie).getOrElse { err ->
-            prefs.setSummary("Paused: ${err.message}")
+            val msg = "Paused: ${err.message}"
+            prefs.setSummary(msg)
+            UploadProgressTracker.finishSession(msg, lastError = msg)
+            UploadNotificationHelper.postCompleted(applicationContext, UploadProgressTracker.state.value)
             return Result.retry()
         }
         val targetDev = devices.firstOrNull { it.id == deviceId }
             ?: devices.firstOrNull { it.status == "online" }
             ?: devices.firstOrNull()
         if (targetDev == null || targetDev.status != "online") {
-            prefs.setSummary("Paused: Redmi is offline. Will retry automatically.")
+            val msg = "Paused: Redmi is offline. Will retry automatically."
+            prefs.setSummary(msg)
+            UploadProgressTracker.finishSession(msg, lastError = msg)
+            UploadNotificationHelper.postCompleted(applicationContext, UploadProgressTracker.state.value)
             return Result.retry()
         }
         val activeDeviceId = targetDev.id
         val targetVol = targetDev.volumes.firstOrNull { it.volumeKey == volumeKey && it.status == "writable" }
             ?: targetDev.volumes.firstOrNull { it.status == "writable" }
         if (targetVol == null) {
-            prefs.setSummary("Paused: No writable storage volume on ${targetDev.deviceName}. Select a folder in Redmi Agent.")
+            val msg = "Paused: No writable storage volume on ${targetDev.deviceName}. Select a folder in Redmi Agent."
+            prefs.setSummary(msg)
+            UploadProgressTracker.finishSession(msg, lastError = msg)
+            UploadNotificationHelper.postCompleted(applicationContext, UploadProgressTracker.state.value)
             return Result.success()
         }
         val activeVolumeKey = targetVol.volumeKey
@@ -57,7 +82,10 @@ class FolderBackupWorker(
             for (seg in customDir.split('/').filter { it.isNotBlank() }) {
                 val mkRes = CloudApiClient.ensureFolderExists(base, cookie, activeDeviceId, activeVolumeKey, baseParent, seg)
                 if (mkRes.isFailure) {
-                    prefs.setSummary("Failed creating folder '$seg': ${mkRes.exceptionOrNull()?.message ?: "error"}")
+                    val msg = "Failed creating folder '$seg': ${mkRes.exceptionOrNull()?.message ?: "error"}"
+                    prefs.setSummary(msg)
+                    UploadProgressTracker.finishSession(msg, lastError = msg)
+                    UploadNotificationHelper.postCompleted(applicationContext, UploadProgressTracker.state.value)
                     return Result.retry()
                 }
                 baseParent = if (baseParent.isEmpty()) seg else "$baseParent/$seg"
@@ -70,17 +98,9 @@ class FolderBackupWorker(
         var lastError: String? = null
         val dirCache = mutableMapOf<String, Map<String, Long>>()
 
-        val preScan = countLocalFiles(sources)
-        UploadProgressTracker.startSession(
-            mode = "Auto-Backup",
-            totalFiles = preScan.first,
-            totalBytes = preScan.second,
-        )
-        UploadNotificationHelper.postProgress(applicationContext, UploadProgressTracker.state.value)
-
         val progressState = BackupProgressState(
-            totalFiles = preScan.first,
-            totalBytes = preScan.second,
+            totalFiles = preScanFiles.size,
+            totalBytes = totalScanBytes,
         )
 
         for (uri in sources) {
@@ -138,26 +158,36 @@ class FolderBackupWorker(
         var lastError: String? = null,
     )
 
-    private fun countLocalFiles(sources: List<android.net.Uri>): Pair<Int, Long> {
-        var count = 0
-        var bytes = 0L
-        fun walk(dir: DocumentFile) {
+    private fun scanLocalFiles(sources: List<android.net.Uri>): List<UploadFileEntry> {
+        val entries = mutableListOf<UploadFileEntry>()
+        fun walk(dir: DocumentFile, relFolder: String) {
             for (child in dir.listFiles()) {
                 val name = child.name ?: continue
                 if (name.startsWith(".")) continue
+                val childRel = if (relFolder.isEmpty()) name else "$relFolder/$name"
                 if (child.isDirectory) {
-                    walk(child)
+                    walk(child, childRel)
                 } else if (child.isFile) {
-                    count++
-                    bytes += child.length().coerceAtLeast(0L)
+                    entries.add(
+                        UploadFileEntry(
+                            id = child.uri.toString(),
+                            name = name,
+                            relativePath = childRel,
+                            totalBytes = child.length().coerceAtLeast(0L),
+                            status = UploadFileStatus.PENDING,
+                        )
+                    )
                 }
             }
         }
         for (uri in sources) {
             val root = DocumentFile.fromTreeUri(applicationContext, uri) ?: continue
-            if (root.exists() && root.isDirectory) walk(root)
+            if (root.exists() && root.isDirectory) {
+                val rootName = root.name?.takeIf { it.isNotBlank() } ?: "Backup"
+                walk(root, rootName)
+            }
         }
-        return Pair(count, bytes)
+        return entries
     }
 
     private fun syncDirectoryRecursive(
@@ -201,23 +231,26 @@ class FolderBackupWorker(
                 skipped += sub.second
                 failed += sub.third
             } else if (child.isFile) {
+                val fileId = child.uri.toString()
                 val size = child.length().coerceAtLeast(0L)
                 progressState.processedFiles++
                 if (existing[name] == size) {
                     skipped++
                     progressState.completedBytes += size
                     UploadProgressTracker.updateFileProgress(
+                        fileId = fileId,
                         fileName = name,
                         fileIndex = progressState.processedFiles,
                         fileUploadedBytes = size,
                         fileTotalBytes = size,
                         completedBytesBeforeFile = progressState.completedBytes - size,
                     )
-                    UploadProgressTracker.recordFileOutcome(name, skipped = true)
+                    UploadProgressTracker.recordFileOutcome(fileId = fileId, fileName = name, skipped = true)
                     continue
                 }
                 val bytesBefore = progressState.completedBytes
                 UploadProgressTracker.updateFileProgress(
+                    fileId = fileId,
                     fileName = name,
                     fileIndex = progressState.processedFiles,
                     fileUploadedBytes = 0L,
@@ -239,6 +272,7 @@ class FolderBackupWorker(
                     prefs = prefs,
                     onProgress = { fileDone, fileTotal ->
                         UploadProgressTracker.updateFileProgress(
+                            fileId = fileId,
                             fileName = name,
                             fileIndex = progressState.processedFiles,
                             fileUploadedBytes = fileDone,
@@ -256,12 +290,12 @@ class FolderBackupWorker(
                 if (res.isSuccess) {
                     uploaded++
                     val resumedFrom = res.getOrNull()?.resumedFromBytes ?: 0L
-                    UploadProgressTracker.recordFileOutcome(name, uploaded = true, resumedFromBytes = resumedFrom)
+                    UploadProgressTracker.recordFileOutcome(fileId = fileId, fileName = name, uploaded = true, resumedFromBytes = resumedFrom)
                 } else {
                     failed++
                     val errMsg = res.exceptionOrNull()?.message ?: "Upload failed"
                     progressState.lastError = errMsg
-                    UploadProgressTracker.recordFileOutcome(name, failed = true, error = errMsg)
+                    UploadProgressTracker.recordFileOutcome(fileId = fileId, fileName = name, failed = true, error = errMsg)
                 }
             }
         }

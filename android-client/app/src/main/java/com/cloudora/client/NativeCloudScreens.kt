@@ -1007,8 +1007,16 @@ fun NativeCloudBrowserScreen(
                                 val encPath = remember(item.relativePath) { Uri.encode(item.relativePath) }
                                 val encDev = remember(activeDevice?.id) { Uri.encode(activeDevice?.id ?: "") }
                                 val encVol = remember(volumeKey) { Uri.encode(volumeKey) }
-                                val thumbUrl = "$baseUrl/api/files/thumbnail?deviceId=$encDev&volumeKey=$encVol&path=$encPath"
-                                val previewUrl = "$baseUrl/api/transfers/download?deviceId=$encDev&volumeKey=$encVol&path=$encPath&preview=1"
+                                val thumbUrl = if (item.encryptionVersion == "e2ee-v1" && item.entryId.isNotBlank()) {
+                                    "$baseUrl/api/files/thumbnail?deviceId=$encDev&volumeKey=$encVol&entryId=${Uri.encode(item.entryId)}"
+                                } else {
+                                    "$baseUrl/api/files/thumbnail?deviceId=$encDev&volumeKey=$encVol&path=$encPath"
+                                }
+                                val previewUrl = if (item.encryptionVersion == "e2ee-v1" && item.entryId.isNotBlank()) {
+                                    "$baseUrl/api/transfers/download?deviceId=$encDev&volumeKey=$encVol&fileId=${Uri.encode(item.entryId)}"
+                                } else {
+                                    "$baseUrl/api/transfers/download?deviceId=$encDev&volumeKey=$encVol&path=$encPath&preview=1"
+                                }
 
                                 FileGridCard(
                                     item = item,
@@ -1031,8 +1039,16 @@ fun NativeCloudBrowserScreen(
                             val encPath = remember(item.relativePath) { Uri.encode(item.relativePath) }
                             val encDev = remember(activeDevice?.id) { Uri.encode(activeDevice?.id ?: "") }
                             val encVol = remember(volumeKey) { Uri.encode(volumeKey) }
-                            val thumbUrl = "$baseUrl/api/files/thumbnail?deviceId=$encDev&volumeKey=$encVol&path=$encPath"
-                            val previewUrl = "$baseUrl/api/transfers/download?deviceId=$encDev&volumeKey=$encVol&path=$encPath&preview=1"
+                            val thumbUrl = if (item.encryptionVersion == "e2ee-v1" && item.entryId.isNotBlank()) {
+                                "$baseUrl/api/files/thumbnail?deviceId=$encDev&volumeKey=$encVol&entryId=${Uri.encode(item.entryId)}"
+                            } else {
+                                "$baseUrl/api/files/thumbnail?deviceId=$encDev&volumeKey=$encVol&path=$encPath"
+                            }
+                            val previewUrl = if (item.encryptionVersion == "e2ee-v1" && item.entryId.isNotBlank()) {
+                                "$baseUrl/api/transfers/download?deviceId=$encDev&volumeKey=$encVol&fileId=${Uri.encode(item.entryId)}"
+                            } else {
+                                "$baseUrl/api/transfers/download?deviceId=$encDev&volumeKey=$encVol&path=$encPath&preview=1"
+                            }
 
                             FileGridCard(
                                 item = item,

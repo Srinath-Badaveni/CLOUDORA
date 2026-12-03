@@ -43,6 +43,8 @@ data class RemoteEntryDto(
     val size: Long,
     val modifiedAt: String,
     val mimeCategory: String,
+    val entryId: String = "",
+    val encryptionVersion: String = "legacy",
 )
 
 object CloudApiClient {
@@ -202,7 +204,7 @@ object CloudApiClient {
             if (cached != null) {
                 reqBuilder.header("If-None-Match", cached.first)
             }
-            withNetworkRetry {
+            val (rawList, stale) = withNetworkRetry {
                 http.newCall(reqBuilder.build()).execute().use { resp ->
                     if (resp.code == 304 && cached != null) {
                         return@use cached.second
@@ -212,7 +214,7 @@ object CloudApiClient {
                     if (json.optBoolean("volumeUnavailable", false)) {
                         throw IllegalStateException(json.optString("volumeError", "Volume unavailable"))
                     }
-                    val stale = json.optBoolean("stale", false)
+                    val isStale = json.optBoolean("stale", false)
                     val arr = json.optJSONArray("entries")
                     val list = mutableListOf<RemoteEntryDto>()
                     if (arr != null) {
@@ -225,15 +227,20 @@ object CloudApiClient {
                                 val meta = runCatching {
                                     com.cloudora.client.crypto.E2eeCrypto.decryptMetadata(vrk, encMeta, entryId)
                                 }.getOrNull() ?: continue
+                                val name = meta.optString("name", entryId)
+                                val rawCat = meta.optString("mimeCategory", "file")
+                                val resolvedCat = if (e.optBoolean("isDir", false)) "folder" else if (rawCat == "file") inferCategory(name) else rawCat
                                 list.add(
                                     RemoteEntryDto(
-                                        name = meta.optString("name", entryId),
+                                        name = name,
                                         relativePath = meta.optString("relativePath", entryId),
                                         volumeKey = e.optString("volumeKey", volumeKey),
                                         isDir = e.optBoolean("isDir", false),
                                         size = meta.optLong("size", e.optLong("size", 0L)),
                                         modifiedAt = meta.optString("modifiedAt", e.optString("modifiedAt", "")),
-                                        mimeCategory = meta.optString("mimeCategory", "file"),
+                                        mimeCategory = resolvedCat,
+                                        entryId = entryId,
+                                        encryptionVersion = encVer,
                                     )
                                 )
                             } else if (e.has("name")) {
@@ -251,7 +258,7 @@ object CloudApiClient {
                             }
                         }
                     }
-                    val result = Pair(list, stale)
+                    val result = Pair(list, isStale)
                     val etag = resp.header("ETag")
                     if (!etag.isNullOrBlank()) {
                         listEtagCache[url] = Pair(etag, result)
@@ -259,6 +266,29 @@ object CloudApiClient {
                     result
                 }
             }
+            val searchLower = search.trim().lowercase()
+            val catLower = category.trim().lowercase()
+            val filtered = rawList.filter { item ->
+                val matchesSearch = searchLower.isEmpty() || item.name.lowercase().contains(searchLower)
+                val matchesCat = when (catLower) {
+                    "", "all" -> true
+                    "document" -> !item.isDir && item.mimeCategory in setOf("pdf", "text", "document")
+                    else -> !item.isDir && item.mimeCategory == catLower
+                }
+                matchesSearch && matchesCat
+            }
+            val mult = if (sortOrder.equals("desc", ignoreCase = true)) -1 else 1
+            val sorted = filtered.sortedWith { a, b ->
+                val dirCmp = (if (a.isDir) 0 else 1) - (if (b.isDir) 0 else 1)
+                if (dirCmp != 0) dirCmp
+                else when (sortBy) {
+                    "size" -> a.size.compareTo(b.size) * mult
+                    "modifiedAt", "date" -> a.modifiedAt.compareTo(b.modifiedAt) * mult
+                    "type" -> a.mimeCategory.compareTo(b.mimeCategory) * mult
+                    else -> a.name.compareTo(b.name, ignoreCase = true) * mult
+                }
+            }
+            Pair(sorted, stale)
         }
     }
 
@@ -596,12 +626,13 @@ object CloudApiClient {
         val encStream = com.cloudora.client.crypto.E2eeCrypto.EncryptStream(fek, fileId, keyVersion)
         val parentId = if (cleanTargetDir.isBlank()) "root" else com.cloudora.client.crypto.E2eeCrypto.computeBlindIndex(vrk, cleanTargetDir)
         val relPath = if (cleanTargetDir.isBlank()) safeName else "$cleanTargetDir/$safeName"
+        val mimeCat = inferCategory(safeName)
         val encryptedMeta = com.cloudora.client.crypto.E2eeCrypto.encryptMetadata(
             vrk = vrk,
             name = safeName,
             relativePath = relPath,
             parentPath = cleanTargetDir,
-            mimeCategory = "file",
+            mimeCategory = mimeCat,
             size = resolvedTotalSize,
             modifiedAtIso = java.time.Instant.now().toString(),
             entryId = fileId,
@@ -770,6 +801,11 @@ object CloudApiClient {
                 }
             }
         }
+        if (mimeCat == "image") {
+            runCatching {
+                uploadEncryptedImageThumbnail(context, base, cookie, deviceId, cleanVolume, fileId, sourceUri, vrk)
+            }
+        }
         if (transferKey != null && prefs != null) {
             prefs.clearPendingUpload(transferKey)
             prefs.markFileCommitted(transferKey)
@@ -777,5 +813,65 @@ object CloudApiClient {
         val finalTotal = maxOf(resolvedTotalSize, uploadedBytes)
         onProgress(finalTotal, finalTotal)
         UploadOutcome(resumedFromBytes = serverOffset, sha256 = fileSha256)
+    }
+
+    private fun inferCategory(name: String): String {
+        val ext = name.substringAfterLast('.', "").lowercase()
+        return when (ext) {
+            "png", "jpg", "jpeg", "gif", "webp", "bmp", "heic", "heif", "avif" -> "image"
+            "mp4", "mkv", "mov", "avi", "webm", "3gp", "m4v" -> "video"
+            "mp3", "wav", "flac", "m4a", "ogg", "aac" -> "audio"
+            "pdf" -> "pdf"
+            "txt", "md", "csv", "json", "log", "xml" -> "text"
+            "doc", "docx", "xls", "xlsx", "ppt", "pptx" -> "document"
+            "zip", "rar", "7z", "tar", "gz" -> "archive"
+            else -> "file"
+        }
+    }
+
+    private fun uploadEncryptedImageThumbnail(
+        context: Context,
+        base: String,
+        cookie: String,
+        deviceId: String,
+        volumeKey: String,
+        fileId: String,
+        sourceUri: Uri,
+        vrk: ByteArray,
+    ) {
+        val opts = android.graphics.BitmapFactory.Options().apply { inJustDecodeBounds = true }
+        context.contentResolver.openInputStream(sourceUri)?.use {
+            android.graphics.BitmapFactory.decodeStream(it, null, opts)
+        }
+        var inSample = 1
+        while (opts.outWidth / inSample > 480 || opts.outHeight / inSample > 480) {
+            inSample *= 2
+        }
+        val decodeOpts = android.graphics.BitmapFactory.Options().apply { inSampleSize = inSample }
+        val bmp = context.contentResolver.openInputStream(sourceUri)?.use {
+            android.graphics.BitmapFactory.decodeStream(it, null, decodeOpts)
+        } ?: return
+        val maxDim = 240
+        val ratio = minOf(1f, maxDim.toFloat() / maxOf(bmp.width, bmp.height).coerceAtLeast(1))
+        val nw = (bmp.width * ratio).toInt().coerceAtLeast(1)
+        val nh = (bmp.height * ratio).toInt().coerceAtLeast(1)
+        val scaled = android.graphics.Bitmap.createScaledBitmap(bmp, nw, nh, true)
+        if (scaled != bmp) bmp.recycle()
+        val baos = java.io.ByteArrayOutputStream()
+        scaled.compress(android.graphics.Bitmap.CompressFormat.JPEG, 72, baos)
+        scaled.recycle()
+        val encThumb = com.cloudora.client.crypto.E2eeCrypto.encryptThumbnail(vrk, baos.toByteArray(), fileId)
+        val body = JSONObject().apply {
+            put("deviceId", deviceId)
+            put("volumeKey", volumeKey)
+            put("entryId", fileId)
+            put("encryptedThumb", encThumb)
+        }
+        val req = Request.Builder()
+            .url("$base/api/files/thumbnail")
+            .header("Cookie", cookie)
+            .post(body.toString().toRequestBody("application/json".toMediaType()))
+            .build()
+        http.newCall(req).execute().close()
     }
 }

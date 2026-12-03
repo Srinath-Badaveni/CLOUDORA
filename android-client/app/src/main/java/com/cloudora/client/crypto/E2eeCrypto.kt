@@ -144,6 +144,63 @@ object E2eeCrypto {
         return aeadDecrypt(key, wrappedVrk, "recovery:$saltB64")
     }
 
+    fun encryptThumbnail(vrk: ByteArray, thumbBytes: ByteArray, entryId: String): String {
+        val thumbKey = deriveSubkey(vrk, 3L, "CLDRTHMB")
+        return aeadEncrypt(thumbKey, thumbBytes, "thumb:$entryId")
+    }
+
+    fun decryptThumbnail(vrk: ByteArray, packedB64: String, entryId: String): ByteArray {
+        val thumbKey = deriveSubkey(vrk, 3L, "CLDRTHMB")
+        return aeadDecrypt(thumbKey, packedB64, "thumb:$entryId")
+    }
+
+    fun decryptFileBytes(
+        vrk: ByteArray,
+        wrappedFekB64: String,
+        streamHeaderB64: String,
+        fileId: String,
+        keyVersion: Int,
+        cipherBytes: ByteArray,
+    ): ByteArray {
+        val wrapKey = deriveSubkey(vrk, 4L, "CLDRFEKW")
+        val fek = aeadDecrypt(wrapKey, wrappedFekB64, "fek:$fileId:v$keyVersion")
+        val header = fromB64Url(streamHeaderB64)
+        require(header.size == SecretStream.HEADERBYTES) { "Invalid secretstream header" }
+        val state = SecretStream.State()
+        check(sodium.cryptoSecretStreamInitPull(state, header, fek)) { "Init pull failed" }
+
+        val maxCipherChunk = PLAIN_CHUNK_SIZE + SecretStream.ABYTES
+        val out = java.io.ByteArrayOutputStream()
+        var offset = 0
+        var chunkIdx = 0
+        var finalized = false
+        while (offset < cipherBytes.size) {
+            val end = minOf(cipherBytes.size, offset + maxCipherChunk)
+            val slice = cipherBytes.copyOfRange(offset, end)
+            val plain = ByteArray(slice.size - SecretStream.ABYTES)
+            val plainLen = longArrayOf(0L)
+            val tag = ByteArray(1)
+            val ad = "chunk:$fileId:v$keyVersion:$chunkIdx".toByteArray(Charsets.UTF_8)
+            val ok = sodium.cryptoSecretStreamPull(
+                state,
+                plain,
+                plainLen,
+                tag,
+                slice,
+                slice.size.toLong(),
+                ad,
+                ad.size.toLong(),
+            )
+            check(ok) { "Chunk $chunkIdx authentication failed" }
+            out.write(plain, 0, plainLen[0].toInt())
+            if (tag[0] == SecretStream.TAG_FINAL) finalized = true
+            offset = end
+            chunkIdx++
+        }
+        check(finalized) { "Truncated ciphertext: missing TAG_FINAL" }
+        return out.toByteArray()
+    }
+
     fun wrapFileKey(vrk: ByteArray, fek: ByteArray, fileId: String, keyVersion: Int): String {
         val wrapKey = deriveSubkey(vrk, 4L, "CLDRFEKW")
         return aeadEncrypt(wrapKey, fek, "fek:$fileId:v$keyVersion")

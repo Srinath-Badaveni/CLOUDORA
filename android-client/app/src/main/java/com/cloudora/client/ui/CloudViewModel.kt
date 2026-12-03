@@ -149,7 +149,64 @@ fun buildCloudoraImageLoader(context: Context, cookieProvider: () -> String?): I
             } else {
                 chain.request()
             }
-            chain.proceed(req)
+            val resp = chain.proceed(req)
+            val vrk = com.cloudora.client.crypto.E2eeCrypto.activeVrk
+            if (resp.isSuccessful && vrk != null) {
+                val cType = resp.header("Content-Type").orEmpty()
+                val entryId = req.url.queryParameter("entryId")
+                if (cType.contains("application/json", ignoreCase = true) && !entryId.isNullOrBlank()) {
+                    val raw = resp.body?.string().orEmpty()
+                    val encThumb = runCatching {
+                        org.json.JSONObject(raw).optString("encryptedThumb", "")
+                    }.getOrNull().orEmpty()
+                    if (encThumb.isNotBlank()) {
+                        val plainBytes = runCatching {
+                            com.cloudora.client.crypto.E2eeCrypto.decryptThumbnail(vrk, encThumb, entryId)
+                        }.getOrNull()
+                        if (plainBytes != null) {
+                            return@addInterceptor resp.newBuilder()
+                                .body(
+                                    okhttp3.ResponseBody.create(
+                                        okhttp3.MediaType.parse("image/jpeg"),
+                                        plainBytes,
+                                    )
+                                )
+                                .header("Content-Type", "image/jpeg")
+                                .build()
+                        }
+                    }
+                } else if (resp.header("X-Cloudora-E2EE") == "e2ee-v1") {
+                    val fId = resp.header("X-Cloudora-File-Id").orEmpty()
+                    val wFek = resp.header("X-Cloudora-Wrapped-Fek").orEmpty()
+                    val sHdr = resp.header("X-Cloudora-Stream-Header").orEmpty()
+                    val kVer = resp.header("X-Cloudora-Key-Version")?.toIntOrNull() ?: 1
+                    val cipherBytes = resp.body?.bytes()
+                    if (cipherBytes != null && fId.isNotBlank() && wFek.isNotBlank() && sHdr.isNotBlank()) {
+                        val plainBytes = runCatching {
+                            com.cloudora.client.crypto.E2eeCrypto.decryptFileBytes(
+                                vrk = vrk,
+                                wrappedFekB64 = wFek,
+                                streamHeaderB64 = sHdr,
+                                fileId = fId,
+                                keyVersion = kVer,
+                                cipherBytes = cipherBytes,
+                            )
+                        }.getOrNull()
+                        if (plainBytes != null) {
+                            return@addInterceptor resp.newBuilder()
+                                .body(
+                                    okhttp3.ResponseBody.create(
+                                        okhttp3.MediaType.parse("image/*"),
+                                        plainBytes,
+                                    )
+                                )
+                                .header("Content-Type", "image/*")
+                                .build()
+                        }
+                    }
+                }
+            }
+            resp
         }
         .build()
 

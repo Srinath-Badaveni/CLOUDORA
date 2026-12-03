@@ -225,22 +225,18 @@ class FolderBackupWorker(
         var skipped = 0
         var failed = 0
 
-        val existingRes = if (dirCache.containsKey(remoteDirPath)) {
-            Result.success(dirCache[remoteDirPath]!!)
-        } else {
-            CloudApiClient.listAllEntriesInDir(base, cookie, deviceId, volumeKey, remoteDirPath)
-                .map { list ->
-                    list.filter { !it.isDir }.associate { it.name to it.size }
-                }.also { res ->
-                    res.getOrNull()?.let { dirCache[remoteDirPath] = it }
+        val existing: Map<String, Long> = dirCache[remoteDirPath] ?: run {
+            val res = CloudApiClient.listAllEntriesInDir(base, cookie, deviceId, volumeKey, remoteDirPath)
+            val list = res.getOrElse { err ->
+                progressState.lastError = err.message ?: "Failed listing remote folder"
+                if (isNetworkError(err)) {
+                    progressState.networkPaused = true
                 }
-        }
-        val existing = existingRes.getOrElse { err ->
-            progressState.lastError = err.message ?: "Failed listing remote folder"
-            if (isNetworkError(err)) {
-                progressState.networkPaused = true
+                return Triple(uploaded, skipped, failed)
             }
-            return Triple(uploaded, skipped, failed)
+            list.filter { !it.isDir }.associate { it.name to it.size }.also {
+                dirCache[remoteDirPath] = it
+            }
         }
 
         for (child in localDir.listFiles()) {

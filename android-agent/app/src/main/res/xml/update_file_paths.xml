@@ -3,4 +3,7 @@
     <cache-path
         name="apk_updates"
         path="updates/" />
+    <cache-path
+        name="vault_previews"
+        path="vault_previews/" />
 </paths>

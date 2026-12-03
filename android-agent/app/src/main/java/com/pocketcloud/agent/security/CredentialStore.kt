@@ -145,6 +145,36 @@ class CredentialStore(context: Context) {
 
     fun getThemePreference(): String = prefs.getString("theme_preference", "SYSTEM") ?: "SYSTEM"
 
+    fun saveOfflineWrappedVrk(saltB64: String, wrappedVrk: String, keyVersion: Int) {
+        prefs.edit()
+            .putString("offline_vault_salt", saltB64)
+            .putString("offline_vault_wrapped", wrappedVrk)
+            .putInt("offline_vault_ver", keyVersion)
+            .apply()
+    }
+
+    fun getOfflineWrappedVrk(): Triple<String, String, Int>? {
+        val salt = prefs.getString("offline_vault_salt", null) ?: return null
+        val wrapped = prefs.getString("offline_vault_wrapped", null) ?: return null
+        val ver = prefs.getInt("offline_vault_ver", 1)
+        return Triple(salt, wrapped, ver)
+    }
+
+    fun clearOfflineWrappedVrk() {
+        prefs.edit()
+            .remove("offline_vault_salt")
+            .remove("offline_vault_wrapped")
+            .remove("offline_vault_ver")
+            .remove("vault_catalog_cache")
+            .apply()
+    }
+
+    fun saveVaultCatalogCache(jsonStr: String) {
+        prefs.edit().putString("vault_catalog_cache", jsonStr).apply()
+    }
+
+    fun getVaultCatalogCache(): String? = prefs.getString("vault_catalog_cache", null)
+
     companion object {
         private const val KEY_SERVER_URL = "server_url"
         private const val KEY_DEVICE_ID = "device_id"

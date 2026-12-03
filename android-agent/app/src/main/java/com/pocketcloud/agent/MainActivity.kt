@@ -316,6 +316,7 @@ class MainActivity : ComponentActivity() {
                                 Triple(2, "Storage", Icons.Rounded.Folder),
                                 Triple(3, "Service", Icons.Rounded.PlayArrow),
                                 Triple(4, "Transfers", Icons.Rounded.SwapVert),
+                                Triple(5, "Vault", Icons.Rounded.Lock),
                             )
                             tabs.forEach { (idx, label, icon) ->
                                 NavigationBarItem(
@@ -441,6 +442,12 @@ class MainActivity : ComponentActivity() {
                                 onCancel = { tid ->
                                     AgentForegroundService.sharedClient?.transferEngine?.cancelTransfer(tid)
                                 },
+                            )
+                            5 -> LocalVaultScreen(
+                                credentialStore = credentialStore,
+                                adapters = adapters,
+                                serverUrl = uiState.serverUrl,
+                                deviceId = uiState.deviceId,
                             )
                         }
                     }

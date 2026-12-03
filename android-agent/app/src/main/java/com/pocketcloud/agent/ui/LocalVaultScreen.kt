@@ -2,10 +2,15 @@ package com.pocketcloud.agent.ui
 
 import android.app.DatePickerDialog
 import android.content.Intent
+import android.graphics.BitmapFactory
 import android.net.Uri
 import android.webkit.MimeTypeMap
+import android.widget.MediaController
+import android.widget.VideoView
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
+import androidx.compose.foundation.Image
+import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.*
@@ -15,6 +20,8 @@ import androidx.compose.foundation.lazy.grid.GridItemSpan
 import androidx.compose.foundation.lazy.grid.LazyVerticalGrid
 import androidx.compose.foundation.lazy.grid.items
 import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.pager.HorizontalPager
+import androidx.compose.foundation.pager.rememberPagerState
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.rounded.*
@@ -22,11 +29,17 @@ import androidx.compose.material3.*
 import androidx.compose.runtime.*
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.asImageBitmap
+import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.input.PasswordVisualTransformation
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
+import androidx.compose.ui.viewinterop.AndroidView
+import androidx.compose.ui.window.Dialog
+import androidx.compose.ui.window.DialogProperties
 import androidx.core.content.FileProvider
 import com.pocketcloud.agent.BuildConfig
 import com.pocketcloud.agent.security.CredentialStore
@@ -152,10 +165,16 @@ fun LocalVaultScreen(
 
     // View, format/category, date, and sort controls
     var isGridView by remember { mutableStateOf(true) }
+    var showFilters by remember { mutableStateOf(false) }
     var selectedCategory by remember { mutableStateOf("all") } // all, image, video, document, audio, archive
     var dateFilter by remember { mutableStateOf("any") } // any, today, 7d, 30d, exact
     var exactDateStr by remember { mutableStateOf("") } // yyyy-MM-dd
     var sortMode by remember { mutableStateOf("newest") } // newest, name, size
+
+    // In-app full-screen swipe media viewer state (for images & videos only)
+    var mediaViewerItems by remember { mutableStateOf<List<VaultFileEntry>>(emptyList()) }
+    var mediaViewerStartIdx by remember { mutableIntStateOf(0) }
+    var mediaViewerOpen by remember { mutableStateOf(false) }
 
     var pendingSaveItem by remember { mutableStateOf<VaultFileEntry?>(null) }
 
@@ -210,32 +229,50 @@ fun LocalVaultScreen(
             .build()
     }
 
-    fun openDecryptedFile(item: VaultFileEntry) {
+    suspend fun decryptItemToCacheFile(item: VaultFileEntry, activeVrk: ByteArray): File =
+        withContext(Dispatchers.IO) {
+            val previewDir = File(context.cacheDir, "vault_previews").apply { if (!exists()) mkdirs() }
+            val safeName = "${item.entryId}_${item.name.replace(Regex("[^a-zA-Z0-9._-]"), "_")}"
+            val outFile = File(previewDir, safeName)
+            if (outFile.exists() && outFile.length() > 0L) return@withContext outFile
+
+            val opened = adapters[item.volumeKey]?.openVaultFileInputStream(item.entryId)
+                ?: adapters.values.firstNotNullOfOrNull { it.openVaultFileInputStream(item.entryId) }
+                ?: throw IllegalStateException("Encrypted file not found on ${item.volumeKey} (.cloudora-vault/${item.entryId})")
+            val (_, cipherIn) = opened
+            cipherIn.use { input ->
+                outFile.outputStream().use { output ->
+                    LocalVaultCrypto.decryptFileStream(
+                        vrk = activeVrk,
+                        wrappedFekB64 = item.wrappedFek,
+                        streamHeaderB64 = item.streamHeader,
+                        fileId = item.entryId,
+                        keyVersion = item.keyVersion,
+                        cipherIn = input,
+                        plainOut = output,
+                    )
+                }
+            }
+            outFile
+        }
+
+    fun openDecryptedFile(item: VaultFileEntry, currentList: List<VaultFileEntry>) {
         val activeVrk = vrk ?: return
+        val isImageOrVideo = item.mimeCategory == "image" || item.mimeCategory == "video"
+        if (isImageOrVideo) {
+            val mediaOnly = currentList.filter { !it.isDir && (it.mimeCategory == "image" || it.mimeCategory == "video") }
+            val idx = mediaOnly.indexOfFirst { it.entryId == item.entryId }.coerceAtLeast(0)
+            mediaViewerItems = if (mediaOnly.isNotEmpty()) mediaOnly else listOf(item)
+            mediaViewerStartIdx = idx
+            mediaViewerOpen = true
+            return
+        }
+
         errorMsg = ""
         statusMsg = "Decrypting ${item.name}..."
-        scope.launch(Dispatchers.IO) {
+        scope.launch {
             runCatching {
-                val opened = adapters[item.volumeKey]?.openVaultFileInputStream(item.entryId)
-                    ?: adapters.values.firstNotNullOfOrNull { it.openVaultFileInputStream(item.entryId) }
-                    ?: throw IllegalStateException("Encrypted file not found on ${item.volumeKey} (.cloudora-vault/${item.entryId})")
-                val (_, cipherIn) = opened
-                val previewDir = File(context.cacheDir, "vault_previews").apply { if (!exists()) mkdirs() }
-                val safeName = item.name.replace(Regex("[^a-zA-Z0-9._-]"), "_")
-                val outFile = File(previewDir, safeName)
-                cipherIn.use { input ->
-                    outFile.outputStream().use { output ->
-                        LocalVaultCrypto.decryptFileStream(
-                            vrk = activeVrk,
-                            wrappedFekB64 = item.wrappedFek,
-                            streamHeaderB64 = item.streamHeader,
-                            fileId = item.entryId,
-                            keyVersion = item.keyVersion,
-                            cipherIn = input,
-                            plainOut = output,
-                        )
-                    }
-                }
+                val outFile = decryptItemToCacheFile(item, activeVrk)
                 val uri = FileProvider.getUriForFile(context, "${BuildConfig.APPLICATION_ID}.fileprovider", outFile)
                 val ext = item.name.substringAfterLast('.', "").lowercase()
                 val mime = MimeTypeMap.getSingleton().getMimeTypeFromExtension(ext) ?: "*/*"
@@ -245,9 +282,9 @@ fun LocalVaultScreen(
                 }
                 context.startActivity(Intent.createChooser(intent, "Open ${item.name}"))
             }.onSuccess {
-                withContext(Dispatchers.Main) { statusMsg = "Decrypted ${item.name}" }
+                statusMsg = "Decrypted ${item.name}"
             }.onFailure { err ->
-                withContext(Dispatchers.Main) { errorMsg = err.message ?: "Failed to decrypt ${item.name}" }
+                errorMsg = err.message ?: "Failed to decrypt ${item.name}"
             }
         }
     }
@@ -678,14 +715,22 @@ fun LocalVaultScreen(
         horizontalArrangement = Arrangement.spacedBy(CloudoraSpacing.sm),
     ) {
         item(span = { GridItemSpan(maxLineSpan) }) {
-            Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+            val hasActiveFilters = selectedCategory != "all" || dateFilter != "any" || sortMode != "newest"
+            Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
                 Row(
                     modifier = Modifier.fillMaxWidth(),
                     horizontalArrangement = Arrangement.SpaceBetween,
                     verticalAlignment = Alignment.CenterVertically,
                 ) {
-                    Text("Offline Vault", style = MaterialTheme.typography.headlineSmall, color = palette.text)
-                    Row(horizontalArrangement = Arrangement.spacedBy(6.dp), verticalAlignment = Alignment.CenterVertically) {
+                    Text("Offline Vault", style = MaterialTheme.typography.titleLarge, color = palette.text)
+                    Row(horizontalArrangement = Arrangement.spacedBy(2.dp), verticalAlignment = Alignment.CenterVertically) {
+                        IconButton(onClick = { showFilters = !showFilters }) {
+                            Icon(
+                                imageVector = Icons.Rounded.FilterList,
+                                contentDescription = "Toggle Filters",
+                                tint = if (showFilters || hasActiveFilters) palette.accent else palette.muted,
+                            )
+                        }
                         IconButton(onClick = { isGridView = !isGridView }) {
                             Icon(
                                 imageVector = if (isGridView) Icons.Rounded.ViewList else Icons.Rounded.GridView,
@@ -714,72 +759,72 @@ fun LocalVaultScreen(
                     modifier = Modifier.fillMaxWidth(),
                 )
 
-                // File Format / Category Filters
-                Row(
-                    modifier = Modifier.fillMaxWidth().horizontalScroll(rememberScrollState()),
-                    horizontalArrangement = Arrangement.spacedBy(6.dp),
-                ) {
-                    listOf(
-                        "all" to "All",
-                        "image" to "Photos",
-                        "video" to "Videos",
-                        "document" to "Docs",
-                        "audio" to "Audio",
-                        "archive" to "Archives",
-                    ).forEach { (key, label) ->
-                        FilterChip(
-                            selected = selectedCategory == key,
-                            onClick = { selectedCategory = key },
-                            label = { Text(label) },
-                        )
+                if (showFilters) {
+                    Row(
+                        modifier = Modifier.fillMaxWidth().horizontalScroll(rememberScrollState()),
+                        horizontalArrangement = Arrangement.spacedBy(6.dp),
+                    ) {
+                        listOf(
+                            "all" to "All",
+                            "image" to "Photos",
+                            "video" to "Videos",
+                            "document" to "Docs",
+                            "audio" to "Audio",
+                            "archive" to "Archives",
+                        ).forEach { (key, label) ->
+                            FilterChip(
+                                selected = selectedCategory == key,
+                                onClick = { selectedCategory = key },
+                                label = { Text(label) },
+                            )
+                        }
                     }
-                }
 
-                // Date & Sort Filters
-                Row(
-                    modifier = Modifier.fillMaxWidth().horizontalScroll(rememberScrollState()),
-                    horizontalArrangement = Arrangement.spacedBy(6.dp),
-                ) {
-                    listOf(
-                        "any" to "Any Date",
-                        "today" to "Today",
-                        "7d" to "7 Days",
-                        "30d" to "30 Days",
-                    ).forEach { (key, label) ->
+                    Row(
+                        modifier = Modifier.fillMaxWidth().horizontalScroll(rememberScrollState()),
+                        horizontalArrangement = Arrangement.spacedBy(6.dp),
+                    ) {
+                        listOf(
+                            "any" to "Any Date",
+                            "today" to "Today",
+                            "7d" to "7 Days",
+                            "30d" to "30 Days",
+                        ).forEach { (key, label) ->
+                            FilterChip(
+                                selected = dateFilter == key,
+                                onClick = { dateFilter = key },
+                                label = { Text(label) },
+                            )
+                        }
                         FilterChip(
-                            selected = dateFilter == key,
-                            onClick = { dateFilter = key },
-                            label = { Text(label) },
+                            selected = dateFilter == "exact",
+                            onClick = {
+                                val cal = Calendar.getInstance()
+                                DatePickerDialog(
+                                    context,
+                                    { _, y, m, d ->
+                                        exactDateStr = String.format("%04d-%02d-%02d", y, m + 1, d)
+                                        dateFilter = "exact"
+                                    },
+                                    cal.get(Calendar.YEAR),
+                                    cal.get(Calendar.MONTH),
+                                    cal.get(Calendar.DAY_OF_MONTH),
+                                ).show()
+                            },
+                            label = { Text(if (dateFilter == "exact" && exactDateStr.isNotBlank()) exactDateStr else "Pick Date") },
+                        )
+                        FilterChip(
+                            selected = false,
+                            onClick = {
+                                sortMode = when (sortMode) {
+                                    "newest" -> "name"
+                                    "name" -> "size"
+                                    else -> "newest"
+                                }
+                            },
+                            label = { Text("Sort: ${sortMode.replaceFirstChar { it.uppercase() }}") },
                         )
                     }
-                    FilterChip(
-                        selected = dateFilter == "exact",
-                        onClick = {
-                            val cal = Calendar.getInstance()
-                            DatePickerDialog(
-                                context,
-                                { _, y, m, d ->
-                                    exactDateStr = String.format("%04d-%02d-%02d", y, m + 1, d)
-                                    dateFilter = "exact"
-                                },
-                                cal.get(Calendar.YEAR),
-                                cal.get(Calendar.MONTH),
-                                cal.get(Calendar.DAY_OF_MONTH),
-                            ).show()
-                        },
-                        label = { Text(if (dateFilter == "exact" && exactDateStr.isNotBlank()) exactDateStr else "Pick Date") },
-                    )
-                    FilterChip(
-                        selected = false,
-                        onClick = {
-                            sortMode = when (sortMode) {
-                                "newest" -> "name"
-                                "name" -> "size"
-                                else -> "newest"
-                            }
-                        },
-                        label = { Text("Sort: ${sortMode.replaceFirstChar { it.uppercase() }}") },
-                    )
                 }
 
                 // Folder Breadcrumb & Up Navigation
@@ -880,7 +925,7 @@ fun LocalVaultScreen(
                                 CloudoraButton(
                                     text = "Open",
                                     modifier = Modifier.weight(1f),
-                                    onClick = { openDecryptedFile(item) },
+                                    onClick = { openDecryptedFile(item, filteredItems) },
                                 )
                             }
                         }
@@ -943,9 +988,125 @@ fun LocalVaultScreen(
                                 )
                                 CloudoraButton(
                                     text = "Open",
-                                    onClick = { openDecryptedFile(item) },
+                                    onClick = { openDecryptedFile(item, filteredItems) },
                                 )
                             }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    // Full-screen in-app swipe media viewer for Images & Videos only
+    val activeVrk = vrk
+    if (mediaViewerOpen && activeVrk != null && mediaViewerItems.isNotEmpty()) {
+        val pagerState = rememberPagerState(
+            initialPage = mediaViewerStartIdx.coerceIn(0, mediaViewerItems.lastIndex),
+            pageCount = { mediaViewerItems.size },
+        )
+        Dialog(
+            onDismissRequest = { mediaViewerOpen = false },
+            properties = DialogProperties(usePlatformDefaultWidth = false),
+        ) {
+            Box(modifier = Modifier.fillMaxSize().background(Color.Black)) {
+                HorizontalPager(
+                    state = pagerState,
+                    modifier = Modifier.fillMaxSize(),
+                ) { page ->
+                    val currentItem = mediaViewerItems[page]
+                    var decryptedFile by remember(currentItem.entryId) { mutableStateOf<File?>(null) }
+                    var pageErr by remember(currentItem.entryId) { mutableStateOf<String?>(null) }
+
+                    LaunchedEffect(currentItem.entryId) {
+                        pageErr = null
+                        runCatching { decryptItemToCacheFile(currentItem, activeVrk) }
+                            .onSuccess { decryptedFile = it }
+                            .onFailure { pageErr = it.message ?: "Decryption failed" }
+                    }
+
+                    Box(modifier = Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
+                        when {
+                            pageErr != null -> Text(
+                                pageErr ?: "Error",
+                                color = Color.Red,
+                                style = MaterialTheme.typography.bodyMedium,
+                                modifier = Modifier.padding(16.dp),
+                            )
+                            decryptedFile == null -> CircularProgressIndicator(color = Color.White)
+                            currentItem.mimeCategory == "image" -> {
+                                val bmp = remember(decryptedFile!!.absolutePath) {
+                                    BitmapFactory.decodeFile(decryptedFile!!.absolutePath)?.asImageBitmap()
+                                }
+                                if (bmp != null) {
+                                    Image(
+                                        bitmap = bmp,
+                                        contentDescription = currentItem.name,
+                                        contentScale = ContentScale.Fit,
+                                        modifier = Modifier.fillMaxSize(),
+                                    )
+                                } else {
+                                    Text("Unable to decode image", color = Color.White)
+                                }
+                            }
+                            currentItem.mimeCategory == "video" -> {
+                                val filePath = decryptedFile!!.absolutePath
+                                AndroidView(
+                                    factory = { ctx ->
+                                        VideoView(ctx).apply {
+                                            val controller = MediaController(ctx)
+                                            controller.setAnchorView(this)
+                                            setMediaController(controller)
+                                            setVideoPath(filePath)
+                                            setOnPreparedListener { mp ->
+                                                mp.isLooping = false
+                                                start()
+                                            }
+                                        }
+                                    },
+                                    modifier = Modifier.fillMaxSize(),
+                                )
+                            }
+                        }
+                    }
+                }
+
+                // Top overlay bar
+                val shownItem = mediaViewerItems.getOrNull(pagerState.currentPage)
+                Row(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .align(Alignment.TopCenter)
+                        .background(Color.Black.copy(alpha = 0.55f))
+                        .padding(horizontal = 12.dp, vertical = 10.dp),
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                    verticalAlignment = Alignment.CenterVertically,
+                ) {
+                    Column(modifier = Modifier.weight(1f)) {
+                        Text(
+                            shownItem?.name.orEmpty(),
+                            color = Color.White,
+                            style = MaterialTheme.typography.titleSmall,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis,
+                        )
+                        Text(
+                            "${pagerState.currentPage + 1} / ${mediaViewerItems.size}",
+                            color = Color.White.copy(alpha = 0.7f),
+                            style = MaterialTheme.typography.labelSmall,
+                        )
+                    }
+                    Row(horizontalArrangement = Arrangement.spacedBy(4.dp)) {
+                        if (shownItem != null) {
+                            IconButton(onClick = {
+                                pendingSaveItem = shownItem
+                                saveFileLauncher.launch(shownItem.name)
+                            }) {
+                                Icon(Icons.Rounded.Download, contentDescription = "Save", tint = Color.White)
+                            }
+                        }
+                        IconButton(onClick = { mediaViewerOpen = false }) {
+                            Icon(Icons.Rounded.Close, contentDescription = "Close", tint = Color.White)
                         }
                     }
                 }

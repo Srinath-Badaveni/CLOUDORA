@@ -404,6 +404,18 @@ class SafStorageAdapter(
         return Pair(doc, stream)
     }
 
+    fun openVaultFileInputStream(fileId: String): Pair<DocumentFile, InputStream>? {
+        val root = resolveRootDoc() ?: return null
+        val vaultDir = root.findFile(".cloudora-vault") ?: return null
+        if (!vaultDir.isDirectory) return null
+        val match = vaultDir.listFiles().firstOrNull { f ->
+            val n = f.name ?: return@firstOrNull false
+            !f.isDirectory && (n == "$fileId.clde" || n.startsWith("$fileId."))
+        } ?: return null
+        val stream = context.contentResolver.openInputStream(match.uri) ?: return null
+        return Pair(match, stream)
+    }
+
     fun resolveDirectory(relPath: String): DocumentFile {
         if (relPath == ".cloudora-vault") {
             val root = resolveRootDoc() ?: throw IllegalStateException("$label is not mounted or accessible")

@@ -1,11 +1,21 @@
 package com.pocketcloud.agent.ui
 
+import android.app.DatePickerDialog
 import android.content.Intent
 import android.net.Uri
 import android.webkit.MimeTypeMap
+import androidx.activity.compose.rememberLauncherForActivityResult
+import androidx.activity.result.contract.ActivityResultContracts
+import androidx.compose.foundation.clickable
+import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.lazy.LazyColumn
+import androidx.compose.foundation.lazy.grid.GridCells
+import androidx.compose.foundation.lazy.grid.GridItemSpan
+import androidx.compose.foundation.lazy.grid.LazyVerticalGrid
+import androidx.compose.foundation.lazy.grid.items
 import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.rememberScrollState
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.rounded.*
 import androidx.compose.material3.*
@@ -13,14 +23,11 @@ import androidx.compose.runtime.*
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.LocalContext
-import androidx.compose.ui.platform.LocalLifecycleOwner
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.input.PasswordVisualTransformation
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.core.content.FileProvider
-import androidx.lifecycle.Lifecycle
-import androidx.lifecycle.LifecycleEventObserver
 import com.pocketcloud.agent.BuildConfig
 import com.pocketcloud.agent.security.CredentialStore
 import com.pocketcloud.agent.security.LocalVaultCrypto
@@ -38,19 +45,43 @@ import okhttp3.RequestBody.Companion.toRequestBody
 import org.json.JSONArray
 import org.json.JSONObject
 import java.io.File
+import java.time.Instant
+import java.time.LocalDate
+import java.time.ZoneId
+import java.util.Calendar
 import java.util.concurrent.TimeUnit
 
 data class VaultFileEntry(
     val entryId: String,
+    val parentId: String,
+    val parentPath: String,
     val volumeKey: String,
+    val isDir: Boolean,
     val name: String,
     val relativePath: String,
     val size: Long,
     val mimeCategory: String,
+    val modifiedAt: String,
+    val modifiedMs: Long,
     val wrappedFek: String,
     val streamHeader: String,
     val keyVersion: Int,
 )
+
+/**
+ * RAM-only session holder so switching tabs or opening an external viewer
+ * does NOT auto-lock the vault; it stays unlocked until the user taps Lock.
+ */
+object AgentVaultSession {
+    @Volatile
+    var vrk: ByteArray? = null
+
+    fun lock(cacheDir: File) {
+        vrk?.fill(0)
+        vrk = null
+        File(cacheDir, "vault_previews").deleteRecursively()
+    }
+}
 
 private fun normalizeServerOrigin(raw: String): String {
     val trimmed = raw.trim().trimEnd('/')
@@ -60,6 +91,20 @@ private fun normalizeServerOrigin(raw: String): String {
     val scheme = if (!isLocal && uri.scheme.equals("http", ignoreCase = true)) "https" else (uri.scheme ?: "https")
     val portPart = if (uri.port > 0) ":${uri.port}" else ""
     return "$scheme://$host$portPart"
+}
+
+private fun parseEpochMs(iso: String): Long =
+    runCatching { Instant.parse(iso).toEpochMilli() }.getOrDefault(0L)
+
+private fun categoryIcon(item: VaultFileEntry) = when {
+    item.isDir -> Icons.Rounded.Folder
+    item.mimeCategory == "image" -> Icons.Rounded.Image
+    item.mimeCategory == "video" -> Icons.Rounded.Videocam
+    item.mimeCategory == "audio" -> Icons.Rounded.AudioFile
+    item.mimeCategory == "pdf" -> Icons.Rounded.PictureAsPdf
+    item.mimeCategory in setOf("text", "document") -> Icons.Rounded.Description
+    item.mimeCategory == "archive" -> Icons.Rounded.FolderZip
+    else -> Icons.Rounded.InsertDriveFile
 }
 
 @Composable
@@ -82,17 +127,12 @@ fun LocalVaultScreen(
     deviceId: String,
 ) {
     val context = LocalContext.current
-    val lifecycleOwner = LocalLifecycleOwner.current
     val palette = CloudoraTheme.palette
     val scope = rememberCoroutineScope()
 
-    var vrk by remember { mutableStateOf<ByteArray?>(null) }
+    var vrk by remember { mutableStateOf(AgentVaultSession.vrk) }
     var hasOfflineVault by remember { mutableStateOf(credentialStore.getOfflineWrappedVrk() != null) }
 
-    // 3-step first-time setup wizard:
-    // Step 1 = Email & Password
-    // Step 2 = 2FA Authenticator Code (only if required by server)
-    // Step 3 = Recovery Key & Create Offline Passphrase
     var setupStep by remember {
         mutableIntStateOf(if (credentialStore.getClientCookie().isNullOrBlank()) 1 else 3)
     }
@@ -106,32 +146,61 @@ fun LocalVaultScreen(
     var busy by remember { mutableStateOf(false) }
     var statusMsg by remember { mutableStateOf("") }
     var errorMsg by remember { mutableStateOf("") }
-    var vaultFiles by remember { mutableStateOf<List<VaultFileEntry>>(emptyList()) }
+    var vaultEntries by remember { mutableStateOf<List<VaultFileEntry>>(emptyList()) }
+    var currentFolderPath by remember { mutableStateOf("") }
     var search by remember { mutableStateOf("") }
+
+    // View, format/category, date, and sort controls
+    var isGridView by remember { mutableStateOf(true) }
+    var selectedCategory by remember { mutableStateOf("all") } // all, image, video, document, audio, archive
+    var dateFilter by remember { mutableStateOf("any") } // any, today, 7d, 30d, exact
+    var exactDateStr by remember { mutableStateOf("") } // yyyy-MM-dd
+    var sortMode by remember { mutableStateOf("newest") } // newest, name, size
+
+    var pendingSaveItem by remember { mutableStateOf<VaultFileEntry?>(null) }
+
+    val saveFileLauncher = rememberLauncherForActivityResult(
+        ActivityResultContracts.CreateDocument("*/*")
+    ) { destUri: Uri? ->
+        val target = pendingSaveItem
+        pendingSaveItem = null
+        val activeVrk = vrk
+        if (destUri == null || target == null || activeVrk == null) return@rememberLauncherForActivityResult
+        errorMsg = ""
+        statusMsg = "Decrypting & saving ${target.name}..."
+        scope.launch(Dispatchers.IO) {
+            runCatching {
+                val opened = adapters[target.volumeKey]?.openVaultFileInputStream(target.entryId)
+                    ?: adapters.values.firstNotNullOfOrNull { it.openVaultFileInputStream(target.entryId) }
+                    ?: throw IllegalStateException("Encrypted file not found on ${target.volumeKey}")
+                val (_, cipherIn) = opened
+                cipherIn.use { input ->
+                    context.contentResolver.openOutputStream(destUri)?.use { output ->
+                        LocalVaultCrypto.decryptFileStream(
+                            vrk = activeVrk,
+                            wrappedFekB64 = target.wrappedFek,
+                            streamHeaderB64 = target.streamHeader,
+                            fileId = target.entryId,
+                            keyVersion = target.keyVersion,
+                            cipherIn = input,
+                            plainOut = output,
+                        )
+                    } ?: throw IllegalStateException("Cannot open destination file")
+                }
+            }.onSuccess {
+                withContext(Dispatchers.Main) {
+                    statusMsg = "Saved decrypted copy: ${target.name}"
+                }
+            }.onFailure { err ->
+                withContext(Dispatchers.Main) {
+                    errorMsg = err.message ?: "Failed to save ${target.name}"
+                }
+            }
+        }
+    }
 
     val resolvedServerUrl = remember(serverUrl) {
         serverUrl.ifBlank { credentialStore.getServerUrl() }
-    }
-
-    fun wipeSensitiveMemory() {
-        vrk?.fill(0)
-        vrk = null
-        vaultFiles = emptyList()
-        File(context.cacheDir, "vault_previews").deleteRecursively()
-    }
-
-    // Auto-lock & wipe RAM/temp previews when leaving screen or backgrounding app
-    DisposableEffect(lifecycleOwner) {
-        val obs = LifecycleEventObserver { _, event ->
-            if (event == Lifecycle.Event.ON_STOP) {
-                wipeSensitiveMemory()
-            }
-        }
-        lifecycleOwner.lifecycle.addObserver(obs)
-        onDispose {
-            lifecycleOwner.lifecycle.removeObserver(obs)
-            wipeSensitiveMemory()
-        }
     }
 
     val http = remember {
@@ -139,6 +208,48 @@ fun LocalVaultScreen(
             .connectTimeout(20, TimeUnit.SECONDS)
             .readTimeout(45, TimeUnit.SECONDS)
             .build()
+    }
+
+    fun openDecryptedFile(item: VaultFileEntry) {
+        val activeVrk = vrk ?: return
+        errorMsg = ""
+        statusMsg = "Decrypting ${item.name}..."
+        scope.launch(Dispatchers.IO) {
+            runCatching {
+                val opened = adapters[item.volumeKey]?.openVaultFileInputStream(item.entryId)
+                    ?: adapters.values.firstNotNullOfOrNull { it.openVaultFileInputStream(item.entryId) }
+                    ?: throw IllegalStateException("Encrypted file not found on ${item.volumeKey} (.cloudora-vault/${item.entryId})")
+                val (_, cipherIn) = opened
+                val previewDir = File(context.cacheDir, "vault_previews").apply { if (!exists()) mkdirs() }
+                val safeName = item.name.replace(Regex("[^a-zA-Z0-9._-]"), "_")
+                val outFile = File(previewDir, safeName)
+                cipherIn.use { input ->
+                    outFile.outputStream().use { output ->
+                        LocalVaultCrypto.decryptFileStream(
+                            vrk = activeVrk,
+                            wrappedFekB64 = item.wrappedFek,
+                            streamHeaderB64 = item.streamHeader,
+                            fileId = item.entryId,
+                            keyVersion = item.keyVersion,
+                            cipherIn = input,
+                            plainOut = output,
+                        )
+                    }
+                }
+                val uri = FileProvider.getUriForFile(context, "${BuildConfig.APPLICATION_ID}.fileprovider", outFile)
+                val ext = item.name.substringAfterLast('.', "").lowercase()
+                val mime = MimeTypeMap.getSingleton().getMimeTypeFromExtension(ext) ?: "*/*"
+                val intent = Intent(Intent.ACTION_VIEW).apply {
+                    setDataAndType(uri, mime)
+                    addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
+                }
+                context.startActivity(Intent.createChooser(intent, "Open ${item.name}"))
+            }.onSuccess {
+                withContext(Dispatchers.Main) { statusMsg = "Decrypted ${item.name}" }
+            }.onFailure { err ->
+                withContext(Dispatchers.Main) { errorMsg = err.message ?: "Failed to decrypt ${item.name}" }
+            }
+        }
     }
 
     fun loadCatalog(activeVrk: ByteArray) {
@@ -177,22 +288,34 @@ fun LocalVaultScreen(
                 val parsed = mutableListOf<VaultFileEntry>()
                 for (i in 0 until arr.length()) {
                     val e = arr.getJSONObject(i)
-                    if (e.optBoolean("isDir", false)) continue
                     if (e.optString("encryptionVersion") != "e2ee-v1") continue
+                    val isDir = e.optBoolean("isDir", false)
                     val entryId = e.optString("entryId", "")
                     val encMeta = e.optString("encryptedMeta", "")
                     val wFek = e.optString("wrappedFek", "")
                     val sHdr = e.optString("streamHeader", "")
-                    if (entryId.isBlank() || encMeta.isBlank() || wFek.isBlank() || sHdr.isBlank()) continue
+                    if (entryId.isBlank() || encMeta.isBlank()) continue
+                    if (!isDir && (wFek.isBlank() || sHdr.isBlank())) continue
                     val meta = runCatching { LocalVaultCrypto.decryptMetadata(activeVrk, encMeta, entryId) }.getOrNull() ?: continue
+                    val rel = meta.optString("relativePath", entryId).trim('/')
+                    val pPath = meta.optString(
+                        "parentPath",
+                        if (rel.contains('/')) rel.substringBeforeLast('/') else ""
+                    ).trim('/')
+                    val modIso = meta.optString("modifiedAt", e.optString("modifiedAt", ""))
                     parsed.add(
                         VaultFileEntry(
                             entryId = entryId,
+                            parentId = e.optString("parentId", "root"),
+                            parentPath = pPath,
                             volumeKey = e.optString("volumeKey", "internal"),
+                            isDir = isDir,
                             name = meta.optString("name", entryId),
-                            relativePath = meta.optString("relativePath", entryId),
+                            relativePath = rel,
                             size = meta.optLong("size", e.optLong("size", 0L)),
-                            mimeCategory = meta.optString("mimeCategory", "file"),
+                            mimeCategory = if (isDir) "folder" else meta.optString("mimeCategory", "file"),
+                            modifiedAt = modIso,
+                            modifiedMs = parseEpochMs(modIso),
                             wrappedFek = wFek,
                             streamHeader = sHdr,
                             keyVersion = e.optInt("keyVersion", 1),
@@ -202,14 +325,21 @@ fun LocalVaultScreen(
                 parsed
             }.onSuccess { list ->
                 withContext(Dispatchers.Main) {
-                    vaultFiles = list
-                    statusMsg = if (list.isEmpty()) "No encrypted E2EE files found in catalog." else "${list.size} encrypted file(s) ready"
+                    vaultEntries = list
+                    statusMsg = if (list.isEmpty()) "No encrypted E2EE files found in catalog." else "${list.size} encrypted item(s) ready"
                 }
             }.onFailure { err ->
                 withContext(Dispatchers.Main) {
                     errorMsg = err.message ?: "Failed to load vault catalog"
                 }
             }
+        }
+    }
+
+    LaunchedEffect(vrk) {
+        val active = vrk
+        if (active != null && vaultEntries.isEmpty()) {
+            loadCatalog(active)
         }
     }
 
@@ -268,42 +398,33 @@ fun LocalVaultScreen(
         }
     }
 
-    LazyColumn(
-        modifier = Modifier.fillMaxSize().padding(CloudoraSpacing.md),
-        verticalArrangement = Arrangement.spacedBy(CloudoraSpacing.sm),
-    ) {
-        item {
-            Row(
-                modifier = Modifier.fillMaxWidth(),
-                horizontalArrangement = Arrangement.SpaceBetween,
-                verticalAlignment = Alignment.CenterVertically,
-            ) {
-                Column(modifier = Modifier.weight(1f)) {
-                    Text("Offline Vault", style = MaterialTheme.typography.headlineSmall, color = palette.text)
-                    Text(
-                        "Decrypt .clde files locally on Redmi. Keys stay in RAM & wipe on lock.",
-                        style = MaterialTheme.typography.bodySmall,
-                        color = palette.muted,
-                    )
-                }
-                StatusPill(
-                    text = if (vrk != null) "Unlocked" else "Locked",
-                    tone = if (vrk != null) StatusTone.Ok else StatusTone.Warn,
-                    showDot = true,
-                )
-            }
-        }
-
-        if (vrk == null) {
+    if (vrk == null) {
+        LazyColumn(
+            modifier = Modifier.fillMaxSize().padding(CloudoraSpacing.md),
+            verticalArrangement = Arrangement.spacedBy(CloudoraSpacing.sm),
+        ) {
             item {
-                CloudoraCard {
-                    if (hasOfflineVault) {
-                        // Offline Passphrase Unlock Screen
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                    verticalAlignment = Alignment.CenterVertically,
+                ) {
+                    Column(modifier = Modifier.weight(1f)) {
+                        Text("Offline Vault", style = MaterialTheme.typography.headlineSmall, color = palette.text)
                         Text(
-                            "Enter your Offline Passphrase to unlock:",
+                            "Browse folders & decrypt files locally. Stays unlocked until you tap Lock.",
                             style = MaterialTheme.typography.bodySmall,
                             color = palette.muted,
                         )
+                    }
+                    StatusPill(text = "Locked", tone = StatusTone.Warn, showDot = true)
+                }
+            }
+
+            item {
+                CloudoraCard {
+                    if (hasOfflineVault) {
+                        Text("Enter your Offline Passphrase to unlock:", style = MaterialTheme.typography.bodySmall, color = palette.muted)
                         Spacer(Modifier.height(8.dp))
                         OutlinedTextField(
                             value = localPassphrase,
@@ -337,6 +458,7 @@ fun LocalVaultScreen(
                                         }.onSuccess { unlocked ->
                                             withContext(Dispatchers.Main) {
                                                 busy = false
+                                                AgentVaultSession.vrk = unlocked
                                                 vrk = unlocked
                                                 localPassphrase = ""
                                                 loadCatalog(unlocked)
@@ -362,22 +484,11 @@ fun LocalVaultScreen(
                             )
                         }
                     } else if (setupStep == 1) {
-                        // Page 1: Email & Password (uses already-paired serverUrl)
                         VaultStepHeader(step = "1 / 3", title = "Sign In to Cloudora")
                         Spacer(Modifier.height(4.dp))
-                        Text(
-                            "Server: ${resolvedServerUrl.ifBlank { "Not paired yet" }}",
-                            style = MaterialTheme.typography.labelSmall,
-                            color = palette.muted,
-                        )
+                        Text("Server: ${resolvedServerUrl.ifBlank { "Not paired yet" }}", style = MaterialTheme.typography.labelSmall, color = palette.muted)
                         Spacer(Modifier.height(10.dp))
-                        OutlinedTextField(
-                            value = email,
-                            onValueChange = { email = it },
-                            label = { Text("Account Email") },
-                            singleLine = true,
-                            modifier = Modifier.fillMaxWidth(),
-                        )
+                        OutlinedTextField(value = email, onValueChange = { email = it }, label = { Text("Account Email") }, singleLine = true, modifier = Modifier.fillMaxWidth())
                         Spacer(Modifier.height(8.dp))
                         OutlinedTextField(
                             value = password,
@@ -399,33 +510,18 @@ fun LocalVaultScreen(
                             modifier = Modifier.fillMaxWidth(),
                         )
                     } else if (setupStep == 2) {
-                        // Page 2: 2FA Verification
                         VaultStepHeader(step = "2 / 3", title = "Two-Factor Authentication")
                         Spacer(Modifier.height(6.dp))
-                        Text(
-                            "Enter the 6-digit code from your Authenticator app.",
-                            style = MaterialTheme.typography.bodySmall,
-                            color = palette.muted,
-                        )
+                        Text("Enter the 6-digit code from your Authenticator app.", style = MaterialTheme.typography.bodySmall, color = palette.muted)
                         Spacer(Modifier.height(10.dp))
-                        OutlinedTextField(
-                            value = totpCode,
-                            onValueChange = { totpCode = it },
-                            label = { Text("6-Digit 2FA Code") },
-                            singleLine = true,
-                            modifier = Modifier.fillMaxWidth(),
-                        )
+                        OutlinedTextField(value = totpCode, onValueChange = { totpCode = it }, label = { Text("6-Digit 2FA Code") }, singleLine = true, modifier = Modifier.fillMaxWidth())
                         if (errorMsg.isNotBlank()) {
                             Spacer(Modifier.height(6.dp))
                             Text(errorMsg, style = MaterialTheme.typography.bodySmall, color = palette.danger)
                         }
                         Spacer(Modifier.height(12.dp))
                         Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                            CloudoraButton(
-                                text = "Back",
-                                variant = ButtonVariant.Ghost,
-                                onClick = { setupStep = 1; errorMsg = "" },
-                            )
+                            CloudoraButton(text = "Back", variant = ButtonVariant.Ghost, onClick = { setupStep = 1; errorMsg = "" })
                             CloudoraButton(
                                 text = if (busy) "Verifying..." else "Verify 2FA",
                                 enabled = !busy && totpCode.trim().length >= 6,
@@ -434,22 +530,11 @@ fun LocalVaultScreen(
                             )
                         }
                     } else {
-                        // Page 3: Recovery Key & Offline Passphrase
                         VaultStepHeader(step = "3 / 3", title = "Offline Vault Passphrase")
                         Spacer(Modifier.height(6.dp))
-                        Text(
-                            "Enter your E2EE Recovery Key once, then choose an Offline Passphrase for future unlocks.",
-                            style = MaterialTheme.typography.bodySmall,
-                            color = palette.muted,
-                        )
+                        Text("Enter your E2EE Recovery Key once, then choose an Offline Passphrase for future unlocks.", style = MaterialTheme.typography.bodySmall, color = palette.muted)
                         Spacer(Modifier.height(10.dp))
-                        OutlinedTextField(
-                            value = recoveryKey,
-                            onValueChange = { recoveryKey = it },
-                            label = { Text("E2EE Recovery Key") },
-                            singleLine = true,
-                            modifier = Modifier.fillMaxWidth(),
-                        )
+                        OutlinedTextField(value = recoveryKey, onValueChange = { recoveryKey = it }, label = { Text("E2EE Recovery Key") }, singleLine = true, modifier = Modifier.fillMaxWidth())
                         Spacer(Modifier.height(8.dp))
                         OutlinedTextField(
                             value = localPassphrase,
@@ -493,12 +578,8 @@ fun LocalVaultScreen(
                                                 .build()
                                             val (saltB64, wrappedVrk, ver) = http.newCall(recReq).execute().use { resp ->
                                                 val j = JSONObject(resp.body?.string() ?: "{}")
-                                                if (resp.code == 401) {
-                                                    throw IllegalStateException("SESSION_EXPIRED")
-                                                }
-                                                if (!resp.isSuccessful) {
-                                                    throw IllegalStateException(j.optString("error", "Recovery fetch failed"))
-                                                }
+                                                if (resp.code == 401) throw IllegalStateException("SESSION_EXPIRED")
+                                                if (!resp.isSuccessful) throw IllegalStateException(j.optString("error", "Recovery fetch failed"))
                                                 Triple(j.getString("saltB64"), j.getString("wrappedVrk"), j.optInt("keyVersion", 1))
                                             }
                                             val unlockedVrk = LocalVaultCrypto.unlockWithRecovery(recoveryKey, saltB64, wrappedVrk)
@@ -509,6 +590,7 @@ fun LocalVaultScreen(
                                             withContext(Dispatchers.Main) {
                                                 busy = false
                                                 hasOfflineVault = true
+                                                AgentVaultSession.vrk = unlocked
                                                 vrk = unlocked
                                                 recoveryKey = ""
                                                 localPassphrase = ""
@@ -533,102 +615,338 @@ fun LocalVaultScreen(
                     }
                 }
             }
-        } else {
-            item {
+        }
+        return
+    }
+
+    // Unlocked Vault Browser with Folder Structure, Grid/List View, Date & Format Filters
+    val nowMs = System.currentTimeMillis()
+    val zone = ZoneId.systemDefault()
+    val todayDate = Instant.ofEpochMilli(nowMs).atZone(zone).toLocalDate()
+
+    val filteredItems = remember(vaultEntries, currentFolderPath, search, selectedCategory, dateFilter, exactDateStr, sortMode) {
+        val list = vaultEntries.filter { item ->
+            // Maintain folder structure: always scope to currentFolderPath (unless global search is typed)
+            val inFolder = if (search.isNotBlank()) {
+                item.name.contains(search, ignoreCase = true)
+            } else {
+                item.parentPath == currentFolderPath
+            }
+            if (!inFolder) return@filter false
+
+            // Keep folders visible when browsing folder structure unless a file-only format filter is active
+            if (item.isDir) {
+                return@filter selectedCategory == "all" && dateFilter == "any"
+            }
+
+            val matchesCat = when (selectedCategory) {
+                "all" -> true
+                "document" -> item.mimeCategory in setOf("pdf", "text", "document")
+                else -> item.mimeCategory == selectedCategory
+            }
+            if (!matchesCat) return@filter false
+
+            val matchesDate = when (dateFilter) {
+                "any" -> true
+                "today" -> item.modifiedMs > 0 && Instant.ofEpochMilli(item.modifiedMs).atZone(zone).toLocalDate() == todayDate
+                "7d" -> item.modifiedMs >= nowMs - 7L * 24 * 3600 * 1000
+                "30d" -> item.modifiedMs >= nowMs - 30L * 24 * 3600 * 1000
+                "exact" -> {
+                    if (exactDateStr.isBlank() || item.modifiedMs <= 0) false
+                    else Instant.ofEpochMilli(item.modifiedMs).atZone(zone).toLocalDate() == LocalDate.parse(exactDateStr)
+                }
+                else -> true
+            }
+            matchesDate
+        }
+
+        list.sortedWith { a, b ->
+            val dirCmp = (if (a.isDir) 0 else 1) - (if (b.isDir) 0 else 1)
+            if (dirCmp != 0) dirCmp
+            else when (sortMode) {
+                "size" -> b.size.compareTo(a.size)
+                "name" -> a.name.compareTo(b.name, ignoreCase = true)
+                else -> b.modifiedMs.compareTo(a.modifiedMs)
+            }
+        }
+    }
+
+    LazyVerticalGrid(
+        columns = if (isGridView) GridCells.Adaptive(minSize = 156.dp) else GridCells.Fixed(1),
+        modifier = Modifier.fillMaxSize().padding(horizontal = CloudoraSpacing.md, vertical = CloudoraSpacing.sm),
+        verticalArrangement = Arrangement.spacedBy(CloudoraSpacing.sm),
+        horizontalArrangement = Arrangement.spacedBy(CloudoraSpacing.sm),
+    ) {
+        item(span = { GridItemSpan(maxLineSpan) }) {
+            Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
                 Row(
                     modifier = Modifier.fillMaxWidth(),
-                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                    horizontalArrangement = Arrangement.SpaceBetween,
                     verticalAlignment = Alignment.CenterVertically,
                 ) {
-                    OutlinedTextField(
-                        value = search,
-                        onValueChange = { search = it },
-                        placeholder = { Text("Search encrypted files...") },
-                        singleLine = true,
-                        modifier = Modifier.weight(1f),
+                    Text("Offline Vault", style = MaterialTheme.typography.headlineSmall, color = palette.text)
+                    Row(horizontalArrangement = Arrangement.spacedBy(6.dp), verticalAlignment = Alignment.CenterVertically) {
+                        IconButton(onClick = { isGridView = !isGridView }) {
+                            Icon(
+                                imageVector = if (isGridView) Icons.Rounded.ViewList else Icons.Rounded.GridView,
+                                contentDescription = if (isGridView) "List View" else "Grid View",
+                                tint = palette.accent,
+                            )
+                        }
+                        CloudoraButton(
+                            text = "Lock",
+                            variant = ButtonVariant.Secondary,
+                            onClick = {
+                                AgentVaultSession.lock(context.cacheDir)
+                                vrk = null
+                                vaultEntries = emptyList()
+                                currentFolderPath = ""
+                            },
+                        )
+                    }
+                }
+
+                OutlinedTextField(
+                    value = search,
+                    onValueChange = { search = it },
+                    placeholder = { Text("Search encrypted files & folders...") },
+                    singleLine = true,
+                    modifier = Modifier.fillMaxWidth(),
+                )
+
+                // File Format / Category Filters
+                Row(
+                    modifier = Modifier.fillMaxWidth().horizontalScroll(rememberScrollState()),
+                    horizontalArrangement = Arrangement.spacedBy(6.dp),
+                ) {
+                    listOf(
+                        "all" to "All",
+                        "image" to "Photos",
+                        "video" to "Videos",
+                        "document" to "Docs",
+                        "audio" to "Audio",
+                        "archive" to "Archives",
+                    ).forEach { (key, label) ->
+                        FilterChip(
+                            selected = selectedCategory == key,
+                            onClick = { selectedCategory = key },
+                            label = { Text(label) },
+                        )
+                    }
+                }
+
+                // Date & Sort Filters
+                Row(
+                    modifier = Modifier.fillMaxWidth().horizontalScroll(rememberScrollState()),
+                    horizontalArrangement = Arrangement.spacedBy(6.dp),
+                ) {
+                    listOf(
+                        "any" to "Any Date",
+                        "today" to "Today",
+                        "7d" to "7 Days",
+                        "30d" to "30 Days",
+                    ).forEach { (key, label) ->
+                        FilterChip(
+                            selected = dateFilter == key,
+                            onClick = { dateFilter = key },
+                            label = { Text(label) },
+                        )
+                    }
+                    FilterChip(
+                        selected = dateFilter == "exact",
+                        onClick = {
+                            val cal = Calendar.getInstance()
+                            DatePickerDialog(
+                                context,
+                                { _, y, m, d ->
+                                    exactDateStr = String.format("%04d-%02d-%02d", y, m + 1, d)
+                                    dateFilter = "exact"
+                                },
+                                cal.get(Calendar.YEAR),
+                                cal.get(Calendar.MONTH),
+                                cal.get(Calendar.DAY_OF_MONTH),
+                            ).show()
+                        },
+                        label = { Text(if (dateFilter == "exact" && exactDateStr.isNotBlank()) exactDateStr else "Pick Date") },
                     )
-                    CloudoraButton(
-                        text = "Lock",
-                        variant = ButtonVariant.Secondary,
-                        onClick = { wipeSensitiveMemory() },
+                    FilterChip(
+                        selected = false,
+                        onClick = {
+                            sortMode = when (sortMode) {
+                                "newest" -> "name"
+                                "name" -> "size"
+                                else -> "newest"
+                            }
+                        },
+                        label = { Text("Sort: ${sortMode.replaceFirstChar { it.uppercase() }}") },
                     )
                 }
+
+                // Folder Breadcrumb & Up Navigation
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                    verticalAlignment = Alignment.CenterVertically,
+                ) {
+                    Text(
+                        text = if (currentFolderPath.isEmpty()) "/ (Root)" else "/ $currentFolderPath",
+                        style = MaterialTheme.typography.labelMedium,
+                        color = palette.accent,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis,
+                        modifier = Modifier.weight(1f),
+                    )
+                    if (currentFolderPath.isNotEmpty()) {
+                        TextButton(
+                            onClick = {
+                                currentFolderPath = if (currentFolderPath.contains('/')) {
+                                    currentFolderPath.substringBeforeLast('/')
+                                } else {
+                                    ""
+                                }
+                            },
+                        ) {
+                            Icon(Icons.Rounded.ArrowBack, contentDescription = "Up", modifier = Modifier.size(16.dp))
+                            Spacer(Modifier.width(4.dp))
+                            Text("Up")
+                        }
+                    }
+                }
+
                 if (statusMsg.isNotBlank()) {
-                    Spacer(Modifier.height(4.dp))
                     Text(statusMsg, style = MaterialTheme.typography.bodySmall, color = palette.muted)
                 }
                 if (errorMsg.isNotBlank()) {
-                    Spacer(Modifier.height(4.dp))
                     Text(errorMsg, style = MaterialTheme.typography.bodySmall, color = palette.danger)
                 }
             }
+        }
 
-            val filtered = vaultFiles.filter { search.isBlank() || it.name.contains(search, ignoreCase = true) }
-            items(filtered, key = { "${it.volumeKey}:${it.entryId}" }) { item ->
-                CloudoraCard {
+        items(filteredItems, key = { "${it.volumeKey}:${it.entryId}:${it.isDir}" }) { item ->
+            if (isGridView) {
+                CloudoraCard(
+                    modifier = if (item.isDir) {
+                        Modifier.fillMaxWidth().clickable {
+                            currentFolderPath = item.relativePath
+                            search = ""
+                        }
+                    } else {
+                        Modifier.fillMaxWidth()
+                    },
+                ) {
+                    Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            horizontalArrangement = Arrangement.SpaceBetween,
+                            verticalAlignment = Alignment.CenterVertically,
+                        ) {
+                            Icon(
+                                imageVector = categoryIcon(item),
+                                contentDescription = null,
+                                tint = if (item.isDir) palette.accent else palette.muted,
+                                modifier = Modifier.size(28.dp),
+                            )
+                            if (!item.isDir) {
+                                StatusPill(text = item.mimeCategory.uppercase(), tone = StatusTone.Muted)
+                            }
+                        }
+                        Text(
+                            item.name,
+                            style = MaterialTheme.typography.titleSmall,
+                            color = palette.text,
+                            maxLines = 2,
+                            overflow = TextOverflow.Ellipsis,
+                            fontWeight = FontWeight.SemiBold,
+                        )
+                        Text(
+                            if (item.isDir) "Folder · ${item.volumeKey}" else "${formatBytes(item.size)} · ${item.volumeKey}",
+                            style = MaterialTheme.typography.bodySmall,
+                            color = palette.muted,
+                        )
+                        if (!item.isDir) {
+                            Row(
+                                modifier = Modifier.fillMaxWidth(),
+                                horizontalArrangement = Arrangement.spacedBy(6.dp),
+                            ) {
+                                CloudoraButton(
+                                    text = "Save",
+                                    variant = ButtonVariant.Secondary,
+                                    modifier = Modifier.weight(1f),
+                                    onClick = {
+                                        pendingSaveItem = item
+                                        saveFileLauncher.launch(item.name)
+                                    },
+                                )
+                                CloudoraButton(
+                                    text = "Open",
+                                    modifier = Modifier.weight(1f),
+                                    onClick = { openDecryptedFile(item) },
+                                )
+                            }
+                        }
+                    }
+                }
+            } else {
+                CloudoraCard(
+                    modifier = if (item.isDir) {
+                        Modifier.fillMaxWidth().clickable {
+                            currentFolderPath = item.relativePath
+                            search = ""
+                        }
+                    } else {
+                        Modifier.fillMaxWidth()
+                    },
+                ) {
                     Row(
                         modifier = Modifier.fillMaxWidth(),
                         horizontalArrangement = Arrangement.SpaceBetween,
                         verticalAlignment = Alignment.CenterVertically,
                     ) {
-                        Column(modifier = Modifier.weight(1f)) {
-                            Text(
-                                item.name,
-                                style = MaterialTheme.typography.titleSmall,
-                                color = palette.text,
-                                maxLines = 1,
-                                overflow = TextOverflow.Ellipsis,
-                                fontWeight = FontWeight.SemiBold,
+                        Row(
+                            modifier = Modifier.weight(1f),
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(10.dp),
+                        ) {
+                            Icon(
+                                imageVector = categoryIcon(item),
+                                contentDescription = null,
+                                tint = if (item.isDir) palette.accent else palette.muted,
                             )
-                            Text(
-                                "${formatBytes(item.size)} · ${item.volumeKey} · ${item.mimeCategory}",
-                                style = MaterialTheme.typography.bodySmall,
-                                color = palette.muted,
-                            )
+                            Column(modifier = Modifier.weight(1f)) {
+                                Text(
+                                    item.name,
+                                    style = MaterialTheme.typography.titleSmall,
+                                    color = palette.text,
+                                    maxLines = 1,
+                                    overflow = TextOverflow.Ellipsis,
+                                    fontWeight = FontWeight.SemiBold,
+                                )
+                                Text(
+                                    if (item.isDir) "Folder · ${item.volumeKey}"
+                                    else "${formatBytes(item.size)} · ${item.volumeKey} · ${item.mimeCategory}",
+                                    style = MaterialTheme.typography.bodySmall,
+                                    color = palette.muted,
+                                )
+                            }
                         }
-                        CloudoraButton(
-                            text = "Open",
-                            onClick = {
-                                val activeVrk = vrk ?: return@CloudoraButton
-                                errorMsg = ""
-                                statusMsg = "Decrypting ${item.name}..."
-                                scope.launch(Dispatchers.IO) {
-                                    runCatching {
-                                        val adapter = adapters[item.volumeKey]
-                                            ?: throw IllegalStateException("Volume ${item.volumeKey} not mounted")
-                                        val (_, cipherIn) = adapter.openFileInputStream(".cloudora-vault/${item.entryId}.clde")
-                                        val previewDir = File(context.cacheDir, "vault_previews").apply { if (!exists()) mkdirs() }
-                                        val safeName = item.name.replace(Regex("[^a-zA-Z0-9._-]"), "_")
-                                        val outFile = File(previewDir, safeName)
-                                        cipherIn.use { input ->
-                                            outFile.outputStream().use { output ->
-                                                LocalVaultCrypto.decryptFileStream(
-                                                    vrk = activeVrk,
-                                                    wrappedFekB64 = item.wrappedFek,
-                                                    streamHeaderB64 = item.streamHeader,
-                                                    fileId = item.entryId,
-                                                    keyVersion = item.keyVersion,
-                                                    cipherIn = input,
-                                                    plainOut = output,
-                                                )
-                                            }
-                                        }
-                                        val uri = FileProvider.getUriForFile(context, "${BuildConfig.APPLICATION_ID}.fileprovider", outFile)
-                                        val ext = item.name.substringAfterLast('.', "").lowercase()
-                                        val mime = MimeTypeMap.getSingleton().getMimeTypeFromExtension(ext) ?: "*/*"
-                                        val intent = Intent(Intent.ACTION_VIEW).apply {
-                                            setDataAndType(uri, mime)
-                                            addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
-                                        }
-                                        context.startActivity(Intent.createChooser(intent, "Open ${item.name}"))
-                                    }.onSuccess {
-                                        withContext(Dispatchers.Main) { statusMsg = "Decrypted ${item.name}" }
-                                    }.onFailure { err ->
-                                        withContext(Dispatchers.Main) { errorMsg = err.message ?: "Failed to decrypt ${item.name}" }
-                                    }
-                                }
-                            },
-                        )
+                        if (item.isDir) {
+                            Icon(Icons.Rounded.ChevronRight, contentDescription = "Open folder", tint = palette.muted)
+                        } else {
+                            Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                                CloudoraButton(
+                                    text = "Save",
+                                    variant = ButtonVariant.Secondary,
+                                    onClick = {
+                                        pendingSaveItem = item
+                                        saveFileLauncher.launch(item.name)
+                                    },
+                                )
+                                CloudoraButton(
+                                    text = "Open",
+                                    onClick = { openDecryptedFile(item) },
+                                )
+                            }
+                        }
                     }
                 }
             }

@@ -156,9 +156,16 @@ object CloudApiClient {
         val base = serverUrl.trim().trimEnd('/')
         val safePage = page.coerceAtLeast(1)
         val safePageSize = pageSize.coerceIn(1, 500)
+        val vrk = com.cloudora.client.crypto.E2eeCrypto.activeVrk
+        val cleanPath = path.trim('/')
+        val parentId = if (cleanPath.isBlank() || vrk == null) {
+            "root"
+        } else {
+            com.cloudora.client.crypto.E2eeCrypto.computeBlindIndex(vrk, cleanPath)
+        }
         val url = "$base/api/files/list?deviceId=${enc(deviceId)}&volumeKey=${enc(volumeKey)}" +
-            "&path=${enc(path)}&search=${enc(search)}&sortBy=${enc(sortBy)}&sortOrder=${enc(sortOrder)}" +
-            "&recursive=$recursive&category=${enc(category)}&forceRefresh=$forceRefresh&page=$safePage&pageSize=$safePageSize"
+            "&parentId=${enc(parentId)}&legacyPath=${enc(cleanPath)}" +
+            "&recursive=$recursive&forceRefresh=$forceRefresh&page=$safePage&pageSize=$safePageSize"
         return runCatching {
             val cached = if (!forceRefresh) listEtagCache[url] else null
             val reqBuilder = Request.Builder().url(url).header("Cookie", cookie).get()
@@ -181,17 +188,37 @@ object CloudApiClient {
                     if (arr != null) {
                         for (i in 0 until arr.length()) {
                             val e = arr.getJSONObject(i)
-                            list.add(
-                                RemoteEntryDto(
-                                    name = e.getString("name"),
-                                    relativePath = e.getString("relativePath"),
-                                    volumeKey = e.optString("volumeKey", volumeKey),
-                                    isDir = e.optBoolean("isDir", false),
-                                    size = e.optLong("size", 0L),
-                                    modifiedAt = e.optString("modifiedAt", ""),
-                                    mimeCategory = e.optString("mimeCategory", "file"),
+                            val encVer = e.optString("encryptionVersion", "legacy")
+                            val entryId = e.optString("entryId", "")
+                            val encMeta = e.optString("encryptedMeta", "")
+                            if (encVer == "e2ee-v1" && encMeta.isNotBlank() && entryId.isNotBlank() && vrk != null) {
+                                val meta = runCatching {
+                                    com.cloudora.client.crypto.E2eeCrypto.decryptMetadata(vrk, encMeta, entryId)
+                                }.getOrNull() ?: continue
+                                list.add(
+                                    RemoteEntryDto(
+                                        name = meta.optString("name", entryId),
+                                        relativePath = meta.optString("relativePath", entryId),
+                                        volumeKey = e.optString("volumeKey", volumeKey),
+                                        isDir = e.optBoolean("isDir", false),
+                                        size = meta.optLong("size", e.optLong("size", 0L)),
+                                        modifiedAt = meta.optString("modifiedAt", e.optString("modifiedAt", "")),
+                                        mimeCategory = meta.optString("mimeCategory", "file"),
+                                    )
                                 )
-                            )
+                            } else if (e.has("name")) {
+                                list.add(
+                                    RemoteEntryDto(
+                                        name = e.getString("name"),
+                                        relativePath = e.optString("relativePath", ""),
+                                        volumeKey = e.optString("volumeKey", volumeKey),
+                                        isDir = e.optBoolean("isDir", false),
+                                        size = e.optLong("size", 0L),
+                                        modifiedAt = e.optString("modifiedAt", ""),
+                                        mimeCategory = e.optString("mimeCategory", "file"),
+                                    )
+                                )
+                            }
                         }
                     }
                     val result = Pair(list, stale)
@@ -269,11 +296,28 @@ object CloudApiClient {
     ): Result<Unit> {
         val base = serverUrl.trim().trimEnd('/')
         return runCatching {
+            val vrk = com.cloudora.client.crypto.E2eeCrypto.activeVrk
+                ?: throw IllegalStateException("E2EE Vault locked: unlock your vault before creating folders")
+            val cleanParent = parentPath.trim('/')
+            val parentId = if (cleanParent.isBlank()) "root" else com.cloudora.client.crypto.E2eeCrypto.computeBlindIndex(vrk, cleanParent)
+            val relPath = if (cleanParent.isBlank()) name else "$cleanParent/$name"
+            val entryId = com.cloudora.client.crypto.E2eeCrypto.computeBlindIndex(vrk, relPath)
+            val encryptedMeta = com.cloudora.client.crypto.E2eeCrypto.encryptMetadata(
+                vrk = vrk,
+                name = name,
+                relativePath = relPath,
+                parentPath = cleanParent,
+                mimeCategory = "folder",
+                size = 0L,
+                modifiedAtIso = java.time.Instant.now().toString(),
+                entryId = entryId,
+            )
             val json = JSONObject().apply {
                 put("deviceId", deviceId)
                 put("volumeKey", volumeKey)
-                put("parentPath", parentPath)
-                put("name", name)
+                put("parentId", parentId)
+                put("entryId", entryId)
+                put("encryptedMeta", encryptedMeta)
             }
             val req = Request.Builder()
                 .url("$base/api/files/folder")
@@ -299,11 +343,27 @@ object CloudApiClient {
     ): Result<Unit> {
         val base = serverUrl.trim().trimEnd('/')
         return runCatching {
+            val vrk = com.cloudora.client.crypto.E2eeCrypto.activeVrk
+                ?: throw IllegalStateException("E2EE Vault locked")
+            val cleanPath = path.trim('/')
+            val entryId = com.cloudora.client.crypto.E2eeCrypto.computeBlindIndex(vrk, cleanPath)
+            val parentPath = if (cleanPath.contains('/')) cleanPath.substringBeforeLast('/') else ""
+            val newRel = if (parentPath.isBlank()) newName else "$parentPath/$newName"
+            val encryptedMeta = com.cloudora.client.crypto.E2eeCrypto.encryptMetadata(
+                vrk = vrk,
+                name = newName,
+                relativePath = newRel,
+                parentPath = parentPath,
+                mimeCategory = "file",
+                size = 0L,
+                modifiedAtIso = java.time.Instant.now().toString(),
+                entryId = entryId,
+            )
             val json = JSONObject().apply {
                 put("deviceId", deviceId)
                 put("volumeKey", volumeKey)
-                put("path", path)
-                put("newName", newName)
+                put("entryId", entryId)
+                put("encryptedMeta", encryptedMeta)
             }
             val req = Request.Builder()
                 .url("$base/api/files/rename")
@@ -325,10 +385,13 @@ object CloudApiClient {
     ): Result<Unit> {
         val base = serverUrl.trim().trimEnd('/')
         return runCatching {
+            val vrk = com.cloudora.client.crypto.E2eeCrypto.activeVrk
+                ?: throw IllegalStateException("E2EE Vault locked")
+            val entryId = com.cloudora.client.crypto.E2eeCrypto.computeBlindIndex(vrk, path.trim('/'))
             val json = JSONObject().apply {
                 put("deviceId", deviceId)
                 put("volumeKey", volumeKey)
-                put("path", path)
+                put("entryId", entryId)
             }
             val req = Request.Builder()
                 .url("$base/api/files")

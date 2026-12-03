@@ -13,6 +13,9 @@ object E2eeCrypto {
     private val sodium = LazySodiumAndroid(SodiumAndroid())
     private val rng = SecureRandom()
 
+    @Volatile
+    var activeVrk: ByteArray? = null
+
     const val E2EE_VERSION = "e2ee-v1"
     const val PLAIN_CHUNK_SIZE = 4 * 1024 * 1024
     const val SECRETSTREAM_ABYTES = SecretStream.ABYTES
@@ -90,6 +93,36 @@ object E2eeCrypto {
             put("modifiedAt", modifiedAtIso)
         }.toString().toByteArray(Charsets.UTF_8)
         return aeadEncrypt(metaKey, json, "meta:$entryId")
+    }
+
+    fun aeadDecrypt(key: ByteArray, packedB64: String, aad: String): ByteArray {
+        val packed = fromB64Url(packedB64)
+        val npub = AEAD.XCHACHA20POLY1305_IETF_NPUBBYTES
+        require(packed.size > npub + AEAD.XCHACHA20POLY1305_IETF_ABYTES) { "Ciphertext too short" }
+        val nonce = packed.copyOfRange(0, npub)
+        val ct = packed.copyOfRange(npub, packed.size)
+        val pt = ByteArray(ct.size - AEAD.XCHACHA20POLY1305_IETF_ABYTES)
+        val ptLen = longArrayOf(0L)
+        val adBytes = aad.toByteArray(Charsets.UTF_8)
+        val ok = sodium.cryptoAeadXChaCha20Poly1305IetfDecrypt(
+            pt,
+            ptLen,
+            null,
+            ct,
+            ct.size.toLong(),
+            adBytes,
+            adBytes.size.toLong(),
+            nonce,
+            key,
+        )
+        check(ok) { "AEAD decryption failed" }
+        return pt.copyOf(ptLen[0].toInt())
+    }
+
+    fun decryptMetadata(vrk: ByteArray, packedB64: String, entryId: String): JSONObject {
+        val metaKey = deriveSubkey(vrk, 1L, "CLDRMETA")
+        val pt = aeadDecrypt(metaKey, packedB64, "meta:$entryId")
+        return JSONObject(String(pt, Charsets.UTF_8))
     }
 
     fun wrapFileKey(vrk: ByteArray, fek: ByteArray, fileId: String, keyVersion: Int): String {

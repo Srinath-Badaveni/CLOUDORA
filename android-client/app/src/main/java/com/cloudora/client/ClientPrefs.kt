@@ -29,6 +29,7 @@ class ClientPrefs(context: Context) {
             EncryptedSharedPreferences.PrefKeyEncryptionScheme.AES256_SIV,
             EncryptedSharedPreferences.PrefValueEncryptionScheme.AES256_GCM,
         )
+        getVaultKey()?.let { com.cloudora.client.crypto.E2eeCrypto.activeVrk = it.first }
     }
 
     fun setServerUrl(url: String) {
@@ -163,6 +164,10 @@ class ClientPrefs(context: Context) {
             .putString("e2ee_vrk_b64", vrkB64)
             .putInt("e2ee_key_version", keyVersion)
             .apply()
+        runCatching {
+            com.cloudora.client.crypto.E2eeCrypto.activeVrk =
+                com.cloudora.client.crypto.E2eeCrypto.fromB64Url(vrkB64)
+        }
     }
 
     fun getVaultKey(): Pair<ByteArray, Int>? {
@@ -174,6 +179,7 @@ class ClientPrefs(context: Context) {
     }
 
     fun clearVaultKey() {
+        com.cloudora.client.crypto.E2eeCrypto.activeVrk = null
         prefs.edit().remove("e2ee_vrk_b64").remove("e2ee_key_version").apply()
     }
 }

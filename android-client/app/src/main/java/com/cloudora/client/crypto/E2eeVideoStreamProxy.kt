@@ -71,15 +71,18 @@ class E2eeVideoStreamProxy(
                 val base = serverUrl.trimEnd('/')
                 val encodedPath = URLEncoder.encode(path, "UTF-8")
                 val encodedEntryId = URLEncoder.encode(entryId, "UTF-8")
-                val remoteUrl =
-                    "$base/api/transfers/download?deviceId=$deviceId&volumeKey=$volumeKey&path=$encodedPath&entryId=$encodedEntryId"
+                val remoteUrl = if (encryptionVersion == "e2ee-v1" && entryId.isNotBlank()) {
+                    "$base/api/transfers/download?deviceId=$deviceId&volumeKey=$volumeKey&fileId=$encodedEntryId"
+                } else {
+                    "$base/api/transfers/download?deviceId=$deviceId&volumeKey=$volumeKey&path=$encodedPath"
+                }
 
                 val req = Request.Builder()
                     .url(remoteUrl)
                     .header("Cookie", cookie)
                     .build()
 
-                val call = CloudApiClient.sharedOkHttp().newCall(req)
+                val call = CloudApiClient.http.newCall(req)
                 activeCall = call
 
                 call.execute().use { resp ->
@@ -94,19 +97,25 @@ class E2eeVideoStreamProxy(
 
                     val isE2ee = resp.header("X-Cloudora-E2EE") == "e2ee-v1" ||
                         encryptionVersion == "e2ee-v1"
+                    val fId = resp.header("X-Cloudora-File-Id").orEmpty().ifBlank { entryId }
                     val wrappedFek = resp.header("X-Cloudora-Wrapped-Fek").orEmpty()
                     val streamHeaderB64 = resp.header("X-Cloudora-Stream-Header").orEmpty()
                     val keyVersion = resp.header("X-Cloudora-Key-Version")?.toIntOrNull() ?: 1
 
                     FileOutputStream(file).use { fos ->
                         if (isE2ee && wrappedFek.isNotBlank() && streamHeaderB64.isNotBlank()) {
-                            val vrk = E2eeCrypto.getVrk()
+                            val vrk = E2eeCrypto.activeVrk
                                 ?: throw IllegalStateException("Vault is locked")
-                            val fek = E2eeCrypto.unwrapFek(vrk, wrappedFek, keyVersion)
-                            val decStream = E2eeCrypto.DecryptStream(fek, streamHeaderB64)
+                            val decStream = E2eeCrypto.DecryptStream(
+                                vrk = vrk,
+                                wrappedFekB64 = wrappedFek,
+                                streamHeaderB64 = streamHeaderB64,
+                                fileId = fId,
+                                keyVersion = keyVersion,
+                            )
                             val encChunkSize = E2eeCrypto.PLAIN_CHUNK_SIZE + 17
                             val buf = ByteArray(encChunkSize)
-                            var chunkIdx = 0L
+                            var chunkIdx = 0
 
                             body.byteStream().use { input ->
                                 while (!stopped.get()) {

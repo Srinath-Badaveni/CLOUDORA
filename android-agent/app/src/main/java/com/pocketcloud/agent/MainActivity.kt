@@ -293,7 +293,9 @@ class MainActivity : ComponentActivity() {
                 val uiState by AgentStateStore.state.collectAsStateWithLifecycle()
                 val transfers by (AgentForegroundService.sharedClient?.transferEngine?.records ?: tempEngine.records)
                     .collectAsStateWithLifecycle()
-                var selectedTab by remember { mutableIntStateOf(if (uiState.isPaired) 1 else 0) }
+                var selectedTab by remember { mutableIntStateOf(if (uiState.isPaired) 0 else 3) }
+                var dashSubTab by remember { mutableIntStateOf(0) }
+                var settingsSubTab by remember { mutableIntStateOf(if (uiState.isPaired) 0 else 1) }
 
                 Scaffold(
                     containerColor = palette.bg,
@@ -311,12 +313,10 @@ class MainActivity : ComponentActivity() {
                                 unselectedTextColor = palette.muted,
                             )
                             val tabs = listOf(
-                                Triple(0, "Pair", Icons.Rounded.Cloud),
-                                Triple(1, "Dash", Icons.Rounded.Dashboard),
-                                Triple(2, "Storage", Icons.Rounded.Folder),
-                                Triple(3, "Service", Icons.Rounded.PlayArrow),
-                                Triple(4, "Transfers", Icons.Rounded.SwapVert),
-                                Triple(5, "Vault", Icons.Rounded.Lock),
+                                Triple(0, "Dash", Icons.Rounded.Dashboard),
+                                Triple(1, "Storage", Icons.Rounded.Folder),
+                                Triple(2, "Vault", Icons.Rounded.Lock),
+                                Triple(3, "Settings", Icons.Rounded.Settings),
                             )
                             tabs.forEach { (idx, label, icon) ->
                                 NavigationBarItem(
@@ -335,51 +335,46 @@ class MainActivity : ComponentActivity() {
                 ) { padding ->
                     Box(modifier = Modifier.padding(padding).fillMaxSize()) {
                         when (selectedTab) {
-                            0 -> PairingScreen(
-                                initialServerUrl = uiState.serverUrl,
-                                isPaired = uiState.isPaired,
-                                onPair = { url, code, name, cb ->
-                                    lifecycleScope.launch(Dispatchers.IO) {
-                                        val res = pairingClient.pairDevice(url, code, name)
-                                        withContext(Dispatchers.Main) {
-                                            if (res.isSuccess) {
-                                                val creds = res.getOrThrow()
-                                                AgentStateStore.update {
-                                                    it.copy(
-                                                        isPaired = true,
-                                                        serverUrl = creds.serverUrl,
-                                                        deviceId = creds.deviceId,
-                                                        deviceName = creds.deviceName,
-                                                    )
-                                                }
-                                                AgentForegroundService.start(this@MainActivity)
-                                                cb(Result.success(Unit))
-                                            } else {
-                                                cb(Result.failure(res.exceptionOrNull()!!))
-                                            }
-                                        }
-                                    }
-                                },
-                                onResetPairing = {
-                                    AgentForegroundService.stop(this@MainActivity)
-                                    credentialStore.clearPairing()
-                                    AgentStateStore.update {
-                                        it.copy(isPaired = false, deviceId = "", connectionState = "Not Paired")
-                                    }
-                                },
-                            )
-                            1 -> DashboardScreen(
-                                state = uiState,
-                                activeTransfers = transfers.count { it.status == "transferring" },
-                                onStartService = { AgentForegroundService.start(this@MainActivity) },
-                                onStopService = { AgentForegroundService.stop(this@MainActivity) },
-                                onReconnect = { AgentForegroundService.sharedClient?.reconnectNow() ?: AgentForegroundService.start(this@MainActivity) },
-                                onRefreshStorage = { refreshStorageStatuses() },
-                                onOpenStorage = { selectedTab = 2 },
-                                onOpenService = { selectedTab = 3 },
-                                onOpenTransfers = { selectedTab = 4 },
-                            )
-                            2 -> {
+                            0 -> Column(modifier = Modifier.fillMaxSize()) {
+                                Row(
+                                    modifier = Modifier
+                                        .fillMaxWidth()
+                                        .padding(horizontal = 16.dp, vertical = 8.dp),
+                                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                                ) {
+                                    FilterChip(
+                                        selected = dashSubTab == 0,
+                                        onClick = { dashSubTab = 0 },
+                                        label = { Text("Overview") },
+                                    )
+                                    FilterChip(
+                                        selected = dashSubTab == 1,
+                                        onClick = { dashSubTab = 1 },
+                                        label = { Text("Transfers (${transfers.size})") },
+                                    )
+                                }
+                                if (dashSubTab == 0) {
+                                    DashboardScreen(
+                                        state = uiState,
+                                        activeTransfers = transfers.count { it.status == "transferring" },
+                                        onStartService = { AgentForegroundService.start(this@MainActivity) },
+                                        onStopService = { AgentForegroundService.stop(this@MainActivity) },
+                                        onReconnect = { AgentForegroundService.sharedClient?.reconnectNow() ?: AgentForegroundService.start(this@MainActivity) },
+                                        onRefreshStorage = { refreshStorageStatuses() },
+                                        onOpenStorage = { selectedTab = 1 },
+                                        onOpenService = { selectedTab = 3; settingsSubTab = 0 },
+                                        onOpenTransfers = { dashSubTab = 1 },
+                                    )
+                                } else {
+                                    TransfersScreen(
+                                        records = transfers,
+                                        onCancel = { tid ->
+                                            AgentForegroundService.sharedClient?.transferEngine?.cancelTransfer(tid)
+                                        },
+                                    )
+                                }
+                            }
+                            1 -> {
                                 var backupEnabled by remember { mutableStateOf(credentialStore.isBackupEnabled()) }
                                 var backupTarget by remember { mutableStateOf(credentialStore.getBackupTargetVolume()) }
                                 val srcUri = credentialStore.getBackupSourceUri()
@@ -417,38 +412,87 @@ class MainActivity : ComponentActivity() {
                                     onRefresh = { refreshStorageStatuses() },
                                 )
                             }
-                            3 -> ServiceScreen(
-                                state = uiState,
-                                onStartService = { AgentForegroundService.start(this@MainActivity) },
-                                onStopService = { AgentForegroundService.stop(this@MainActivity) },
-                                onOpenBatterySettings = {
-                                    val intent = Intent(Settings.ACTION_REQUEST_IGNORE_BATTERY_OPTIMIZATIONS).apply {
-                                        data = Uri.parse("package:$packageName")
-                                    }
-                                    runCatching { startActivity(intent) }
-                                },
-                                updateState = updateUiState,
-                                installedVersionText = "v${BuildConfig.VERSION_NAME} (${BuildConfig.VERSION_CODE})",
-                                onCheckForUpdates = { checkForAppUpdates(manual = true) },
-                                onOpenUpdateDialog = { updateUiState = updateUiState.copy(showDialog = true) },
-                                themePref = themePref,
-                                onSelectTheme = { next ->
-                                    themePref = next
-                                    credentialStore.setThemePreference(next.name)
-                                },
-                            )
-                            4 -> TransfersScreen(
-                                records = transfers,
-                                onCancel = { tid ->
-                                    AgentForegroundService.sharedClient?.transferEngine?.cancelTransfer(tid)
-                                },
-                            )
-                            5 -> LocalVaultScreen(
+                            2 -> LocalVaultScreen(
                                 credentialStore = credentialStore,
                                 adapters = adapters,
                                 serverUrl = uiState.serverUrl,
                                 deviceId = uiState.deviceId,
                             )
+                            3 -> Column(modifier = Modifier.fillMaxSize()) {
+                                Row(
+                                    modifier = Modifier
+                                        .fillMaxWidth()
+                                        .padding(horizontal = 16.dp, vertical = 8.dp),
+                                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                                ) {
+                                    FilterChip(
+                                        selected = settingsSubTab == 0,
+                                        onClick = { settingsSubTab = 0 },
+                                        label = { Text("Service & App") },
+                                    )
+                                    FilterChip(
+                                        selected = settingsSubTab == 1,
+                                        onClick = { settingsSubTab = 1 },
+                                        label = { Text("Device Pairing") },
+                                    )
+                                }
+                                if (settingsSubTab == 0) {
+                                    ServiceScreen(
+                                        state = uiState,
+                                        onStartService = { AgentForegroundService.start(this@MainActivity) },
+                                        onStopService = { AgentForegroundService.stop(this@MainActivity) },
+                                        onOpenBatterySettings = {
+                                            val intent = Intent(Settings.ACTION_REQUEST_IGNORE_BATTERY_OPTIMIZATIONS).apply {
+                                                data = Uri.parse("package:$packageName")
+                                            }
+                                            runCatching { startActivity(intent) }
+                                        },
+                                        updateState = updateUiState,
+                                        installedVersionText = "v${BuildConfig.VERSION_NAME} (${BuildConfig.VERSION_CODE})",
+                                        onCheckForUpdates = { checkForAppUpdates(manual = true) },
+                                        onOpenUpdateDialog = { updateUiState = updateUiState.copy(showDialog = true) },
+                                        themePref = themePref,
+                                        onSelectTheme = { next ->
+                                            themePref = next
+                                            credentialStore.setThemePreference(next.name)
+                                        },
+                                    )
+                                } else {
+                                    PairingScreen(
+                                        initialServerUrl = uiState.serverUrl,
+                                        isPaired = uiState.isPaired,
+                                        onPair = { url, code, name, cb ->
+                                            lifecycleScope.launch(Dispatchers.IO) {
+                                                val res = pairingClient.pairDevice(url, code, name)
+                                                withContext(Dispatchers.Main) {
+                                                    if (res.isSuccess) {
+                                                        val creds = res.getOrThrow()
+                                                        AgentStateStore.update {
+                                                            it.copy(
+                                                                isPaired = true,
+                                                                serverUrl = creds.serverUrl,
+                                                                deviceId = creds.deviceId,
+                                                                deviceName = creds.deviceName,
+                                                            )
+                                                        }
+                                                        AgentForegroundService.start(this@MainActivity)
+                                                        cb(Result.success(Unit))
+                                                    } else {
+                                                        cb(Result.failure(res.exceptionOrNull()!!))
+                                                    }
+                                                }
+                                            }
+                                        },
+                                        onResetPairing = {
+                                            AgentForegroundService.stop(this@MainActivity)
+                                            credentialStore.clearPairing()
+                                            AgentStateStore.update {
+                                                it.copy(isPaired = false, deviceId = "", connectionState = "Not Paired")
+                                            }
+                                        },
+                                    )
+                                }
+                            }
                         }
                     }
                 }

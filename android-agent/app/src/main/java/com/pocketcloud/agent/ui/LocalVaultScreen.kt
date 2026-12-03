@@ -1,6 +1,7 @@
 package com.pocketcloud.agent.ui
 
 import android.content.Intent
+import android.net.Uri
 import android.webkit.MimeTypeMap
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.lazy.LazyColumn
@@ -51,6 +52,16 @@ data class VaultFileEntry(
     val keyVersion: Int,
 )
 
+private fun normalizeServerOrigin(raw: String): String {
+    val trimmed = raw.trim().trimEnd('/')
+    val uri = Uri.parse(trimmed)
+    val host = uri.host ?: throw IllegalStateException("Device not paired with a valid Server URL")
+    val isLocal = host == "localhost" || host == "127.0.0.1" || host.startsWith("192.168.") || host.startsWith("10.")
+    val scheme = if (!isLocal && uri.scheme.equals("http", ignoreCase = true)) "https" else (uri.scheme ?: "https")
+    val portPart = if (uri.port > 0) ":${uri.port}" else ""
+    return "$scheme://$host$portPart"
+}
+
 @Composable
 fun LocalVaultScreen(
     credentialStore: CredentialStore,
@@ -66,16 +77,29 @@ fun LocalVaultScreen(
     var vrk by remember { mutableStateOf<ByteArray?>(null) }
     var hasOfflineVault by remember { mutableStateOf(credentialStore.getOfflineWrappedVrk() != null) }
 
+    // 3-step first-time setup wizard:
+    // Step 1 = Email & Password
+    // Step 2 = 2FA Authenticator Code (only if required by server)
+    // Step 3 = Recovery Key & Create Offline Passphrase
+    var setupStep by remember {
+        mutableIntStateOf(if (credentialStore.getClientCookie().isNullOrBlank()) 1 else 3)
+    }
+
     var email by remember { mutableStateOf(credentialStore.getClientEmail()) }
     var password by remember { mutableStateOf("") }
-    var vaultServerUrl by remember(serverUrl) { mutableStateOf(serverUrl.ifBlank { credentialStore.getServerUrl() }) }
+    var totpCode by remember { mutableStateOf("") }
     var recoveryKey by remember { mutableStateOf("") }
     var localPassphrase by remember { mutableStateOf("") }
+
     var busy by remember { mutableStateOf(false) }
     var statusMsg by remember { mutableStateOf("") }
     var errorMsg by remember { mutableStateOf("") }
     var vaultFiles by remember { mutableStateOf<List<VaultFileEntry>>(emptyList()) }
     var search by remember { mutableStateOf("") }
+
+    val resolvedServerUrl = remember(serverUrl) {
+        serverUrl.ifBlank { credentialStore.getServerUrl() }
+    }
 
     fun wipeSensitiveMemory() {
         vrk?.fill(0)
@@ -108,10 +132,10 @@ fun LocalVaultScreen(
     fun loadCatalog(activeVrk: ByteArray) {
         scope.launch(Dispatchers.IO) {
             runCatching {
-                val base = serverUrl.trim().trimEnd('/')
                 val cookie = credentialStore.getClientCookie().orEmpty()
-                if (cookie.isNotBlank() && base.startsWith("http") && deviceId.isNotBlank()) {
+                if (cookie.isNotBlank() && resolvedServerUrl.startsWith("http") && deviceId.isNotBlank()) {
                     runCatching {
+                        val base = normalizeServerOrigin(resolvedServerUrl)
                         val allEntries = JSONArray()
                         for (vol in listOf("internal", "microsd")) {
                             val req = Request.Builder()
@@ -177,6 +201,61 @@ fun LocalVaultScreen(
         }
     }
 
+    fun performLogin(withTotp: Boolean) {
+        busy = true
+        errorMsg = ""
+        scope.launch(Dispatchers.IO) {
+            runCatching {
+                val base = normalizeServerOrigin(resolvedServerUrl)
+                val loginJson = JSONObject().apply {
+                    put("email", email.trim())
+                    put("password", password)
+                    if (withTotp && totpCode.isNotBlank()) {
+                        put("totpCode", totpCode.trim())
+                    }
+                }
+                val loginReq = Request.Builder()
+                    .url("$base/api/auth/login")
+                    .post(loginJson.toString().toRequestBody("application/json".toMediaType()))
+                    .build()
+                http.newCall(loginReq).execute().use { resp ->
+                    val rawBody = resp.body?.string().orEmpty()
+                    if (!resp.isSuccessful) {
+                        val errJson = runCatching { JSONObject(rawBody) }.getOrNull()
+                        if (errJson?.optBoolean("requires2fa", false) == true && !withTotp) {
+                            return@runCatching "NEED_2FA"
+                        }
+                        val msg = errJson?.optString("error")?.takeIf { it.isNotBlank() }
+                            ?: "Login failed (${resp.code})"
+                        throw IllegalStateException(msg)
+                    }
+                    val cookie = resp.headers("Set-Cookie")
+                        .firstOrNull { it.startsWith("cloudora.sid=") }
+                        ?.substringBefore(";")
+                        ?: throw IllegalStateException("Missing session cookie")
+                    credentialStore.saveClientSession(base, email.trim(), cookie)
+                    "OK"
+                }
+            }.onSuccess { outcome ->
+                withContext(Dispatchers.Main) {
+                    busy = false
+                    if (outcome == "NEED_2FA") {
+                        setupStep = 2
+                    } else {
+                        password = ""
+                        totpCode = ""
+                        setupStep = 3
+                    }
+                }
+            }.onFailure { err ->
+                withContext(Dispatchers.Main) {
+                    busy = false
+                    errorMsg = err.message ?: "Login failed"
+                }
+            }
+        }
+    }
+
     LazyColumn(
         modifier = Modifier.fillMaxSize().padding(CloudoraSpacing.md),
         verticalArrangement = Arrangement.spacedBy(CloudoraSpacing.sm),
@@ -188,9 +267,9 @@ fun LocalVaultScreen(
                 verticalAlignment = Alignment.CenterVertically,
             ) {
                 Column(modifier = Modifier.weight(1f)) {
-                    Text("Offline Vault Viewer", style = MaterialTheme.typography.headlineSmall, color = palette.text)
+                    Text("Offline Vault", style = MaterialTheme.typography.headlineSmall, color = palette.text)
                     Text(
-                        "Decrypt .clde files locally on Redmi. Keys stay in RAM only & wipe on lock/background.",
+                        "Decrypt .clde files locally on Redmi. Keys stay in RAM & wipe on lock.",
                         style = MaterialTheme.typography.bodySmall,
                         color = palette.muted,
                     )
@@ -207,8 +286,9 @@ fun LocalVaultScreen(
             item {
                 CloudoraCard {
                     if (hasOfflineVault) {
+                        // Offline Passphrase Unlock Screen
                         Text(
-                            "Enter your Local Vault Passphrase to unlock offline:",
+                            "Enter your Offline Passphrase to unlock:",
                             style = MaterialTheme.typography.bodySmall,
                             color = palette.muted,
                         )
@@ -216,7 +296,7 @@ fun LocalVaultScreen(
                         OutlinedTextField(
                             value = localPassphrase,
                             onValueChange = { localPassphrase = it },
-                            label = { Text("Local Vault Passphrase") },
+                            label = { Text("Offline Passphrase") },
                             visualTransformation = PasswordVisualTransformation(),
                             singleLine = true,
                             modifier = Modifier.fillMaxWidth(),
@@ -259,49 +339,98 @@ fun LocalVaultScreen(
                                 },
                             )
                             CloudoraButton(
-                                text = "Reset",
+                                text = "Reset Setup",
                                 variant = ButtonVariant.Ghost,
                                 onClick = {
                                     credentialStore.clearOfflineWrappedVrk()
                                     hasOfflineVault = false
+                                    setupStep = if (credentialStore.getClientCookie().isNullOrBlank()) 1 else 3
                                     errorMsg = ""
                                 },
                             )
                         }
-                    } else {
+                    } else if (setupStep == 1) {
+                        // Page 1: Email & Password (uses already-paired serverUrl)
+                        StepperHeader(step = "1 / 3", title = "Sign In to Cloudora")
+                        Spacer(Modifier.height(4.dp))
                         Text(
-                            "One-time setup: import your E2EE key using your Recovery Key and protect it locally with a new Offline Passphrase.",
+                            "Server: ${resolvedServerUrl.ifBlank { "Not paired yet" }}",
+                            style = MaterialTheme.typography.labelSmall,
+                            color = palette.muted,
+                        )
+                        Spacer(Modifier.height(10.dp))
+                        OutlinedTextField(
+                            value = email,
+                            onValueChange = { email = it },
+                            label = { Text("Account Email") },
+                            singleLine = true,
+                            modifier = Modifier.fillMaxWidth(),
+                        )
+                        Spacer(Modifier.height(8.dp))
+                        OutlinedTextField(
+                            value = password,
+                            onValueChange = { password = it },
+                            label = { Text("Account Password") },
+                            visualTransformation = PasswordVisualTransformation(),
+                            singleLine = true,
+                            modifier = Modifier.fillMaxWidth(),
+                        )
+                        if (errorMsg.isNotBlank()) {
+                            Spacer(Modifier.height(6.dp))
+                            Text(errorMsg, style = MaterialTheme.typography.bodySmall, color = palette.danger)
+                        }
+                        Spacer(Modifier.height(12.dp))
+                        CloudoraButton(
+                            text = if (busy) "Signing in..." else "Continue",
+                            enabled = !busy && email.isNotBlank() && password.isNotBlank() && resolvedServerUrl.startsWith("http"),
+                            onClick = { performLogin(withTotp = false) },
+                            modifier = Modifier.fillMaxWidth(),
+                        )
+                    } else if (setupStep == 2) {
+                        // Page 2: 2FA Verification
+                        StepperHeader(step = "2 / 3", title = "Two-Factor Authentication")
+                        Spacer(Modifier.height(6.dp))
+                        Text(
+                            "Enter the 6-digit code from your Authenticator app.",
                             style = MaterialTheme.typography.bodySmall,
                             color = palette.muted,
                         )
-                        Spacer(Modifier.height(8.dp))
-                        if (credentialStore.getClientCookie().isNullOrBlank()) {
-                            OutlinedTextField(
-                                value = vaultServerUrl,
-                                onValueChange = { vaultServerUrl = it },
-                                label = { Text("Server URL (https://...)") },
-                                singleLine = true,
-                                modifier = Modifier.fillMaxWidth(),
-                            )
+                        Spacer(Modifier.height(10.dp))
+                        OutlinedTextField(
+                            value = totpCode,
+                            onValueChange = { totpCode = it },
+                            label = { Text("6-Digit 2FA Code") },
+                            singleLine = true,
+                            modifier = Modifier.fillMaxWidth(),
+                        )
+                        if (errorMsg.isNotBlank()) {
                             Spacer(Modifier.height(6.dp))
-                            OutlinedTextField(
-                                value = email,
-                                onValueChange = { email = it },
-                                label = { Text("Account Email") },
-                                singleLine = true,
-                                modifier = Modifier.fillMaxWidth(),
-                            )
-                            Spacer(Modifier.height(6.dp))
-                            OutlinedTextField(
-                                value = password,
-                                onValueChange = { password = it },
-                                label = { Text("Account Password") },
-                                visualTransformation = PasswordVisualTransformation(),
-                                singleLine = true,
-                                modifier = Modifier.fillMaxWidth(),
-                            )
-                            Spacer(Modifier.height(6.dp))
+                            Text(errorMsg, style = MaterialTheme.typography.bodySmall, color = palette.danger)
                         }
+                        Spacer(Modifier.height(12.dp))
+                        Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                            CloudoraButton(
+                                text = "Back",
+                                variant = ButtonVariant.Ghost,
+                                onClick = { setupStep = 1; errorMsg = "" },
+                            )
+                            CloudoraButton(
+                                text = if (busy) "Verifying..." else "Verify 2FA",
+                                enabled = !busy && totpCode.trim().length >= 6,
+                                onClick = { performLogin(withTotp = true) },
+                                modifier = Modifier.weight(1f),
+                            )
+                        }
+                    } else {
+                        // Page 3: Recovery Key & Offline Passphrase
+                        StepperHeader(step = "3 / 3", title = "Offline Vault Passphrase")
+                        Spacer(Modifier.height(6.dp))
+                        Text(
+                            "Enter your E2EE Recovery Key once, then choose an Offline Passphrase for future unlocks.",
+                            style = MaterialTheme.typography.bodySmall,
+                            color = palette.muted,
+                        )
+                        Spacer(Modifier.height(10.dp))
                         OutlinedTextField(
                             value = recoveryKey,
                             onValueChange = { recoveryKey = it },
@@ -309,7 +438,7 @@ fun LocalVaultScreen(
                             singleLine = true,
                             modifier = Modifier.fillMaxWidth(),
                         )
-                        Spacer(Modifier.height(6.dp))
+                        Spacer(Modifier.height(8.dp))
                         OutlinedTextField(
                             value = localPassphrase,
                             onValueChange = { localPassphrase = it },
@@ -322,74 +451,73 @@ fun LocalVaultScreen(
                             Spacer(Modifier.height(6.dp))
                             Text(errorMsg, style = MaterialTheme.typography.bodySmall, color = palette.danger)
                         }
-                        Spacer(Modifier.height(10.dp))
-                        CloudoraButton(
-                            text = if (busy) "Setting up..." else "Setup & Unlock Offline Vault",
-                            enabled = !busy && recoveryKey.isNotBlank() && localPassphrase.length >= 6,
-                            onClick = {
-                                busy = true
-                                errorMsg = ""
-                                scope.launch(Dispatchers.IO) {
-                                    runCatching {
-                                        val rawUrl = vaultServerUrl.trim().trimEnd('/')
-                                        val parsedUri = android.net.Uri.parse(rawUrl)
-                                        val host = parsedUri.host ?: throw IllegalStateException("Invalid Server URL: $rawUrl")
-                                        val isLocal = host == "localhost" || host == "127.0.0.1" || host.startsWith("192.168.") || host.startsWith("10.")
-                                        val scheme = if (!isLocal && parsedUri.scheme.equals("http", ignoreCase = true)) "https" else (parsedUri.scheme ?: "https")
-                                        val portPart = if (parsedUri.port > 0) ":${parsedUri.port}" else ""
-                                        val base = "$scheme://$host$portPart"
-                                        var cookie = credentialStore.getClientCookie().orEmpty()
-                                        if (cookie.isBlank()) {
-                                            val loginJson = JSONObject().apply {
-                                                put("email", email.trim())
-                                                put("password", password)
-                                            }
-                                            val loginReq = Request.Builder()
-                                                .url("$base/api/auth/login")
-                                                .post(loginJson.toString().toRequestBody("application/json".toMediaType()))
+                        Spacer(Modifier.height(12.dp))
+                        Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                            CloudoraButton(
+                                text = "Sign Out",
+                                variant = ButtonVariant.Ghost,
+                                onClick = {
+                                    credentialStore.saveClientSession(resolvedServerUrl, email, "")
+                                    setupStep = 1
+                                    errorMsg = ""
+                                },
+                            )
+                            CloudoraButton(
+                                text = if (busy) "Setting up..." else "Save & Unlock",
+                                enabled = !busy && recoveryKey.isNotBlank() && localPassphrase.length >= 6,
+                                modifier = Modifier.weight(1f),
+                                onClick = {
+                                    busy = true
+                                    errorMsg = ""
+                                    scope.launch(Dispatchers.IO) {
+                                        runCatching {
+                                            val base = normalizeServerOrigin(resolvedServerUrl)
+                                            val cookie = credentialStore.getClientCookie().orEmpty()
+                                            if (cookie.isBlank()) throw IllegalStateException("Session expired. Please sign in again.")
+                                            val recReq = Request.Builder()
+                                                .url("$base/api/keys/recovery")
+                                                .header("Cookie", cookie)
+                                                .get()
                                                 .build()
-                                            http.newCall(loginReq).execute().use { resp ->
-                                                if (!resp.isSuccessful) throw IllegalStateException("Login failed (${resp.code}) at $base/api/auth/login")
-                                                cookie = resp.headers("Set-Cookie")
-                                                    .firstOrNull { it.startsWith("cloudora.sid=") }
-                                                    ?.substringBefore(";")
-                                                    ?: throw IllegalStateException("Missing session cookie")
-                                                credentialStore.saveClientSession(base, email.trim(), cookie)
+                                            val (saltB64, wrappedVrk, ver) = http.newCall(recReq).execute().use { resp ->
+                                                val j = JSONObject(resp.body?.string() ?: "{}")
+                                                if (resp.code == 401) {
+                                                    throw IllegalStateException("SESSION_EXPIRED")
+                                                }
+                                                if (!resp.isSuccessful) {
+                                                    throw IllegalStateException(j.optString("error", "Recovery fetch failed"))
+                                                }
+                                                Triple(j.getString("saltB64"), j.getString("wrappedVrk"), j.optInt("keyVersion", 1))
                                             }
-                                        }
-                                        val recReq = Request.Builder()
-                                            .url("$base/api/keys/recovery")
-                                            .header("Cookie", cookie)
-                                            .get()
-                                            .build()
-                                        val (saltB64, wrappedVrk, ver) = http.newCall(recReq).execute().use { resp ->
-                                            val j = JSONObject(resp.body?.string() ?: "{}")
-                                            if (!resp.isSuccessful) throw IllegalStateException(j.optString("error", "Recovery fetch failed"))
-                                            Triple(j.getString("saltB64"), j.getString("wrappedVrk"), j.optInt("keyVersion", 1))
-                                        }
-                                        val unlockedVrk = LocalVaultCrypto.unlockWithRecovery(recoveryKey, saltB64, wrappedVrk)
-                                        val (localSalt, localWrapped) = LocalVaultCrypto.wrapVrkWithLocalPassphrase(unlockedVrk, localPassphrase)
-                                        credentialStore.saveOfflineWrappedVrk(localSalt, localWrapped, ver)
-                                        unlockedVrk
-                                    }.onSuccess { unlocked ->
-                                        withContext(Dispatchers.Main) {
-                                            busy = false
-                                            hasOfflineVault = true
-                                            vrk = unlocked
-                                            recoveryKey = ""
-                                            password = ""
-                                            localPassphrase = ""
-                                            loadCatalog(unlocked)
-                                        }
-                                    }.onFailure { err ->
-                                        withContext(Dispatchers.Main) {
-                                            busy = false
-                                            errorMsg = err.message ?: "Setup failed"
+                                            val unlockedVrk = LocalVaultCrypto.unlockWithRecovery(recoveryKey, saltB64, wrappedVrk)
+                                            val (localSalt, localWrapped) = LocalVaultCrypto.wrapVrkWithLocalPassphrase(unlockedVrk, localPassphrase)
+                                            credentialStore.saveOfflineWrappedVrk(localSalt, localWrapped, ver)
+                                            unlockedVrk
+                                        }.onSuccess { unlocked ->
+                                            withContext(Dispatchers.Main) {
+                                                busy = false
+                                                hasOfflineVault = true
+                                                vrk = unlocked
+                                                recoveryKey = ""
+                                                localPassphrase = ""
+                                                loadCatalog(unlocked)
+                                            }
+                                        }.onFailure { err ->
+                                            withContext(Dispatchers.Main) {
+                                                busy = false
+                                                if (err.message == "SESSION_EXPIRED") {
+                                                    credentialStore.saveClientSession(resolvedServerUrl, email, "")
+                                                    setupStep = 1
+                                                    errorMsg = "Session expired, please sign in again."
+                                                } else {
+                                                    errorMsg = err.message ?: "Setup failed"
+                                                }
+                                            }
                                         }
                                     }
-                                }
-                            },
-                        )
+                                },
+                            )
+                        }
                     }
                 }
             }

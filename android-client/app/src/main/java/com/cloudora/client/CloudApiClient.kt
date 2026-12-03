@@ -102,6 +102,36 @@ object CloudApiClient {
         }
     }
 
+    fun unlockVaultWithRecovery(
+        serverUrl: String,
+        cookie: String,
+        recoveryPhrase: String,
+        prefs: ClientPrefs,
+    ): Result<Int> {
+        val base = serverUrl.trim().trimEnd('/')
+        return runCatching {
+            val req = Request.Builder()
+                .url("$base/api/keys/recovery")
+                .header("Cookie", cookie)
+                .get()
+                .build()
+            val (saltB64, wrappedVrk, keyVersion) = http.newCall(req).execute().use { resp ->
+                val body = JSONObject(resp.body?.string() ?: "{}")
+                if (!resp.isSuccessful) {
+                    throw IllegalStateException(body.optString("error", "Failed to load recovery envelope (${resp.code})"))
+                }
+                Triple(
+                    body.getString("saltB64"),
+                    body.getString("wrappedVrk"),
+                    body.optInt("keyVersion", 1),
+                )
+            }
+            val vrk = com.cloudora.client.crypto.E2eeCrypto.unlockWithRecovery(recoveryPhrase, saltB64, wrappedVrk)
+            prefs.saveVaultKey(com.cloudora.client.crypto.E2eeCrypto.toB64Url(vrk), keyVersion)
+            keyVersion
+        }
+    }
+
     fun getDevices(serverUrl: String, cookie: String): Result<List<DeviceDto>> {
         val base = serverUrl.trim().trimEnd('/')
         return runCatching {

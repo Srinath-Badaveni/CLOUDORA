@@ -5,6 +5,7 @@ import com.goterl.lazysodium.LazySodiumAndroid
 import com.goterl.lazysodium.SodiumAndroid
 import com.goterl.lazysodium.interfaces.AEAD
 import com.goterl.lazysodium.interfaces.GenericHash
+import com.goterl.lazysodium.interfaces.PwHash
 import com.goterl.lazysodium.interfaces.SecretStream
 import org.json.JSONObject
 import java.security.SecureRandom
@@ -123,6 +124,24 @@ object E2eeCrypto {
         val metaKey = deriveSubkey(vrk, 1L, "CLDRMETA")
         val pt = aeadDecrypt(metaKey, packedB64, "meta:$entryId")
         return JSONObject(String(pt, Charsets.UTF_8))
+    }
+
+    fun unlockWithRecovery(recoveryPhrase: String, saltB64: String, wrappedVrk: String): ByteArray {
+        val salt = fromB64Url(saltB64)
+        val key = ByteArray(32)
+        val passBytes = recoveryPhrase.trim().toByteArray(Charsets.UTF_8)
+        val ok = sodium.cryptoPwHash(
+            key,
+            key.size,
+            passBytes,
+            passBytes.size,
+            salt,
+            PwHash.OPSLIMIT_INTERACTIVE,
+            PwHash.MEMLIMIT_INTERACTIVE,
+            PwHash.Alg.PWHASH_ALG_ARGON2ID13,
+        )
+        check(ok) { "Argon2id key derivation failed" }
+        return aeadDecrypt(key, wrappedVrk, "recovery:$saltB64")
     }
 
     fun wrapFileKey(vrk: ByteArray, fek: ByteArray, fileId: String, keyVersion: Int): String {

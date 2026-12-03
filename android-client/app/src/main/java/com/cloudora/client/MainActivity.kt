@@ -937,6 +937,81 @@ class MainActivity : ComponentActivity() {
                 }
             }
 
+            item {
+                var vaultUnlocked by remember { mutableStateOf(prefs.getVaultKey() != null) }
+                var recoveryInput by remember { mutableStateOf("") }
+                var vaultBusy by remember { mutableStateOf(false) }
+                var vaultErr by remember { mutableStateOf("") }
+                val scope = rememberCoroutineScope()
+
+                GlassCard(contentPadding = PaddingValues(14.dp)) {
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                        verticalAlignment = Alignment.CenterVertically,
+                    ) {
+                        Text(
+                            if (vaultUnlocked) "E2EE Vault Unlocked" else "E2EE Vault Locked",
+                            style = MaterialTheme.typography.titleSmall,
+                            color = palette.text,
+                        )
+                        StatusPill(
+                            text = if (vaultUnlocked) "E2EE Active" else "Locked",
+                            tone = if (vaultUnlocked) StatusTone.Ok else StatusTone.Warn,
+                            showDot = true,
+                        )
+                    }
+                    if (!vaultUnlocked) {
+                        Spacer(Modifier.height(6.dp))
+                        Text(
+                            "Paste your E2EE Recovery Key from the Web PWA to unlock encrypted uploads & folder creation.",
+                            style = MaterialTheme.typography.bodySmall,
+                            color = palette.muted,
+                        )
+                        Spacer(Modifier.height(8.dp))
+                        OutlinedTextField(
+                            value = recoveryInput,
+                            onValueChange = { recoveryInput = it },
+                            label = { Text("Recovery Key") },
+                            singleLine = true,
+                            modifier = Modifier.fillMaxWidth(),
+                        )
+                        if (vaultErr.isNotBlank()) {
+                            Spacer(Modifier.height(4.dp))
+                            Text(vaultErr, style = MaterialTheme.typography.bodySmall, color = palette.danger)
+                        }
+                        Spacer(Modifier.height(8.dp))
+                        Button(
+                            enabled = !vaultBusy && recoveryInput.isNotBlank(),
+                            onClick = {
+                                val ck = prefs.getCookie().orEmpty()
+                                val srv = prefs.getServerUrl()
+                                if (ck.isBlank() || srv.isBlank()) {
+                                    vaultErr = "Sign in to Cloudora first."
+                                    return@Button
+                                }
+                                vaultBusy = true
+                                vaultErr = ""
+                                scope.launch(Dispatchers.IO) {
+                                    val res = CloudApiClient.unlockVaultWithRecovery(srv, ck, recoveryInput, prefs)
+                                    withContext(Dispatchers.Main) {
+                                        vaultBusy = false
+                                        if (res.isSuccess) {
+                                            vaultUnlocked = true
+                                            recoveryInput = ""
+                                        } else {
+                                            vaultErr = res.exceptionOrNull()?.message ?: "Invalid Recovery Key"
+                                        }
+                                    }
+                                }
+                            },
+                        ) {
+                            Text(if (vaultBusy) "Unlocking..." else "Unlock E2EE Vault")
+                        }
+                    }
+                }
+            }
+
             if (devices.isEmpty()) {
                 item {
                     GlassCard(contentPadding = PaddingValues(14.dp)) {

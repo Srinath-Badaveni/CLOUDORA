@@ -21,7 +21,10 @@ import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
-import androidx.compose.foundation.gestures.detectHorizontalDragGestures
+import androidx.compose.foundation.gestures.awaitEachGesture
+import androidx.compose.foundation.gestures.awaitFirstDown
+import androidx.compose.foundation.gestures.awaitHorizontalTouchSlopOrCancellation
+import androidx.compose.foundation.gestures.drag
 import androidx.compose.foundation.interaction.MutableInteractionSource
 import androidx.compose.foundation.interaction.collectIsPressedAsState
 import androidx.compose.foundation.layout.*
@@ -75,7 +78,9 @@ import androidx.compose.ui.unit.dp
 import kotlinx.coroutines.launch
 import kotlin.math.PI
 import kotlin.math.abs
+import kotlin.math.atan2
 import kotlin.math.cos
+import kotlin.math.hypot
 import kotlin.math.roundToInt
 import kotlin.math.sin
 import com.pocketcloud.agent.ui.theme.CardShape
@@ -940,24 +945,17 @@ fun CloudoraCurvedDock(
     val wheelPos = remember { Animatable(activeIdx.toFloat()) }
     var isDragging by remember { mutableStateOf(false) }
     LaunchedEffect(activeIdx) {
-        if (!isDragging) {
-            val curMod = ((wheelPos.value.roundToInt() % n) + n) % n
-            if (curMod != activeIdx) {
-                var diff = activeIdx - curMod
-                if (diff > n / 2) diff -= n
-                if (diff < -n / 2) diff += n
-                val target = wheelPos.value.roundToInt() + diff
-                if (reducedMotion) {
-                    wheelPos.snapTo(target.toFloat())
-                } else {
-                    wheelPos.animateTo(
-                        targetValue = target.toFloat(),
-                        animationSpec = spring(
-                            dampingRatio = config.snapDampingRatio,
-                            stiffness = config.snapStiffness,
-                        ),
-                    )
-                }
+        if (!isDragging && wheelPos.value.roundToInt().coerceIn(0, n - 1) != activeIdx) {
+            if (reducedMotion) {
+                wheelPos.snapTo(activeIdx.toFloat())
+            } else {
+                wheelPos.animateTo(
+                    targetValue = activeIdx.toFloat(),
+                    animationSpec = spring(
+                        dampingRatio = config.snapDampingRatio,
+                        stiffness = config.snapStiffness,
+                    ),
+                )
             }
         }
     }
@@ -984,18 +982,17 @@ fun CloudoraCurvedDock(
     }
 
     var lastTapMs by remember { mutableLongStateOf(0L) }
-    fun rotateByAndSelect(deltaSteps: Int) {
+    fun selectDestination(idx: Int) {
+        val clamped = idx.coerceIn(0, n - 1)
         val now = android.os.SystemClock.uptimeMillis()
         if (now - lastTapMs < 180L) return
         lastTapMs = now
-        val targetDetent = wheelPos.value.roundToInt() + deltaSteps
-        val targetIdx = ((targetDetent % n) + n) % n
         scope.launch {
             if (reducedMotion) {
-                wheelPos.snapTo(targetDetent.toFloat())
+                wheelPos.snapTo(clamped.toFloat())
             } else {
                 wheelPos.animateTo(
-                    targetValue = targetDetent.toFloat(),
+                    targetValue = clamped.toFloat(),
                     animationSpec = spring(
                         dampingRatio = config.snapDampingRatio,
                         stiffness = config.snapStiffness,
@@ -1003,59 +1000,55 @@ fun CloudoraCurvedDock(
                 )
             }
             fireConfirmHaptic()
-            onSelect(items[targetIdx].id)
+            onSelect(items[clamped].id)
         }
     }
 
     val navInsetBottom = WindowInsets.navigationBars.asPaddingValues().calculateBottomPadding()
-    val baseBarHeight = 66.dp
+    val baseBarHeight = 68.dp
     val humpHeight = 28.dp
     val shoulderSpan = 76.dp
     val peakInset = 2.dp
     val totalHeight = baseBarHeight + humpHeight + navInsetBottom
     val dockShape = remember { CloudoraCurvedDockShape(humpHeight, shoulderSpan, peakInset) }
 
-    val centerDetent = wheelPos.value.roundToInt()
-    val centerIdx = ((centerDetent % n) + n) % n
-    val leftIdx = (((centerDetent - 1) % n) + n) % n
-    val rightIdx = (((centerDetent + 1) % n) + n) % n
-
-    val leftItem = items[leftIdx]
-    val centerItem = items[centerIdx]
-    val rightItem = items[rightIdx]
-
-    val deltaCenter = centerDetent - wheelPos.value
-    val deltaLeft = (centerDetent - 1) - wheelPos.value
-    val deltaRight = (centerDetent + 1) - wheelPos.value
-
+    val previewIdx = wheelPos.value.roundToInt().coerceIn(0, n - 1)
+    val centerItem = items[previewIdx]
+    val deltaCenter = previewIdx - wheelPos.value
     val centerProximity = (1f - abs(deltaCenter)).coerceIn(0f, 1f)
-    val leftProximity = (1f - abs(deltaLeft)).coerceIn(0f, 1f)
-    val rightProximity = (1f - abs(deltaRight)).coerceIn(0f, 1f)
 
     val centerInteraction = remember { MutableInteractionSource() }
     val centerPressed by centerInteraction.collectIsPressedAsState()
     val centerScale by animateFloatAsState(
-        targetValue = if (centerPressed) 0.91f else (0.95f + 0.10f * centerProximity),
+        targetValue = if (centerPressed) 0.91f else (0.96f + 0.08f * centerProximity),
         animationSpec = spring(dampingRatio = Spring.DampingRatioMediumBouncy, stiffness = Spring.StiffnessMedium),
         label = "agentDockCenterScale",
     )
     val glowAlpha by animateFloatAsState(
-        targetValue = if (centerPressed) 0.60f else (0.28f + 0.24f * centerProximity),
+        targetValue = if (centerPressed) 0.60f else (0.30f + 0.22f * centerProximity),
         animationSpec = tween(durationMillis = 180),
         label = "agentDockCenterGlow",
     )
 
     val activeTint = if (palette.isDark) Color(0xFFF8FAFC) else palette.accent
-    val inactiveTint = if (palette.isDark) Color(0xFFA5B0D6) else palette.muted
+    val inactiveTint = if (palette.isDark) Color(0xFFAAB4DB) else palette.muted
 
     val dockFillTop = if (palette.isDark) Color(0xEE121833) else Color(0xF2FFFFFF)
     val dockFillBottom = if (palette.isDark) Color(0xFA090D1E) else Color(0xF7F1F5FF)
     val dockBorderColor = if (palette.isDark) Color(0x2EFFFFFF) else Color(0xCCD8E2FF)
     val violetGlow = Color(0xFFA78BFA)
+
     val dragStepPx = with(density) { config.dragSensitivityDp.toPx() }
-    val wheelRadiusPx = with(density) { 210.dp.toPx() }
-    val arcShiftPx = with(density) { 24.dp.toPx() }
-    val stepAngleRad = (24.0 * PI / 180.0)
+    val virtualWheelDropPx = with(density) { 180.dp.toPx() }
+    val centerDeadzonePx = with(density) { 48.dp.toPx() }
+    val detentAngleRad = (16.0 * PI / 180.0)
+    val arcDropMaxPx = with(density) { 18.dp.toPx() }
+    val arcShiftMaxPx = with(density) { 5.dp.toPx() }
+    val arcStepAngleRad = (14.0 * PI / 180.0)
+
+    val leftCount = n / 2
+    val leftIndices = (0 until leftCount).toList()
+    val rightIndices = (leftCount until n).toList()
 
     Box(
         modifier = modifier
@@ -1066,72 +1059,87 @@ fun CloudoraCurvedDock(
                 translationY = (1f - entranceProgress) * 24f
             }
             .pointerInput(n, activeIdx) {
+                val wheelCx = size.width / 2f
+                val wheelCy = size.height + virtualWheelDropPx
                 val velocityTracker = VelocityTracker()
-                var lastDetent = wheelPos.value.roundToInt()
-                detectHorizontalDragGestures(
-                    onDragStart = {
+                awaitEachGesture {
+                    val down = awaitFirstDown(requireUnconsumed = false)
+                    var prevPos = down.position
+                    val dragStart = awaitHorizontalTouchSlopOrCancellation(down.id) { change, _ ->
+                        change.consume()
+                        prevPos = change.position
+                    }
+                    if (dragStart != null) {
                         isDragging = true
                         velocityTracker.resetTracking()
-                        lastDetent = wheelPos.value.roundToInt()
-                    },
-                    onHorizontalDrag = { change, dragAmount ->
-                        change.consume()
-                        velocityTracker.addPosition(change.uptimeMillis, change.position)
-                        val next = wheelPos.value - dragAmount / dragStepPx
-                        val currentDetent = next.roundToInt()
-                        if (currentDetent != lastDetent) {
-                            lastDetent = currentDetent
-                            fireDetentTick()
-                        }
-                        scope.launch { wheelPos.snapTo(next) }
-                    },
-                    onDragEnd = {
-                        val vx = velocityTracker.calculateVelocity().x
-                        val angularVel = -vx / dragStepPx
-                        val projected = wheelPos.value + angularVel * config.velocityInertiaFactor
-                        val targetDetent = projected.roundToInt()
-                        val targetIdx = ((targetDetent % n) + n) % n
-                        scope.launch {
-                            if (reducedMotion) {
-                                wheelPos.snapTo(targetDetent.toFloat())
+                        velocityTracker.addPosition(dragStart.uptimeMillis, dragStart.position)
+                        var lastDetent = wheelPos.value.roundToInt().coerceIn(0, n - 1)
+                        val completed = drag(dragStart.id) { change ->
+                            val curPos = change.position
+                            val dx = curPos.x - prevPos.x
+                            velocityTracker.addPosition(change.uptimeMillis, curPos)
+
+                            val dist = hypot((curPos.x - wheelCx).toDouble(), (curPos.y - wheelCy).toDouble())
+                            val deltaDetent = if (dist < centerDeadzonePx) {
+                                dx / dragStepPx
                             } else {
-                                wheelPos.animateTo(
-                                    targetValue = targetDetent.toFloat(),
-                                    initialVelocity = angularVel,
-                                    animationSpec = spring(
-                                        dampingRatio = config.snapDampingRatio,
-                                        stiffness = config.snapStiffness,
-                                    ),
-                                )
+                                val prevAngle = atan2((prevPos.y - wheelCy).toDouble(), (prevPos.x - wheelCx).toDouble())
+                                val curAngle = atan2((curPos.y - wheelCy).toDouble(), (curPos.x - wheelCx).toDouble())
+                                val dAngle = atan2(sin(curAngle - prevAngle), cos(curAngle - prevAngle))
+                                (dAngle / detentAngleRad).toFloat()
                             }
-                            isDragging = false
-                            fireConfirmHaptic()
-                            onSelect(items[targetIdx].id)
-                        }
-                    },
-                    onDragCancel = {
-                        val cancelDetent = wheelPos.value.roundToInt()
-                        val curMod = ((cancelDetent % n) + n) % n
-                        var diff = activeIdx - curMod
-                        if (diff > n / 2) diff -= n
-                        if (diff < -n / 2) diff += n
-                        val restoreTarget = cancelDetent + diff
-                        scope.launch {
-                            if (reducedMotion) {
-                                wheelPos.snapTo(restoreTarget.toFloat())
-                            } else {
-                                wheelPos.animateTo(
-                                    targetValue = restoreTarget.toFloat(),
-                                    animationSpec = spring(
-                                        dampingRatio = config.snapDampingRatio,
-                                        stiffness = config.snapStiffness,
-                                    ),
-                                )
+                            prevPos = curPos
+                            change.consume()
+
+                            val next = (wheelPos.value + deltaDetent).coerceIn(-0.25f, (n - 1) + 0.25f)
+                            val curDetent = next.roundToInt().coerceIn(0, n - 1)
+                            if (curDetent != lastDetent) {
+                                lastDetent = curDetent
+                                fireDetentTick()
                             }
-                            isDragging = false
+                            scope.launch { wheelPos.snapTo(next) }
                         }
-                    },
-                )
+
+                        if (completed) {
+                            val vx = velocityTracker.calculateVelocity().x
+                            val velDetents = vx / dragStepPx
+                            val projected = (wheelPos.value + velDetents * config.velocityInertiaFactor).coerceIn(0f, (n - 1).toFloat())
+                            val targetIdx = projected.roundToInt().coerceIn(0, n - 1)
+                            scope.launch {
+                                if (reducedMotion) {
+                                    wheelPos.snapTo(targetIdx.toFloat())
+                                } else {
+                                    wheelPos.animateTo(
+                                        targetValue = targetIdx.toFloat(),
+                                        initialVelocity = velDetents,
+                                        animationSpec = spring(
+                                            dampingRatio = config.snapDampingRatio,
+                                            stiffness = config.snapStiffness,
+                                        ),
+                                    )
+                                }
+                                isDragging = false
+                                fireConfirmHaptic()
+                                onSelect(items[targetIdx].id)
+                            }
+                        } else {
+                            scope.launch {
+                                if (reducedMotion) {
+                                    wheelPos.snapTo(activeIdx.toFloat())
+                                } else {
+                                    wheelPos.animateTo(
+                                        targetValue = activeIdx.toFloat(),
+                                        animationSpec = spring(
+                                            dampingRatio = config.snapDampingRatio,
+                                            stiffness = config.snapStiffness,
+                                        ),
+                                    )
+                                }
+                                isDragging = false
+                            }
+                        }
+                    }
+                }
             },
     ) {
         Box(
@@ -1177,99 +1185,84 @@ fun CloudoraCurvedDock(
                 .align(Alignment.BottomCenter)
                 .padding(bottom = navInsetBottom)
                 .height(baseBarHeight)
-                .padding(horizontal = 24.dp),
-            horizontalArrangement = Arrangement.SpaceBetween,
+                .padding(horizontal = 8.dp),
             verticalAlignment = Alignment.CenterVertically,
         ) {
-            Box(
-                modifier = Modifier
-                    .weight(1f)
-                    .fillMaxHeight(),
-                contentAlignment = Alignment.Center,
-            ) {
+            @Composable
+            fun WingSlot(idx: Int, modifier: Modifier) {
+                val item = items[idx]
+                val delta = idx - wheelPos.value
+                val clampedDelta = delta.coerceIn(-2f, 2f)
+                val proximity = (1f - abs(delta).coerceAtMost(1f)).coerceIn(0f, 1f)
+                val isHighlighted = idx == previewIdx
+
                 Column(
-                    modifier = Modifier
-                        .defaultMinSize(minWidth = 56.dp, minHeight = 48.dp)
+                    modifier = modifier
+                        .defaultMinSize(minWidth = 44.dp, minHeight = 48.dp)
                         .graphicsLayer {
-                            val theta = deltaLeft * stepAngleRad
-                            val s = 0.84f + 0.24f * leftProximity
+                            val theta = clampedDelta * arcStepAngleRad
+                            val s = 0.90f + 0.20f * proximity
                             scaleX = s
                             scaleY = s
-                            alpha = 0.50f + 0.50f * leftProximity
-                            translationX = (sin(theta) * arcShiftPx).toFloat()
-                            translationY = ((1.0 - cos(theta)) * wheelRadiusPx).toFloat()
-                            rotationZ = deltaLeft * 16f
+                            alpha = 0.62f + 0.38f * proximity
+                            translationX = (sin(theta) * arcShiftMaxPx).toFloat()
+                            translationY = ((1.0 - cos(theta)) * arcDropMaxPx).toFloat()
+                            rotationZ = clampedDelta * 7f
                         }
-                        .clip(RoundedCornerShape(16.dp))
+                        .clip(RoundedCornerShape(14.dp))
                         .semantics {
-                            contentDescription = leftItem.label
-                            selected = leftItem.id == selectedId
+                            contentDescription = item.label
+                            selected = item.id == selectedId
                         }
-                        .clickable(role = Role.Tab) { rotateByAndSelect(-1) }
-                        .padding(horizontal = 12.dp, vertical = 6.dp),
+                        .clickable(role = Role.Tab) { selectDestination(idx) }
+                        .padding(horizontal = 2.dp, vertical = 4.dp),
                     horizontalAlignment = Alignment.CenterHorizontally,
                     verticalArrangement = Arrangement.Center,
                 ) {
                     Icon(
-                        imageVector = leftItem.icon,
+                        imageVector = item.icon,
                         contentDescription = null,
-                        tint = if (leftProximity > 0.5f) activeTint else inactiveTint,
-                        modifier = Modifier.size(22.dp),
+                        tint = if (isHighlighted) activeTint else inactiveTint,
+                        modifier = Modifier.size(20.dp),
                     )
                     Spacer(Modifier.height(2.dp))
                     Text(
-                        text = leftItem.label,
+                        text = item.label,
                         style = MaterialTheme.typography.labelSmall,
-                        color = inactiveTint,
+                        color = if (isHighlighted) activeTint else inactiveTint,
+                        fontWeight = if (isHighlighted) FontWeight.SemiBold else FontWeight.Normal,
                         maxLines = 1,
+                        overflow = TextOverflow.Ellipsis,
+                    )
+                    Spacer(Modifier.height(2.dp))
+                    Box(
+                        modifier = Modifier
+                            .size(width = if (isHighlighted) 14.dp else 0.dp, height = 2.5.dp)
+                            .clip(CircleShape)
+                            .background(if (isHighlighted) palette.accent2 else Color.Transparent),
                     )
                 }
             }
 
-            Spacer(modifier = Modifier.width(88.dp))
-
-            Box(
-                modifier = Modifier
-                    .weight(1f)
-                    .fillMaxHeight(),
-                contentAlignment = Alignment.Center,
+            Row(
+                modifier = Modifier.weight(1f).fillMaxHeight(),
+                horizontalArrangement = Arrangement.SpaceEvenly,
+                verticalAlignment = Alignment.CenterVertically,
             ) {
-                Column(
-                    modifier = Modifier
-                        .defaultMinSize(minWidth = 56.dp, minHeight = 48.dp)
-                        .graphicsLayer {
-                            val theta = deltaRight * stepAngleRad
-                            val s = 0.84f + 0.24f * rightProximity
-                            scaleX = s
-                            scaleY = s
-                            alpha = 0.50f + 0.50f * rightProximity
-                            translationX = (sin(theta) * arcShiftPx).toFloat()
-                            translationY = ((1.0 - cos(theta)) * wheelRadiusPx).toFloat()
-                            rotationZ = deltaRight * 16f
-                        }
-                        .clip(RoundedCornerShape(16.dp))
-                        .semantics {
-                            contentDescription = rightItem.label
-                            selected = rightItem.id == selectedId
-                        }
-                        .clickable(role = Role.Tab) { rotateByAndSelect(1) }
-                        .padding(horizontal = 12.dp, vertical = 6.dp),
-                    horizontalAlignment = Alignment.CenterHorizontally,
-                    verticalArrangement = Arrangement.Center,
-                ) {
-                    Icon(
-                        imageVector = rightItem.icon,
-                        contentDescription = null,
-                        tint = if (rightProximity > 0.5f) activeTint else inactiveTint,
-                        modifier = Modifier.size(22.dp),
-                    )
-                    Spacer(Modifier.height(2.dp))
-                    Text(
-                        text = rightItem.label,
-                        style = MaterialTheme.typography.labelSmall,
-                        color = inactiveTint,
-                        maxLines = 1,
-                    )
+                leftIndices.forEach { idx ->
+                    WingSlot(idx, Modifier.weight(1f))
+                }
+            }
+
+            Spacer(modifier = Modifier.width(86.dp))
+
+            Row(
+                modifier = Modifier.weight(1.35f).fillMaxHeight(),
+                horizontalArrangement = Arrangement.SpaceEvenly,
+                verticalAlignment = Alignment.CenterVertically,
+            ) {
+                rightIndices.forEach { idx ->
+                    WingSlot(idx, Modifier.weight(1f))
                 }
             }
         }
@@ -1322,7 +1315,7 @@ fun CloudoraCurvedDock(
                         interactionSource = centerInteraction,
                         indication = null,
                         role = Role.Button,
-                    ) { rotateByAndSelect(0) },
+                    ) { selectDestination(previewIdx) },
                 contentAlignment = Alignment.Center,
             ) {
                 AnimatedContent(

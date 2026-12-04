@@ -321,15 +321,10 @@ class MainActivity : ComponentActivity() {
                 var selectedTab by remember { mutableIntStateOf(if (uiState.isPaired) 0 else 3) }
                 var dashSubTab by remember { mutableIntStateOf(0) }
                 var settingsSubTab by remember { mutableIntStateOf(if (uiState.isPaired) 0 else 1) }
-                var showDockMenu by remember { mutableStateOf(false) }
                 val tabStateHolder = rememberSaveableStateHolder()
 
-                BackHandler(enabled = showDockMenu || selectedTab != 0) {
-                    if (showDockMenu) {
-                        showDockMenu = false
-                    } else {
-                        selectedTab = 0
-                    }
+                BackHandler(enabled = selectedTab != 0) {
+                    selectedTab = 0
                 }
 
                 Scaffold(
@@ -345,9 +340,9 @@ class MainActivity : ComponentActivity() {
                             centerActive = selectedTab == 2,
                             onCenterClick = { selectedTab = 2 },
                             rightIcon = Icons.Rounded.GridView,
-                            rightLabel = "Navigation Menu",
-                            rightActive = selectedTab == 1 || selectedTab == 3 || showDockMenu,
-                            onRightClick = { showDockMenu = true },
+                            rightLabel = "Storage & Service",
+                            rightActive = selectedTab == 1 || selectedTab == 3,
+                            onRightClick = { selectedTab = if (selectedTab == 1) 3 else 1 },
                         )
                     },
                 ) { padding ->
@@ -545,84 +540,6 @@ class MainActivity : ComponentActivity() {
                         }
                     }
                 }
-                }
-
-                if (showDockMenu) {
-                    CloudoraBottomSheet(
-                        onDismiss = { showDockMenu = false },
-                        title = "Agent Navigation",
-                    ) {
-                        data class AgentDest(val tabIdx: Int, val subIdx: Int, val title: String, val sub: String, val icon: androidx.compose.ui.graphics.vector.ImageVector)
-                        val items = listOf(
-                            AgentDest(0, 0, "Dashboard", "Node health & telemetry", Icons.Rounded.Dashboard),
-                            AgentDest(0, 1, "Transfers", "Live uploads & staging", Icons.Rounded.SwapVert),
-                            AgentDest(1, 0, "Storage", "Internal & SD volumes", Icons.Rounded.Folder),
-                            AgentDest(2, 0, "Vault", "Encrypted blobs", Icons.Rounded.Lock),
-                            AgentDest(3, 0, "Service", "Daemon & pairing", Icons.Rounded.Settings),
-                        )
-                        Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
-                            items.chunked(2).forEach { rowItems ->
-                                Row(
-                                    modifier = Modifier.fillMaxWidth(),
-                                    horizontalArrangement = Arrangement.spacedBy(10.dp),
-                                ) {
-                                    rowItems.forEach { dest ->
-                                        val isCur = selectedTab == dest.tabIdx && (dest.tabIdx != 0 || dashSubTab == dest.subIdx)
-                                        Surface(
-                                            shape = RoundedCornerShape(16.dp),
-                                            color = if (isCur) palette.accentSoft else palette.surface2,
-                                            border = BorderStroke(1.dp, if (isCur) palette.accent else palette.border),
-                                            modifier = Modifier
-                                                .weight(1f)
-                                                .clip(RoundedCornerShape(16.dp))
-                                                .clickable {
-                                                    showDockMenu = false
-                                                    selectedTab = dest.tabIdx
-                                                    if (dest.tabIdx == 0) dashSubTab = dest.subIdx
-                                                    if (dest.tabIdx == 3 && !uiState.isPaired) settingsSubTab = 1
-                                                },
-                                        ) {
-                                            Column(
-                                                modifier = Modifier.padding(14.dp),
-                                                verticalArrangement = Arrangement.spacedBy(6.dp),
-                                            ) {
-                                                Box(
-                                                    modifier = Modifier
-                                                        .size(34.dp)
-                                                        .clip(RoundedCornerShape(10.dp))
-                                                        .background(if (isCur) palette.accent else palette.surface3),
-                                                    contentAlignment = Alignment.Center,
-                                                ) {
-                                                    Icon(
-                                                        imageVector = dest.icon,
-                                                        contentDescription = null,
-                                                        tint = if (isCur) Color.White else palette.accent,
-                                                        modifier = Modifier.size(18.dp),
-                                                    )
-                                                }
-                                                Text(
-                                                    text = dest.title,
-                                                    style = MaterialTheme.typography.titleSmall,
-                                                    color = palette.text,
-                                                    fontWeight = FontWeight.SemiBold,
-                                                )
-                                                Text(
-                                                    text = dest.sub,
-                                                    style = MaterialTheme.typography.bodySmall,
-                                                    color = palette.muted,
-                                                    maxLines = 1,
-                                                    overflow = TextOverflow.Ellipsis,
-                                                )
-                                            }
-                                        }
-                                    }
-                                    if (rowItems.size == 1) {
-                                        Spacer(modifier = Modifier.weight(1f))
-                                    }
-                                }
-                            }
-                        }
-                    }
                 }
             }
         }

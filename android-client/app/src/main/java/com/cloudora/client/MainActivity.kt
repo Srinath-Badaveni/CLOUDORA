@@ -636,13 +636,10 @@ class MainActivity : ComponentActivity() {
                     }
                 }
 
-                var showDockMenu by remember { mutableStateOf(false) }
                 val tabStateHolder = rememberSaveableStateHolder()
 
-                BackHandler(enabled = showDockMenu || selectedTab != 0 || cloudState.currentPath.isNotEmpty()) {
-                    if (showDockMenu) {
-                        showDockMenu = false
-                    } else if (selectedTab == 4) {
+                BackHandler(enabled = selectedTab != 0 || cloudState.currentPath.isNotEmpty()) {
+                    if (selectedTab == 4) {
                         selectedTab = 2
                     } else if (selectedTab == 1 && cloudState.currentPath.isNotEmpty()) {
                         cloudViewModel.navigatePath(
@@ -670,9 +667,9 @@ class MainActivity : ComponentActivity() {
                             centerActive = selectedTab == 1,
                             onCenterClick = { selectedTab = 1 },
                             rightIcon = Icons.Rounded.GridView,
-                            rightLabel = "Navigation Menu",
-                            rightActive = selectedTab >= 2 || showDockMenu,
-                            onRightClick = { showDockMenu = true },
+                            rightLabel = "Settings & Backup",
+                            rightActive = selectedTab >= 2,
+                            onRightClick = { selectedTab = if (selectedTab == 3) 2 else 3 },
                         )
                     },
                 ) { padding ->
@@ -986,82 +983,6 @@ class MainActivity : ComponentActivity() {
                             CloudoraButton(text = "Cancel", variant = ButtonVariant.Ghost, height = 42.dp, onClick = { downloadPrompt = null })
                         },
                     )
-                }
-
-                if (showDockMenu) {
-                    CloudoraBottomSheet(
-                        onDismiss = { showDockMenu = false },
-                        title = "Cloudora Navigation",
-                    ) {
-                        data class DockDest(val tabId: Int, val title: String, val sub: String, val icon: androidx.compose.ui.graphics.vector.ImageVector)
-                        val destinations = listOf(
-                            DockDest(0, "Home", "Storage & recent", Icons.Rounded.Home),
-                            DockDest(1, "Files", "Browse & stream", Icons.Rounded.FolderOpen),
-                            DockDest(2, "Backup", "Auto-sync folders", Icons.Rounded.CloudUpload),
-                            DockDest(4, "Transfers", "Upload progress", Icons.Rounded.Sync),
-                            DockDest(3, "Profile", "Vault & settings", Icons.Rounded.Person),
-                        )
-                        Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
-                            destinations.chunked(2).forEach { rowItems ->
-                                Row(
-                                    modifier = Modifier.fillMaxWidth(),
-                                    horizontalArrangement = Arrangement.spacedBy(10.dp),
-                                ) {
-                                    rowItems.forEach { dest ->
-                                        val isCur = selectedTab == dest.tabId
-                                        Surface(
-                                            shape = RoundedCornerShape(16.dp),
-                                            color = if (isCur) palette.accentSoft else palette.surface2,
-                                            border = BorderStroke(1.dp, if (isCur) palette.accent else palette.border),
-                                            modifier = Modifier
-                                                .weight(1f)
-                                                .clip(RoundedCornerShape(16.dp))
-                                                .clickable {
-                                                    showDockMenu = false
-                                                    selectedTab = dest.tabId
-                                                },
-                                        ) {
-                                            Column(
-                                                modifier = Modifier.padding(14.dp),
-                                                verticalArrangement = Arrangement.spacedBy(6.dp),
-                                            ) {
-                                                Box(
-                                                    modifier = Modifier
-                                                        .size(34.dp)
-                                                        .clip(RoundedCornerShape(10.dp))
-                                                        .background(if (isCur) palette.accent else palette.surface3),
-                                                    contentAlignment = Alignment.Center,
-                                                ) {
-                                                    Icon(
-                                                        imageVector = dest.icon,
-                                                        contentDescription = null,
-                                                        tint = if (isCur) Color.White else palette.accent,
-                                                        modifier = Modifier.size(18.dp),
-                                                    )
-                                                }
-                                                Text(
-                                                    text = dest.title,
-                                                    style = MaterialTheme.typography.titleSmall,
-                                                    color = palette.text,
-                                                    fontWeight = FontWeight.SemiBold,
-                                                )
-                                                Text(
-                                                    text = dest.sub,
-                                                    style = MaterialTheme.typography.bodySmall,
-                                                    color = palette.muted,
-                                                    maxLines = 1,
-                                                    overflow = TextOverflow.Ellipsis,
-                                                )
-                                            }
-                                        }
-                                    }
-                                    if (rowItems.size == 1) {
-                                        Spacer(modifier = Modifier.weight(1f))
-                                    }
-                                }
-                            }
-                        }
-                    }
                 }
             }
         }

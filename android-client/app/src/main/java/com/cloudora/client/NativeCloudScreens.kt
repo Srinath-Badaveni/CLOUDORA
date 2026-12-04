@@ -349,7 +349,7 @@ fun HomeDashboardScreen(
 
     LazyColumn(
         modifier = Modifier.fillMaxSize().padding(horizontal = CloudoraSpacing.md),
-        contentPadding = PaddingValues(top = 0.dp, bottom = 108.dp),
+        contentPadding = PaddingValues(top = 4.dp, bottom = 20.dp),
         verticalArrangement = Arrangement.spacedBy(CloudoraSpacing.md),
     ) {
         // Top Header: Branding, Greeting & Profile Avatar
@@ -779,7 +779,7 @@ fun NativeCloudBrowserScreen(
                     containerColor = palette.accent,
                     contentColor = Color.White,
                     shape = PillShape,
-                    modifier = Modifier.navigationBarsPadding().padding(bottom = 84.dp),
+                    modifier = Modifier.padding(bottom = 8.dp),
                 )
             }
         },

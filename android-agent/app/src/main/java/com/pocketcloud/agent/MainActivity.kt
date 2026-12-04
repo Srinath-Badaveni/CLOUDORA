@@ -8,14 +8,24 @@ import android.os.Build
 import android.os.Bundle
 import android.provider.Settings
 import androidx.activity.ComponentActivity
+import androidx.activity.compose.BackHandler
 import androidx.activity.compose.setContent
 import androidx.activity.enableEdgeToEdge
 import androidx.activity.result.contract.ActivityResultContracts
+import androidx.compose.animation.AnimatedContent
+import androidx.compose.animation.core.tween
+import androidx.compose.animation.fadeIn
+import androidx.compose.animation.fadeOut
+import androidx.compose.animation.slideInVertically
+import androidx.compose.animation.togetherWith
+import androidx.compose.foundation.BorderStroke
+import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.padding
@@ -25,12 +35,15 @@ import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.rounded.*
 import androidx.compose.material3.*
 import androidx.compose.runtime.*
+import androidx.compose.runtime.saveable.rememberSaveableStateHolder
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.hapticfeedback.HapticFeedbackType
 import androidx.compose.ui.platform.LocalHapticFeedback
 import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.core.content.ContextCompat
 import androidx.documentfile.provider.DocumentFile
@@ -309,6 +322,15 @@ class MainActivity : ComponentActivity() {
                 var dashSubTab by remember { mutableIntStateOf(0) }
                 var settingsSubTab by remember { mutableIntStateOf(if (uiState.isPaired) 0 else 1) }
                 var showDockMenu by remember { mutableStateOf(false) }
+                val tabStateHolder = rememberSaveableStateHolder()
+
+                BackHandler(enabled = showDockMenu || selectedTab != 0) {
+                    if (showDockMenu) {
+                        showDockMenu = false
+                    } else {
+                        selectedTab = 0
+                    }
+                }
 
                 Scaffold(
                     containerColor = palette.bg,
@@ -329,8 +351,17 @@ class MainActivity : ComponentActivity() {
                         )
                     },
                 ) { padding ->
-                    Box(modifier = Modifier.padding(padding).fillMaxSize()) {
-                        when (selectedTab) {
+                    AnimatedContent(
+                        targetState = selectedTab,
+                        transitionSpec = {
+                            (fadeIn(tween(220)) + slideInVertically(tween(220)) { it / 28 })
+                                .togetherWith(fadeOut(tween(150)))
+                        },
+                        modifier = Modifier.padding(padding).fillMaxSize(),
+                        label = "agentTabTransition",
+                    ) { tab ->
+                        tabStateHolder.SaveableStateProvider(tab) {
+                            when (tab) {
                             0 -> Column(modifier = Modifier.fillMaxSize()) {
                                 Row(
                                     modifier = Modifier
@@ -520,43 +551,73 @@ class MainActivity : ComponentActivity() {
                         onDismiss = { showDockMenu = false },
                         title = "Agent Navigation",
                     ) {
+                        data class AgentDest(val tabIdx: Int, val subIdx: Int, val title: String, val sub: String, val icon: androidx.compose.ui.graphics.vector.ImageVector)
                         val items = listOf(
-                            Triple(0 to 0, "Dashboard", Icons.Rounded.Dashboard),
-                            Triple(0 to 1, "Live Transfers", Icons.Rounded.SwapVert),
-                            Triple(1 to 0, "Storage Volumes", Icons.Rounded.Folder),
-                            Triple(2 to 0, "Local Vault", Icons.Rounded.Lock),
-                            Triple(3 to 0, "Service & Settings", Icons.Rounded.Settings),
+                            AgentDest(0, 0, "Dashboard", "Node health & telemetry", Icons.Rounded.Dashboard),
+                            AgentDest(0, 1, "Transfers", "Live uploads & staging", Icons.Rounded.SwapVert),
+                            AgentDest(1, 0, "Storage", "Internal & SD volumes", Icons.Rounded.Folder),
+                            AgentDest(2, 0, "Vault", "Encrypted blobs", Icons.Rounded.Lock),
+                            AgentDest(3, 0, "Service", "Daemon & pairing", Icons.Rounded.Settings),
                         )
-                        Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                            items.forEach { (route, label, icon) ->
-                                val (tabIdx, subIdx) = route
-                                val isCur = selectedTab == tabIdx && (tabIdx != 0 || dashSubTab == subIdx)
+                        Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                            items.chunked(2).forEach { rowItems ->
                                 Row(
-                                    modifier = Modifier
-                                        .fillMaxWidth()
-                                        .clip(RoundedCornerShape(14.dp))
-                                        .clickable {
-                                            showDockMenu = false
-                                            selectedTab = tabIdx
-                                            if (tabIdx == 0) dashSubTab = subIdx
-                                            if (tabIdx == 3 && !uiState.isPaired) settingsSubTab = 1
-                                        }
-                                        .padding(horizontal = 12.dp, vertical = 12.dp),
-                                    verticalAlignment = Alignment.CenterVertically,
-                                    horizontalArrangement = Arrangement.spacedBy(12.dp),
+                                    modifier = Modifier.fillMaxWidth(),
+                                    horizontalArrangement = Arrangement.spacedBy(10.dp),
                                 ) {
-                                    Icon(
-                                        imageVector = icon,
-                                        contentDescription = null,
-                                        tint = if (isCur) palette.accent else palette.muted,
-                                        modifier = Modifier.size(22.dp),
-                                    )
-                                    Text(
-                                        text = if (isCur) "$label (Active)" else label,
-                                        style = MaterialTheme.typography.bodyMedium,
-                                        fontWeight = if (isCur) FontWeight.SemiBold else FontWeight.Normal,
-                                        color = if (isCur) palette.text else palette.muted,
-                                    )
+                                    rowItems.forEach { dest ->
+                                        val isCur = selectedTab == dest.tabIdx && (dest.tabIdx != 0 || dashSubTab == dest.subIdx)
+                                        Surface(
+                                            shape = RoundedCornerShape(16.dp),
+                                            color = if (isCur) palette.accentSoft else palette.surface2,
+                                            border = BorderStroke(1.dp, if (isCur) palette.accent else palette.border),
+                                            modifier = Modifier
+                                                .weight(1f)
+                                                .clip(RoundedCornerShape(16.dp))
+                                                .clickable {
+                                                    showDockMenu = false
+                                                    selectedTab = dest.tabIdx
+                                                    if (dest.tabIdx == 0) dashSubTab = dest.subIdx
+                                                    if (dest.tabIdx == 3 && !uiState.isPaired) settingsSubTab = 1
+                                                },
+                                        ) {
+                                            Column(
+                                                modifier = Modifier.padding(14.dp),
+                                                verticalArrangement = Arrangement.spacedBy(6.dp),
+                                            ) {
+                                                Box(
+                                                    modifier = Modifier
+                                                        .size(34.dp)
+                                                        .clip(RoundedCornerShape(10.dp))
+                                                        .background(if (isCur) palette.accent else palette.surface3),
+                                                    contentAlignment = Alignment.Center,
+                                                ) {
+                                                    Icon(
+                                                        imageVector = dest.icon,
+                                                        contentDescription = null,
+                                                        tint = if (isCur) Color.White else palette.accent,
+                                                        modifier = Modifier.size(18.dp),
+                                                    )
+                                                }
+                                                Text(
+                                                    text = dest.title,
+                                                    style = MaterialTheme.typography.titleSmall,
+                                                    color = palette.text,
+                                                    fontWeight = FontWeight.SemiBold,
+                                                )
+                                                Text(
+                                                    text = dest.sub,
+                                                    style = MaterialTheme.typography.bodySmall,
+                                                    color = palette.muted,
+                                                    maxLines = 1,
+                                                    overflow = TextOverflow.Ellipsis,
+                                                )
+                                            }
+                                        }
+                                    }
+                                    if (rowItems.size == 1) {
+                                        Spacer(modifier = Modifier.weight(1f))
+                                    }
                                 }
                             }
                         }

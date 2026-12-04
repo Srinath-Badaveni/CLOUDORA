@@ -17,8 +17,12 @@ import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material3.*
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.Immutable
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableLongStateOf
+import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
@@ -31,11 +35,13 @@ import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.Path
 import androidx.compose.ui.graphics.StrokeCap
 import androidx.compose.ui.graphics.drawscope.Stroke
+import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.hapticfeedback.HapticFeedbackType
 import androidx.compose.ui.platform.LocalHapticFeedback
 import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.semantics.contentDescription
+import androidx.compose.ui.semantics.selected
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextAlign
@@ -451,6 +457,23 @@ fun CloudoraCurvedDock(
     val palette = CloudoraTheme.palette
     val haptics = LocalHapticFeedback.current
 
+    var entered by remember { mutableStateOf(false) }
+    LaunchedEffect(Unit) { entered = true }
+    val entranceProgress by animateFloatAsState(
+        targetValue = if (entered) 1f else 0f,
+        animationSpec = tween(durationMillis = 240, easing = FastOutSlowInEasing),
+        label = "agentDockEntrance",
+    )
+    var lastTapMs by remember { mutableLongStateOf(0L) }
+    fun runDebounced(action: () -> Unit) {
+        val now = android.os.SystemClock.uptimeMillis()
+        if (now - lastTapMs >= 200L) {
+            lastTapMs = now
+            haptics.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+            action()
+        }
+    }
+
     val navInsetBottom = WindowInsets.navigationBars.asPaddingValues().calculateBottomPadding()
     val baseBarHeight = 64.dp
     val humpHeight = 26.dp
@@ -492,7 +515,11 @@ fun CloudoraCurvedDock(
     Box(
         modifier = modifier
             .fillMaxWidth()
-            .height(totalHeight),
+            .height(totalHeight)
+            .graphicsLayer {
+                alpha = entranceProgress
+                translationY = (1f - entranceProgress) * 24f
+            },
     ) {
         Canvas(modifier = Modifier.fillMaxSize()) {
             val w = size.width
@@ -573,11 +600,11 @@ fun CloudoraCurvedDock(
                     modifier = Modifier
                         .defaultMinSize(minWidth = 56.dp, minHeight = 48.dp)
                         .clip(RoundedCornerShape(16.dp))
-                        .semantics { contentDescription = leftLabel }
-                        .clickable(role = Role.Tab) {
-                            haptics.performHapticFeedback(HapticFeedbackType.TextHandleMove)
-                            onLeftClick()
+                        .semantics {
+                            contentDescription = leftLabel
+                            selected = leftActive
                         }
+                        .clickable(role = Role.Tab) { runDebounced(onLeftClick) }
                         .padding(horizontal = 12.dp, vertical = 6.dp),
                     horizontalAlignment = Alignment.CenterHorizontally,
                     verticalArrangement = Arrangement.Center,
@@ -610,11 +637,11 @@ fun CloudoraCurvedDock(
                     modifier = Modifier
                         .defaultMinSize(minWidth = 56.dp, minHeight = 48.dp)
                         .clip(RoundedCornerShape(16.dp))
-                        .semantics { contentDescription = rightLabel }
-                        .clickable(role = Role.Tab) {
-                            haptics.performHapticFeedback(HapticFeedbackType.TextHandleMove)
-                            onRightClick()
+                        .semantics {
+                            contentDescription = rightLabel
+                            selected = rightActive
                         }
+                        .clickable(role = Role.Tab) { runDebounced(onRightClick) }
                         .padding(horizontal = 12.dp, vertical = 6.dp),
                     horizontalAlignment = Alignment.CenterHorizontally,
                     verticalArrangement = Arrangement.Center,
@@ -681,10 +708,7 @@ fun CloudoraCurvedDock(
                         interactionSource = centerInteraction,
                         indication = null,
                         role = Role.Button,
-                    ) {
-                        haptics.performHapticFeedback(HapticFeedbackType.TextHandleMove)
-                        onCenterClick()
-                    },
+                    ) { runDebounced(onCenterClick) },
                 contentAlignment = Alignment.Center,
             ) {
                 Icon(

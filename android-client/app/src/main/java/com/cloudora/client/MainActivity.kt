@@ -15,14 +15,24 @@ import androidx.activity.compose.BackHandler
 import androidx.activity.compose.setContent
 import androidx.activity.enableEdgeToEdge
 import androidx.activity.result.contract.ActivityResultContracts
+import androidx.compose.animation.AnimatedContent
+import androidx.compose.animation.core.tween
+import androidx.compose.animation.fadeIn
+import androidx.compose.animation.fadeOut
+import androidx.compose.animation.slideInVertically
+import androidx.compose.animation.togetherWith
 import androidx.compose.foundation.BorderStroke
+import androidx.compose.foundation.background
+import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.shape.CircleShape
+import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.rounded.*
 import androidx.compose.material3.*
 import androidx.compose.runtime.*
+import androidx.compose.runtime.saveable.rememberSaveableStateHolder
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
@@ -626,8 +636,13 @@ class MainActivity : ComponentActivity() {
                     }
                 }
 
-                BackHandler(enabled = selectedTab != 0 || cloudState.currentPath.isNotEmpty()) {
-                    if (selectedTab == 4) {
+                var showDockMenu by remember { mutableStateOf(false) }
+                val tabStateHolder = rememberSaveableStateHolder()
+
+                BackHandler(enabled = showDockMenu || selectedTab != 0 || cloudState.currentPath.isNotEmpty()) {
+                    if (showDockMenu) {
+                        showDockMenu = false
+                    } else if (selectedTab == 4) {
                         selectedTab = 2
                     } else if (selectedTab == 1 && cloudState.currentPath.isNotEmpty()) {
                         cloudViewModel.navigatePath(
@@ -640,8 +655,6 @@ class MainActivity : ComponentActivity() {
                         selectedTab = 0
                     }
                 }
-
-                var showDockMenu by remember { mutableStateOf(false) }
 
                 AuroraBackground(modifier = Modifier.fillMaxSize()) {
                 Scaffold(
@@ -663,8 +676,17 @@ class MainActivity : ComponentActivity() {
                         )
                     },
                 ) { padding ->
-                    Box(modifier = Modifier.padding(padding).fillMaxSize()) {
-                        when (selectedTab) {
+                    AnimatedContent(
+                        targetState = selectedTab,
+                        transitionSpec = {
+                            (fadeIn(tween(220)) + slideInVertically(tween(220)) { it / 28 })
+                                .togetherWith(fadeOut(tween(150)))
+                        },
+                        modifier = Modifier.padding(padding).fillMaxSize(),
+                        label = "clientTabTransition",
+                    ) { tab ->
+                        tabStateHolder.SaveableStateProvider(tab) {
+                            when (tab) {
                             0 -> {
                                 HomeDashboardScreen(
                                     userEmail = prefs.getEmail(),
@@ -846,6 +868,7 @@ class MainActivity : ComponentActivity() {
                                     cookie = null
                                 },
                             )
+                            }
                         }
                     }
                 }
@@ -968,26 +991,74 @@ class MainActivity : ComponentActivity() {
                 if (showDockMenu) {
                     CloudoraBottomSheet(
                         onDismiss = { showDockMenu = false },
-                        title = "Navigation",
+                        title = "Cloudora Navigation",
                     ) {
+                        data class DockDest(val tabId: Int, val title: String, val sub: String, val icon: androidx.compose.ui.graphics.vector.ImageVector)
                         val destinations = listOf(
-                            Triple(0, "Home", Icons.Rounded.Home),
-                            Triple(1, "Files & Media", Icons.Rounded.FolderOpen),
-                            Triple(2, "Auto-Backup", Icons.Rounded.CloudUpload),
-                            Triple(4, "Upload Progress", Icons.Rounded.Sync),
-                            Triple(3, "Profile & Settings", Icons.Rounded.Person),
+                            DockDest(0, "Home", "Storage & recent", Icons.Rounded.Home),
+                            DockDest(1, "Files", "Browse & stream", Icons.Rounded.FolderOpen),
+                            DockDest(2, "Backup", "Auto-sync folders", Icons.Rounded.CloudUpload),
+                            DockDest(4, "Transfers", "Upload progress", Icons.Rounded.Sync),
+                            DockDest(3, "Profile", "Vault & settings", Icons.Rounded.Person),
                         )
-                        Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                            destinations.forEach { (tabId, label, icon) ->
-                                val isCur = selectedTab == tabId
-                                SheetActionRow(
-                                    icon = icon,
-                                    label = if (isCur) "$label (Active)" else label,
-                                    onClick = {
-                                        showDockMenu = false
-                                        selectedTab = tabId
-                                    },
-                                )
+                        Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                            destinations.chunked(2).forEach { rowItems ->
+                                Row(
+                                    modifier = Modifier.fillMaxWidth(),
+                                    horizontalArrangement = Arrangement.spacedBy(10.dp),
+                                ) {
+                                    rowItems.forEach { dest ->
+                                        val isCur = selectedTab == dest.tabId
+                                        Surface(
+                                            shape = RoundedCornerShape(16.dp),
+                                            color = if (isCur) palette.accentSoft else palette.surface2,
+                                            border = BorderStroke(1.dp, if (isCur) palette.accent else palette.border),
+                                            modifier = Modifier
+                                                .weight(1f)
+                                                .clip(RoundedCornerShape(16.dp))
+                                                .clickable {
+                                                    showDockMenu = false
+                                                    selectedTab = dest.tabId
+                                                },
+                                        ) {
+                                            Column(
+                                                modifier = Modifier.padding(14.dp),
+                                                verticalArrangement = Arrangement.spacedBy(6.dp),
+                                            ) {
+                                                Box(
+                                                    modifier = Modifier
+                                                        .size(34.dp)
+                                                        .clip(RoundedCornerShape(10.dp))
+                                                        .background(if (isCur) palette.accent else palette.surface3),
+                                                    contentAlignment = Alignment.Center,
+                                                ) {
+                                                    Icon(
+                                                        imageVector = dest.icon,
+                                                        contentDescription = null,
+                                                        tint = if (isCur) Color.White else palette.accent,
+                                                        modifier = Modifier.size(18.dp),
+                                                    )
+                                                }
+                                                Text(
+                                                    text = dest.title,
+                                                    style = MaterialTheme.typography.titleSmall,
+                                                    color = palette.text,
+                                                    fontWeight = FontWeight.SemiBold,
+                                                )
+                                                Text(
+                                                    text = dest.sub,
+                                                    style = MaterialTheme.typography.bodySmall,
+                                                    color = palette.muted,
+                                                    maxLines = 1,
+                                                    overflow = TextOverflow.Ellipsis,
+                                                )
+                                            }
+                                        }
+                                    }
+                                    if (rowItems.size == 1) {
+                                        Spacer(modifier = Modifier.weight(1f))
+                                    }
+                                }
                             }
                         }
                     }

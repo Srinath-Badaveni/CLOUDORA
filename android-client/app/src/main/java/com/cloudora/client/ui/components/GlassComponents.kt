@@ -1,4 +1,4 @@
-﻿package com.cloudora.client.ui.components
+package com.cloudora.client.ui.components
 
 import android.os.Build
 import android.provider.Settings

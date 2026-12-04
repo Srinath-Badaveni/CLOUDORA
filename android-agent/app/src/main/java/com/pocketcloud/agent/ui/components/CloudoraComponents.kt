@@ -1,4 +1,4 @@
-﻿package com.pocketcloud.agent.ui.components
+package com.pocketcloud.agent.ui.components
 
 import android.os.Build
 import android.provider.Settings
@@ -876,7 +876,7 @@ fun CloudoraCurvedDock(
             Spacer(modifier = Modifier.width(86.dp))
 
             Row(
-                modifier = Modifier.weight(1.35f).fillMaxHeight(),
+                modifier = Modifier.weight(1f).fillMaxHeight(),
                 horizontalArrangement = Arrangement.SpaceEvenly,
                 verticalAlignment = Alignment.CenterVertically,
             ) {

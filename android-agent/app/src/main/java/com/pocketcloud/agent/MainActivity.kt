@@ -333,10 +333,9 @@ class MainActivity : ComponentActivity() {
                     bottomBar = {
                         CloudoraCurvedDock(
                             items = listOf(
-                                DockWheelItem(0, "Dashboard", Icons.Rounded.Home),
+                                DockWheelItem(0, "Dash", Icons.Rounded.Home),
                                 DockWheelItem(1, "Storage", Icons.Rounded.Folder),
                                 DockWheelItem(2, "Vault", Icons.Rounded.Lock),
-                                DockWheelItem(4, "Transfers", Icons.Rounded.SwapVert),
                                 DockWheelItem(3, "Service", Icons.Rounded.Settings),
                             ),
                             selectedId = selectedTab,
@@ -383,7 +382,7 @@ class MainActivity : ComponentActivity() {
                                         onRefreshStorage = { refreshStorageStatuses() },
                                         onOpenStorage = { selectedTab = 1 },
                                         onOpenService = { selectedTab = 3; settingsSubTab = 0 },
-                                        onOpenTransfers = { selectedTab = 4 },
+                                        onOpenTransfers = { dashSubTab = 1 },
                                     )
                                 } else {
                                     TransfersScreen(
@@ -437,12 +436,6 @@ class MainActivity : ComponentActivity() {
                                 adapters = adapters,
                                 serverUrl = uiState.serverUrl,
                                 deviceId = uiState.deviceId,
-                            )
-                            4 -> TransfersScreen(
-                                records = transfers,
-                                onCancel = { tid ->
-                                    AgentForegroundService.sharedClient?.transferEngine?.cancelTransfer(tid)
-                                },
                             )
                             3 -> Column(modifier = Modifier.fillMaxSize()) {
                                 Row(

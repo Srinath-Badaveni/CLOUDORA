@@ -658,18 +658,14 @@ class MainActivity : ComponentActivity() {
                     containerColor = Color.Transparent,
                     bottomBar = {
                         CloudoraCurvedDock(
-                            leftIcon = Icons.Rounded.Home,
-                            leftLabel = "Home",
-                            leftActive = selectedTab == 0,
-                            onLeftClick = { selectedTab = 0 },
-                            centerIcon = Icons.Rounded.FolderOpen,
-                            centerLabel = "Files",
-                            centerActive = selectedTab == 1,
-                            onCenterClick = { selectedTab = 1 },
-                            rightIcon = Icons.Rounded.GridView,
-                            rightLabel = "Settings & Backup",
-                            rightActive = selectedTab >= 2,
-                            onRightClick = { selectedTab = if (selectedTab == 3) 2 else 3 },
+                            items = listOf(
+                                DockWheelItem(0, "Home", Icons.Rounded.Home),
+                                DockWheelItem(1, "Files", Icons.Rounded.FolderOpen),
+                                DockWheelItem(2, "Backup", Icons.Rounded.CloudUpload),
+                                DockWheelItem(3, "Profile", Icons.Rounded.Person),
+                            ),
+                            selectedId = if (selectedTab == 4) 2 else selectedTab,
+                            onSelect = { tabId -> selectedTab = tabId },
                         )
                     },
                 ) { padding ->

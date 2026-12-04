@@ -63,6 +63,7 @@ import com.pocketcloud.agent.transfer.TransferEngine
 import com.pocketcloud.agent.ui.*
 import com.pocketcloud.agent.ui.components.CloudoraBottomSheet
 import com.pocketcloud.agent.ui.components.CloudoraCurvedDock
+import com.pocketcloud.agent.ui.components.DockWheelItem
 import com.pocketcloud.agent.ui.theme.CloudoraTheme
 import com.pocketcloud.agent.ui.theme.ThemePreference
 import com.pocketcloud.agent.update.AppUpdateDialog
@@ -331,18 +332,15 @@ class MainActivity : ComponentActivity() {
                     containerColor = palette.bg,
                     bottomBar = {
                         CloudoraCurvedDock(
-                            leftIcon = Icons.Rounded.Home,
-                            leftLabel = "Dashboard",
-                            leftActive = selectedTab == 0,
-                            onLeftClick = { selectedTab = 0 },
-                            centerIcon = Icons.Rounded.Lock,
-                            centerLabel = "Vault",
-                            centerActive = selectedTab == 2,
-                            onCenterClick = { selectedTab = 2 },
-                            rightIcon = Icons.Rounded.GridView,
-                            rightLabel = "Storage & Service",
-                            rightActive = selectedTab == 1 || selectedTab == 3,
-                            onRightClick = { selectedTab = if (selectedTab == 1) 3 else 1 },
+                            items = listOf(
+                                DockWheelItem(0, "Dashboard", Icons.Rounded.Home),
+                                DockWheelItem(1, "Storage", Icons.Rounded.Folder),
+                                DockWheelItem(2, "Vault", Icons.Rounded.Lock),
+                                DockWheelItem(4, "Transfers", Icons.Rounded.SwapVert),
+                                DockWheelItem(3, "Service", Icons.Rounded.Settings),
+                            ),
+                            selectedId = selectedTab,
+                            onSelect = { tabId -> selectedTab = tabId },
                         )
                     },
                 ) { padding ->
@@ -385,7 +383,7 @@ class MainActivity : ComponentActivity() {
                                         onRefreshStorage = { refreshStorageStatuses() },
                                         onOpenStorage = { selectedTab = 1 },
                                         onOpenService = { selectedTab = 3; settingsSubTab = 0 },
-                                        onOpenTransfers = { dashSubTab = 1 },
+                                        onOpenTransfers = { selectedTab = 4 },
                                     )
                                 } else {
                                     TransfersScreen(
@@ -439,6 +437,12 @@ class MainActivity : ComponentActivity() {
                                 adapters = adapters,
                                 serverUrl = uiState.serverUrl,
                                 deviceId = uiState.deviceId,
+                            )
+                            4 -> TransfersScreen(
+                                records = transfers,
+                                onCancel = { tid ->
+                                    AgentForegroundService.sharedClient?.transferEngine?.cancelTransfer(tid)
+                                },
                             )
                             3 -> Column(modifier = Modifier.fillMaxSize()) {
                                 Row(

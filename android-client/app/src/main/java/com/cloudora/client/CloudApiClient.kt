@@ -113,6 +113,98 @@ object CloudApiClient {
         }
     }
 
+    fun getVaultInitialized(serverUrl: String, cookie: String): Result<Boolean> {
+        val base = serverUrl.trim().trimEnd('/')
+        return runCatching {
+            val req = Request.Builder().url("$base/api/keys/status").header("Cookie", cookie).get().build()
+            http.newCall(req).execute().use { resp ->
+                val body = JSONObject(resp.body?.string() ?: "{}")
+                if (!resp.isSuccessful) throw IllegalStateException(body.optString("error", "Failed (${resp.code})"))
+                body.optBoolean("vaultInitialized", false)
+            }
+        }
+    }
+
+    fun initializeVaultOnClient(
+        serverUrl: String,
+        cookie: String,
+        deviceName: String,
+        recoveryPhrase: String,
+        prefs: ClientPrefs,
+    ): Result<Int> {
+        val base = serverUrl.trim().trimEnd('/')
+        return runCatching {
+            require(recoveryPhrase.trim().length >= 6) { "Recovery passphrase must be at least 6 characters" }
+            val vrk = com.cloudora.client.crypto.E2eeCrypto.randomBytes(32)
+            val boxKp = com.cloudora.client.crypto.E2eeCrypto.generateBoxKeyPair()
+            val signPub = com.cloudora.client.crypto.E2eeCrypto.generateSignPublicKeyB64()
+            val fpBytes = MessageDigest.getInstance("SHA-256")
+                .digest("${boxKp.publicKeyB64}|$signPub".toByteArray(Charsets.UTF_8))
+            val fingerprint = fpBytes.joinToString("") { "%02x".format(it) }.take(32)
+            val (saltB64, wrappedVrk) = com.cloudora.client.crypto.E2eeCrypto.createRecoveryEnvelope(recoveryPhrase, vrk)
+            val clientDeviceId = "android-client-${java.util.UUID.randomUUID().toString().take(8)}"
+
+            val payload = JSONObject().apply {
+                put("deviceId", clientDeviceId)
+                put("deviceName", deviceName.trim().ifBlank { "Android Client" })
+                put("deviceType", "android")
+                put("boxPublicKey", boxKp.publicKeyB64)
+                put("signPublicKey", signPub)
+                put("fingerprint", fingerprint)
+                put("initializeVault", true)
+                put("recoveryEnvelope", JSONObject().apply {
+                    put("saltB64", saltB64)
+                    put("wrappedVrk", wrappedVrk)
+                })
+            }
+
+            val req = Request.Builder()
+                .url("$base/api/keys/device/register")
+                .header("Cookie", cookie)
+                .post(payload.toString().toRequestBody("application/json".toMediaType()))
+                .build()
+
+            val keyVersion = http.newCall(req).execute().use { resp ->
+                val body = JSONObject(resp.body?.string() ?: "{}")
+                if (!resp.isSuccessful) {
+                    throw IllegalStateException(body.optString("error", "Vault creation failed (${resp.code})"))
+                }
+                body.optInt("currentKeyVersion", 1)
+            }
+            prefs.saveVaultKey(com.cloudora.client.crypto.E2eeCrypto.toB64Url(vrk), keyVersion)
+            keyVersion
+        }
+    }
+
+    fun createPairingCode(
+        serverUrl: String,
+        cookie: String,
+        deviceName: String,
+    ): Result<Triple<String, String, String>> {
+        val base = serverUrl.trim().trimEnd('/')
+        return runCatching {
+            val payload = JSONObject().apply {
+                put("deviceName", deviceName.trim().ifBlank { "Redmi Storage Agent" })
+            }
+            val req = Request.Builder()
+                .url("$base/api/devices/pair")
+                .header("Cookie", cookie)
+                .post(payload.toString().toRequestBody("application/json".toMediaType()))
+                .build()
+            http.newCall(req).execute().use { resp ->
+                val body = JSONObject(resp.body?.string() ?: "{}")
+                if (!resp.isSuccessful) {
+                    throw IllegalStateException(body.optString("error", "Pairing failed (${resp.code})"))
+                }
+                Triple(
+                    body.getString("code"),
+                    body.optString("deviceName", deviceName),
+                    body.optString("expiresAt", ""),
+                )
+            }
+        }
+    }
+
     fun unlockVaultWithRecovery(
         serverUrl: String,
         cookie: String,

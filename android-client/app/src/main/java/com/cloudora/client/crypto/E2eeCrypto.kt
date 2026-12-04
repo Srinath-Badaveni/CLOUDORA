@@ -8,6 +8,7 @@ import com.goterl.lazysodium.interfaces.Box
 import com.goterl.lazysodium.interfaces.GenericHash
 import com.goterl.lazysodium.interfaces.PwHash
 import com.goterl.lazysodium.interfaces.SecretStream
+import com.goterl.lazysodium.interfaces.Sign
 import org.json.JSONObject
 import java.security.SecureRandom
 
@@ -143,6 +144,35 @@ object E2eeCrypto {
         )
         check(ok) { "Argon2id key derivation failed" }
         return aeadDecrypt(key, wrappedVrk, "recovery:$saltB64")
+    }
+
+    fun createRecoveryEnvelope(recoveryPhrase: String, vrk: ByteArray): Pair<String, String> {
+        val salt = randomBytes(PwHash.SALTBYTES)
+        val saltB64 = toB64Url(salt)
+        val key = ByteArray(32)
+        val passBytes = recoveryPhrase.trim().toByteArray(Charsets.UTF_8)
+        val ok = sodium.cryptoPwHash(
+            key,
+            key.size,
+            passBytes,
+            passBytes.size,
+            salt,
+            PwHash.OPSLIMIT_INTERACTIVE,
+            PwHash.MEMLIMIT_INTERACTIVE,
+            PwHash.Alg.PWHASH_ALG_ARGON2ID13,
+        )
+        check(ok) { "Argon2id key derivation failed" }
+        val wrappedVrk = aeadEncrypt(key, vrk, "recovery:$saltB64")
+        key.fill(0)
+        return saltB64 to wrappedVrk
+    }
+
+    fun generateSignPublicKeyB64(): String {
+        val pub = ByteArray(Sign.PUBLICKEYBYTES)
+        val priv = ByteArray(Sign.SECRETKEYBYTES)
+        check(sodium.cryptoSignKeypair(pub, priv)) { "Failed to generate signing keypair" }
+        priv.fill(0)
+        return toB64Url(pub)
     }
 
     fun encryptThumbnail(vrk: ByteArray, thumbBytes: ByteArray, entryId: String): String {

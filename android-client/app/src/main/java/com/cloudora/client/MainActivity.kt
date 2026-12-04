@@ -998,10 +998,26 @@ class MainActivity : ComponentActivity() {
 
             item {
                 var vaultUnlocked by remember { mutableStateOf(prefs.getVaultKey() != null) }
+                var vaultInitialized by remember { mutableStateOf<Boolean?>(null) }
                 var recoveryInput by remember { mutableStateOf("") }
                 var vaultBusy by remember { mutableStateOf(false) }
                 var vaultErr by remember { mutableStateOf("") }
+                var pairDeviceName by remember { mutableStateOf("Redmi Storage Agent") }
+                var generatedCode by remember { mutableStateOf("") }
+                var pairBusy by remember { mutableStateOf(false) }
+                var pairErr by remember { mutableStateOf("") }
                 val scope = rememberCoroutineScope()
+
+                LaunchedEffect(vaultUnlocked) {
+                    if (!vaultUnlocked) {
+                        val ck = prefs.getCookie().orEmpty()
+                        val srv = prefs.getServerUrl()
+                        if (ck.isNotBlank() && srv.isNotBlank()) {
+                            val res = withContext(Dispatchers.IO) { CloudApiClient.getVaultInitialized(srv, ck) }
+                            vaultInitialized = res.getOrNull()
+                        }
+                    }
+                }
 
                 GlassCard(contentPadding = PaddingValues(14.dp)) {
                     Row(
@@ -1010,20 +1026,24 @@ class MainActivity : ComponentActivity() {
                         verticalAlignment = Alignment.CenterVertically,
                     ) {
                         Text(
-                            if (vaultUnlocked) "E2EE Vault Unlocked" else "E2EE Vault Locked",
+                            if (vaultUnlocked) "E2EE Vault Unlocked"
+                            else if (vaultInitialized == false) "Create E2EE Vault"
+                            else "E2EE Vault Locked",
                             style = MaterialTheme.typography.titleSmall,
                             color = palette.text,
                         )
                         StatusPill(
-                            text = if (vaultUnlocked) "E2EE Active" else "Locked",
+                            text = if (vaultUnlocked) "E2EE Active" else if (vaultInitialized == false) "Not Setup" else "Locked",
                             tone = if (vaultUnlocked) StatusTone.Ok else StatusTone.Warn,
                             showDot = true,
                         )
                     }
                     if (!vaultUnlocked) {
                         Spacer(Modifier.height(6.dp))
+                        val isNewVault = vaultInitialized == false
                         Text(
-                            "Paste your E2EE Recovery Key from the Web PWA to unlock encrypted uploads & folder creation.",
+                            if (isNewVault) "Create a Recovery Passphrase (min 6 characters) to initialize your E2EE Vault & keys."
+                            else "Paste your E2EE Recovery Passphrase to unlock encrypted uploads & playback.",
                             style = MaterialTheme.typography.bodySmall,
                             color = palette.muted,
                         )
@@ -1031,7 +1051,7 @@ class MainActivity : ComponentActivity() {
                         OutlinedTextField(
                             value = recoveryInput,
                             onValueChange = { recoveryInput = it },
-                            label = { Text("Recovery Key") },
+                            label = { Text(if (isNewVault) "New Recovery Passphrase" else "Recovery Passphrase / Key") },
                             singleLine = true,
                             modifier = Modifier.fillMaxWidth(),
                         )
@@ -1041,7 +1061,7 @@ class MainActivity : ComponentActivity() {
                         }
                         Spacer(Modifier.height(8.dp))
                         Button(
-                            enabled = !vaultBusy && recoveryInput.isNotBlank(),
+                            enabled = !vaultBusy && recoveryInput.trim().length >= if (isNewVault) 6 else 1,
                             onClick = {
                                 val ck = prefs.getCookie().orEmpty()
                                 val srv = prefs.getServerUrl()
@@ -1052,21 +1072,94 @@ class MainActivity : ComponentActivity() {
                                 vaultBusy = true
                                 vaultErr = ""
                                 scope.launch(Dispatchers.IO) {
-                                    val res = CloudApiClient.unlockVaultWithRecovery(srv, ck, recoveryInput, prefs)
+                                    val res = if (isNewVault) {
+                                        CloudApiClient.initializeVaultOnClient(
+                                            srv,
+                                            ck,
+                                            android.os.Build.MODEL ?: "Android Client",
+                                            recoveryInput,
+                                            prefs,
+                                        )
+                                    } else {
+                                        CloudApiClient.unlockVaultWithRecovery(srv, ck, recoveryInput, prefs)
+                                    }
                                     withContext(Dispatchers.Main) {
                                         vaultBusy = false
                                         if (res.isSuccess) {
                                             vaultUnlocked = true
+                                            vaultInitialized = true
                                             recoveryInput = ""
                                         } else {
-                                            vaultErr = res.exceptionOrNull()?.message ?: "Invalid Recovery Key"
+                                            vaultErr = res.exceptionOrNull()?.message ?: "Vault operation failed"
                                         }
                                     }
                                 }
                             },
                         ) {
-                            Text(if (vaultBusy) "Unlocking..." else "Unlock E2EE Vault")
+                            Text(
+                                if (vaultBusy) (if (isNewVault) "Creating Keys..." else "Unlocking...")
+                                else (if (isNewVault) "Create E2EE Vault & Keys" else "Unlock E2EE Vault")
+                            )
                         }
+                    }
+                }
+
+                Spacer(Modifier.height(10.dp))
+
+                GlassCard(contentPadding = PaddingValues(14.dp)) {
+                    Text("Link Storage Device", style = MaterialTheme.typography.titleSmall, color = palette.text)
+                    Spacer(Modifier.height(4.dp))
+                    Text(
+                        "Generate a pairing code and enter it in the Cloudora Agent app on your storage phone.",
+                        style = MaterialTheme.typography.bodySmall,
+                        color = palette.muted,
+                    )
+                    Spacer(Modifier.height(8.dp))
+                    OutlinedTextField(
+                        value = pairDeviceName,
+                        onValueChange = { pairDeviceName = it },
+                        label = { Text("Device Name") },
+                        singleLine = true,
+                        modifier = Modifier.fillMaxWidth(),
+                    )
+                    if (generatedCode.isNotBlank()) {
+                        Spacer(Modifier.height(8.dp))
+                        Text(
+                            "Pairing Code: $generatedCode",
+                            style = MaterialTheme.typography.titleMedium,
+                            color = palette.accent,
+                        )
+                    }
+                    if (pairErr.isNotBlank()) {
+                        Spacer(Modifier.height(4.dp))
+                        Text(pairErr, style = MaterialTheme.typography.bodySmall, color = palette.danger)
+                    }
+                    Spacer(Modifier.height(8.dp))
+                    Button(
+                        enabled = !pairBusy,
+                        onClick = {
+                            val ck = prefs.getCookie().orEmpty()
+                            val srv = prefs.getServerUrl()
+                            if (ck.isBlank() || srv.isBlank()) {
+                                pairErr = "Sign in to Cloudora first."
+                                return@Button
+                            }
+                            pairBusy = true
+                            pairErr = ""
+                            scope.launch(Dispatchers.IO) {
+                                val res = CloudApiClient.createPairingCode(srv, ck, pairDeviceName)
+                                withContext(Dispatchers.Main) {
+                                    pairBusy = false
+                                    res.onSuccess { (code, _, _) ->
+                                        generatedCode = code
+                                    }.onFailure { err ->
+                                        pairErr = err.message ?: "Failed to create pairing code"
+                                    }
+                                }
+                            }
+                        },
+                    ) {
+                        Text(if (pairBusy) "Generating..." else "Generate Pairing Code")
                     }
                 }
             }

@@ -412,8 +412,6 @@ class CloudoraCurvedDockShape(
     }
 }
 
-}
-
 @Immutable
 data class DockWheelItem(
     val id: Int,

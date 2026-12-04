@@ -11,6 +11,7 @@ import androidx.activity.ComponentActivity
 import androidx.activity.compose.setContent
 import androidx.activity.enableEdgeToEdge
 import androidx.activity.result.contract.ActivityResultContracts
+import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
@@ -18,13 +19,18 @@ import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.rounded.*
 import androidx.compose.material3.*
 import androidx.compose.runtime.*
+import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.clip
 import androidx.compose.ui.hapticfeedback.HapticFeedbackType
 import androidx.compose.ui.platform.LocalHapticFeedback
+import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
 import androidx.core.content.ContextCompat
 import androidx.documentfile.provider.DocumentFile
@@ -42,6 +48,8 @@ import com.pocketcloud.agent.service.BackupWorker
 import com.pocketcloud.agent.storage.SafStorageAdapter
 import com.pocketcloud.agent.transfer.TransferEngine
 import com.pocketcloud.agent.ui.*
+import com.pocketcloud.agent.ui.components.CloudoraBottomSheet
+import com.pocketcloud.agent.ui.components.CloudoraCurvedDock
 import com.pocketcloud.agent.ui.theme.CloudoraTheme
 import com.pocketcloud.agent.ui.theme.ThemePreference
 import com.pocketcloud.agent.update.AppUpdateDialog
@@ -300,41 +308,25 @@ class MainActivity : ComponentActivity() {
                 var selectedTab by remember { mutableIntStateOf(if (uiState.isPaired) 0 else 3) }
                 var dashSubTab by remember { mutableIntStateOf(0) }
                 var settingsSubTab by remember { mutableIntStateOf(if (uiState.isPaired) 0 else 1) }
+                var showDockMenu by remember { mutableStateOf(false) }
 
                 Scaffold(
                     containerColor = palette.bg,
                     bottomBar = {
-                        NavigationBar(
-                            containerColor = palette.surface,
-                            contentColor = palette.text,
-                            tonalElevation = 0.dp,
-                        ) {
-                            val navColors = NavigationBarItemDefaults.colors(
-                                selectedIconColor = palette.accent,
-                                selectedTextColor = palette.text,
-                                indicatorColor = palette.accentSoft,
-                                unselectedIconColor = palette.muted,
-                                unselectedTextColor = palette.muted,
-                            )
-                            val tabs = listOf(
-                                Triple(0, "Dash", Icons.Rounded.Dashboard),
-                                Triple(1, "Storage", Icons.Rounded.Folder),
-                                Triple(2, "Vault", Icons.Rounded.Lock),
-                                Triple(3, "Settings", Icons.Rounded.Settings),
-                            )
-                            tabs.forEach { (idx, label, icon) ->
-                                NavigationBarItem(
-                                    selected = selectedTab == idx,
-                                    onClick = {
-                                        haptics.performHapticFeedback(HapticFeedbackType.TextHandleMove)
-                                        selectedTab = idx
-                                    },
-                                    icon = { Icon(icon, contentDescription = label) },
-                                    label = { Text(label) },
-                                    colors = navColors,
-                                )
-                            }
-                        }
+                        CloudoraCurvedDock(
+                            leftIcon = Icons.Rounded.Home,
+                            leftLabel = "Dashboard",
+                            leftActive = selectedTab == 0,
+                            onLeftClick = { selectedTab = 0 },
+                            centerIcon = Icons.Rounded.Lock,
+                            centerLabel = "Vault",
+                            centerActive = selectedTab == 2,
+                            onCenterClick = { selectedTab = 2 },
+                            rightIcon = Icons.Rounded.GridView,
+                            rightLabel = "Navigation Menu",
+                            rightActive = selectedTab == 1 || selectedTab == 3 || showDockMenu,
+                            onRightClick = { showDockMenu = true },
+                        )
                     },
                 ) { padding ->
                     Box(modifier = Modifier.padding(padding).fillMaxSize()) {
@@ -516,6 +508,54 @@ class MainActivity : ComponentActivity() {
                                                 it.copy(isPaired = false, deviceId = "", connectionState = "Not Paired")
                                             }
                                         },
+                                    )
+                                }
+                            }
+                        }
+                    }
+                }
+
+                if (showDockMenu) {
+                    CloudoraBottomSheet(
+                        onDismiss = { showDockMenu = false },
+                        title = "Agent Navigation",
+                    ) {
+                        val items = listOf(
+                            Triple(0 to 0, "Dashboard", Icons.Rounded.Dashboard),
+                            Triple(0 to 1, "Live Transfers", Icons.Rounded.SwapVert),
+                            Triple(1 to 0, "Storage Volumes", Icons.Rounded.Folder),
+                            Triple(2 to 0, "Local Vault", Icons.Rounded.Lock),
+                            Triple(3 to 0, "Service & Settings", Icons.Rounded.Settings),
+                        )
+                        Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                            items.forEach { (route, label, icon) ->
+                                val (tabIdx, subIdx) = route
+                                val isCur = selectedTab == tabIdx && (tabIdx != 0 || dashSubTab == subIdx)
+                                Row(
+                                    modifier = Modifier
+                                        .fillMaxWidth()
+                                        .clip(RoundedCornerShape(14.dp))
+                                        .clickable {
+                                            showDockMenu = false
+                                            selectedTab = tabIdx
+                                            if (tabIdx == 0) dashSubTab = subIdx
+                                            if (tabIdx == 3 && !uiState.isPaired) settingsSubTab = 1
+                                        }
+                                        .padding(horizontal = 12.dp, vertical = 12.dp),
+                                    verticalAlignment = Alignment.CenterVertically,
+                                    horizontalArrangement = Arrangement.spacedBy(12.dp),
+                                ) {
+                                    Icon(
+                                        imageVector = icon,
+                                        contentDescription = null,
+                                        tint = if (isCur) palette.accent else palette.muted,
+                                        modifier = Modifier.size(22.dp),
+                                    )
+                                    Text(
+                                        text = if (isCur) "$label (Active)" else label,
+                                        style = MaterialTheme.typography.bodyMedium,
+                                        fontWeight = if (isCur) FontWeight.SemiBold else FontWeight.Normal,
+                                        color = if (isCur) palette.text else palette.muted,
                                     )
                                 }
                             }

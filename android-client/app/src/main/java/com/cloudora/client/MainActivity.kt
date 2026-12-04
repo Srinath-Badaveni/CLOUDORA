@@ -641,23 +641,29 @@ class MainActivity : ComponentActivity() {
                     }
                 }
 
+                var showDockMenu by remember { mutableStateOf(false) }
+
                 AuroraBackground(modifier = Modifier.fillMaxSize()) {
                 Scaffold(
                     containerColor = Color.Transparent,
                     bottomBar = {
-                        GlassNavigationBar(
-                            items = listOf(
-                                GlassNavItem(0, "Home", Icons.Rounded.Home),
-                                GlassNavItem(1, "Files", Icons.Rounded.FolderOpen),
-                                GlassNavItem(2, "Backup", Icons.Rounded.CloudUpload),
-                                GlassNavItem(3, "Profile", Icons.Rounded.Person),
-                            ),
-                            selectedId = if (selectedTab == 4) 2 else selectedTab,
-                            onSelect = { id -> selectedTab = id },
+                        CloudoraCurvedDock(
+                            leftIcon = Icons.Rounded.Home,
+                            leftLabel = "Home",
+                            leftActive = selectedTab == 0,
+                            onLeftClick = { selectedTab = 0 },
+                            centerIcon = Icons.Rounded.FolderOpen,
+                            centerLabel = "Files",
+                            centerActive = selectedTab == 1,
+                            onCenterClick = { selectedTab = 1 },
+                            rightIcon = Icons.Rounded.GridView,
+                            rightLabel = "Navigation Menu",
+                            rightActive = selectedTab >= 2 || showDockMenu,
+                            onRightClick = { showDockMenu = true },
                         )
                     },
                 ) { padding ->
-                    Box(modifier = Modifier.padding(top = padding.calculateTopPadding()).fillMaxSize()) {
+                    Box(modifier = Modifier.padding(padding).fillMaxSize()) {
                         when (selectedTab) {
                             0 -> {
                                 HomeDashboardScreen(
@@ -957,6 +963,34 @@ class MainActivity : ComponentActivity() {
                             CloudoraButton(text = "Cancel", variant = ButtonVariant.Ghost, height = 42.dp, onClick = { downloadPrompt = null })
                         },
                     )
+                }
+
+                if (showDockMenu) {
+                    CloudoraBottomSheet(
+                        onDismiss = { showDockMenu = false },
+                        title = "Navigation",
+                    ) {
+                        val destinations = listOf(
+                            Triple(0, "Home", Icons.Rounded.Home),
+                            Triple(1, "Files & Media", Icons.Rounded.FolderOpen),
+                            Triple(2, "Auto-Backup", Icons.Rounded.CloudUpload),
+                            Triple(4, "Upload Progress", Icons.Rounded.Sync),
+                            Triple(3, "Profile & Settings", Icons.Rounded.Person),
+                        )
+                        Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                            destinations.forEach { (tabId, label, icon) ->
+                                val isCur = selectedTab == tabId
+                                SheetActionRow(
+                                    icon = icon,
+                                    label = if (isCur) "$label (Active)" else label,
+                                    onClick = {
+                                        showDockMenu = false
+                                        selectedTab = tabId
+                                    },
+                                )
+                            }
+                        }
+                    }
                 }
             }
         }

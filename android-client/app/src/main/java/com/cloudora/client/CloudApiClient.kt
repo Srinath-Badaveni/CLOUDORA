@@ -871,33 +871,20 @@ object CloudApiClient {
             }
         }
 
-        val initTriple = try {
-            callInit(pending)
-        } catch (err: Throwable) {
-            if (pending != null) {
-                if (transferKey != null && prefs != null) prefs.clearPendingUpload(transferKey)
-                callInit(null)
-            } else {
-                throw err
-            }
-        }
+        // Sequential secretstream (e2ee-v1) cannot resume mid-stream with a new EncryptStream header;
+        // always start a clean transferId so chunks 0..N match streamHeader and TAG_FINAL.
+        val initTriple = callInit(null)
         transferId = initTriple.first
-        serverOffset = initTriple.second
+        serverOffset = 0L
         chunkSize = initTriple.third
 
-        if (transferKey != null && prefs != null) {
-            prefs.savePendingUpload(transferKey, PendingUploadRecord(transferId, serverOffset, fileSha256))
-        }
-        onProgress(serverOffset, resolvedTotalSize)
+        onProgress(0L, resolvedTotalSize)
 
         val buffer = ByteArray(com.cloudora.client.crypto.E2eeCrypto.PLAIN_CHUNK_SIZE)
-        var uploadedBytes = serverOffset
+        var uploadedBytes = 0L
         context.contentResolver.openInputStream(sourceUri)?.use { input ->
-            if (serverOffset > 0L) {
-                skipFully(input, serverOffset)
-            }
             var plainOffset = 0L
-            var offset = serverOffset
+            var offset = 0L
             var chunkIdx = 0
             while (true) {
                 var readTotal = 0

@@ -247,6 +247,7 @@ fun LocalVaultScreen(
 
             val opened = adapters[item.volumeKey]?.openVaultFileInputStream(item.entryId)
                 ?: adapters.values.firstNotNullOfOrNull { it.openVaultFileInputStream(item.entryId) }
+                ?: runCatching { adapters[item.volumeKey]?.openFileInputStream(".cloudora-vault/${item.entryId}.clde") }.getOrNull()
                 ?: throw IllegalStateException("Encrypted file not found on ${item.volumeKey} (.cloudora-vault/${item.entryId})")
             val (_, cipherIn) = opened
             cipherIn.use { input ->

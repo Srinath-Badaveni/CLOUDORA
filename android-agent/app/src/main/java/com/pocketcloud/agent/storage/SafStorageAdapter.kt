@@ -410,7 +410,7 @@ class SafStorageAdapter(
         if (!vaultDir.isDirectory) return null
         val match = vaultDir.listFiles().firstOrNull { f ->
             val n = f.name ?: return@firstOrNull false
-            !f.isDirectory && (n == "$fileId.clde" || n.startsWith("$fileId."))
+            !f.isDirectory && (n == "$fileId.clde" || n.startsWith("$fileId.") || n.startsWith("$fileId "))
         } ?: return null
         val stream = context.contentResolver.openInputStream(match.uri) ?: return null
         return Pair(match, stream)

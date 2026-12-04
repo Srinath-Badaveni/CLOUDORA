@@ -10,9 +10,13 @@ export async function getSodium(): Promise<typeof sodium> {
 }
 
 export const E2EE_VERSION = 'e2ee-v1';
+export const E2EE_VERSION_V2 = 'e2ee-v2';
 export const PLAIN_CHUNK_SIZE = 4 * 1024 * 1024; // 4 MiB plaintext chunks
 export const SECRETSTREAM_ABYTES = 17; // crypto_secretstream_xchacha20poly1305_ABYTES
 export const SECRETSTREAM_HEADERBYTES = 24; // crypto_secretstream_xchacha20poly1305_HEADERBYTES
+export const V2_PLAIN_CHUNK_SIZE = 1024 * 1024; // 1 MiB independent chunks
+export const V2_OVERHEAD_BYTES = 24 + 16; // XChaCha20-Poly1305 nonce + tag
+export const V2_CIPHER_CHUNK_SIZE = V2_PLAIN_CHUNK_SIZE + V2_OVERHEAD_BYTES;
 
 export interface DeviceIdentity {
   deviceId: string;
@@ -404,4 +408,40 @@ export async function createZeroKnowledgeShare(
     encryptedShareMeta,
     authVerifier,
   };
+}
+
+export async function encryptV2Chunk(
+  fek: Uint8Array,
+  fileId: string,
+  keyVersion: number,
+  chunkIndex: number,
+  plain: Uint8Array
+): Promise<Uint8Array> {
+  const s = await getSodium();
+  const npub = s.crypto_aead_xchacha20poly1305_ietf_NPUBBYTES;
+  const nonce = s.randombytes_buf(npub);
+  const aad = s.from_string(`v2:${fileId}:v${keyVersion}:${chunkIndex}`);
+  const ct = s.crypto_aead_xchacha20poly1305_ietf_encrypt(plain, aad, null, nonce, fek);
+  const packed = new Uint8Array(nonce.length + ct.length);
+  packed.set(nonce, 0);
+  packed.set(ct, nonce.length);
+  return packed;
+}
+
+export async function decryptV2Chunk(
+  fek: Uint8Array,
+  fileId: string,
+  keyVersion: number,
+  chunkIndex: number,
+  cipherChunk: Uint8Array
+): Promise<Uint8Array> {
+  const s = await getSodium();
+  const npub = s.crypto_aead_xchacha20poly1305_ietf_NPUBBYTES;
+  if (cipherChunk.length <= V2_OVERHEAD_BYTES) {
+    throw new Error(`INVALID_FRAME_LENGTH: v2 chunk ${chunkIndex} too short (${cipherChunk.length})`);
+  }
+  const nonce = cipherChunk.subarray(0, npub);
+  const ct = cipherChunk.subarray(npub);
+  const aad = s.from_string(`v2:${fileId}:v${keyVersion}:${chunkIndex}`);
+  return s.crypto_aead_xchacha20poly1305_ietf_decrypt(null, ct, aad, nonce, fek);
 }

@@ -11,17 +11,30 @@ import {
   createEncryptStream,
   createZeroKnowledgeShare,
   decryptMetadata,
+  decryptV2Chunk,
   E2EE_VERSION,
+  E2EE_VERSION_V2,
   encryptMetadata,
   encryptThumbnail,
+  encryptV2Chunk,
   generateFileKey,
   getSodium,
   PLAIN_CHUNK_SIZE,
   SECRETSTREAM_ABYTES,
   toB64,
   unwrapFileKey,
+  V2_CIPHER_CHUNK_SIZE,
+  V2_OVERHEAD_BYTES,
+  V2_PLAIN_CHUNK_SIZE,
   wrapFileKey,
 } from '../crypto/e2ee';
+import {
+  decodeHeadTailBundle,
+  encodeHeadTailBundle,
+  inferVideoMime,
+  PREVIEW_CLIP_DURATION_MS,
+  probeVideoAndThumb,
+} from '../utils/videoPreview';
 import { useVault } from '../crypto/vaultContext';
 import { BottomSheet } from '../components/BottomSheet';
 import { Button, IconButton } from '../components/Button';
@@ -118,7 +131,10 @@ export const FilesPage: React.FC<Props> = ({
   const [isDragging, setIsDragging] = useState(false);
   const [previewEntry, setPreviewEntry] = useState<FileEntry | null>(null);
   const [previewBlobUrl, setPreviewBlobUrl] = useState<string | null>(null);
+  const [previewIsPartial, setPreviewIsPartial] = useState(false);
+  const [previewSeekSec, setPreviewSeekSec] = useState(0);
   const [previewText, setPreviewText] = useState<string>('');
+  const [downloadQualityTarget, setDownloadQualityTarget] = useState<FileEntry | null>(null);
   const { status: vaultStatus, vrk, keyVersion } = useVault();
   const [previewSheets, setPreviewSheets] = useState<{ name: string; rows: string[][] }[]>([]);
   const [activeSheetIdx, setActiveSheetIdx] = useState(0);
@@ -354,6 +370,7 @@ export const FilesPage: React.FC<Props> = ({
       const fileId = toB64(s.randombytes_buf(16));
       const fek = await generateFileKey();
       const stream = await createEncryptStream(fek, fileId, keyVersion);
+      const mimeCat = inferCategory(job.file.name);
       const relPath = currentPath ? `${currentPath}/${job.file.name}` : job.file.name;
       const parentId = currentPath ? await computeBlindIndex(vrk, currentPath) : 'root';
       const encryptedMeta = await encryptMetadata(
@@ -362,13 +379,190 @@ export const FilesPage: React.FC<Props> = ({
           name: job.file.name,
           relativePath: relPath,
           parentPath: currentPath,
-          mimeCategory: inferCategory(job.file.name),
+          mimeCategory: mimeCat,
           size: job.file.size,
           modifiedAt: new Date(job.file.lastModified || Date.now()).toISOString(),
         },
         fileId
       );
       const wrappedFek = await wrapFileKey(vrk, fek, fileId, keyVersion);
+
+      if (mimeCat === 'video') {
+        const v2NumChunks = job.file.size === 0 ? 1 : Math.ceil(job.file.size / V2_PLAIN_CHUNK_SIZE);
+        const v2CipherSize = job.file.size + v2NumChunks * V2_OVERHEAD_BYTES;
+
+        const initRes = await apiFetch<{ transferId: string }>(
+          '/api/transfers/upload/init',
+          {
+            method: 'POST',
+            body: JSON.stringify({
+              deviceId,
+              volumeKey,
+              fileId,
+              parentId,
+              encryptionVersion: E2EE_VERSION_V2,
+              wrappedFek,
+              streamHeader: '',
+              encryptedMeta,
+              keyVersion,
+              totalSize: v2CipherSize,
+              plainSize: job.file.size,
+              chunkSize: V2_PLAIN_CHUNK_SIZE,
+            }),
+          }
+        );
+        transferId = initRes.transferId;
+        updateJob(job.id, { transferId, offset: 0, chunkSize: V2_PLAIN_CHUNK_SIZE });
+
+        const headChunks: Array<{ index: number; bytes: Uint8Array }> = [];
+        let tailChunk: { index: number; bytes: Uint8Array } | null = null;
+        let batchParts: Uint8Array[] = [];
+        let batchLen = 0;
+        let cipherOffset = 0;
+        let batchIdx = 0;
+
+        const flushBatch = async () => {
+          if (batchParts.length === 0) return;
+          const batchBytes = new Uint8Array(batchLen);
+          let pos = 0;
+          for (const p of batchParts) {
+            batchBytes.set(p, pos);
+            pos += p.length;
+          }
+          const qs = new URLSearchParams({
+            transferId: transferId!,
+            offset: String(cipherOffset),
+            chunkIndex: String(batchIdx),
+          });
+          const resp = await fetch(`/api/transfers/upload/chunk?${qs.toString()}`, {
+            method: 'POST',
+            credentials: 'include',
+            headers: { 'Content-Type': 'application/octet-stream' },
+            body: batchBytes,
+          });
+          if (!resp.ok) {
+            const d = await resp.json().catch(() => ({}));
+            throw new Error(d.error || `Video chunk failed (${resp.status})`);
+          }
+          cipherOffset += batchBytes.length;
+          batchIdx += 1;
+          batchParts = [];
+          batchLen = 0;
+        };
+
+        while (plainOffset < job.file.size || (job.file.size === 0 && chunkIndex === 0)) {
+          if (pausedJobsRef.current.has(job.id)) {
+            updateJob(job.id, { status: 'paused', offset: plainOffset, chunkIndex, transferId });
+            return;
+          }
+          const end = Math.min(job.file.size, plainOffset + V2_PLAIN_CHUNK_SIZE);
+          const plainBuf = new Uint8Array(await job.file.slice(plainOffset, end).arrayBuffer());
+          const t0 = performance.now();
+          const ct = await encryptV2Chunk(fek, fileId, keyVersion, chunkIndex, plainBuf);
+          if (chunkIndex < 4) {
+            headChunks.push({ index: chunkIndex, bytes: ct });
+          } else {
+            tailChunk = { index: chunkIndex, bytes: ct };
+          }
+          batchParts.push(ct);
+          batchLen += ct.length;
+          plainOffset = end;
+          chunkIndex += 1;
+          if (batchParts.length >= 4) {
+            await flushBatch();
+          }
+          const dtSec = Math.max(0.05, (performance.now() - t0) / 1000);
+          updateJob(job.id, { offset: plainOffset, chunkIndex, speedBps: ct.length / dtSec, transferId });
+          if (job.file.size === 0) break;
+        }
+        await flushBatch();
+
+        await apiFetch('/api/transfers/upload/finish', {
+          method: 'POST',
+          body: JSON.stringify({ transferId }),
+        });
+
+        const probe = await probeVideoAndThumb(job.file);
+        try {
+          const b2Stat = await apiFetch<{ enabled: boolean }>('/api/transfers/b2/status');
+          if (b2Stat.enabled && headChunks.length > 0) {
+            const isSmall360 =
+              probe.height > 0 &&
+              probe.height <= 360 &&
+              probe.durationMs > 0 &&
+              probe.durationMs <= PREVIEW_CLIP_DURATION_MS;
+            let uploadIsPreview = false;
+            let bundleItems: Array<{ index: number; bytes: Uint8Array }>;
+            if (isSmall360) {
+              const prevList: Array<{ index: number; bytes: Uint8Array }> = [];
+              let pOff = 0;
+              let pIdx = 0;
+              while (pOff < job.file.size) {
+                const pEnd = Math.min(job.file.size, pOff + V2_PLAIN_CHUNK_SIZE);
+                const pPlain = new Uint8Array(await job.file.slice(pOff, pEnd).arrayBuffer());
+                const pCt = await encryptV2Chunk(fek, `prev_${fileId}`, keyVersion, pIdx, pPlain);
+                prevList.push({ index: pIdx, bytes: pCt });
+                pOff = pEnd;
+                pIdx += 1;
+              }
+              bundleItems = prevList;
+              uploadIsPreview = prevList.length > 0;
+            } else {
+              bundleItems = [...headChunks, ...(tailChunk ? [tailChunk] : [])];
+            }
+
+            const htBytes = encodeHeadTailBundle(bundleItems);
+            const htInit = await apiFetch<{ alreadyExists?: boolean; headKey: string; uploadUrl: string }>(
+              '/api/transfers/b2/headtail-init',
+              {
+                method: 'POST',
+                body: JSON.stringify({ deviceId, volumeKey, fileId, headTailSize: htBytes.length }),
+              }
+            );
+            if (htInit.uploadUrl) {
+              const putResp = await fetch(htInit.uploadUrl, {
+                method: 'PUT',
+                headers: { 'Content-Type': 'application/octet-stream' },
+                body: new Uint8Array(htBytes),
+              });
+              if (!putResp.ok) throw new Error(`HeadTail PUT failed (${putResp.status})`);
+              await apiFetch('/api/transfers/b2/headtail-complete', {
+                method: 'POST',
+                body: JSON.stringify({
+                  deviceId,
+                  volumeKey,
+                  fileId,
+                  headKey: htInit.headKey,
+                  headSize: htBytes.length,
+                  headChunkCount: uploadIsPreview ? bundleItems.length : headChunks.length,
+                  tailChunkIndex: uploadIsPreview ? -1 : (tailChunk?.index ?? -1),
+                  isPreview: uploadIsPreview,
+                  isPartialPreview: false,
+                }),
+              });
+            }
+          }
+        } catch {
+          // B2 head/tail cache is optional; Agent already holds 100% original .clde2
+        }
+
+        if (probe.thumbnailBytes) {
+          try {
+            const encryptedThumb = await encryptThumbnail(vrk, probe.thumbnailBytes, fileId);
+            await apiFetch('/api/files/thumbnail', {
+              method: 'POST',
+              body: JSON.stringify({ deviceId, volumeKey, entryId: fileId, encryptedThumb }),
+            });
+          } catch {
+            // non-critical thumbnail failure
+          }
+        }
+
+        updateJob(job.id, { status: 'completed', offset: job.file.size, speedBps: 0 });
+        showToast(`Encrypted & uploaded ${job.file.name} (e2ee-v2)`, 'ok');
+        loadFiles();
+        return;
+      }
 
       const numChunks = job.file.size === 0 ? 1 : Math.ceil(job.file.size / plainChunkSize);
       const expectedCipherSize = job.file.size + numChunks * SECRETSTREAM_ABYTES;
@@ -477,18 +671,34 @@ export const FilesPage: React.FC<Props> = ({
     }
   };
 
-  const handleUpload = async (files: FileList | null, skipExisting = false) => {
+  const handleUpload = async (files: FileList | null, skipExisting = true) => {
     if (!files || files.length === 0 || !deviceId || !isOnline) return;
     setError('');
     const existingMap = new Map(entries.filter((e) => !e.isDir).map((e) => [e.name, e.size]));
+    const seenBatch = new Set<string>();
+    let skippedCount = 0;
     const filtered = Array.from(files).filter((f) => {
-      if (!skipExisting) return true;
-      const existingSize = existingMap.get(f.name);
-      return existingSize === undefined || existingSize !== f.size;
+      const batchKey = `${f.name}:${f.size}`;
+      if (seenBatch.has(batchKey)) {
+        skippedCount += 1;
+        return false;
+      }
+      seenBatch.add(batchKey);
+      if (skipExisting) {
+        const existingSize = existingMap.get(f.name);
+        if (existingSize !== undefined && existingSize === f.size) {
+          skippedCount += 1;
+          return false;
+        }
+      }
+      return true;
     });
     if (filtered.length === 0) {
-      showToast('All files in that folder are already backed up here.', 'info');
+      showToast('All selected files are already backed up in this folder.', 'info');
       return;
+    }
+    if (skippedCount > 0) {
+      showToast(`Skipped ${skippedCount} duplicate file(s) already in this folder.`, 'info');
     }
     const newJobs: UploadJob[] = filtered.map((file) => ({
       id: `${Date.now()}-${Math.random().toString(36).slice(2, 8)}`,
@@ -665,8 +875,146 @@ export const FilesPage: React.FC<Props> = ({
     showToast(`Zero-knowledge share link${targets.length > 1 ? 's' : ''} copied to clipboard`, 'ok');
   };
 
+  const fetchAndDecryptV2Entry = useCallback(
+    async (
+      entry: FileEntry,
+      quality: 'standard' | 'original' = 'standard',
+      mode: '' | 'continue' = ''
+    ): Promise<{ blob: Blob; isPartialPreview: boolean }> => {
+      if (!vrk || !entry.entryId) {
+        throw new Error('Vault locked or missing E2EE entry ID');
+      }
+      const planQs = new URLSearchParams({
+        deviceId,
+        volumeKey,
+        fileId: entry.entryId,
+        quality,
+        ...(mode ? { mode } : {}),
+      });
+      const planResp = await fetch(`/api/transfers/b2/stream-plan?${planQs.toString()}`, {
+        credentials: 'include',
+      });
+
+      const mime = isVideoPreview(entry) ? inferVideoMime(entry.name) : 'application/octet-stream';
+
+      // Fallback to direct Agent download if B2 is not configured
+      if (!planResp.ok) {
+        const errJson = await planResp.json().catch(() => ({}));
+        if (planResp.status === 503 && errJson.code === 'B2_NOT_CONFIGURED') {
+          if (!entry.wrappedFek) throw new Error('Missing wrapped FEK for e2ee-v2 file');
+          const dlQs = new URLSearchParams({ deviceId, volumeKey, fileId: entry.entryId });
+          const dlResp = await fetch(`/api/transfers/download?${dlQs.toString()}`, { credentials: 'include' });
+          if (!dlResp.ok) {
+            const d = await dlResp.json().catch(() => ({}));
+            throw new Error(d.error || `Download failed (${dlResp.status})`);
+          }
+          const cipherBytes = new Uint8Array(await dlResp.arrayBuffer());
+          const keyVer = entry.keyVersion || 1;
+          const fek = await unwrapFileKey(vrk, entry.wrappedFek, entry.entryId, keyVer);
+          const parts: BlobPart[] = [];
+          let off = 0;
+          let idx = 0;
+          while (off < cipherBytes.length) {
+            const end = Math.min(cipherBytes.length, off + V2_CIPHER_CHUNK_SIZE);
+            const pt = await decryptV2Chunk(fek, entry.entryId, keyVer, idx, cipherBytes.subarray(off, end));
+            parts.push(new Uint8Array(pt));
+            off = end;
+            idx += 1;
+          }
+          return { blob: new Blob(parts, { type: mime }), isPartialPreview: false };
+        }
+        throw new Error(errJson.error || `Stream plan failed (${planResp.status})`);
+      }
+
+      const plan = (await planResp.json()) as {
+        keyVersion?: number;
+        wrappedFek: string;
+        totalChunks: number;
+        isPreview?: boolean;
+        isPartialPreview?: boolean;
+        headTailUrl?: string;
+        stageUrl?: string;
+        stageStartChunk?: number;
+        stageEndChunk?: number;
+        stageStatus?: string;
+      };
+
+      const keyVer = plan.keyVersion || entry.keyVersion || 1;
+      const fek = await unwrapFileKey(vrk, plan.wrappedFek, entry.entryId, keyVer);
+      const isPreview = Boolean(plan.isPreview);
+      const isPartialPreview = Boolean(isPreview && plan.isPartialPreview);
+      const htFileId = isPreview ? `prev_${entry.entryId}` : entry.entryId;
+
+      if (!plan.headTailUrl && plan.stageStatus === 'agent_offline') {
+        throw new Error('Archived on your Redmi Agent, which is offline (503)');
+      }
+
+      const chunkMap = new Map<number, Uint8Array>();
+
+      if (plan.headTailUrl) {
+        const htResp = await fetch(plan.headTailUrl);
+        if (!htResp.ok) throw new Error(`Failed to fetch B2 cache (${htResp.status})`);
+        const htBuf = new Uint8Array(await htResp.arrayBuffer());
+        const encodedMap = decodeHeadTailBundle(htBuf);
+        for (const [idx, ct] of encodedMap.entries()) {
+          const pt = await decryptV2Chunk(fek, htFileId, keyVer, idx, ct);
+          chunkMap.set(idx, pt);
+        }
+      }
+
+      if ((plan.stageStatus === 'staging' || plan.stageStatus === 'ready') && plan.stageUrl) {
+        const startChunk = Math.max(0, plan.stageStartChunk ?? 0);
+        const endChunk = plan.stageEndChunk ?? Math.max(0, plan.totalChunks - 1);
+        let stageBytes: Uint8Array | null = null;
+        for (let attempt = 0; attempt < 45; attempt += 1) {
+          const stResp = await fetch(plan.stageUrl);
+          if (stResp.ok) {
+            stageBytes = new Uint8Array(await stResp.arrayBuffer());
+            break;
+          }
+          if (stResp.status !== 404 && stResp.status !== 403) {
+            throw new Error(`Stage fetch failed (${stResp.status})`);
+          }
+          await new Promise((r) => setTimeout(r, 1500));
+        }
+        if (!stageBytes) {
+          throw new Error('Timed out waiting for Redmi Agent to stage video to B2');
+        }
+        let off = 0;
+        let idx = startChunk;
+        while (off < stageBytes.length && idx <= endChunk) {
+          const end = Math.min(stageBytes.length, off + V2_CIPHER_CHUNK_SIZE);
+          const pt = await decryptV2Chunk(fek, entry.entryId, keyVer, idx, stageBytes.subarray(off, end));
+          chunkMap.set(idx, pt);
+          off = end;
+          idx += 1;
+        }
+        if (plan.stageStatus === 'staging') {
+          fetch('/api/transfers/b2/stage-done', {
+            method: 'POST',
+            credentials: 'include',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({ deviceId, volumeKey, fileId: entry.entryId }),
+          }).catch(() => {});
+        }
+      }
+
+      const orderedIndices = Array.from(chunkMap.keys()).sort((a, b) => a - b);
+      if (orderedIndices.length === 0) {
+        throw new Error('No playable video chunks returned');
+      }
+      const plainParts: BlobPart[] = orderedIndices.map((idx) => new Uint8Array(chunkMap.get(idx)!));
+      return { blob: new Blob(plainParts, { type: mime }), isPartialPreview };
+    },
+    [deviceId, volumeKey, vrk]
+  );
+
   const fetchAndDecryptEntry = useCallback(
-    async (entry: FileEntry): Promise<Blob> => {
+    async (
+      entry: FileEntry,
+      quality: 'standard' | 'original' = 'standard',
+      mode: '' | 'continue' = ''
+    ): Promise<{ blob: Blob; isPartialPreview: boolean }> => {
       // Explicit read-only support for pre-E2EE legacy files on disk
       if (entry.encryptionVersion !== 'e2ee-v1' && entry.encryptionVersion !== 'e2ee-v2') {
         const qs = new URLSearchParams({
@@ -679,7 +1027,10 @@ export const FilesPage: React.FC<Props> = ({
           const d = await resp.json().catch(() => ({}));
           throw new Error(d.error || `Download failed (${resp.status})`);
         }
-        return resp.blob();
+        return { blob: await resp.blob(), isPartialPreview: false };
+      }
+      if (entry.encryptionVersion === 'e2ee-v2') {
+        return fetchAndDecryptV2Entry(entry, quality, mode);
       }
       if (!vrk || !entry.entryId || !entry.wrappedFek || !entry.streamHeader) {
         throw new Error('Vault locked or missing E2EE key envelope');
@@ -717,19 +1068,26 @@ export const FilesPage: React.FC<Props> = ({
       const mime =
         entry.mimeCategory === 'image'
           ? 'image/*'
+          : entry.mimeCategory === 'video'
+          ? inferVideoMime(entry.name)
           : entry.mimeCategory === 'pdf'
           ? 'application/pdf'
           : 'application/octet-stream';
-      return new Blob(plainParts, { type: mime });
+      return { blob: new Blob(plainParts, { type: mime }), isPartialPreview: false };
     },
-    [deviceId, volumeKey, vrk]
+    [deviceId, fetchAndDecryptV2Entry, volumeKey, vrk]
   );
 
-  const handleDownloadEntry = useCallback(
-    async (entry: FileEntry) => {
+  const performDownloadEntry = useCallback(
+    async (entry: FileEntry, quality: 'standard' | 'original' = 'original') => {
       try {
-        showToast(`Decrypting ${entry.name}...`, 'info');
-        const blob = await fetchAndDecryptEntry(entry);
+        showToast(
+          quality === 'standard' && entry.encryptionVersion === 'e2ee-v2'
+            ? `Downloading Standard 360p ${entry.name}...`
+            : `Decrypting ${entry.name}...`,
+          'info'
+        );
+        const { blob } = await fetchAndDecryptEntry(entry, quality);
         const url = URL.createObjectURL(blob);
         const a = document.createElement('a');
         a.href = url;
@@ -743,6 +1101,17 @@ export const FilesPage: React.FC<Props> = ({
       }
     },
     [fetchAndDecryptEntry, showToast]
+  );
+
+  const handleDownloadEntry = useCallback(
+    async (entry: FileEntry) => {
+      if (isVideoPreview(entry) && entry.encryptionVersion === 'e2ee-v2') {
+        setDownloadQualityTarget(entry);
+        return;
+      }
+      await performDownloadEntry(entry, 'original');
+    },
+    [performDownloadEntry]
   );
 
   const downloadUrl = useCallback(
@@ -793,18 +1162,21 @@ export const FilesPage: React.FC<Props> = ({
   }, []);
 
   const openPreview = useCallback(
-    async (entry: FileEntry) => {
+    async (entry: FileEntry, quality: 'standard' | 'original' = 'standard', mode: '' | 'continue' = '', seekSec = 0) => {
       if (previewBlobUrl) {
         URL.revokeObjectURL(previewBlobUrl);
         setPreviewBlobUrl(null);
       }
       setPreviewEntry(entry);
+      setPreviewIsPartial(false);
+      setPreviewSeekSec(seekSec);
       setPreviewText('');
       setPreviewSheets([]);
       setActiveSheetIdx(0);
       setSheetError('');
       try {
-        const blob = await fetchAndDecryptEntry(entry);
+        const { blob, isPartialPreview } = await fetchAndDecryptEntry(entry, quality, mode);
+        setPreviewIsPartial(isPartialPreview);
         if (isSpreadsheetEntry(entry)) {
           setSheetLoading(true);
           try {
@@ -1634,13 +2006,51 @@ export const FilesPage: React.FC<Props> = ({
                 />
               )}
               {isVideoPreview(previewEntry) && previewBlobUrl && (
-                <video
-                  key={previewEntry.relativePath}
-                  src={previewBlobUrl}
-                  controls
-                  autoPlay
-                  style={{ maxWidth: '100%', maxHeight: '100%', width: '100%', borderRadius: 8 }}
-                />
+                <div style={{ position: 'relative', display: 'flex', flexDirection: 'column', alignItems: 'center', width: '100%', height: '100%', justifyContent: 'center' }}>
+                  {previewIsPartial && (
+                    <div
+                      style={{
+                        position: 'absolute',
+                        top: 12,
+                        zIndex: 12,
+                        display: 'flex',
+                        alignItems: 'center',
+                        gap: 10,
+                        background: 'rgba(13, 17, 23, 0.85)',
+                        border: '1px solid var(--border)',
+                        borderRadius: 999,
+                        padding: '6px 14px',
+                        fontSize: 'var(--text-xs)',
+                      }}
+                    >
+                      <span>1-min 360p preview</span>
+                      <Button
+                        variant="primary"
+                        size="sm"
+                        onClick={() => openPreview(previewEntry, 'original', 'continue', 0)}
+                      >
+                        Watch Full Video
+                      </Button>
+                    </div>
+                  )}
+                  <video
+                    key={`${previewEntry.relativePath}:${previewBlobUrl}`}
+                    src={previewBlobUrl}
+                    controls
+                    autoPlay
+                    onLoadedMetadata={(ev) => {
+                      if (previewSeekSec > 0 && ev.currentTarget.duration > previewSeekSec) {
+                        ev.currentTarget.currentTime = previewSeekSec;
+                      }
+                    }}
+                    onEnded={() => {
+                      if (previewIsPartial) {
+                        openPreview(previewEntry, 'original', 'continue', 60);
+                      }
+                    }}
+                    style={{ maxWidth: '100%', maxHeight: '100%', width: '100%', borderRadius: 8 }}
+                  />
+                </div>
               )}
               {isAudioEntry(previewEntry) && previewBlobUrl && (
                 <Card elevated style={{ maxWidth: 460, width: '100%', textAlign: 'center', display: 'flex', flexDirection: 'column', gap: 14 }}>
@@ -1931,6 +2341,40 @@ export const FilesPage: React.FC<Props> = ({
         <div style={{ display: 'flex', justifyContent: 'flex-end', gap: 8 }}>
           <Button variant="ghost" onClick={() => setDeleteTargets(null)}>Cancel</Button>
           <Button variant="danger" onClick={confirmDelete}>Delete Permanently</Button>
+        </div>
+      </BottomSheet>
+
+      {/* Video Download Quality Chooser */}
+      <BottomSheet
+        open={Boolean(downloadQualityTarget)}
+        onClose={() => setDownloadQualityTarget(null)}
+        maxWidth={440}
+        title="Choose Download Quality"
+      >
+        <p style={{ margin: '0 0 16px', fontSize: 'var(--text-sm)', color: 'var(--muted)' }}>
+          Choose how to download <strong>{downloadQualityTarget?.name}</strong>:
+        </p>
+        <div style={{ display: 'flex', flexDirection: 'column', gap: 10 }}>
+          <Button
+            variant="secondary"
+            onClick={() => {
+              const target = downloadQualityTarget;
+              setDownloadQualityTarget(null);
+              if (target) performDownloadEntry(target, 'standard');
+            }}
+          >
+            Standard (360p B2 Cache, Fast — no Agent wake-up)
+          </Button>
+          <Button
+            variant="primary"
+            onClick={() => {
+              const target = downloadQualityTarget;
+              setDownloadQualityTarget(null);
+              if (target) performDownloadEntry(target, 'original');
+            }}
+          >
+            Original (100% Full Quality from Redmi Agent)
+          </Button>
         </div>
       </BottomSheet>
 

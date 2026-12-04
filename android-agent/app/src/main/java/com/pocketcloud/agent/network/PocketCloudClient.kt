@@ -95,7 +95,7 @@ class PocketCloudClient(
                     .firstOrNull { it.startsWith("cloudora.sid=") }
                     ?.substringBefore(';')
                     ?: throw IllegalStateException("Missing session cookie from server")
-                credentialStore.saveClientCookie(cookie)
+                credentialStore.saveClientSession(cleanUrl, email.trim(), cookie)
                 cookie
             }
 

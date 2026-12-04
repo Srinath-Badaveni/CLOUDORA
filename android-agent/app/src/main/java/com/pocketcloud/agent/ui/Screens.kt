@@ -38,6 +38,7 @@ import androidx.compose.ui.viewinterop.AndroidView
 import com.pocketcloud.agent.BuildConfig
 import com.pocketcloud.agent.R
 import com.pocketcloud.agent.network.AgentUiState
+import kotlinx.coroutines.launch
 import com.pocketcloud.agent.service.RemoteFileItem
 import com.pocketcloud.agent.storage.VolumeStatus
 import com.pocketcloud.agent.transfer.TransferRecordUi
@@ -855,7 +856,7 @@ fun ServiceScreen(
                                         Triple(j.getString("saltB64"), j.getString("wrappedVrk"), j.optInt("keyVersion", 1))
                                     }
                                     val unlocked = com.pocketcloud.agent.security.LocalVaultCrypto.unlockWithRecovery(recoveryInput, saltB64, wrappedVrk)
-                                    val (locSalt, locWrapped) = com.pocketcloud.agent.security.LocalVaultCrypto.wrapVrkWithLocalPassphrase(localPinInput, unlocked)
+                                    val (locSalt, locWrapped) = com.pocketcloud.agent.security.LocalVaultCrypto.wrapVrkWithLocalPassphrase(unlocked, localPinInput)
                                     credStore.saveOfflineWrappedVrk(locSalt, locWrapped, ver)
                                     AgentVaultSession.vrk = unlocked
                                 }

@@ -487,6 +487,28 @@ class MainActivity : ComponentActivity() {
                                                 }
                                             }
                                         },
+                                        onLoginLink = { url, email, pass, totp, name, cb ->
+                                            lifecycleScope.launch(Dispatchers.IO) {
+                                                val res = pairingClient.loginAndLinkDevice(url, email, pass, totp, name)
+                                                withContext(Dispatchers.Main) {
+                                                    if (res.isSuccess) {
+                                                        val creds = res.getOrThrow()
+                                                        AgentStateStore.update {
+                                                            it.copy(
+                                                                isPaired = true,
+                                                                serverUrl = creds.serverUrl,
+                                                                deviceId = creds.deviceId,
+                                                                deviceName = creds.deviceName,
+                                                            )
+                                                        }
+                                                        AgentForegroundService.start(this@MainActivity)
+                                                        cb(Result.success(Unit))
+                                                    } else {
+                                                        cb(Result.failure(res.exceptionOrNull()!!))
+                                                    }
+                                                }
+                                            }
+                                        },
                                         onResetPairing = {
                                             AgentForegroundService.stop(this@MainActivity)
                                             credentialStore.clearPairing()

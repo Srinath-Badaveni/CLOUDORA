@@ -20,7 +20,11 @@ object E2eeCrypto {
     var activeVrk: ByteArray? = null
 
     const val E2EE_VERSION = "e2ee-v1"
+    const val E2EE_VERSION_V2 = "e2ee-v2"
     const val PLAIN_CHUNK_SIZE = 4 * 1024 * 1024
+    const val V2_PLAIN_CHUNK_SIZE = 1024 * 1024
+    const val V2_OVERHEAD_BYTES = AEAD.XCHACHA20POLY1305_IETF_NPUBBYTES + AEAD.XCHACHA20POLY1305_IETF_ABYTES
+    const val V2_CIPHER_CHUNK_SIZE = V2_PLAIN_CHUNK_SIZE + V2_OVERHEAD_BYTES
     const val SECRETSTREAM_ABYTES = SecretStream.ABYTES
 
     fun toB64Url(bytes: ByteArray): String =
@@ -386,6 +390,66 @@ object E2eeCrypto {
             transitKey,
         )
         check(ok) { "Transit chunk authentication failed" }
+        return plain.copyOf(plainLen[0].toInt())
+    }
+
+    fun encryptV2Chunk(
+        fek: ByteArray,
+        fileId: String,
+        keyVersion: Int,
+        chunkIndex: Int,
+        plain: ByteArray,
+        plainLen: Int,
+    ): ByteArray {
+        val nonce = randomBytes(AEAD.XCHACHA20POLY1305_IETF_NPUBBYTES)
+        val ct = ByteArray(plainLen + AEAD.XCHACHA20POLY1305_IETF_ABYTES)
+        val ctLen = longArrayOf(0L)
+        val adBytes = "v2:$fileId:v$keyVersion:$chunkIndex".toByteArray(Charsets.UTF_8)
+        val ok = sodium.cryptoAeadXChaCha20Poly1305IetfEncrypt(
+            ct,
+            ctLen,
+            plain,
+            plainLen.toLong(),
+            adBytes,
+            adBytes.size.toLong(),
+            null,
+            nonce,
+            fek,
+        )
+        check(ok) { "v2 chunk $chunkIndex encryption failed" }
+        val packed = ByteArray(nonce.size + ctLen[0].toInt())
+        System.arraycopy(nonce, 0, packed, 0, nonce.size)
+        System.arraycopy(ct, 0, packed, nonce.size, ctLen[0].toInt())
+        return packed
+    }
+
+    fun decryptV2Chunk(
+        fek: ByteArray,
+        fileId: String,
+        keyVersion: Int,
+        chunkIndex: Int,
+        cipherChunk: ByteArray,
+        cipherLen: Int = cipherChunk.size,
+    ): ByteArray {
+        val npub = AEAD.XCHACHA20POLY1305_IETF_NPUBBYTES
+        require(cipherLen > V2_OVERHEAD_BYTES) { "INVALID_FRAME_LENGTH: v2 chunk too short ($cipherLen)" }
+        val nonce = cipherChunk.copyOfRange(0, npub)
+        val ct = cipherChunk.copyOfRange(npub, cipherLen)
+        val plain = ByteArray(ct.size - AEAD.XCHACHA20POLY1305_IETF_ABYTES)
+        val plainLen = longArrayOf(0L)
+        val adBytes = "v2:$fileId:v$keyVersion:$chunkIndex".toByteArray(Charsets.UTF_8)
+        val ok = sodium.cryptoAeadXChaCha20Poly1305IetfDecrypt(
+            plain,
+            plainLen,
+            null,
+            ct,
+            ct.size.toLong(),
+            adBytes,
+            adBytes.size.toLong(),
+            nonce,
+            fek,
+        )
+        check(ok) { "Authentication failed on v2 chunk $chunkIndex" }
         return plain.copyOf(plainLen[0].toInt())
     }
 }

@@ -66,6 +66,61 @@ class PocketCloudClient(
     private var eventChannel: Channel<WsEvent>? = null
     private var eventProcessorJob: Job? = null
 
+    fun loginAndLinkDevice(
+        serverUrl: String,
+        email: String,
+        password: String,
+        totpCode: String? = null,
+        deviceName: String = "Redmi Storage Agent",
+    ): Result<PairedCredentials> {
+        val cleanUrl = serverUrl.trim().trimEnd('/')
+        return runCatching {
+            val loginJson = JSONObject().apply {
+                put("email", email.trim())
+                put("password", password)
+                if (!totpCode.isNullOrBlank()) put("totpCode", totpCode.trim())
+            }
+            val loginReq = Request.Builder()
+                .url("$cleanUrl/api/auth/login")
+                .post(loginJson.toString().toRequestBody("application/json".toMediaType()))
+                .build()
+
+            val cookie = httpClient.newCall(loginReq).execute().use { resp ->
+                val raw = resp.body?.string() ?: "{}"
+                val j = runCatching { JSONObject(raw) }.getOrNull()
+                if (!resp.isSuccessful) {
+                    throw IllegalStateException(j?.optString("error")?.ifBlank { null } ?: "Login failed (${resp.code})")
+                }
+                resp.headers("Set-Cookie")
+                    .firstOrNull { it.startsWith("cloudora.sid=") }
+                    ?.substringBefore(';')
+                    ?: throw IllegalStateException("Missing session cookie from server")
+            }
+
+            val pairJson = JSONObject().apply {
+                put("deviceName", deviceName.trim().ifEmpty { android.os.Build.MODEL ?: "Redmi Storage Agent" })
+            }
+            val pairReq = Request.Builder()
+                .url("$cleanUrl/api/devices/auto-pair")
+                .header("Cookie", cookie)
+                .post(pairJson.toString().toRequestBody("application/json".toMediaType()))
+                .build()
+
+            httpClient.newCall(pairReq).execute().use { resp ->
+                val raw = resp.body?.string() ?: "{}"
+                val json = JSONObject(raw)
+                if (!resp.isSuccessful) {
+                    throw IllegalStateException(json.optString("error", "Auto-link failed (${resp.code})"))
+                }
+                val deviceId = json.getString("deviceId")
+                val deviceToken = json.getString("deviceToken")
+                val finalName = json.optString("deviceName", deviceName)
+                credentialStore.savePairing(cleanUrl, deviceId, deviceToken, finalName)
+                PairedCredentials(cleanUrl, deviceId, deviceToken, finalName)
+            }
+        }
+    }
+
     fun pairDevice(serverUrl: String, code: String, deviceName: String): Result<PairedCredentials> {
         val cleanUrl = serverUrl.trim().trimEnd('/')
         val bodyJson = JSONObject().apply {

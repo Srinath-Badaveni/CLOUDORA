@@ -2,6 +2,7 @@ import crypto from "crypto";
 import { Router } from "express";
 import { col } from "../db/mongo.js";
 import { requireAuth } from "../middleware/auth.js";
+import { deleteB2Object } from "../services/b2Storage.js";
 import { logAudit } from "../utils/audit.js";
 import { isDeviceConnected, sendDeviceRpc } from "../ws/agentHub.js";
 import { MSG } from "../ws/protocol.js";
@@ -44,6 +45,9 @@ function mapCacheRowToDto(r, online) {
     size: Number(r.size || 0),
     modifiedAt: r.modified_at,
     encryptionVersion: r.encryption_version || "legacy",
+    storageBackend: r.storage_backend || "agent",
+    chunkSize: Number(r.chunk_size || 0),
+    plainSize: Number(r.plain_size || r.size || 0),
     keyVersion: Number(r.key_version || 1),
     wrappedFek: r.wrapped_fek || null,
     streamHeader: r.stream_header || null,
@@ -403,7 +407,9 @@ router.delete("/", requireAuth, async (req, res) => {
       return res.status(404).json({ error: "Entry not found" });
     }
 
-    if (existing.relative_path && isDeviceConnected(deviceId)) {
+    if (existing.storage_backend === "b2" && existing.b2_object_key) {
+      await deleteB2Object(existing.b2_object_key);
+    } else if (existing.relative_path && isDeviceConnected(deviceId)) {
       await sendDeviceRpc(deviceId, {
         type: MSG.DELETE_FILE,
         volumeKey,

@@ -1101,6 +1101,37 @@ class MainActivity : ComponentActivity() {
                                 else (if (isNewVault) "Create E2EE Vault & Keys" else "Unlock E2EE Vault")
                             )
                         }
+                    } else {
+                        Spacer(Modifier.height(6.dp))
+                        var b2Info by remember { mutableStateOf<Triple<Boolean, Long, Long>?>(null) }
+                        LaunchedEffect(vaultUnlocked) {
+                            val ck = prefs.getCookie().orEmpty()
+                            val srv = prefs.getServerUrl()
+                            if (ck.isNotBlank() && srv.isNotBlank()) {
+                                b2Info = withContext(Dispatchers.IO) { CloudApiClient.getB2Status(srv, ck) }
+                            }
+                        }
+                        b2Info?.let { (enabled, used, quota) ->
+                            if (enabled) {
+                                val usedMb = used / (1024.0 * 1024.0)
+                                val quotaGb = quota / (1024.0 * 1024.0 * 1024.0)
+                                Text(
+                                    "Cloud Vault (B2): ${"%.1f".format(usedMb)} MB / ${"%.1f".format(quotaGb)} GB",
+                                    style = MaterialTheme.typography.bodySmall,
+                                    color = palette.muted,
+                                )
+                                Spacer(Modifier.height(6.dp))
+                            }
+                        }
+                        OutlinedButton(
+                            onClick = {
+                                prefs.clearVaultKey()
+                                com.cloudora.client.crypto.E2eeCrypto.activeVrk = null
+                                vaultUnlocked = false
+                            },
+                        ) {
+                            Text("Lock E2EE Vault")
+                        }
                     }
                 }
 

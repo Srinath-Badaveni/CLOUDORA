@@ -58,9 +58,14 @@ class E2eeVideoStreamProxy(
 
     // Range-mode state
     private val rangeMode = AtomicBoolean(false)
-    private val blockSize = 512 * 1024
+    private val b2Mode = AtomicBoolean(false)
+    private var blockSize = 512 * 1024
     private val blocksPresent = ConcurrentHashMap<Int, Boolean>()
     private val rangeFetchLock = Any()
+    private var b2DownloadUrl: String = ""
+    private var b2Fek: ByteArray? = null
+    private var b2KeyVersion: Int = 1
+    private var b2CipherSize: Long = 0L
     private var transitKey: ByteArray? = null
     private var clientEphPubB64: String = ""
     private var sealedKeyB64: String = ""
@@ -118,6 +123,39 @@ class E2eeVideoStreamProxy(
                 val encVol = URLEncoder.encode(volumeKey.ifBlank { "internal" }, "UTF-8")
                 val encPath = URLEncoder.encode(path, "UTF-8")
                 val encEntryId = URLEncoder.encode(entryId, "UTF-8")
+
+                // Direct Backblaze B2 e2ee-v2 mode (zero Render/Agent video relay)
+                if (encryptionVersion == E2eeCrypto.E2EE_VERSION_V2 && entryId.isNotBlank()) {
+                    val vrk = E2eeCrypto.activeVrk ?: throw IllegalStateException("Vault is locked")
+                    val info = CloudApiClient.fetchB2DownloadInfo(serverUrl, cookie, deviceId, volumeKey.ifBlank { "internal" }, entryId)
+                    b2DownloadUrl = info.getString("downloadUrl")
+                    b2KeyVersion = info.optInt("keyVersion", 1)
+                    b2Fek = E2eeCrypto.unwrapFekBytes(vrk, info.getString("wrappedFek"), entryId, b2KeyVersion)
+                    b2CipherSize = info.optLong("size", 0L)
+                    val pSize = info.optLong("plainSize", plainSize)
+                    if (pSize > 0L) {
+                        totalPlainSize.set(pSize)
+                        synchronized(fileWriteLock) {
+                            RandomAccessFile(file, "rw").use { raf ->
+                                if (raf.length() < pSize) raf.setLength(pSize)
+                            }
+                        }
+                    }
+                    blockSize = E2eeCrypto.V2_PLAIN_CHUNK_SIZE
+                    b2Mode.set(true)
+                    rangeMode.set(true)
+                    fetchB2Chunk(file, 0)
+                    val total = totalPlainSize.get()
+                    val numChunks = if (total <= 0L) 1 else ((total + blockSize - 1) / blockSize).toInt()
+                    for (idx in 1 until numChunks) {
+                        if (stopped.get() || upstreamError.get() != null) break
+                        if (!blocksPresent.containsKey(idx)) {
+                            fetchB2Chunk(file, idx)
+                        }
+                    }
+                    checkAndPromoteFullFile(file)
+                    return@thread
+                }
 
                 // Probe /api/transfers/e2ee-meta to see if Agent supports Range + Transit ECDH
                 val metaUrl = "$base/api/transfers/e2ee-meta?deviceId=$encDevice&volumeKey=$encVol&fileId=$encEntryId&path=$encPath"
@@ -208,7 +246,51 @@ class E2eeVideoStreamProxy(
         }
     }
 
+    private fun fetchB2Chunk(file: File, chunkIndex: Int) {
+        if (stopped.get()) return
+        synchronized(rangeFetchLock) {
+            if (stopped.get() || blocksPresent.containsKey(chunkIndex)) return
+            val fek = b2Fek ?: throw IllegalStateException("Missing B2 FEK")
+            val cStart = chunkIndex.toLong() * E2eeCrypto.V2_CIPHER_CHUNK_SIZE
+            val cEnd = if (b2CipherSize > 0L) {
+                minOf(b2CipherSize - 1L, cStart + E2eeCrypto.V2_CIPHER_CHUNK_SIZE - 1L)
+            } else {
+                cStart + E2eeCrypto.V2_CIPHER_CHUNK_SIZE - 1L
+            }
+            if (cEnd < cStart) return
+
+            val req = Request.Builder()
+                .url(b2DownloadUrl)
+                .header("Range", "bytes=$cStart-$cEnd")
+                .build()
+            val call = CloudApiClient.streamHttp.newCall(req)
+            activeCall = call
+            call.execute().use { resp ->
+                if (!resp.isSuccessful && resp.code != 206) {
+                    throw IllegalStateException("B2 range fetch failed (${resp.code})")
+                }
+                val cipherBytes = resp.body?.bytes() ?: throw IllegalStateException("Empty B2 chunk")
+                val plain = E2eeCrypto.decryptV2Chunk(fek, entryId, b2KeyVersion, chunkIndex, cipherBytes)
+                val writePos = chunkIndex.toLong() * blockSize
+                synchronized(fileWriteLock) {
+                    RandomAccessFile(file, "rw").use { raf ->
+                        raf.seek(writePos)
+                        raf.write(plain)
+                    }
+                }
+                blocksPresent[chunkIndex] = true
+                writtenBytes.addAndGet(plain.size.toLong())
+                synchronized(dataLock) { dataLock.notifyAll() }
+            }
+            checkAndPromoteFullFile(file)
+        }
+    }
+
     private fun fetchRangeWindow(file: File, offset: Long, length: Long) {
+        if (b2Mode.get()) {
+            fetchB2Chunk(file, (offset / blockSize).toInt())
+            return
+        }
         if (stopped.get()) return
         synchronized(rangeFetchLock) {
             if (stopped.get()) return
@@ -582,6 +664,8 @@ class E2eeVideoStreamProxy(
             serverSocket = null
             transitKey?.fill(0)
             transitKey = null
+            b2Fek?.fill(0)
+            b2Fek = null
             synchronized(dataLock) { dataLock.notifyAll() }
             runCatching { streamFile?.delete() }
             streamFile = null

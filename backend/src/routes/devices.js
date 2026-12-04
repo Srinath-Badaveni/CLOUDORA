@@ -106,6 +106,57 @@ router.post('/pair', requireAuth, pairingLimiter, async (req, res) => {
   }
 });
 
+// Unified account login auto-pairing for android-agent (requires authenticated user session)
+router.post('/auto-pair', requireAuth, async (req, res) => {
+  try {
+    const { deviceName } = req.body || {};
+    const safeName =
+      typeof deviceName === 'string' && deviceName.trim()
+        ? deviceName.trim().slice(0, 80)
+        : 'Redmi Storage Agent';
+
+    const deviceId = `redmi-${crypto.randomBytes(4).toString('hex')}`;
+    const deviceToken = crypto.randomBytes(32).toString('hex');
+    const tokenHash = await argon2.hash(deviceToken, {
+      type: argon2.argon2id,
+      memoryCost: 19456,
+      timeCost: 2,
+      parallelism: 1,
+    });
+
+    const devicesCol = await col('devices');
+    await devicesCol.insertOne({
+      id: deviceId,
+      user_id: req.session.userId,
+      device_name: safeName,
+      token_hash: tokenHash,
+      status: 'offline',
+      agent_version: null,
+      last_seen_at: null,
+      last_sync_at: null,
+      created_at: new Date(),
+      revoked_at: null,
+    });
+
+    await logAudit({
+      userId: req.session.userId,
+      deviceId,
+      eventType: 'DEVICE_AUTO_PAIRED',
+      ipAddress: req.ip,
+      details: { deviceName: safeName },
+    });
+
+    return res.status(201).json({
+      deviceId,
+      deviceToken,
+      deviceName: safeName,
+    });
+  } catch (err) {
+    console.error('[Devices] auto-pair error:', err);
+    return res.status(500).json({ error: 'Failed to link device' });
+  }
+});
+
 router.post('/complete-pairing', pairingLimiter, async (req, res) => {
   try {
     const { code, deviceName } = req.body || {};

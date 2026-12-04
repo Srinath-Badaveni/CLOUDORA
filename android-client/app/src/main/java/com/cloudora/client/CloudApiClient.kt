@@ -45,6 +45,7 @@ data class RemoteEntryDto(
     val mimeCategory: String,
     val entryId: String = "",
     val encryptionVersion: String = "legacy",
+    val storageBackend: String = "agent",
 )
 
 object CloudApiClient {
@@ -324,7 +325,7 @@ object CloudApiClient {
                             val encVer = e.optString("encryptionVersion", "legacy")
                             val entryId = e.optString("entryId", "")
                             val encMeta = e.optString("encryptedMeta", "")
-                            if (encVer == "e2ee-v1" && encMeta.isNotBlank() && entryId.isNotBlank() && vrk != null) {
+                            if ((encVer == "e2ee-v1" || encVer == "e2ee-v2") && encMeta.isNotBlank() && entryId.isNotBlank() && vrk != null) {
                                 val meta = runCatching {
                                     com.cloudora.client.crypto.E2eeCrypto.decryptMetadata(vrk, encMeta, entryId)
                                 }.getOrNull() ?: continue
@@ -337,11 +338,12 @@ object CloudApiClient {
                                         relativePath = meta.optString("relativePath", entryId),
                                         volumeKey = e.optString("volumeKey", volumeKey),
                                         isDir = e.optBoolean("isDir", false),
-                                        size = meta.optLong("size", e.optLong("size", 0L)),
+                                        size = meta.optLong("size", e.optLong("plainSize", e.optLong("size", 0L))),
                                         modifiedAt = meta.optString("modifiedAt", e.optString("modifiedAt", "")),
                                         mimeCategory = resolvedCat,
                                         entryId = entryId,
                                         encryptionVersion = encVer,
+                                        storageBackend = e.optString("storageBackend", "agent"),
                                     )
                                 )
                             } else if (e.has("name")) {
@@ -621,6 +623,35 @@ object CloudApiClient {
         }
     }
 
+    fun getB2Status(serverUrl: String, cookie: String): Triple<Boolean, Long, Long> {
+        val base = serverUrl.trim().trimEnd('/')
+        val req = Request.Builder().url("$base/api/transfers/b2/status").header("Cookie", cookie).get().build()
+        return runCatching {
+            http.newCall(req).execute().use { resp ->
+                val j = JSONObject(resp.body?.string() ?: "{}")
+                Triple(j.optBoolean("enabled", false), j.optLong("usedBytes", 0L), j.optLong("quotaBytes", 0L))
+            }
+        }.getOrElse { Triple(false, 0L, 0L) }
+    }
+
+    fun fetchB2DownloadInfo(
+        serverUrl: String,
+        cookie: String,
+        deviceId: String,
+        volumeKey: String,
+        fileId: String,
+    ): JSONObject {
+        val base = serverUrl.trim().trimEnd('/')
+        val url = "$base/api/transfers/b2/download-url?deviceId=${enc(deviceId)}&volumeKey=${enc(volumeKey)}&fileId=${enc(fileId)}"
+        val req = Request.Builder().url(url).header("Cookie", cookie).get().build()
+        return http.newCall(req).execute().use { resp ->
+            val raw = resp.body?.string() ?: "{}"
+            val j = JSONObject(raw)
+            if (!resp.isSuccessful) throw IllegalStateException(j.optString("error", "B2 download URL failed (${resp.code})"))
+            j
+        }
+    }
+
     fun fetchPreviewBytes(
         serverUrl: String,
         cookie: String,
@@ -630,6 +661,44 @@ object CloudApiClient {
         entryId: String = "",
         encryptionVersion: String = "legacy",
     ): Result<ByteArray> {
+        if (encryptionVersion == "e2ee-v2" && entryId.isNotBlank()) {
+            return runCatching {
+                val vrk = com.cloudora.client.crypto.E2eeCrypto.activeVrk
+                    ?: throw IllegalStateException("E2EE Vault locked: unlock your vault to preview")
+                val info = fetchB2DownloadInfo(serverUrl, cookie, deviceId, volumeKey, entryId)
+                val dlUrl = info.getString("downloadUrl")
+                val wrappedFek = info.getString("wrappedFek")
+                val kVer = info.optInt("keyVersion", 1)
+                val fek = com.cloudora.client.crypto.E2eeCrypto.unwrapFekBytes(vrk, wrappedFek, entryId, kVer)
+                try {
+                    val req = Request.Builder().url(dlUrl).get().build()
+                    streamHttp.newCall(req).execute().use { resp ->
+                        if (!resp.isSuccessful) throw IllegalStateException("B2 preview failed (${resp.code})")
+                        val body = resp.body ?: throw IllegalStateException("Empty B2 body")
+                        val out = java.io.ByteArrayOutputStream()
+                        val buf = ByteArray(com.cloudora.client.crypto.E2eeCrypto.V2_CIPHER_CHUNK_SIZE)
+                        var idx = 0
+                        body.byteStream().use { input ->
+                            while (true) {
+                                var readTotal = 0
+                                while (readTotal < buf.size) {
+                                    val n = input.read(buf, readTotal, buf.size - readTotal)
+                                    if (n < 0) break
+                                    readTotal += n
+                                }
+                                if (readTotal <= 0) break
+                                val plain = com.cloudora.client.crypto.E2eeCrypto.decryptV2Chunk(fek, entryId, kVer, idx, buf, readTotal)
+                                out.write(plain)
+                                idx++
+                            }
+                        }
+                        out.toByteArray()
+                    }
+                } finally {
+                    fek.fill(0)
+                }
+            }
+        }
         val base = serverUrl.trim().trimEnd('/')
         val url = if (encryptionVersion == "e2ee-v1" && entryId.isNotBlank()) {
             "$base/api/transfers/download?deviceId=${enc(deviceId)}&volumeKey=${enc(volumeKey)}&fileId=${enc(entryId)}"
@@ -674,6 +743,47 @@ object CloudApiClient {
         entryId: String = "",
         encryptionVersion: String = "legacy",
     ): Result<Long> {
+        if (encryptionVersion == "e2ee-v2" && entryId.isNotBlank()) {
+            return runCatching {
+                val vrk = com.cloudora.client.crypto.E2eeCrypto.activeVrk
+                    ?: throw IllegalStateException("E2EE Vault locked: unlock your vault to download")
+                val info = fetchB2DownloadInfo(serverUrl, cookie, deviceId, volumeKey, entryId)
+                val dlUrl = info.getString("downloadUrl")
+                val wrappedFek = info.getString("wrappedFek")
+                val kVer = info.optInt("keyVersion", 1)
+                val fek = com.cloudora.client.crypto.E2eeCrypto.unwrapFekBytes(vrk, wrappedFek, entryId, kVer)
+                try {
+                    val req = Request.Builder().url(dlUrl).get().build()
+                    streamHttp.newCall(req).execute().use { resp ->
+                        if (!resp.isSuccessful) throw IllegalStateException("B2 download failed (${resp.code})")
+                        val body = resp.body ?: throw IllegalStateException("Empty B2 body")
+                        val buf = ByteArray(com.cloudora.client.crypto.E2eeCrypto.V2_CIPHER_CHUNK_SIZE)
+                        var idx = 0
+                        var totalPlain = 0L
+                        context.contentResolver.openOutputStream(destUri)?.use { out ->
+                            body.byteStream().use { input ->
+                                while (true) {
+                                    var readTotal = 0
+                                    while (readTotal < buf.size) {
+                                        val n = input.read(buf, readTotal, buf.size - readTotal)
+                                        if (n < 0) break
+                                        readTotal += n
+                                    }
+                                    if (readTotal <= 0) break
+                                    val plain = com.cloudora.client.crypto.E2eeCrypto.decryptV2Chunk(fek, entryId, kVer, idx, buf, readTotal)
+                                    out.write(plain)
+                                    totalPlain += plain.size
+                                    idx++
+                                }
+                            }
+                        } ?: throw IllegalStateException("Cannot write destination file")
+                        totalPlain
+                    }
+                } finally {
+                    fek.fill(0)
+                }
+            }
+        }
         val base = serverUrl.trim().trimEnd('/')
         val url = if (encryptionVersion == "e2ee-v1" && entryId.isNotBlank()) {
             "$base/api/transfers/download?deviceId=${enc(deviceId)}&volumeKey=${enc(volumeKey)}&fileId=${enc(entryId)}"
@@ -814,6 +924,107 @@ object CloudApiClient {
             entryId = fileId,
         )
         val wrappedFek = com.cloudora.client.crypto.E2eeCrypto.wrapFileKey(vrk, fek, fileId, keyVersion)
+
+        // If Backblaze B2 is configured on the server, upload e2ee-v2 (1 MiB independent chunks) directly to B2
+        val b2Status = getB2Status(base, cookie)
+        if (b2Status.first) {
+            val v2ChunkPlain = com.cloudora.client.crypto.E2eeCrypto.V2_PLAIN_CHUNK_SIZE
+            val v2NumChunks = if (resolvedTotalSize == 0L) 1L else (resolvedTotalSize + v2ChunkPlain - 1) / v2ChunkPlain
+            val v2CipherSize = resolvedTotalSize + v2NumChunks * com.cloudora.client.crypto.E2eeCrypto.V2_OVERHEAD_BYTES
+
+            val initB2Json = JSONObject().apply {
+                put("deviceId", deviceId)
+                put("volumeKey", cleanVolume)
+                put("fileId", fileId)
+                put("totalSize", v2CipherSize)
+            }
+            val initB2Req = Request.Builder()
+                .url("$base/api/transfers/b2/upload-init")
+                .header("Cookie", cookie)
+                .post(initB2Json.toString().toRequestBody("application/json".toMediaType()))
+                .build()
+            val (objectKey, uploadUrl) = http.newCall(initB2Req).execute().use { resp ->
+                val j = JSONObject(resp.body?.string() ?: "{}")
+                if (!resp.isSuccessful) throw IllegalStateException(j.optString("error", "B2 init failed (${resp.code})"))
+                j.getString("objectKey") to j.getString("uploadUrl")
+            }
+
+            onProgress(0L, resolvedTotalSize)
+            val streamingBody = object : okhttp3.RequestBody() {
+                override fun contentType() = "application/octet-stream".toMediaType()
+                override fun contentLength() = v2CipherSize
+                override fun writeTo(sink: okio.BufferedSink) {
+                    val buf = ByteArray(v2ChunkPlain)
+                    var chunkIdx = 0
+                    var plainSent = 0L
+                    context.contentResolver.openInputStream(sourceUri)?.use { input ->
+                        while (true) {
+                            var readTotal = 0
+                            while (readTotal < buf.size) {
+                                val n = input.read(buf, readTotal, buf.size - readTotal)
+                                if (n < 0) break
+                                readTotal += n
+                            }
+                            if (readTotal <= 0) break
+                            val ct = com.cloudora.client.crypto.E2eeCrypto.encryptV2Chunk(
+                                fek = fek,
+                                fileId = fileId,
+                                keyVersion = keyVersion,
+                                chunkIndex = chunkIdx,
+                                plain = buf,
+                                plainLen = readTotal,
+                            )
+                            sink.write(ct)
+                            sink.flush()
+                            plainSent += readTotal
+                            chunkIdx++
+                            onProgress(plainSent, resolvedTotalSize)
+                        }
+                    } ?: throw IllegalStateException("Cannot read selected file")
+                }
+            }
+
+            val putReq = Request.Builder().url(uploadUrl).put(streamingBody).build()
+            streamHttp.newCall(putReq).execute().use { resp ->
+                if (!resp.isSuccessful) throw IllegalStateException("B2 upload failed (${resp.code})")
+            }
+
+            val compJson = JSONObject().apply {
+                put("deviceId", deviceId)
+                put("volumeKey", cleanVolume)
+                put("fileId", fileId)
+                put("parentId", parentId)
+                put("objectKey", objectKey)
+                put("wrappedFek", wrappedFek)
+                put("encryptedMeta", encryptedMeta)
+                put("keyVersion", keyVersion)
+                put("totalSize", v2CipherSize)
+                put("plainSize", resolvedTotalSize)
+                put("chunkSize", v2ChunkPlain)
+            }
+            val compReq = Request.Builder()
+                .url("$base/api/transfers/b2/upload-complete")
+                .header("Cookie", cookie)
+                .post(compJson.toString().toRequestBody("application/json".toMediaType()))
+                .build()
+            http.newCall(compReq).execute().use { resp ->
+                val j = JSONObject(resp.body?.string() ?: "{}")
+                if (!resp.isSuccessful) throw IllegalStateException(j.optString("error", "B2 complete failed (${resp.code})"))
+            }
+
+            if (mimeCat == "image") {
+                runCatching {
+                    uploadEncryptedImageThumbnail(context, base, cookie, deviceId, cleanVolume, fileId, sourceUri, vrk)
+                }
+            }
+            fek.fill(0)
+            return@runCatching UploadOutcome(
+                fileId = fileId,
+                relativePath = objectKey,
+                size = v2CipherSize,
+            )
+        }
+
         val numChunks = if (resolvedTotalSize == 0L) 1L else (resolvedTotalSize + com.cloudora.client.crypto.E2eeCrypto.PLAIN_CHUNK_SIZE - 1) / com.cloudora.client.crypto.E2eeCrypto.PLAIN_CHUNK_SIZE
         val expectedCipherSize = resolvedTotalSize + numChunks * com.cloudora.client.crypto.E2eeCrypto.SECRETSTREAM_ABYTES
 

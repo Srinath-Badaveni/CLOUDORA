@@ -1,7 +1,9 @@
 import crypto from 'crypto';
 import { Router } from 'express';
+import { config } from '../config.js';
 import { col } from '../db/mongo.js';
 import { requireAuth } from '../middleware/auth.js';
+import { isB2Configured, presignB2Url } from '../services/b2Storage.js';
 import { logAudit } from '../utils/audit.js';
 import {
   encodeBinaryFrame,
@@ -998,6 +1000,178 @@ router.post('/upload/finish', requireAuth, async (req, res) => {
       { $set: { status: 'failed', error_message: err.message, updated_at: new Date() } }
     );
     return res.status(err.status || 500).json({ error: err.message });
+  }
+});
+
+async function getUserB2UsedBytes(userId) {
+  const cacheCol = await col('file_metadata_cache');
+  const rows = await cacheCol.find({ user_id: userId, storage_backend: 'b2' }).toArray();
+  return rows.reduce((acc, r) => acc + Number(r.size || 0), 0);
+}
+
+router.get('/b2/status', requireAuth, async (req, res) => {
+  try {
+    const enabled = isB2Configured();
+    const usedBytes = enabled ? await getUserB2UsedBytes(req.session.userId) : 0;
+    return res.json({
+      enabled,
+      usedBytes,
+      quotaBytes: config.b2.maxQuotaBytes,
+    });
+  } catch (err) {
+    return res.status(500).json({ error: err.message || 'Failed to read B2 status' });
+  }
+});
+
+router.post('/b2/upload-init', requireAuth, async (req, res) => {
+  try {
+    if (!isB2Configured()) {
+      return res.status(503).json({ error: 'Backblaze B2 is not configured', code: 'B2_NOT_CONFIGURED' });
+    }
+    const { deviceId, volumeKey = 'internal', fileId, totalSize = 0 } = req.body || {};
+    if (!deviceId || !fileId) {
+      return res.status(400).json({ error: 'deviceId and fileId are required' });
+    }
+    const devicesCol = await col('devices');
+    const own = await devicesCol.findOne({ id: String(deviceId), user_id: req.session.userId });
+    if (!own) return res.status(404).json({ error: 'Device not found' });
+    if (own.status === 'revoked') return res.status(403).json({ error: 'Device revoked' });
+
+    const usedBytes = await getUserB2UsedBytes(req.session.userId);
+    const incoming = Math.max(0, Number(totalSize) || 0);
+    if (usedBytes + incoming > config.b2.maxQuotaBytes) {
+      return res.status(507).json({
+        error: 'Cloud storage quota reached (9.5 GB free cap)',
+        code: 'STORAGE_QUOTA_EXCEEDED',
+        usedBytes,
+        quotaBytes: config.b2.maxQuotaBytes,
+      });
+    }
+
+    const cleanFileId = String(fileId).replace(/[^A-Za-z0-9_-]/g, '');
+    const objectKey = `${req.session.userId}/${deviceId}/${cleanFileId}.clde2`;
+    const uploadUrl = presignB2Url({ method: 'PUT', objectKey, expiresSec: 1800 });
+
+    return res.status(201).json({
+      fileId: cleanFileId,
+      objectKey,
+      uploadUrl,
+      chunkSize: 1024 * 1024,
+      usedBytes,
+      quotaBytes: config.b2.maxQuotaBytes,
+    });
+  } catch (err) {
+    return res.status(err.status || 500).json({ error: err.message || 'B2 upload init failed' });
+  }
+});
+
+router.post('/b2/upload-complete', requireAuth, async (req, res) => {
+  try {
+    const {
+      deviceId,
+      volumeKey = 'internal',
+      fileId,
+      parentId = 'root',
+      objectKey,
+      wrappedFek,
+      encryptedMeta,
+      keyVersion = 1,
+      totalSize = 0,
+      plainSize = 0,
+      chunkSize = 1048576,
+    } = req.body || {};
+
+    if (!deviceId || !fileId || !objectKey || !wrappedFek || !encryptedMeta) {
+      return res.status(400).json({ error: 'deviceId, fileId, objectKey, wrappedFek, and encryptedMeta are required' });
+    }
+    const devicesCol = await col('devices');
+    const own = await devicesCol.findOne({ id: String(deviceId), user_id: req.session.userId });
+    if (!own) return res.status(404).json({ error: 'Device not found' });
+
+    const now = new Date();
+    const cacheCol = await col('file_metadata_cache');
+    await cacheCol.updateOne(
+      { id: `${deviceId}:${volumeKey}:${fileId}` },
+      {
+        $set: {
+          id: `${deviceId}:${volumeKey}:${fileId}`,
+          user_id: req.session.userId,
+          device_id: String(deviceId),
+          volume_key: String(volumeKey),
+          entry_id: String(fileId),
+          parent_id: String(parentId),
+          relative_path: String(objectKey),
+          storage_backend: 'b2',
+          b2_object_key: String(objectKey),
+          is_dir: false,
+          size: Number(totalSize || 0),
+          plain_size: Number(plainSize || totalSize || 0),
+          chunk_size: Number(chunkSize || 1048576),
+          modified_at: now,
+          encryption_version: 'e2ee-v2',
+          key_version: Number(keyVersion || 1),
+          wrapped_fek: String(wrappedFek),
+          stream_header: '',
+          encrypted_meta: String(encryptedMeta),
+          cached_at: now,
+        },
+      },
+      { upsert: true }
+    );
+
+    await devicesCol.updateOne({ id: String(deviceId) }, { $inc: { catalog_version: 1 } });
+
+    return res.status(201).json({
+      ok: true,
+      fileId,
+      storageBackend: 'b2',
+      encryptionVersion: 'e2ee-v2',
+    });
+  } catch (err) {
+    return res.status(err.status || 500).json({ error: err.message || 'B2 upload complete failed' });
+  }
+});
+
+router.get('/b2/download-url', requireAuth, async (req, res) => {
+  try {
+    if (!isB2Configured()) {
+      return res.status(503).json({ error: 'Backblaze B2 is not configured', code: 'B2_NOT_CONFIGURED' });
+    }
+    const deviceId = String(req.query.deviceId || '');
+    const volumeKey = String(req.query.volumeKey || 'internal');
+    const fileId = String(req.query.fileId || '');
+    if (!deviceId || !fileId) {
+      return res.status(400).json({ error: 'deviceId and fileId are required' });
+    }
+    const devicesCol = await col('devices');
+    const own = await devicesCol.findOne({ id: deviceId, user_id: req.session.userId });
+    if (!own) return res.status(404).json({ error: 'Device not found' });
+
+    const cacheCol = await col('file_metadata_cache');
+    const cached = await cacheCol.findOne({ id: `${deviceId}:${volumeKey}:${fileId}` });
+    if (!cached || cached.storage_backend !== 'b2' || !cached.b2_object_key) {
+      return res.status(404).json({ error: 'B2 file not found' });
+    }
+
+    const downloadUrl = presignB2Url({
+      method: 'GET',
+      objectKey: cached.b2_object_key,
+      expiresSec: 3600,
+    });
+
+    return res.json({
+      downloadUrl,
+      fileId: cached.entry_id,
+      objectKey: cached.b2_object_key,
+      encryptionVersion: cached.encryption_version || 'e2ee-v2',
+      wrappedFek: cached.wrapped_fek,
+      keyVersion: cached.key_version || 1,
+      chunkSize: Number(cached.chunk_size || 1048576),
+      size: Number(cached.size || 0),
+      plainSize: Number(cached.plain_size || cached.size || 0),
+    });
+  } catch (err) {
+    return res.status(err.status || 500).json({ error: err.message || 'Failed to generate download URL' });
   }
 });
 

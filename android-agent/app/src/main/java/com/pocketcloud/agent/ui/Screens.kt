@@ -73,12 +73,17 @@ fun PairingScreen(
     initialServerUrl: String,
     isPaired: Boolean,
     onPair: (serverUrl: String, code: String, deviceName: String, onResult: (Result<Unit>) -> Unit) -> Unit,
+    onLoginLink: (serverUrl: String, email: String, password: String, totpCode: String, deviceName: String, onResult: (Result<Unit>) -> Unit) -> Unit = { _, _, _, _, _, cb -> cb(Result.failure(IllegalStateException("Not supported"))) },
     onResetPairing: () -> Unit,
 ) {
     val palette = CloudoraTheme.palette
     var serverUrl by remember(initialServerUrl) { mutableStateOf(initialServerUrl.ifBlank { "https://" }) }
+    var useAccountLogin by remember { mutableStateOf(true) }
+    var email by remember { mutableStateOf("") }
+    var password by remember { mutableStateOf("") }
+    var totpCode by remember { mutableStateOf("") }
     var code by remember { mutableStateOf("") }
-    var deviceName by remember { mutableStateOf("Redmi 9 Power") }
+    var deviceName by remember { mutableStateOf(android.os.Build.MODEL ?: "Redmi 9 Power") }
     var loading by remember { mutableStateOf(false) }
     var statusMsg by remember { mutableStateOf<String?>(null) }
     var isError by remember { mutableStateOf(false) }
@@ -125,15 +130,57 @@ fun PairingScreen(
                 modifier = Modifier.fillMaxWidth(),
             )
             Spacer(Modifier.height(CloudoraSpacing.sm))
-            OutlinedTextField(
-                value = code,
-                onValueChange = { code = it.uppercase() },
-                label = { Text("Pairing Code") },
-                placeholder = { Text("PC-XXXX-YYYY") },
-                singleLine = true,
-                shape = ControlShape,
-                modifier = Modifier.fillMaxWidth(),
-            )
+            Row(horizontalArrangement = Arrangement.spacedBy(CloudoraSpacing.xs)) {
+                FilterChip(
+                    selected = useAccountLogin,
+                    onClick = { useAccountLogin = true },
+                    label = { Text("Account Login") },
+                )
+                FilterChip(
+                    selected = !useAccountLogin,
+                    onClick = { useAccountLogin = false },
+                    label = { Text("Pairing Code") },
+                )
+            }
+            Spacer(Modifier.height(CloudoraSpacing.sm))
+            if (useAccountLogin) {
+                OutlinedTextField(
+                    value = email,
+                    onValueChange = { email = it },
+                    label = { Text("Cloudora Email") },
+                    singleLine = true,
+                    shape = ControlShape,
+                    modifier = Modifier.fillMaxWidth(),
+                )
+                Spacer(Modifier.height(CloudoraSpacing.sm))
+                OutlinedTextField(
+                    value = password,
+                    onValueChange = { password = it },
+                    label = { Text("Password") },
+                    singleLine = true,
+                    shape = ControlShape,
+                    modifier = Modifier.fillMaxWidth(),
+                )
+                Spacer(Modifier.height(CloudoraSpacing.sm))
+                OutlinedTextField(
+                    value = totpCode,
+                    onValueChange = { totpCode = it },
+                    label = { Text("2FA Code (if enabled)") },
+                    singleLine = true,
+                    shape = ControlShape,
+                    modifier = Modifier.fillMaxWidth(),
+                )
+            } else {
+                OutlinedTextField(
+                    value = code,
+                    onValueChange = { code = it.uppercase() },
+                    label = { Text("Pairing Code") },
+                    placeholder = { Text("PC-XXXX-YYYY") },
+                    singleLine = true,
+                    shape = ControlShape,
+                    modifier = Modifier.fillMaxWidth(),
+                )
+            }
             Spacer(Modifier.height(CloudoraSpacing.sm))
             OutlinedTextField(
                 value = deviceName,
@@ -146,22 +193,27 @@ fun PairingScreen(
 
             Spacer(Modifier.height(CloudoraSpacing.md))
             CloudoraButton(
-                text = if (loading) "Connecting..." else "Connect & Pair Device",
-                enabled = !loading && serverUrl.startsWith("http") && code.isNotBlank(),
+                text = if (loading) "Connecting..." else if (useAccountLogin) "Sign In & Link Device" else "Connect & Pair Device",
+                enabled = !loading && serverUrl.startsWith("http") && (if (useAccountLogin) email.isNotBlank() && password.isNotBlank() else code.isNotBlank()),
                 leadingIcon = Icons.Rounded.Link,
                 height = 52.dp,
                 onClick = {
                     loading = true
                     statusMsg = null
-                    onPair(serverUrl, code, deviceName) { res ->
+                    val handleResult: (Result<Unit>) -> Unit = { res ->
                         loading = false
                         res.onSuccess {
                             isError = false
-                            statusMsg = "Paired successfully! Starting background agent..."
+                            statusMsg = "Linked successfully! Starting background agent..."
                         }.onFailure { err ->
                             isError = true
-                            statusMsg = err.message ?: "Pairing failed"
+                            statusMsg = err.message ?: "Linking failed"
                         }
+                    }
+                    if (useAccountLogin) {
+                        onLoginLink(serverUrl, email, password, totpCode, deviceName, handleResult)
+                    } else {
+                        onPair(serverUrl, code, deviceName, handleResult)
                     }
                 },
                 modifier = Modifier.fillMaxWidth(),

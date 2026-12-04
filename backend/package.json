@@ -9,7 +9,8 @@
     "migrate": "node src/db/migrate.js",
     "test": "node tests/milestone1.test.js",
     "test:e2ee": "node tests/e2ee_security.test.js",
-    "test:reliability": "node tests/reliability.test.js"
+    "test:reliability": "node tests/reliability.test.js",
+    "test:b2": "node tests/b2_e2ee_v2.test.js"
   },
   "dependencies": {
     "argon2": "^0.41.1",

@@ -21,6 +21,15 @@ export const config = {
   corsOrigin: process.env.CORS_ORIGIN || 'http://localhost:5173',
   heartbeatTimeoutMs: parseInt(process.env.HEARTBEAT_TIMEOUT_MS || '90000', 10),
   pairingCodeTtlMs: parseInt(process.env.PAIRING_CODE_TTL_MS || '600000', 10),
+  b2: {
+    endpoint: process.env.B2_ENDPOINT || '',
+    region: process.env.B2_REGION || '',
+    bucket: process.env.B2_BUCKET || '',
+    keyId: process.env.B2_KEY_ID || '',
+    applicationKey: process.env.B2_APPLICATION_KEY || '',
+    // Hard 9.5 GiB cap by default to stay safely within Backblaze B2's 10 GB free tier
+    maxQuotaBytes: parseInt(process.env.B2_MAX_QUOTA_BYTES || String(Math.floor(9.5 * 1024 * 1024 * 1024)), 10),
+  },
 };
 
 if (config.isProd && !config.sessionSecret) {

@@ -877,7 +877,7 @@ class MainActivity : ComponentActivity() {
                 downloadPrompt?.let { entry ->
                     val savedDirUri = prefs.getDownloadFolderUri()
                     val savedDirName = savedDirUri?.let { DocumentFile.fromTreeUri(this@MainActivity, it)?.name }
-                    val isVideo = entry.mimeType?.startsWith("video/") == true ||
+                    val isVideo = entry.mimeCategory == "video" ||
                         entry.name.substringAfterLast('.', "").lowercase() in setOf("mp4", "mkv", "mov", "webm", "avi", "m4v", "3gp")
                     var selectedQuality by remember(entry.entryId, entry.relativePath) { mutableStateOf("original") }
                     AlertDialog(
@@ -895,7 +895,7 @@ class MainActivity : ComponentActivity() {
                                         "Download Quality",
                                         style = MaterialTheme.typography.labelMedium,
                                         fontWeight = FontWeight.SemiBold,
-                                        color = palette.textSecondary,
+                                        color = palette.muted,
                                     )
                                     Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
                                         FilterChip(
@@ -913,7 +913,7 @@ class MainActivity : ComponentActivity() {
                                         if (selectedQuality == "standard") "Downloads the cached B2 preview without waking your Agent."
                                         else "Fetches the full original E2EE file from your Agent (stages via B2 if needed).",
                                         style = MaterialTheme.typography.bodySmall,
-                                        color = palette.textSecondary,
+                                        color = palette.muted,
                                     )
                                 }
                             }

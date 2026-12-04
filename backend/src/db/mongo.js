@@ -27,6 +27,9 @@ function createInMemoryDb() {
       if (v && typeof v === 'object' && !(v instanceof Date) && '$ne' in v) {
         return doc[k] !== v.$ne;
       }
+      if (v && typeof v === 'object' && !(v instanceof Date) && '$in' in v) {
+        return Array.isArray(v.$in) && v.$in.includes(doc[k]);
+      }
       return doc[k] === v;
     });
   };

@@ -572,6 +572,7 @@ object CloudApiClient {
             http.newCall(req).execute().use { resp ->
                 if (!resp.isSuccessful) throw IllegalStateException("Delete failed (${resp.code})")
             }
+            listEtagCache.clear()
         }
     }
 

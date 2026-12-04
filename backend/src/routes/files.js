@@ -407,39 +407,110 @@ router.delete("/", requireAuth, async (req, res) => {
       return res.status(404).json({ error: "Entry not found" });
     }
 
-    if (existing.relative_path && isDeviceConnected(deviceId)) {
-      await sendDeviceRpc(deviceId, {
-        type: MSG.DELETE_FILE,
-        volumeKey,
-        path: existing.relative_path,
-      }).catch(() => {});
-    }
-    if (existing.b2_object_key) {
-      await deleteB2Object(existing.b2_object_key);
-    }
-    if (existing.b2_head_key) {
-      await deleteB2Object(existing.b2_head_key);
-    }
-    if (existing.b2_stage_key) {
-      await deleteB2Object(existing.b2_stage_key);
+    // Collect the target entry plus all nested descendants (when deleting a folder)
+    const seenIds = new Set([existing.id]);
+    const docsToDelete = [existing];
+    if (existing.is_dir) {
+      const queue = existing.entry_id ? [existing.entry_id] : [];
+      while (queue.length > 0) {
+        const parentEntryId = queue.shift();
+        const children = await cacheCol
+          .find({ device_id: deviceId, volume_key: volumeKey, parent_id: parentEntryId })
+          .toArray();
+        for (const child of children) {
+          if (!seenIds.has(child.id)) {
+            seenIds.add(child.id);
+            docsToDelete.push(child);
+            if (child.is_dir && child.entry_id) queue.push(child.entry_id);
+          }
+        }
+      }
+      if (existing.relative_path) {
+        const escaped = String(existing.relative_path).replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+        const pathChildren = await cacheCol
+          .find({
+            device_id: deviceId,
+            volume_key: volumeKey,
+            relative_path: { $regex: `^${escaped}/` },
+          })
+          .toArray();
+        for (const child of pathChildren) {
+          if (!seenIds.has(child.id)) {
+            seenIds.add(child.id);
+            docsToDelete.push(child);
+          }
+        }
+      }
     }
 
-    await cacheCol.deleteOne({ id: existing.id });
-    if (existing.is_dir && existing.entry_id) {
-      await cacheCol.deleteMany({ device_id: deviceId, volume_key: volumeKey, parent_id: existing.entry_id });
+    const pendingDeletesCol = await col("pending_agent_deletes");
+    const agentOnline = isDeviceConnected(deviceId);
+    const deleteIds = [];
+    const deleteEntryIds = [];
+
+    for (const doc of docsToDelete) {
+      deleteIds.push(doc.id);
+      if (doc.entry_id) deleteEntryIds.push(doc.entry_id);
+
+      // 1. Delete from Backblaze B2 (full object, preview/headtail, staged object)
+      if (doc.b2_object_key) await deleteB2Object(doc.b2_object_key);
+      if (doc.b2_head_key) await deleteB2Object(doc.b2_head_key);
+      if (doc.b2_stage_key) await deleteB2Object(doc.b2_stage_key);
+
+      // 2. Delete from Redmi Agent (or queue for deletion when Agent reconnects)
+      const fallbackVaultPath =
+        doc.entry_id && !doc.is_dir
+          ? `.cloudora-vault/${doc.entry_id}.${doc.encryption_version === "e2ee-v2" ? "clde2" : "clde"}`
+          : "";
+      const agentPaths = Array.from(new Set([doc.relative_path, fallbackVaultPath].filter(Boolean)));
+      for (const agentPath of agentPaths) {
+        const vol = doc.volume_key || volumeKey;
+        let sentOk = false;
+        if (agentOnline) {
+          try {
+            await sendDeviceRpc(deviceId, {
+              type: MSG.DELETE_FILE,
+              volumeKey: vol,
+              path: agentPath,
+            });
+            sentOk = true;
+          } catch {
+            sentOk = false;
+          }
+        }
+        if (!sentOk) {
+          await pendingDeletesCol.updateOne(
+            { id: `${deviceId}:${vol}:${agentPath}` },
+            {
+              $set: {
+                id: `${deviceId}:${vol}:${agentPath}`,
+                device_id: deviceId,
+                volume_key: vol,
+                path: agentPath,
+                created_at: new Date(),
+              },
+            },
+            { upsert: true }
+          );
+        }
+      }
     }
-    if (existing.is_dir && existing.relative_path) {
-      const escaped = String(existing.relative_path).replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
-      await cacheCol.deleteMany({
-        device_id: deviceId,
-        volume_key: volumeKey,
-        relative_path: { $regex: `^${escaped}/` },
-      });
-    }
+
+    // 3. Delete from all MongoDB collections & in-memory caches
+    await cacheCol.deleteMany({ id: { $in: deleteIds } });
 
     const thumbsCol = await col("file_thumbnails");
-    await thumbsCol.deleteOne({ id: existing.id });
-    thumbCache.delete(existing.id);
+    await thumbsCol.deleteMany({ id: { $in: deleteIds } });
+    for (const delId of deleteIds) {
+      thumbCache.delete(delId);
+    }
+
+    if (deleteEntryIds.length > 0) {
+      const sharesCol = await col("shared_links");
+      await sharesCol.deleteMany({ device_id: deviceId, file_id: { $in: deleteEntryIds } });
+      const transfersCol = await col("transfers");
+      await transfersCol.deleteMany({ device_id: deviceId, file_id: { $in: deleteEntryIds } });
+    }
 
     const devicesCol = await col("devices");
     await devicesCol.updateOne({ id: deviceId }, { $inc: { catalog_version: 1 } });
@@ -449,10 +520,10 @@ router.delete("/", requireAuth, async (req, res) => {
       deviceId,
       eventType: "E2EE_ENTRY_DELETED",
       ipAddress: req.ip,
-      details: { volumeKey, entryId: existing.entry_id || "legacy" },
+      details: { volumeKey, entryId: existing.entry_id || "legacy", deletedCount: docsToDelete.length },
     });
 
-    return res.json({ ok: true, entryId: existing.entry_id || targetKey });
+    return res.json({ ok: true, entryId: existing.entry_id || targetKey, deletedCount: docsToDelete.length });
   } catch (err) {
     return res.status(err.status || 500).json({ error: err.message || "Failed to delete" });
   }

@@ -363,8 +363,49 @@ async function runTests() {
     const origStageRpc = await origStageRpcP;
     assert.equal(origStageRpc.startByte, 0);
 
+    // 10. Delete cascades to Agent (live + offline queue), file_metadata_cache, file_thumbnails, and shared_links
+    const thumbsCol = await col('file_thumbnails');
+    const sharesCol = await col('shared_links');
+    await thumbsCol.insertOne({ id: `${paired.deviceId}:internal:vid_prev_001`, entry_id: 'vid_prev_001', thumb: 'x' });
+    await sharesCol.insertOne({ token: 'tok_del_1', device_id: paired.deviceId, file_id: 'vid_prev_001' });
+
+    const delRpcP = new Promise((resolve) => {
+      ws.on('message', function onM(raw, isBin) {
+        if (isBin) return;
+        const m = JSON.parse(raw.toString('utf8'));
+        if (m.type === MSG.DELETE_FILE && m.path === '.cloudora-vault/vid_prev_001.clde2') {
+          ws.send(JSON.stringify({ type: MSG.DELETE_FILE_RESULT, requestId: m.requestId, status: 'ok' }));
+          ws.off('message', onM);
+          resolve(m);
+        }
+      });
+    });
+    const delRes = await fetch(`${baseUrl}/api/files`, {
+      method: 'DELETE',
+      headers: { 'Content-Type': 'application/json', Cookie: cookie },
+      body: JSON.stringify({ deviceId: paired.deviceId, volumeKey: 'internal', entryId: 'vid_prev_001' }),
+    });
+    assert.equal(delRes.status, 200);
+    await delRpcP;
+    assert.equal(await cacheCol.findOne({ entry_id: 'vid_prev_001' }), null);
+    assert.equal(await thumbsCol.findOne({ entry_id: 'vid_prev_001' }), null);
+    assert.equal(await sharesCol.findOne({ file_id: 'vid_prev_001' }), null);
+
+    // Offline delete queues in pending_agent_deletes
     ws.terminate();
-    console.log('✅ All 10 Backblaze B2, Hybrid 1-min Preview/Original & Unified Auto-Pair Tests PASSED!');
+    await new Promise((r) => setTimeout(r, 100));
+    const offDelRes = await fetch(`${baseUrl}/api/files`, {
+      method: 'DELETE',
+      headers: { 'Content-Type': 'application/json', Cookie: cookie },
+      body: JSON.stringify({ deviceId: paired.deviceId, volumeKey: 'internal', entryId: 'vid_small_001' }),
+    });
+    assert.equal(offDelRes.status, 200);
+    assert.equal(await cacheCol.findOne({ entry_id: 'vid_small_001' }), null);
+    const pendingDelCol = await col('pending_agent_deletes');
+    const queued = await pendingDelCol.findOne({ device_id: paired.deviceId, path: '.cloudora-vault/vid_small_001.clde2' });
+    assert.ok(queued, 'Expected offline delete to be queued in pending_agent_deletes');
+
+    console.log('✅ All 11 Backblaze B2, Hybrid 1-min Preview/Original, Delete Cascade & Unified Auto-Pair Tests PASSED!');
   } finally {
     await shutdown();
   }

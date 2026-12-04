@@ -409,6 +409,27 @@ export function createAgentWss() {
             lastSeenAt: now.toISOString(),
           });
 
+          // Flush any pending file deletions queued while this Agent was offline
+          setImmediate(async () => {
+            try {
+              const pendingCol = await col('pending_agent_deletes');
+              const pending = await pendingCol.find({ device_id: deviceId }).toArray();
+              for (const item of pending) {
+                if (!isDeviceConnected(deviceId)) break;
+                try {
+                  await sendDeviceRpc(deviceId, {
+                    type: MSG.DELETE_FILE,
+                    volumeKey: item.volume_key || 'internal',
+                    path: item.path,
+                  });
+                  await pendingCol.deleteOne({ id: item.id });
+                } catch {
+                  // Keep in queue for next reconnect if Agent failed or disconnected
+                }
+              }
+            } catch { /* ignore */ }
+          });
+
           if (Array.isArray(volumes)) {
             const check = validateStorageVolumes(volumes);
             if (check.valid) {

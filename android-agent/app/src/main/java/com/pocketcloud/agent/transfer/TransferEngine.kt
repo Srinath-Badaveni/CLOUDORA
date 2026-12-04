@@ -447,7 +447,15 @@ class TransferEngine(
     ) {
         prunePlainStreamCache()
         val adapter = adapters[volumeKey] ?: throw IllegalArgumentException("Unknown volume: $volumeKey")
-        val (doc, _) = adapter.openFileInputStream(relPath)
+        val doc = runCatching { adapter.openFileInputStream(relPath).also { it.second.close() }.first }
+            .getOrElse {
+                if (fileId.isNotBlank()) {
+                    adapter.openVaultFileInputStream(fileId)?.also { it.second.close() }?.first
+                        ?: throw it
+                } else {
+                    throw it
+                }
+            }
         val effectiveChunk = chunkSize.coerceIn(64 * 1024, 512 * 1024)
 
         var transitKey: ByteArray? = null
@@ -478,7 +486,14 @@ class TransferEngine(
                     if (!cachedPlain.exists() || cachedPlain.length() <= 0L) {
                         val tmp = File(plainDir, "${cachedPlain.name}.${System.nanoTime()}.tmp")
                         try {
-                            val (_, cipherStream) = adapter.openFileInputStream(relPath)
+                            val (_, cipherStream) = runCatching { adapter.openFileInputStream(relPath) }
+                                .getOrElse {
+                                    if (fileId.isNotBlank()) {
+                                        adapter.openVaultFileInputStream(fileId) ?: throw it
+                                    } else {
+                                        throw it
+                                    }
+                                }
                             cipherStream.use { cIn ->
                                 FileOutputStream(tmp).use { pOut ->
                                     LocalVaultCrypto.decryptCldeWithFekToStream(

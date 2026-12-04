@@ -192,7 +192,7 @@ class E2eeVideoStreamProxy(
                     val formatted = when {
                         msg.contains("ENCRYPTED_STREAM_TRUNCATED") -> "Encrypted stream was truncated"
                         msg.contains("INVALID_FRAME_LENGTH") -> "Invalid encrypted frame length"
-                        msg.contains("authentication failed", ignoreCase = true) -> "Decryption failed: integrity check failed"
+                        msg.contains("authentication failed", ignoreCase = true) -> "Decryption failed ($msg)"
                         e is java.io.IOException -> "Network transfer interrupted ($msg)"
                         else -> msg
                     }

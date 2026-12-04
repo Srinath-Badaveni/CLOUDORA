@@ -197,6 +197,60 @@ object LocalVaultCrypto {
         }
     }
 
+    fun decryptV2FileStream(
+        vrk: ByteArray,
+        wrappedFekB64: String,
+        fileId: String,
+        keyVersion: Int,
+        cipherIn: InputStream,
+        plainOut: OutputStream,
+    ) {
+        val wrapKey = deriveSubkey(vrk, 4L, "CLDRFEKW")
+        val fek = try {
+            aeadDecrypt(wrapKey, wrappedFekB64, "fek:$fileId:v$keyVersion")
+        } finally {
+            wrapKey.fill(0)
+        }
+        try {
+            val npub = AEAD.XCHACHA20POLY1305_IETF_NPUBBYTES
+            val overhead = npub + AEAD.XCHACHA20POLY1305_IETF_ABYTES
+            val maxCipherChunk = (1024 * 1024) + overhead
+            val buf = ByteArray(maxCipherChunk)
+            var chunkIdx = 0
+            while (true) {
+                var readTotal = 0
+                while (readTotal < buf.size) {
+                    val n = cipherIn.read(buf, readTotal, buf.size - readTotal)
+                    if (n < 0) break
+                    readTotal += n
+                }
+                if (readTotal <= 0) break
+                require(readTotal > overhead) { "Corrupt v2 chunk $chunkIdx ($readTotal bytes)" }
+                val nonce = buf.copyOfRange(0, npub)
+                val ct = buf.copyOfRange(npub, readTotal)
+                val plain = ByteArray(ct.size - AEAD.XCHACHA20POLY1305_IETF_ABYTES)
+                val plainLen = longArrayOf(0L)
+                val ad = "v2:$fileId:v$keyVersion:$chunkIdx".toByteArray(Charsets.UTF_8)
+                val ok = sodium.cryptoAeadXChaCha20Poly1305IetfDecrypt(
+                    plain,
+                    plainLen,
+                    null,
+                    ct,
+                    ct.size.toLong(),
+                    ad,
+                    ad.size.toLong(),
+                    nonce,
+                    fek,
+                )
+                check(ok) { "Authentication failed on v2 chunk $chunkIdx" }
+                plainOut.write(plain, 0, plainLen[0].toInt())
+                chunkIdx++
+            }
+        } finally {
+            fek.fill(0)
+        }
+    }
+
     data class BoxKeyPair(val publicKey: ByteArray, val secretKey: ByteArray, val publicKeyB64: String)
 
     fun generateBoxKeyPair(): BoxKeyPair {

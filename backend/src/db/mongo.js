@@ -86,6 +86,9 @@ function createInMemoryDb() {
             return { matchedCount: 0, modifiedCount: 0 };
           }
           if (update.$set) Object.assign(arr[idx], structuredClone(update.$set));
+          if (update.$unset) {
+            for (const k of Object.keys(update.$unset)) delete arr[idx][k];
+          }
           return { matchedCount: 1, modifiedCount: 1 };
         },
         updateMany: async (filter, update) => {
@@ -93,6 +96,9 @@ function createInMemoryDb() {
           for (const d of arr) {
             if (matchComplex(d, filter)) {
               if (update.$set) Object.assign(d, structuredClone(update.$set));
+              if (update.$unset) {
+                for (const k of Object.keys(update.$unset)) delete d[k];
+              }
               count++;
             }
           }

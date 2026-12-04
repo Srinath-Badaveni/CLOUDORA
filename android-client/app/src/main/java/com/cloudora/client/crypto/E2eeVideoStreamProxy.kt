@@ -37,6 +37,7 @@ class E2eeVideoStreamProxy(
     private val entryId: String,
     private val encryptionVersion: String,
     private val plainSize: Long,
+    private val quality: String = "standard",
 ) {
     private var serverSocket: ServerSocket? = null
     private val stopped = AtomicBoolean(false)
@@ -74,10 +75,12 @@ class E2eeVideoStreamProxy(
     private var resolvedStoragePath: String = path
     private var resolvedFileId: String = entryId
     private val promoted = AtomicBoolean(false)
+    private val partialPreview = AtomicBoolean(false)
 
     fun getWrittenBytes(): Long = writtenBytes.get()
     fun getTotalBytes(): Long = totalPlainSize.get()
     fun isUpstreamDone(): Boolean = upstreamDone.get()
+    fun isPartialPreview(): Boolean = partialPreview.get()
     fun getError(): String? = upstreamError.get()
 
     fun start(cacheDir: File, onCompleted: ((File) -> Unit)? = null): String {
@@ -129,11 +132,14 @@ class E2eeVideoStreamProxy(
                 // Hybrid e2ee-v2 mode: Head+Tail (~5 MB) from B2 + middle chunks staged by Redmi Agent -> B2
                 if (encryptionVersion == E2eeCrypto.E2EE_VERSION_V2 && entryId.isNotBlank()) {
                     val vrk = E2eeCrypto.activeVrk ?: throw IllegalStateException("Vault is locked")
-                    val plan = CloudApiClient.fetchB2StreamPlan(serverUrl, cookie, deviceId, volumeKey.ifBlank { "internal" }, entryId)
+                    val plan = CloudApiClient.fetchB2StreamPlan(serverUrl, cookie, deviceId, volumeKey.ifBlank { "internal" }, entryId, quality = quality)
                     b2KeyVersion = plan.optInt("keyVersion", 1)
+                    val isPreview = plan.optBoolean("isPreview", false)
+                    partialPreview.set(isPreview && plan.optBoolean("isPartialPreview", false))
+                    val htFileId = if (isPreview) "prev_$entryId" else entryId
                     b2Fek = E2eeCrypto.unwrapFekBytes(vrk, plan.getString("wrappedFek"), entryId, b2KeyVersion)
                     b2CipherSize = plan.optLong("cipherSize", 0L)
-                    val pSize = plan.optLong("plainSize", plainSize)
+                    val pSize = if (isPreview) -1L else plan.optLong("plainSize", plainSize)
                     if (pSize > 0L) {
                         totalPlainSize.set(pSize)
                         synchronized(fileWriteLock) {
@@ -141,6 +147,8 @@ class E2eeVideoStreamProxy(
                                 if (raf.length() < pSize) raf.setLength(pSize)
                             }
                         }
+                    } else if (isPreview) {
+                        totalPlainSize.set(-1L)
                     }
                     blockSize = plan.optInt("chunkPlainSize", E2eeCrypto.V2_PLAIN_CHUNK_SIZE)
                     val headTailUrl = plan.optString("headTailUrl", "")
@@ -156,7 +164,7 @@ class E2eeVideoStreamProxy(
                     b2Mode.set(true)
                     rangeMode.set(true)
 
-                    // 1. Fetch Head+Tail (~5 MB) directly from B2 -> instant <1s startup & moov atom
+                    // 1. Fetch 360p preview or Head+Tail directly from B2 -> instant <1s startup
                     if (headTailUrl.isNotBlank()) {
                         val htReq = Request.Builder().url(headTailUrl).build()
                         val htCall = CloudApiClient.streamHttp.newCall(htReq)
@@ -172,7 +180,7 @@ class E2eeVideoStreamProxy(
                                 val cLen = dis.readInt()
                                 val cBytes = ByteArray(cLen)
                                 dis.readFully(cBytes)
-                                val plain = E2eeCrypto.decryptV2Chunk(b2Fek!!, entryId, b2KeyVersion, cIdx, cBytes)
+                                val plain = E2eeCrypto.decryptV2Chunk(b2Fek!!, htFileId, b2KeyVersion, cIdx, cBytes)
                                 val writePos = cIdx.toLong() * blockSize
                                 synchronized(fileWriteLock) {
                                     RandomAccessFile(file, "rw").use { raf ->
@@ -184,6 +192,9 @@ class E2eeVideoStreamProxy(
                                 writtenBytes.addAndGet(plain.size.toLong())
                                 synchronized(dataLock) { dataLock.notifyAll() }
                             }
+                        }
+                        if (isPreview && !stopped.get()) {
+                            totalPlainSize.set(writtenBytes.get())
                         }
                     } else if (stageStatus == "agent_offline") {
                         throw IllegalStateException("Redmi Agent is offline (503)")
@@ -457,7 +468,7 @@ class E2eeVideoStreamProxy(
     }
 
     private fun checkAndPromoteFullFile(file: File) {
-        if (stopped.get() || upstreamError.get() != null || promoted.get()) return
+        if (stopped.get() || upstreamError.get() != null || promoted.get() || partialPreview.get()) return
         val total = totalPlainSize.get()
         if (total <= 0L) return
         val totalBlocks = ((total + blockSize - 1) / blockSize).toInt()
@@ -729,6 +740,12 @@ class E2eeVideoStreamProxy(
             activeCall = null
             runCatching { serverSocket?.close() }
             serverSocket = null
+            if (b2UsedStaging && entryId.isNotBlank()) {
+                b2UsedStaging = false
+                thread(isDaemon = true) {
+                    CloudApiClient.notifyB2StageDone(serverUrl, cookie, deviceId, volumeKey.ifBlank { "internal" }, entryId)
+                }
+            }
             transitKey?.fill(0)
             transitKey = null
             b2Fek?.fill(0)

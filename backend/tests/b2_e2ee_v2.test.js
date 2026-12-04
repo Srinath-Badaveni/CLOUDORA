@@ -230,8 +230,141 @@ async function runTests() {
     assert.equal(stageRpc.startByte, 4 * (plainChunk + 40));
     assert.equal(stageRpc.endByte, 9 * (plainChunk + 40) - 1);
 
+    // 8. Small video (<= 70 MB, all chunks in B2) returns stageStatus = 'not_needed'
+    await cacheCol.updateOne(
+      { id: `${paired.deviceId}:internal:vid_small_001` },
+      {
+        $set: {
+          id: `${paired.deviceId}:internal:vid_small_001`,
+          user_id: (await cacheCol.findOne({ entry_id: 'vid_v2_001' })).user_id,
+          device_id: paired.deviceId,
+          volume_key: 'internal',
+          entry_id: 'vid_small_001',
+          parent_id: 'root',
+          relative_path: '.cloudora-vault/vid_small_001.clde2',
+          storage_backend: 'hybrid',
+          b2_head_key: 'u/d/vid_small_001.ht.clde2',
+          b2_head_size: 4 * 1024 * 1024,
+          b2_head_chunks: 4,
+          b2_tail_chunk_index: -1,
+          size: 4 * (plainChunk + 40),
+          plain_size: 4 * plainChunk,
+          chunk_size: plainChunk,
+          encryption_version: 'e2ee-v2',
+          key_version: 1,
+          wrapped_fek: 'wfek_small',
+          encrypted_meta: 'emeta_small',
+          cached_at: new Date(),
+        },
+      },
+      { upsert: true }
+    );
+    const smallPlanRes = await fetch(
+      `${baseUrl}/api/transfers/b2/stream-plan?deviceId=${paired.deviceId}&volumeKey=internal&fileId=vid_small_001`,
+      { headers: { Cookie: cookie } }
+    );
+    assert.equal(smallPlanRes.status, 200);
+    const smallPlan = await smallPlanRes.json();
+    assert.equal(smallPlan.stageStatus, 'not_needed');
+
+    // 9. 360p Preview (isPreview: true): quality=standard serves B2 preview without staging, quality=original stages full original from chunk 0
+    await cacheCol.updateOne(
+      { id: `${paired.deviceId}:internal:vid_prev_001` },
+      {
+        $set: {
+          id: `${paired.deviceId}:internal:vid_prev_001`,
+          user_id: (await cacheCol.findOne({ entry_id: 'vid_v2_001' })).user_id,
+          device_id: paired.deviceId,
+          volume_key: 'internal',
+          entry_id: 'vid_prev_001',
+          parent_id: 'root',
+          relative_path: '.cloudora-vault/vid_prev_001.clde2',
+          storage_backend: 'agent',
+          is_dir: false,
+          size: cipherSize,
+          plain_size: plainSize,
+          chunk_size: plainChunk,
+          encryption_version: 'e2ee-v2',
+          key_version: 1,
+          wrapped_fek: 'wfek_prev',
+          encrypted_meta: 'emeta_prev',
+          cached_at: new Date(),
+        },
+      },
+      { upsert: true }
+    );
+    const prevComp = await fetch(`${baseUrl}/api/transfers/b2/headtail-complete`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', Cookie: cookie },
+      body: JSON.stringify({
+        deviceId: paired.deviceId,
+        volumeKey: 'internal',
+        fileId: 'vid_prev_001',
+        headKey: 'u/d/vid_prev_001.ht.clde2',
+        headSize: 3 * (plainChunk + 40),
+        headChunkCount: 3,
+        tailChunkIndex: -1,
+        isPreview: true,
+        isPartialPreview: true,
+      }),
+    });
+    assert.equal(prevComp.status, 200);
+
+    const stdPlanRes = await fetch(
+      `${baseUrl}/api/transfers/b2/stream-plan?deviceId=${paired.deviceId}&volumeKey=internal&fileId=vid_prev_001&quality=standard`,
+      { headers: { Cookie: cookie } }
+    );
+    assert.equal(stdPlanRes.status, 200);
+    const stdPlan = await stdPlanRes.json();
+    assert.equal(stdPlan.isPreview, true);
+    assert.equal(stdPlan.isPartialPreview, true);
+    assert.equal(stdPlan.stageStatus, 'not_needed');
+
+    const contStageRpcP = new Promise((resolve) => {
+      ws.on('message', function onM(raw, isBin) {
+        if (isBin) return;
+        const m = JSON.parse(raw.toString('utf8'));
+        if (m.type === MSG.STAGE_TO_B2 && m.fileId === 'vid_prev_001') { ws.off('message', onM); resolve(m); }
+      });
+    });
+    const contPlanRes = await fetch(
+      `${baseUrl}/api/transfers/b2/stream-plan?deviceId=${paired.deviceId}&volumeKey=internal&fileId=vid_prev_001&quality=standard&mode=continue`,
+      { headers: { Cookie: cookie } }
+    );
+    assert.equal(contPlanRes.status, 200);
+    const contPlan = await contPlanRes.json();
+    assert.equal(contPlan.isPreview, false);
+    assert.equal(contPlan.stageStatus, 'staging');
+    assert.equal(contPlan.stageStartChunk, 0);
+    assert.equal(contPlan.stageEndChunk, 9);
+    const contStageRpc = await contStageRpcP;
+    assert.equal(contStageRpc.startByte, 0);
+
+    // Clear stage timestamp so quality=original also triggers fresh STAGE_TO_B2
+    await cacheCol.updateOne({ entry_id: 'vid_prev_001' }, { $unset: { b2_stage_key: '', b2_stage_at: '' } });
+
+    const origStageRpcP = new Promise((resolve) => {
+      ws.on('message', function onM(raw, isBin) {
+        if (isBin) return;
+        const m = JSON.parse(raw.toString('utf8'));
+        if (m.type === MSG.STAGE_TO_B2 && m.fileId === 'vid_prev_001') { ws.off('message', onM); resolve(m); }
+      });
+    });
+    const origPlanRes = await fetch(
+      `${baseUrl}/api/transfers/b2/stream-plan?deviceId=${paired.deviceId}&volumeKey=internal&fileId=vid_prev_001&quality=original`,
+      { headers: { Cookie: cookie } }
+    );
+    assert.equal(origPlanRes.status, 200);
+    const origPlan = await origPlanRes.json();
+    assert.equal(origPlan.isPreview, false);
+    assert.equal(origPlan.stageStatus, 'staging');
+    assert.equal(origPlan.stageStartChunk, 0);
+    assert.equal(origPlan.stageEndChunk, 9);
+    const origStageRpc = await origStageRpcP;
+    assert.equal(origStageRpc.startByte, 0);
+
     ws.terminate();
-    console.log('✅ All 8 Backblaze B2, Hybrid Head/Tail & Unified Auto-Pair Tests PASSED!');
+    console.log('✅ All 10 Backblaze B2, Hybrid 1-min Preview/Original & Unified Auto-Pair Tests PASSED!');
   } finally {
     await shutdown();
   }

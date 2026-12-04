@@ -63,6 +63,7 @@ class MainActivity : ComponentActivity() {
     private lateinit var prefs: ClientPrefs
     private var folderVersion by mutableIntStateOf(0)
     private var pendingDownloadEntry: RemoteEntryDto? = null
+    private var pendingDownloadQuality: String = "original"
     private var pendingUploadTarget: Triple<String, String, String>? = null
     private var onUploadCompleteCallback: (() -> Unit)? = null
     private var uploadBannerState by mutableStateOf<String?>(null)
@@ -391,6 +392,8 @@ class MainActivity : ComponentActivity() {
     ) { destUri: Uri? ->
         val entry = pendingDownloadEntry ?: return@registerForActivityResult
         pendingDownloadEntry = null
+        val quality = pendingDownloadQuality
+        pendingDownloadQuality = "original"
         val cookie = prefs.getCookie() ?: return@registerForActivityResult
         val devId = prefs.getTargetDevice()
         if (destUri != null && devId.isNotBlank()) {
@@ -405,6 +408,7 @@ class MainActivity : ComponentActivity() {
                     destUri,
                     entryId = entry.entryId,
                     encryptionVersion = entry.encryptionVersion,
+                    quality = quality,
                 )
             }
         }
@@ -873,21 +877,53 @@ class MainActivity : ComponentActivity() {
                 downloadPrompt?.let { entry ->
                     val savedDirUri = prefs.getDownloadFolderUri()
                     val savedDirName = savedDirUri?.let { DocumentFile.fromTreeUri(this@MainActivity, it)?.name }
+                    val isVideo = entry.mimeType?.startsWith("video/") == true ||
+                        entry.name.substringAfterLast('.', "").lowercase() in setOf("mp4", "mkv", "mov", "webm", "avi", "m4v", "3gp")
+                    var selectedQuality by remember(entry.entryId, entry.relativePath) { mutableStateOf("original") }
                     AlertDialog(
                         onDismissRequest = { downloadPrompt = null },
                         containerColor = palette.surface,
                         title = { Text("Save File") },
                         text = {
-                            Text(
-                                if (savedDirName != null) "Save \"${entry.name}\" into \"$savedDirName\"?"
-                                else "Choose where to save \"${entry.name}\" on your phone."
-                            )
+                            Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                                Text(
+                                    if (savedDirName != null) "Save \"${entry.name}\" into \"$savedDirName\"?"
+                                    else "Choose where to save \"${entry.name}\" on your phone."
+                                )
+                                if (isVideo) {
+                                    Text(
+                                        "Download Quality",
+                                        style = MaterialTheme.typography.labelMedium,
+                                        fontWeight = FontWeight.SemiBold,
+                                        color = palette.textSecondary,
+                                    )
+                                    Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                                        FilterChip(
+                                            selected = selectedQuality == "standard",
+                                            onClick = { selectedQuality = "standard" },
+                                            label = { Text("Standard (360p B2, Fast)") },
+                                        )
+                                        FilterChip(
+                                            selected = selectedQuality == "original",
+                                            onClick = { selectedQuality = "original" },
+                                            label = { Text("Original (Agent, Full Quality)") },
+                                        )
+                                    }
+                                    Text(
+                                        if (selectedQuality == "standard") "Downloads the cached B2 preview without waking your Agent."
+                                        else "Fetches the full original E2EE file from your Agent (stages via B2 if needed).",
+                                        style = MaterialTheme.typography.bodySmall,
+                                        color = palette.textSecondary,
+                                    )
+                                }
+                            }
                         },
                         confirmButton = {
                             CloudoraButton(
                                 text = if (savedDirName != null) "Save to $savedDirName" else "Choose Folder...",
                                 height = 42.dp,
                                 onClick = {
+                                    val chosenQuality = if (isVideo) selectedQuality else "original"
                                     downloadPrompt = null
                                     val ck = cookie ?: return@CloudoraButton
                                     if (savedDirUri != null) {
@@ -905,12 +941,14 @@ class MainActivity : ComponentActivity() {
                                                     doc.uri,
                                                     entryId = entry.entryId,
                                                     encryptionVersion = entry.encryptionVersion,
+                                                    quality = chosenQuality,
                                                 )
                                             }
                                             return@CloudoraButton
                                         }
                                     }
                                     pendingDownloadEntry = entry
+                                    pendingDownloadQuality = chosenQuality
                                     saveDownloadPicker.launch(entry.name)
                                 },
                             )

@@ -1565,13 +1565,16 @@ private fun ClientStreamingVideoPlayer(
 ) {
     val context = androidx.compose.ui.platform.LocalContext.current
     var retryNonce by remember(entry.entryId, entry.relativePath) { mutableIntStateOf(0) }
+    var loadFullVideo by remember(entry.entryId, entry.relativePath) { mutableStateOf(false) }
+    var initialSeekMs by remember(entry.entryId, entry.relativePath) { mutableIntStateOf(0) }
+    var isPartialPreview by remember(entry.entryId, entry.relativePath, retryNonce) { mutableStateOf(false) }
     var cachedFilePath by remember(entry.entryId, entry.relativePath, retryNonce) { mutableStateOf<String?>(null) }
     var streamUrl by remember(entry.entryId, entry.relativePath, retryNonce) { mutableStateOf<String?>(null) }
     var bufferedBytes by remember(entry.entryId, entry.relativePath, retryNonce) { mutableLongStateOf(0L) }
     var streamError by remember(entry.entryId, entry.relativePath, retryNonce) { mutableStateOf<String?>(null) }
     var waitingForComplete by remember(entry.entryId, entry.relativePath, retryNonce) { mutableStateOf(false) }
 
-    val proxy = remember(entry.entryId, entry.relativePath, serverUrl, cookie, deviceId, retryNonce) {
+    val proxy = remember(entry.entryId, entry.relativePath, serverUrl, cookie, deviceId, retryNonce, loadFullVideo) {
         com.cloudora.client.crypto.E2eeVideoStreamProxy(
             serverUrl = serverUrl,
             cookie = cookie,
@@ -1581,6 +1584,7 @@ private fun ClientStreamingVideoPlayer(
             entryId = entry.entryId,
             encryptionVersion = entry.encryptionVersion,
             plainSize = entry.size,
+            quality = if (loadFullVideo) "original" else "standard",
         )
     }
 
@@ -1613,6 +1617,7 @@ private fun ClientStreamingVideoPlayer(
                 break
             }
             bufferedBytes = proxy.getWrittenBytes()
+            if (proxy.isPartialPreview()) isPartialPreview = true
             if (proxy.isUpstreamDone() && bufferedBytes == 0L) {
                 streamError = "Video stream returned no data"
                 break
@@ -1673,17 +1678,49 @@ private fun ClientStreamingVideoPlayer(
             }
         }
         activeUrl != null && bufferedBytes > 0L && !waitingForComplete -> {
-            key(activeUrl) {
-                ClientVideoPlayer(
-                    filePath = activeUrl,
-                    onPlaybackError = {
-                        if (!proxy.isUpstreamDone()) {
-                            waitingForComplete = true
-                        } else {
-                            streamError = it
-                        }
-                    },
-                )
+            Box(modifier = Modifier.fillMaxSize()) {
+                key(activeUrl) {
+                    ClientVideoPlayer(
+                        filePath = activeUrl,
+                        initialSeekMs = initialSeekMs,
+                        onCompleted = {
+                            if (isPartialPreview && !loadFullVideo) {
+                                initialSeekMs = 60_000
+                                loadFullVideo = true
+                                retryNonce++
+                            }
+                        },
+                        onPlaybackError = {
+                            if (!proxy.isUpstreamDone()) {
+                                waitingForComplete = true
+                            } else {
+                                streamError = it
+                            }
+                        },
+                    )
+                }
+                if (isPartialPreview && !loadFullVideo) {
+                    Surface(
+                        onClick = {
+                            initialSeekMs = 0
+                            loadFullVideo = true
+                            retryNonce++
+                        },
+                        shape = RoundedCornerShape(999.dp),
+                        color = Color.Black.copy(alpha = 0.72f),
+                        modifier = Modifier
+                            .align(Alignment.TopCenter)
+                            .statusBarsPadding()
+                            .padding(top = 56.dp),
+                    ) {
+                        Text(
+                            text = "1-min 360p preview • Watch Full Video",
+                            color = Color.White,
+                            style = MaterialTheme.typography.labelMedium,
+                            modifier = Modifier.padding(horizontal = 14.dp, vertical = 7.dp),
+                        )
+                    }
+                }
             }
         }
         else -> {
@@ -1711,6 +1748,8 @@ private fun ClientStreamingVideoPlayer(
 @Composable
 private fun ClientVideoPlayer(
     filePath: String,
+    initialSeekMs: Int = 0,
+    onCompleted: (() -> Unit)? = null,
     onPlaybackError: ((String) -> Unit)? = null,
 ) {
     var videoViewRef by remember(filePath) { mutableStateOf<VideoView?>(null) }
@@ -1759,6 +1798,9 @@ private fun ClientVideoPlayer(
                             mp.isLooping = false
                             durationMs = mp.duration.coerceAtLeast(0)
                             isPrepared = true
+                            if (initialSeekMs > 0 && initialSeekMs < durationMs) {
+                                seekTo(initialSeekMs)
+                            }
                             start()
                             isPlaying = true
                         }
@@ -1766,6 +1808,7 @@ private fun ClientVideoPlayer(
                             isPlaying = false
                             currentMs = durationMs
                             showControls = true
+                            onCompleted?.invoke()
                         }
                         setOnErrorListener { _, what, extra ->
                             onPlaybackError?.invoke("MediaPlayer error ($what/$extra)")

@@ -87,6 +87,7 @@ data class VaultFileEntry(
     val wrappedFek: String,
     val streamHeader: String,
     val keyVersion: Int,
+    val encryptionVersion: String = "e2ee-v1",
 )
 
 /**
@@ -204,15 +205,26 @@ fun LocalVaultScreen(
                 val (_, cipherIn) = opened
                 cipherIn.use { input ->
                     context.contentResolver.openOutputStream(destUri)?.use { output ->
-                        LocalVaultCrypto.decryptFileStream(
-                            vrk = activeVrk,
-                            wrappedFekB64 = target.wrappedFek,
-                            streamHeaderB64 = target.streamHeader,
-                            fileId = target.entryId,
-                            keyVersion = target.keyVersion,
-                            cipherIn = input,
-                            plainOut = output,
-                        )
+                        if (target.encryptionVersion == "e2ee-v2") {
+                            LocalVaultCrypto.decryptV2FileStream(
+                                vrk = activeVrk,
+                                wrappedFekB64 = target.wrappedFek,
+                                fileId = target.entryId,
+                                keyVersion = target.keyVersion,
+                                cipherIn = input,
+                                plainOut = output,
+                            )
+                        } else {
+                            LocalVaultCrypto.decryptFileStream(
+                                vrk = activeVrk,
+                                wrappedFekB64 = target.wrappedFek,
+                                streamHeaderB64 = target.streamHeader,
+                                fileId = target.entryId,
+                                keyVersion = target.keyVersion,
+                                cipherIn = input,
+                                plainOut = output,
+                            )
+                        }
                     } ?: throw IllegalStateException("Cannot open destination file")
                 }
             }.onSuccess {
@@ -252,15 +264,26 @@ fun LocalVaultScreen(
             val (_, cipherIn) = opened
             cipherIn.use { input ->
                 outFile.outputStream().use { output ->
-                    LocalVaultCrypto.decryptFileStream(
-                        vrk = activeVrk,
-                        wrappedFekB64 = item.wrappedFek,
-                        streamHeaderB64 = item.streamHeader,
-                        fileId = item.entryId,
-                        keyVersion = item.keyVersion,
-                        cipherIn = input,
-                        plainOut = output,
-                    )
+                    if (item.encryptionVersion == "e2ee-v2") {
+                        LocalVaultCrypto.decryptV2FileStream(
+                            vrk = activeVrk,
+                            wrappedFekB64 = item.wrappedFek,
+                            fileId = item.entryId,
+                            keyVersion = item.keyVersion,
+                            cipherIn = input,
+                            plainOut = output,
+                        )
+                    } else {
+                        LocalVaultCrypto.decryptFileStream(
+                            vrk = activeVrk,
+                            wrappedFekB64 = item.wrappedFek,
+                            streamHeaderB64 = item.streamHeader,
+                            fileId = item.entryId,
+                            keyVersion = item.keyVersion,
+                            cipherIn = input,
+                            plainOut = output,
+                        )
+                    }
                 }
             }
             outFile
@@ -373,14 +396,15 @@ fun LocalVaultScreen(
                 val parsed = mutableListOf<VaultFileEntry>()
                 for (i in 0 until arr.length()) {
                     val e = arr.getJSONObject(i)
-                    if (e.optString("encryptionVersion") !in setOf("e2ee-v1", "e2ee-v2")) continue
+                    val encVer = e.optString("encryptionVersion", "e2ee-v1")
+                    if (encVer !in setOf("e2ee-v1", "e2ee-v2")) continue
                     val isDir = e.optBoolean("isDir", false)
                     val entryId = e.optString("entryId", "")
                     val encMeta = e.optString("encryptedMeta", "")
                     val wFek = e.optString("wrappedFek", "")
                     val sHdr = e.optString("streamHeader", "")
                     if (entryId.isBlank() || encMeta.isBlank()) continue
-                    if (!isDir && (wFek.isBlank() || sHdr.isBlank())) continue
+                    if (!isDir && (wFek.isBlank() || (encVer == "e2ee-v1" && sHdr.isBlank()))) continue
                     val meta = runCatching { LocalVaultCrypto.decryptMetadata(activeVrk, encMeta, entryId) }.getOrNull() ?: continue
                     val rel = meta.optString("relativePath", entryId).trim('/')
                     val pPath = meta.optString(
@@ -404,6 +428,7 @@ fun LocalVaultScreen(
                             wrappedFek = wFek,
                             streamHeader = sHdr,
                             keyVersion = e.optInt("keyVersion", 1),
+                            encryptionVersion = encVer,
                         )
                     )
                 }

@@ -611,9 +611,10 @@ object CloudApiClient {
         deviceId: String,
         volumeKey: String,
         fileId: String,
+        quality: String = "standard",
     ): JSONObject {
         val base = serverUrl.trim().trimEnd('/')
-        val url = "$base/api/transfers/b2/stream-plan?deviceId=${enc(deviceId)}&volumeKey=${enc(volumeKey)}&fileId=${enc(fileId)}"
+        val url = "$base/api/transfers/b2/stream-plan?deviceId=${enc(deviceId)}&volumeKey=${enc(volumeKey)}&fileId=${enc(fileId)}&quality=${enc(quality)}"
         val req = Request.Builder().url(url).header("Cookie", cookie).get().build()
         return http.newCall(req).execute().use { resp ->
             val raw = resp.body?.string() ?: "{}"
@@ -781,13 +782,16 @@ object CloudApiClient {
         destUri: Uri,
         entryId: String = "",
         encryptionVersion: String = "legacy",
+        quality: String = "original",
     ): Result<Long> {
         if (encryptionVersion == "e2ee-v2" && entryId.isNotBlank()) {
             return runCatching {
                 val vrk = com.cloudora.client.crypto.E2eeCrypto.activeVrk
                     ?: throw IllegalStateException("E2EE Vault locked: unlock your vault to download")
-                val plan = fetchB2StreamPlan(serverUrl, cookie, deviceId, volumeKey, entryId)
+                val plan = fetchB2StreamPlan(serverUrl, cookie, deviceId, volumeKey, entryId, quality)
                 val kVer = plan.optInt("keyVersion", 1)
+                val isPreview = plan.optBoolean("isPreview", false)
+                val htFileId = if (isPreview) "prev_$entryId" else entryId
                 val fek = com.cloudora.client.crypto.E2eeCrypto.unwrapFekBytes(vrk, plan.getString("wrappedFek"), entryId, kVer)
                 val headTailUrl = plan.optString("headTailUrl", "")
                 val stageUrl = plan.optString("stageUrl", "")
@@ -808,7 +812,7 @@ object CloudApiClient {
                                 val cLen = dis.readInt()
                                 val cBytes = ByteArray(cLen)
                                 dis.readFully(cBytes)
-                                headMap[cIdx] = com.cloudora.client.crypto.E2eeCrypto.decryptV2Chunk(fek, entryId, kVer, cIdx, cBytes)
+                                headMap[cIdx] = com.cloudora.client.crypto.E2eeCrypto.decryptV2Chunk(fek, htFileId, kVer, cIdx, cBytes)
                             }
                         }
                     }
@@ -1053,6 +1057,7 @@ object CloudApiClient {
 
             val headChunks = mutableListOf<Pair<Int, ByteArray>>()
             var tailChunk: Pair<Int, ByteArray>? = null
+            val keepFullInB2 = resolvedTotalSize <= 70L * 1024L * 1024L
 
             val buf = ByteArray(v2ChunkPlain)
             var v2ChunkIdx = 0
@@ -1113,7 +1118,7 @@ object CloudApiClient {
                         plain = buf,
                         plainLen = readTotal,
                     )
-                    if (v2ChunkIdx < 4) {
+                    if (keepFullInB2 || v2ChunkIdx < 4) {
                         headChunks.add(v2ChunkIdx to ct)
                     } else {
                         tailChunk = v2ChunkIdx to ct
@@ -1140,13 +1145,59 @@ object CloudApiClient {
                 j.optString("sha256", fileSha256)
             }
 
-            // Upload ONLY Head+Tail (~5 MB max) to Backblaze B2 if enabled
+            // Upload 360p preview (if <= 70 MiB) or Head+Tail (~5 MB) to Backblaze B2 if enabled
             val b2Status = getB2Status(base, cookie)
             if (b2Status.first && headChunks.isNotEmpty()) {
                 runCatching {
-                    val items = mutableListOf<Pair<Int, ByteArray>>().apply {
-                        addAll(headChunks)
-                        tailChunk?.let { add(it) }
+                    val previewTmp = java.io.File(context.cacheDir, "prev_${fileId}.mp4")
+                    var uploadIsPreview = false
+                    var previewChunkCount = 0
+                    val durationMs = com.cloudora.client.crypto.VideoTranscoder.getVideoDurationMs(context, sourceUri)
+                    val isPartialPreview = durationMs > com.cloudora.client.crypto.VideoTranscoder.PREVIEW_CLIP_DURATION_MS
+                    val clipMs = if (isPartialPreview) com.cloudora.client.crypto.VideoTranscoder.PREVIEW_CLIP_DURATION_MS else 0L
+                    val items: List<Pair<Int, ByteArray>> = try {
+                        val transcoded = com.cloudora.client.crypto.VideoTranscoder.transcodeTo360p(
+                            context = context,
+                            sourceUri = sourceUri,
+                            outFile = previewTmp,
+                            maxDurationMs = clipMs,
+                        )
+                        if (transcoded && previewTmp.length() > 0L) {
+                            val list = mutableListOf<Pair<Int, ByteArray>>()
+                            val pBuf = ByteArray(v2ChunkPlain)
+                            var pIdx = 0
+                            previewTmp.inputStream().use { pIn ->
+                                while (true) {
+                                    var rTotal = 0
+                                    while (rTotal < pBuf.size) {
+                                        val n = pIn.read(pBuf, rTotal, pBuf.size - rTotal)
+                                        if (n < 0) break
+                                        rTotal += n
+                                    }
+                                    if (rTotal <= 0) break
+                                    val ct = com.cloudora.client.crypto.E2eeCrypto.encryptV2Chunk(
+                                        fek = fek,
+                                        fileId = "prev_$fileId",
+                                        keyVersion = keyVersion,
+                                        chunkIndex = pIdx,
+                                        plain = pBuf,
+                                        plainLen = rTotal,
+                                    )
+                                    list.add(pIdx to ct)
+                                    pIdx++
+                                }
+                            }
+                            uploadIsPreview = list.isNotEmpty()
+                            previewChunkCount = list.size
+                            list
+                        } else {
+                            mutableListOf<Pair<Int, ByteArray>>().apply {
+                                addAll(headChunks)
+                                tailChunk?.let { add(it) }
+                            }
+                        }
+                    } finally {
+                        runCatching { previewTmp.delete() }
                     }
                     val htBaos = java.io.ByteArrayOutputStream()
                     val dos = java.io.DataOutputStream(htBaos)
@@ -1165,6 +1216,7 @@ object CloudApiClient {
                         .post(
                             JSONObject().apply {
                                 put("deviceId", deviceId)
+                                put("volumeKey", cleanVolume)
                                 put("fileId", fileId)
                                 put("headTailSize", htBytes.size)
                             }.toString().toRequestBody("application/json".toMediaType())
@@ -1173,31 +1225,35 @@ object CloudApiClient {
                     val (headKey, headPutUrl) = http.newCall(htInitReq).execute().use { resp ->
                         val j = JSONObject(resp.body?.string() ?: "{}")
                         if (!resp.isSuccessful) throw IllegalStateException(j.optString("error", "HeadTail init failed"))
-                        j.getString("headKey") to j.getString("uploadUrl")
+                        j.getString("headKey") to j.optString("uploadUrl", "")
                     }
-                    val putHtReq = Request.Builder()
-                        .url(headPutUrl)
-                        .put(htBytes.toRequestBody("application/octet-stream".toMediaType()))
-                        .build()
-                    streamHttp.newCall(putHtReq).execute().use { resp ->
-                        if (!resp.isSuccessful) throw IllegalStateException("HeadTail PUT failed (${resp.code})")
+                    if (headPutUrl.isNotBlank()) {
+                        val putHtReq = Request.Builder()
+                            .url(headPutUrl)
+                            .put(htBytes.toRequestBody("application/octet-stream".toMediaType()))
+                            .build()
+                        streamHttp.newCall(putHtReq).execute().use { resp ->
+                            if (!resp.isSuccessful) throw IllegalStateException("HeadTail PUT failed (${resp.code})")
+                        }
+                        val htCompReq = Request.Builder()
+                            .url("$base/api/transfers/b2/headtail-complete")
+                            .header("Cookie", cookie)
+                            .post(
+                                JSONObject().apply {
+                                    put("deviceId", deviceId)
+                                    put("volumeKey", cleanVolume)
+                                    put("fileId", fileId)
+                                    put("headKey", headKey)
+                                    put("headSize", htBytes.size)
+                                    put("headChunkCount", if (uploadIsPreview) previewChunkCount else headChunks.size)
+                                    put("tailChunkIndex", if (uploadIsPreview) -1 else (tailChunk?.first ?: -1))
+                                    put("isPreview", uploadIsPreview)
+                                    put("isPartialPreview", uploadIsPreview && isPartialPreview)
+                                }.toString().toRequestBody("application/json".toMediaType())
+                            )
+                            .build()
+                        http.newCall(htCompReq).execute().close()
                     }
-                    val htCompReq = Request.Builder()
-                        .url("$base/api/transfers/b2/headtail-complete")
-                        .header("Cookie", cookie)
-                        .post(
-                            JSONObject().apply {
-                                put("deviceId", deviceId)
-                                put("volumeKey", cleanVolume)
-                                put("fileId", fileId)
-                                put("headKey", headKey)
-                                put("headSize", htBytes.size)
-                                put("headChunkCount", headChunks.size)
-                                put("tailChunkIndex", tailChunk?.first ?: -1)
-                            }.toString().toRequestBody("application/json".toMediaType())
-                        )
-                        .build()
-                    http.newCall(htCompReq).execute().close()
                 }
             }
 

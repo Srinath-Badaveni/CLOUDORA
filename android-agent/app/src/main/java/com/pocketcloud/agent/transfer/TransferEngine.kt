@@ -637,6 +637,71 @@ class TransferEngine(
         }
     }
 
+    fun stageCipherRangeToB2(
+        volumeKey: String,
+        relPath: String,
+        fileId: String,
+        uploadUrl: String,
+        startByte: Long,
+        endByte: Long,
+    ) {
+        val adapter = adapters[volumeKey] ?: throw IllegalArgumentException("Unknown volume: $volumeKey")
+        val doc = runCatching { adapter.openFileInputStream(relPath).also { it.second.close() }.first }
+            .getOrElse {
+                if (fileId.isNotBlank()) {
+                    adapter.openVaultFileInputStream(fileId)?.also { it.second.close() }?.first ?: throw it
+                } else {
+                    throw it
+                }
+            }
+        val fileLen = doc.length()
+        val safeStart = startByte.coerceIn(0L, fileLen)
+        val safeEnd = if (endByte < 0L || endByte >= fileLen) fileLen - 1L else endByte
+        val totalToSend = (safeEnd - safeStart + 1L).coerceAtLeast(0L)
+        if (totalToSend <= 0L) return
+
+        val client = okhttp3.OkHttpClient.Builder()
+            .connectTimeout(25, java.util.concurrent.TimeUnit.SECONDS)
+            .writeTimeout(180, java.util.concurrent.TimeUnit.SECONDS)
+            .readTimeout(120, java.util.concurrent.TimeUnit.SECONDS)
+            .build()
+
+        val body = object : okhttp3.RequestBody() {
+            override fun contentType() = null
+            override fun contentLength() = totalToSend
+            override fun writeTo(sink: okio.BufferedSink) {
+                val pfd = context.contentResolver.openFileDescriptor(doc.uri, "r")
+                    ?: throw IllegalStateException("Cannot open file descriptor")
+                pfd.use { fd ->
+                    FileInputStream(fd.fileDescriptor).use { fis ->
+                        val ch = fis.channel
+                        ch.position(safeStart)
+                        val buf = ByteArray(128 * 1024)
+                        val bb = ByteBuffer.wrap(buf)
+                        var remaining = totalToSend
+                        while (remaining > 0L) {
+                            bb.clear()
+                            val want = minOf(buf.size.toLong(), remaining).toInt()
+                            bb.limit(want)
+                            val n = ch.read(bb)
+                            if (n <= 0) break
+                            sink.write(buf, 0, n)
+                            remaining -= n
+                        }
+                        sink.flush()
+                    }
+                }
+            }
+        }
+
+        val req = okhttp3.Request.Builder().url(uploadUrl).put(body).build()
+        client.newCall(req).execute().use { resp ->
+            if (!resp.isSuccessful) {
+                throw IllegalStateException("B2 stage PUT failed (${resp.code})")
+            }
+        }
+    }
+
     private fun sha256Hex(bytes: ByteArray): String =
         MessageDigest.getInstance("SHA-256").digest(bytes).joinToString("") { "%02x".format(it) }
 }

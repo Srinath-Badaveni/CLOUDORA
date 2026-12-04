@@ -552,7 +552,7 @@ object CloudApiClient {
         return runCatching {
             val resolvedEntryId = when {
                 entryId.isNotBlank() -> entryId
-                encryptionVersion != "e2ee-v1" -> path.trim('/')
+                encryptionVersion !in setOf("e2ee-v1", "e2ee-v2") -> path.trim('/')
                 else -> {
                     val vrk = com.cloudora.client.crypto.E2eeCrypto.activeVrk
                         ?: throw IllegalStateException("E2EE Vault locked")
@@ -603,6 +603,45 @@ object CloudApiClient {
                 Pair("$base/api/share/${body.getString("token")}", body.getString("passcode"))
             }
         }
+    }
+
+    fun fetchB2StreamPlan(
+        serverUrl: String,
+        cookie: String,
+        deviceId: String,
+        volumeKey: String,
+        fileId: String,
+    ): JSONObject {
+        val base = serverUrl.trim().trimEnd('/')
+        val url = "$base/api/transfers/b2/stream-plan?deviceId=${enc(deviceId)}&volumeKey=${enc(volumeKey)}&fileId=${enc(fileId)}"
+        val req = Request.Builder().url(url).header("Cookie", cookie).get().build()
+        return http.newCall(req).execute().use { resp ->
+            val raw = resp.body?.string() ?: "{}"
+            val j = JSONObject(raw)
+            if (!resp.isSuccessful) throw IllegalStateException(j.optString("error", "Stream plan failed (${resp.code})"))
+            j
+        }
+    }
+
+    fun notifyB2StageDone(
+        serverUrl: String,
+        cookie: String,
+        deviceId: String,
+        volumeKey: String,
+        fileId: String,
+    ) {
+        val base = serverUrl.trim().trimEnd('/')
+        val payload = JSONObject().apply {
+            put("deviceId", deviceId)
+            put("volumeKey", volumeKey)
+            put("fileId", fileId)
+        }
+        val req = Request.Builder()
+            .url("$base/api/transfers/b2/stage-done")
+            .header("Cookie", cookie)
+            .post(payload.toString().toRequestBody("application/json".toMediaType()))
+            .build()
+        runCatching { http.newCall(req).execute().close() }
     }
 
     fun fetchThumbnailBytes(
@@ -747,38 +786,90 @@ object CloudApiClient {
             return runCatching {
                 val vrk = com.cloudora.client.crypto.E2eeCrypto.activeVrk
                     ?: throw IllegalStateException("E2EE Vault locked: unlock your vault to download")
-                val info = fetchB2DownloadInfo(serverUrl, cookie, deviceId, volumeKey, entryId)
-                val dlUrl = info.getString("downloadUrl")
-                val wrappedFek = info.getString("wrappedFek")
-                val kVer = info.optInt("keyVersion", 1)
-                val fek = com.cloudora.client.crypto.E2eeCrypto.unwrapFekBytes(vrk, wrappedFek, entryId, kVer)
+                val plan = fetchB2StreamPlan(serverUrl, cookie, deviceId, volumeKey, entryId)
+                val kVer = plan.optInt("keyVersion", 1)
+                val fek = com.cloudora.client.crypto.E2eeCrypto.unwrapFekBytes(vrk, plan.getString("wrappedFek"), entryId, kVer)
+                val headTailUrl = plan.optString("headTailUrl", "")
+                val stageUrl = plan.optString("stageUrl", "")
+                val stageStatus = plan.optString("stageStatus", "not_needed")
+                val stageStart = plan.optInt("stageStartChunk", 0).coerceAtLeast(0)
+                val totalChunks = plan.optInt("totalChunks", 1)
+
                 try {
-                    val req = Request.Builder().url(dlUrl).get().build()
-                    streamHttp.newCall(req).execute().use { resp ->
-                        if (!resp.isSuccessful) throw IllegalStateException("B2 download failed (${resp.code})")
-                        val body = resp.body ?: throw IllegalStateException("Empty B2 body")
-                        val buf = ByteArray(com.cloudora.client.crypto.E2eeCrypto.V2_CIPHER_CHUNK_SIZE)
-                        var idx = 0
-                        var totalPlain = 0L
-                        context.contentResolver.openOutputStream(destUri)?.use { out ->
-                            body.byteStream().use { input ->
-                                while (true) {
+                    val headMap = HashMap<Int, ByteArray>()
+                    if (headTailUrl.isNotBlank()) {
+                        val htReq = Request.Builder().url(headTailUrl).get().build()
+                        streamHttp.newCall(htReq).execute().use { resp ->
+                            if (!resp.isSuccessful) throw IllegalStateException("B2 Head+Tail failed (${resp.code})")
+                            val dis = java.io.DataInputStream(resp.body!!.byteStream())
+                            val count = dis.readInt()
+                            for (i in 0 until count) {
+                                val cIdx = dis.readInt()
+                                val cLen = dis.readInt()
+                                val cBytes = ByteArray(cLen)
+                                dis.readFully(cBytes)
+                                headMap[cIdx] = com.cloudora.client.crypto.E2eeCrypto.decryptV2Chunk(fek, entryId, kVer, cIdx, cBytes)
+                            }
+                        }
+                    }
+
+                    var totalPlain = 0L
+                    context.contentResolver.openOutputStream(destUri)?.use { out ->
+                        // Stream middle/staged chunks in order when needed
+                        var stageInput: java.io.InputStream? = null
+                        var stageResp: okhttp3.Response? = null
+                        var stageCurIdx = stageStart
+                        if (stageUrl.isNotBlank() && (headMap.size < totalChunks)) {
+                            if (stageStatus == "agent_offline") {
+                                throw IllegalStateException("Archived on Redmi Agent, which is offline")
+                            }
+                            var attempts = 0
+                            while (attempts < 45) {
+                                attempts++
+                                val sReq = Request.Builder().url(stageUrl).get().build()
+                                val r = streamHttp.newCall(sReq).execute()
+                                if (r.code == 404 && stageStatus == "staging" && attempts < 45) {
+                                    r.close()
+                                    Thread.sleep(1000)
+                                    continue
+                                }
+                                if (!r.isSuccessful) {
+                                    val c = r.code
+                                    r.close()
+                                    throw IllegalStateException("B2 download failed ($c)")
+                                }
+                                stageResp = r
+                                stageInput = r.body?.byteStream()
+                                break
+                            }
+                        }
+                        try {
+                            val buf = ByteArray(com.cloudora.client.crypto.E2eeCrypto.V2_CIPHER_CHUNK_SIZE)
+                            for (idx in 0 until totalChunks) {
+                                val plain = headMap[idx] ?: run {
+                                    val sIn = stageInput ?: throw IllegalStateException("Missing stage stream at chunk $idx")
                                     var readTotal = 0
                                     while (readTotal < buf.size) {
-                                        val n = input.read(buf, readTotal, buf.size - readTotal)
+                                        val n = sIn.read(buf, readTotal, buf.size - readTotal)
                                         if (n < 0) break
                                         readTotal += n
                                     }
-                                    if (readTotal <= 0) break
-                                    val plain = com.cloudora.client.crypto.E2eeCrypto.decryptV2Chunk(fek, entryId, kVer, idx, buf, readTotal)
-                                    out.write(plain)
-                                    totalPlain += plain.size
-                                    idx++
+                                    if (readTotal <= 0) throw IllegalStateException("Truncated stage stream at chunk $idx")
+                                    stageCurIdx++
+                                    com.cloudora.client.crypto.E2eeCrypto.decryptV2Chunk(fek, entryId, kVer, idx, buf, readTotal)
                                 }
+                                out.write(plain)
+                                totalPlain += plain.size
                             }
-                        } ?: throw IllegalStateException("Cannot write destination file")
-                        totalPlain
-                    }
+                        } finally {
+                            runCatching { stageInput?.close() }
+                            runCatching { stageResp?.close() }
+                            if (stageStatus == "staging") {
+                                notifyB2StageDone(serverUrl, cookie, deviceId, volumeKey, entryId)
+                            }
+                        }
+                    } ?: throw IllegalStateException("Cannot write destination file")
+                    totalPlain
                 } finally {
                     fek.fill(0)
                 }
@@ -925,102 +1016,199 @@ object CloudApiClient {
         )
         val wrappedFek = com.cloudora.client.crypto.E2eeCrypto.wrapFileKey(vrk, fek, fileId, keyVersion)
 
-        // If Backblaze B2 is configured on the server, upload e2ee-v2 (1 MiB independent chunks) directly to B2
-        val b2Status = getB2Status(base, cookie)
-        if (b2Status.first) {
+        // Videos use e2ee-v2 (1 MiB independent chunks) stored permanently on Redmi Agent,
+        // plus only a ~5 MB Head+Tail cache (chunks 0..3 + last chunk) in Backblaze B2 for <1s startup.
+        if (mimeCat == "video") {
             val v2ChunkPlain = com.cloudora.client.crypto.E2eeCrypto.V2_PLAIN_CHUNK_SIZE
             val v2NumChunks = if (resolvedTotalSize == 0L) 1L else (resolvedTotalSize + v2ChunkPlain - 1) / v2ChunkPlain
             val v2CipherSize = resolvedTotalSize + v2NumChunks * com.cloudora.client.crypto.E2eeCrypto.V2_OVERHEAD_BYTES
 
-            val initB2Json = JSONObject().apply {
-                put("deviceId", deviceId)
-                put("volumeKey", cleanVolume)
-                put("fileId", fileId)
-                put("totalSize", v2CipherSize)
-            }
-            val initB2Req = Request.Builder()
-                .url("$base/api/transfers/b2/upload-init")
-                .header("Cookie", cookie)
-                .post(initB2Json.toString().toRequestBody("application/json".toMediaType()))
-                .build()
-            val (objectKey, uploadUrl) = http.newCall(initB2Req).execute().use { resp ->
-                val j = JSONObject(resp.body?.string() ?: "{}")
-                if (!resp.isSuccessful) throw IllegalStateException(j.optString("error", "B2 init failed (${resp.code})"))
-                j.getString("objectKey") to j.getString("uploadUrl")
-            }
-
-            onProgress(0L, resolvedTotalSize)
-            val streamingBody = object : okhttp3.RequestBody() {
-                override fun contentType() = "application/octet-stream".toMediaType()
-                override fun contentLength() = v2CipherSize
-                override fun writeTo(sink: okio.BufferedSink) {
-                    val buf = ByteArray(v2ChunkPlain)
-                    var chunkIdx = 0
-                    var plainSent = 0L
-                    context.contentResolver.openInputStream(sourceUri)?.use { input ->
-                        while (true) {
-                            var readTotal = 0
-                            while (readTotal < buf.size) {
-                                val n = input.read(buf, readTotal, buf.size - readTotal)
-                                if (n < 0) break
-                                readTotal += n
-                            }
-                            if (readTotal <= 0) break
-                            val ct = com.cloudora.client.crypto.E2eeCrypto.encryptV2Chunk(
-                                fek = fek,
-                                fileId = fileId,
-                                keyVersion = keyVersion,
-                                chunkIndex = chunkIdx,
-                                plain = buf,
-                                plainLen = readTotal,
-                            )
-                            sink.write(ct)
-                            sink.flush()
-                            plainSent += readTotal
-                            chunkIdx++
-                            onProgress(plainSent, resolvedTotalSize)
-                        }
-                    } ?: throw IllegalStateException("Cannot read selected file")
-                }
-            }
-
-            val putReq = Request.Builder().url(uploadUrl).put(streamingBody).build()
-            streamHttp.newCall(putReq).execute().use { resp ->
-                if (!resp.isSuccessful) throw IllegalStateException("B2 upload failed (${resp.code})")
-            }
-
-            val compJson = JSONObject().apply {
+            val initJson = JSONObject().apply {
                 put("deviceId", deviceId)
                 put("volumeKey", cleanVolume)
                 put("fileId", fileId)
                 put("parentId", parentId)
-                put("objectKey", objectKey)
+                put("encryptionVersion", com.cloudora.client.crypto.E2eeCrypto.E2EE_VERSION_V2)
                 put("wrappedFek", wrappedFek)
+                put("streamHeader", "")
                 put("encryptedMeta", encryptedMeta)
                 put("keyVersion", keyVersion)
                 put("totalSize", v2CipherSize)
                 put("plainSize", resolvedTotalSize)
                 put("chunkSize", v2ChunkPlain)
             }
-            val compReq = Request.Builder()
-                .url("$base/api/transfers/b2/upload-complete")
+            val initReq = Request.Builder()
+                .url("$base/api/transfers/upload/init")
                 .header("Cookie", cookie)
-                .post(compJson.toString().toRequestBody("application/json".toMediaType()))
+                .post(initJson.toString().toRequestBody("application/json".toMediaType()))
                 .build()
-            http.newCall(compReq).execute().use { resp ->
-                val j = JSONObject(resp.body?.string() ?: "{}")
-                if (!resp.isSuccessful) throw IllegalStateException(j.optString("error", "B2 complete failed (${resp.code})"))
-            }
-
-            if (mimeCat == "image") {
-                runCatching {
-                    uploadEncryptedImageThumbnail(context, base, cookie, deviceId, cleanVolume, fileId, sourceUri, vrk)
+            val v2TransferId = withNetworkRetry {
+                http.newCall(initReq).execute().use { resp ->
+                    val body = JSONObject(resp.body?.string() ?: "{}")
+                    if (!resp.isSuccessful) throw IllegalStateException(body.optString("error", "Video upload init failed (${resp.code})"))
+                    body.getString("transferId")
                 }
             }
+            onProgress(0L, resolvedTotalSize)
+
+            val headChunks = mutableListOf<Pair<Int, ByteArray>>()
+            var tailChunk: Pair<Int, ByteArray>? = null
+
+            val buf = ByteArray(v2ChunkPlain)
+            var v2ChunkIdx = 0
+            var plainUploaded = 0L
+            var cipherOffset = 0L
+            var httpBatchIdx = 0
+            val batchOut = java.io.ByteArrayOutputStream()
+
+            fun flushBatchToAgent() {
+                if (batchOut.size() == 0) return
+                val batchBytes = batchOut.toByteArray()
+                batchOut.reset()
+                val chunkUrl = "$base/api/transfers/upload/chunk?transferId=${enc(v2TransferId)}&offset=$cipherOffset&chunkIndex=$httpBatchIdx"
+                val chunkReq = Request.Builder()
+                    .url(chunkUrl)
+                    .header("Cookie", cookie)
+                    .post(batchBytes.toRequestBody("application/octet-stream".toMediaType(), 0, batchBytes.size))
+                    .build()
+                var chunkErr: Throwable? = null
+                for (attempt in 0..2) {
+                    val ok = runCatching {
+                        http.newCall(chunkReq).execute().use { resp ->
+                            if (!resp.isSuccessful) {
+                                val raw = resp.body?.string().orEmpty()
+                                val msg = runCatching { JSONObject(raw).optString("error") }.getOrNull()?.takeIf { it.isNotBlank() }
+                                    ?: "Video chunk $httpBatchIdx failed (${resp.code})"
+                                if (resp.code in 400..499) throw IllegalStateException("NO_RETRY:$msg")
+                                throw IllegalStateException(msg)
+                            }
+                        }
+                    }
+                    if (ok.isSuccess) { chunkErr = null; break }
+                    val err = ok.exceptionOrNull()!!
+                    val rawMsg = err.message.orEmpty()
+                    if (rawMsg.startsWith("NO_RETRY:")) throw IllegalStateException(rawMsg.removePrefix("NO_RETRY:"))
+                    chunkErr = err
+                    if (attempt < 2) Thread.sleep(700L * (attempt + 1))
+                }
+                if (chunkErr != null) throw chunkErr
+                cipherOffset += batchBytes.size
+                httpBatchIdx++
+            }
+
+            context.contentResolver.openInputStream(sourceUri)?.use { input ->
+                while (true) {
+                    var readTotal = 0
+                    while (readTotal < buf.size) {
+                        val n = input.read(buf, readTotal, buf.size - readTotal)
+                        if (n < 0) break
+                        readTotal += n
+                    }
+                    if (readTotal <= 0) break
+                    val ct = com.cloudora.client.crypto.E2eeCrypto.encryptV2Chunk(
+                        fek = fek,
+                        fileId = fileId,
+                        keyVersion = keyVersion,
+                        chunkIndex = v2ChunkIdx,
+                        plain = buf,
+                        plainLen = readTotal,
+                    )
+                    if (v2ChunkIdx < 4) {
+                        headChunks.add(v2ChunkIdx to ct)
+                    } else {
+                        tailChunk = v2ChunkIdx to ct
+                    }
+                    batchOut.write(ct)
+                    plainUploaded += readTotal
+                    v2ChunkIdx++
+                    if (v2ChunkIdx % 4 == 0) {
+                        flushBatchToAgent()
+                    }
+                    onProgress(plainUploaded, resolvedTotalSize)
+                }
+                flushBatchToAgent()
+            } ?: throw IllegalStateException("Cannot read selected video")
+
+            val finishReq = Request.Builder()
+                .url("$base/api/transfers/upload/finish")
+                .header("Cookie", cookie)
+                .post(JSONObject().put("transferId", v2TransferId).toString().toRequestBody("application/json".toMediaType()))
+                .build()
+            val finishSha = http.newCall(finishReq).execute().use { resp ->
+                val j = JSONObject(resp.body?.string() ?: "{}")
+                if (!resp.isSuccessful) throw IllegalStateException(j.optString("error", "Video upload finish failed (${resp.code})"))
+                j.optString("sha256", fileSha256)
+            }
+
+            // Upload ONLY Head+Tail (~5 MB max) to Backblaze B2 if enabled
+            val b2Status = getB2Status(base, cookie)
+            if (b2Status.first && headChunks.isNotEmpty()) {
+                runCatching {
+                    val items = mutableListOf<Pair<Int, ByteArray>>().apply {
+                        addAll(headChunks)
+                        tailChunk?.let { add(it) }
+                    }
+                    val htBaos = java.io.ByteArrayOutputStream()
+                    val dos = java.io.DataOutputStream(htBaos)
+                    dos.writeInt(items.size)
+                    for ((idx, bytes) in items) {
+                        dos.writeInt(idx)
+                        dos.writeInt(bytes.size)
+                        dos.write(bytes)
+                    }
+                    dos.flush()
+                    val htBytes = htBaos.toByteArray()
+
+                    val htInitReq = Request.Builder()
+                        .url("$base/api/transfers/b2/headtail-init")
+                        .header("Cookie", cookie)
+                        .post(
+                            JSONObject().apply {
+                                put("deviceId", deviceId)
+                                put("fileId", fileId)
+                                put("headTailSize", htBytes.size)
+                            }.toString().toRequestBody("application/json".toMediaType())
+                        )
+                        .build()
+                    val (headKey, headPutUrl) = http.newCall(htInitReq).execute().use { resp ->
+                        val j = JSONObject(resp.body?.string() ?: "{}")
+                        if (!resp.isSuccessful) throw IllegalStateException(j.optString("error", "HeadTail init failed"))
+                        j.getString("headKey") to j.getString("uploadUrl")
+                    }
+                    val putHtReq = Request.Builder()
+                        .url(headPutUrl)
+                        .put(htBytes.toRequestBody("application/octet-stream".toMediaType()))
+                        .build()
+                    streamHttp.newCall(putHtReq).execute().use { resp ->
+                        if (!resp.isSuccessful) throw IllegalStateException("HeadTail PUT failed (${resp.code})")
+                    }
+                    val htCompReq = Request.Builder()
+                        .url("$base/api/transfers/b2/headtail-complete")
+                        .header("Cookie", cookie)
+                        .post(
+                            JSONObject().apply {
+                                put("deviceId", deviceId)
+                                put("volumeKey", cleanVolume)
+                                put("fileId", fileId)
+                                put("headKey", headKey)
+                                put("headSize", htBytes.size)
+                                put("headChunkCount", headChunks.size)
+                                put("tailChunkIndex", tailChunk?.first ?: -1)
+                            }.toString().toRequestBody("application/json".toMediaType())
+                        )
+                        .build()
+                    http.newCall(htCompReq).execute().close()
+                }
+            }
+
+            runCatching {
+                uploadEncryptedMediaThumbnail(context, base, cookie, deviceId, cleanVolume, fileId, sourceUri, vrk, isVideo = true)
+            }
+
             fek.fill(0)
             return@runCatching UploadOutcome(
                 resumedFromBytes = 0L,
-                sha256 = fileSha256,
+                sha256 = finishSha,
             )
         }
 
@@ -1176,7 +1364,7 @@ object CloudApiClient {
         }
         if (mimeCat == "image") {
             runCatching {
-                uploadEncryptedImageThumbnail(context, base, cookie, deviceId, cleanVolume, fileId, sourceUri, vrk)
+                uploadEncryptedMediaThumbnail(context, base, cookie, deviceId, cleanVolume, fileId, sourceUri, vrk, isVideo = false)
             }
         }
         if (transferKey != null && prefs != null) {
@@ -1202,7 +1390,7 @@ object CloudApiClient {
         }
     }
 
-    private fun uploadEncryptedImageThumbnail(
+    private fun uploadEncryptedMediaThumbnail(
         context: Context,
         base: String,
         cookie: String,
@@ -1211,19 +1399,31 @@ object CloudApiClient {
         fileId: String,
         sourceUri: Uri,
         vrk: ByteArray,
+        isVideo: Boolean,
     ) {
-        val opts = android.graphics.BitmapFactory.Options().apply { inJustDecodeBounds = true }
-        context.contentResolver.openInputStream(sourceUri)?.use {
-            android.graphics.BitmapFactory.decodeStream(it, null, opts)
-        }
-        var inSample = 1
-        while (opts.outWidth / inSample > 480 || opts.outHeight / inSample > 480) {
-            inSample *= 2
-        }
-        val decodeOpts = android.graphics.BitmapFactory.Options().apply { inSampleSize = inSample }
-        val bmp = context.contentResolver.openInputStream(sourceUri)?.use {
-            android.graphics.BitmapFactory.decodeStream(it, null, decodeOpts)
+        val bmp: android.graphics.Bitmap = if (isVideo) {
+            val mmr = android.media.MediaMetadataRetriever()
+            try {
+                mmr.setDataSource(context, sourceUri)
+                mmr.getFrameAtTime(1_000_000L) ?: mmr.frameAtTime
+            } finally {
+                runCatching { mmr.release() }
+            }
+        } else {
+            val opts = android.graphics.BitmapFactory.Options().apply { inJustDecodeBounds = true }
+            context.contentResolver.openInputStream(sourceUri)?.use {
+                android.graphics.BitmapFactory.decodeStream(it, null, opts)
+            }
+            var inSample = 1
+            while (opts.outWidth / inSample > 480 || opts.outHeight / inSample > 480) {
+                inSample *= 2
+            }
+            val decodeOpts = android.graphics.BitmapFactory.Options().apply { inSampleSize = inSample }
+            context.contentResolver.openInputStream(sourceUri)?.use {
+                android.graphics.BitmapFactory.decodeStream(it, null, decodeOpts)
+            }
         } ?: return
+
         val maxDim = 240
         val ratio = minOf(1f, maxDim.toFloat() / maxOf(bmp.width, bmp.height).coerceAtLeast(1))
         val nw = (bmp.width * ratio).toInt().coerceAtLeast(1)
@@ -1231,7 +1431,7 @@ object CloudApiClient {
         val scaled = android.graphics.Bitmap.createScaledBitmap(bmp, nw, nh, true)
         if (scaled != bmp) bmp.recycle()
         val baos = java.io.ByteArrayOutputStream()
-        scaled.compress(android.graphics.Bitmap.CompressFormat.JPEG, 72, baos)
+        scaled.compress(android.graphics.Bitmap.CompressFormat.JPEG, 70, baos)
         scaled.recycle()
         val encThumb = com.cloudora.client.crypto.E2eeCrypto.encryptThumbnail(vrk, baos.toByteArray(), fileId)
         val body = JSONObject().apply {

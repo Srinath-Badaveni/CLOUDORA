@@ -58,7 +58,7 @@ export interface FileEntry {
   modifiedAt: string;
   mimeCategory: string;
   available: boolean;
-  encryptionVersion?: 'e2ee-v1' | 'legacy';
+  encryptionVersion?: 'e2ee-v1' | 'e2ee-v2' | 'legacy';
   keyVersion?: number;
   wrappedFek?: string | null;
   streamHeader?: string | null;

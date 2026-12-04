@@ -504,6 +504,28 @@ class PocketCloudClient(
                 )
             }
 
+            Protocol.STAGE_TO_B2 -> {
+                scope.launch(Dispatchers.IO) {
+                    val reply = runCatching {
+                        transferEngine.stageCipherRangeToB2(
+                            volumeKey = msg.getString("volumeKey"),
+                            relPath = msg.optString("path", ""),
+                            fileId = msg.optString("fileId", ""),
+                            uploadUrl = msg.getString("uploadUrl"),
+                            startByte = msg.optLong("startByte", 0L),
+                            endByte = msg.optLong("endByte", -1L),
+                        )
+                        JSONObject().apply {
+                            put("protocolVersion", Protocol.VERSION)
+                            put("type", Protocol.STAGE_TO_B2_RESULT)
+                            put("requestId", requestId)
+                            put("status", "ok")
+                        }
+                    }.getOrElse { errorReply(Protocol.STAGE_TO_B2_RESULT, requestId, it) }
+                    ws.send(reply.toString())
+                }
+            }
+
             Protocol.DOWNLOAD_REQUEST -> {
                 val tid = msg.getString("transferId")
                 scope.launch(Dispatchers.IO) {

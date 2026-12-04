@@ -407,14 +407,21 @@ router.delete("/", requireAuth, async (req, res) => {
       return res.status(404).json({ error: "Entry not found" });
     }
 
-    if (existing.storage_backend === "b2" && existing.b2_object_key) {
-      await deleteB2Object(existing.b2_object_key);
-    } else if (existing.relative_path && isDeviceConnected(deviceId)) {
+    if (existing.relative_path && isDeviceConnected(deviceId)) {
       await sendDeviceRpc(deviceId, {
         type: MSG.DELETE_FILE,
         volumeKey,
         path: existing.relative_path,
       }).catch(() => {});
+    }
+    if (existing.b2_object_key) {
+      await deleteB2Object(existing.b2_object_key);
+    }
+    if (existing.b2_head_key) {
+      await deleteB2Object(existing.b2_head_key);
+    }
+    if (existing.b2_stage_key) {
+      await deleteB2Object(existing.b2_stage_key);
     }
 
     await cacheCol.deleteOne({ id: existing.id });

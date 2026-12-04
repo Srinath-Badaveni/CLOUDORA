@@ -223,7 +223,7 @@ export const FilesPage: React.FC<Props> = ({
       }
       const decrypted: FileEntry[] = [];
       for (const raw of data.entries || []) {
-        if (raw.encryptionVersion === 'e2ee-v1' && raw.encryptedMeta && raw.entryId) {
+        if ((raw.encryptionVersion === 'e2ee-v1' || raw.encryptionVersion === 'e2ee-v2') && raw.encryptedMeta && raw.entryId) {
           try {
             const meta = await decryptMetadata(vrk, raw.encryptedMeta, raw.entryId);
             decrypted.push({
@@ -668,7 +668,7 @@ export const FilesPage: React.FC<Props> = ({
   const fetchAndDecryptEntry = useCallback(
     async (entry: FileEntry): Promise<Blob> => {
       // Explicit read-only support for pre-E2EE legacy files on disk
-      if (entry.encryptionVersion !== 'e2ee-v1') {
+      if (entry.encryptionVersion !== 'e2ee-v1' && entry.encryptionVersion !== 'e2ee-v2') {
         const qs = new URLSearchParams({
           deviceId,
           volumeKey,

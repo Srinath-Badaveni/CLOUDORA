@@ -3,7 +3,7 @@ import { Router } from 'express';
 import { config } from '../config.js';
 import { col } from '../db/mongo.js';
 import { requireAuth } from '../middleware/auth.js';
-import { isB2Configured, presignB2Url } from '../services/b2Storage.js';
+import { deleteB2Object, isB2Configured, presignB2Url } from '../services/b2Storage.js';
 import { logAudit } from '../utils/audit.js';
 import {
   encodeBinaryFrame,
@@ -215,7 +215,7 @@ router.post('/upload', requireAuth, async (req, res) => {
       relativePath: completeAck.relativePath,
       size: completeAck.size,
       sha256: completeAck.sha256,
-      encryptionVersion: 'e2ee-v1',
+      encryptionVersion: tr.encryption_version || 'e2ee-v1',
     });
   } catch (err) {
     await transfersCol.updateOne(
@@ -769,10 +769,12 @@ router.post('/upload/init', requireAuth, async (req, res) => {
       parentId = 'root',
       encryptionVersion,
       wrappedFek,
-      streamHeader,
+      streamHeader = '',
       encryptedMeta,
       keyVersion = 1,
       totalSize = 0,
+      plainSize = 0,
+      chunkSize = 0,
       sha256 = null,
       transferId: requestedTransferId = null,
       resume = false,
@@ -781,7 +783,8 @@ router.post('/upload/init', requireAuth, async (req, res) => {
     if (!deviceId || !['internal', 'microsd'].includes(volumeKey)) {
       return res.status(400).json({ error: 'Valid deviceId and volumeKey are required' });
     }
-    if (encryptionVersion !== 'e2ee-v1' || !fileId || !wrappedFek || !streamHeader || !encryptedMeta) {
+    const isV2 = encryptionVersion === 'e2ee-v2';
+    if (!['e2ee-v1', 'e2ee-v2'].includes(encryptionVersion) || !fileId || !wrappedFek || (!isV2 && !streamHeader) || !encryptedMeta) {
       return res.status(400).json({ error: 'E2EE envelope required: plaintext uploads are forbidden' });
     }
     if (!/^[a-zA-Z0-9_-]{8,128}$/.test(String(fileId))) {
@@ -814,7 +817,7 @@ router.post('/upload/init', requireAuth, async (req, res) => {
       }
     }
 
-    const opaqueStorageName = `${fileId}.clde`;
+    const opaqueStorageName = isV2 ? `${fileId}.clde2` : `${fileId}.clde`;
 
     if (!transferId) {
       transferId = crypto.randomUUID();
@@ -826,12 +829,14 @@ router.post('/upload/init', requireAuth, async (req, res) => {
         direction: 'upload',
         file_id: String(fileId),
         parent_id: String(parentId),
-        encryption_version: 'e2ee-v1',
+        encryption_version: isV2 ? 'e2ee-v2' : 'e2ee-v1',
         key_version: Number(keyVersion),
         wrapped_fek: String(wrappedFek),
-        stream_header: String(streamHeader),
+        stream_header: String(streamHeader || ''),
         encrypted_meta: String(encryptedMeta),
         total_size: Number(totalSize || 0),
+        plain_size: Number(plainSize || totalSize || 0),
+        chunk_size: Number(chunkSize || (isV2 ? 1048576 : CHUNK_SIZE)),
         bytes_transferred: 0,
         sha256: sha256 ? String(sha256).toLowerCase() : null,
         status: 'transferring',
@@ -945,18 +950,22 @@ router.post('/upload/finish', requireAuth, async (req, res) => {
       {
         $set: {
           id: `${tr.device_id}:${tr.volume_key}:${tr.file_id}`,
+          user_id: req.session.userId,
           device_id: tr.device_id,
           volume_key: tr.volume_key,
           entry_id: tr.file_id,
           parent_id: tr.parent_id || 'root',
           relative_path: completeAck.relativePath,
+          storage_backend: 'agent',
           is_dir: false,
           size: Number(completeAck.size || tr.total_size),
+          plain_size: Number(tr.plain_size || completeAck.size || tr.total_size),
+          chunk_size: Number(tr.chunk_size || 0),
           modified_at: now,
-          encryption_version: 'e2ee-v1',
+          encryption_version: tr.encryption_version || 'e2ee-v1',
           key_version: tr.key_version || 1,
           wrapped_fek: tr.wrapped_fek,
-          stream_header: tr.stream_header,
+          stream_header: tr.stream_header || '',
           encrypted_meta: tr.encrypted_meta,
           cached_at: now,
         },
@@ -992,7 +1001,7 @@ router.post('/upload/finish', requireAuth, async (req, res) => {
       relativePath: completeAck.relativePath,
       size: completeAck.size,
       sha256: completeAck.sha256,
-      encryptionVersion: 'e2ee-v1',
+      encryptionVersion: tr.encryption_version || 'e2ee-v1',
     });
   } catch (err) {
     await transfersCol.updateOne(
@@ -1005,8 +1014,37 @@ router.post('/upload/finish', requireAuth, async (req, res) => {
 
 async function getUserB2UsedBytes(userId) {
   const cacheCol = await col('file_metadata_cache');
-  const rows = await cacheCol.find({ user_id: userId, storage_backend: 'b2' }).toArray();
-  return rows.reduce((acc, r) => acc + Number(r.size || 0), 0);
+  const rows = await cacheCol.find({ user_id: userId }).toArray();
+  return rows.reduce(
+    (acc, r) =>
+      acc +
+      (r.storage_backend === 'b2' ? Number(r.size || 0) : 0) +
+      Number(r.b2_head_size || 0),
+    0
+  );
+}
+
+async function evictOldestB2HeadTails(userId, bytesNeeded) {
+  const cacheCol = await col('file_metadata_cache');
+  let used = await getUserB2UsedBytes(userId);
+  if (used + bytesNeeded <= config.b2.maxQuotaBytes) return used;
+
+  const candidates = await cacheCol
+    .find({ user_id: userId, b2_head_key: { $exists: true, $ne: '' } })
+    .sort({ cached_at: 1 })
+    .toArray();
+
+  for (const doc of candidates) {
+    if (used + bytesNeeded <= config.b2.maxQuotaBytes) break;
+    await deleteB2Object(doc.b2_head_key);
+    const freed = Number(doc.b2_head_size || 0);
+    await cacheCol.updateOne(
+      { id: doc.id },
+      { $unset: { b2_head_key: '', b2_head_size: '', b2_head_chunks: '', b2_tail_chunk_index: '' } }
+    );
+    used = Math.max(0, used - freed);
+  }
+  return used;
 }
 
 router.get('/b2/status', requireAuth, async (req, res) => {
@@ -1175,6 +1213,205 @@ router.get('/b2/download-url', requireAuth, async (req, res) => {
     });
   } catch (err) {
     return res.status(err.status || 500).json({ error: err.message || 'Failed to generate download URL' });
+  }
+});
+
+// Hybrid Head+Tail cache init (stores only first ~4 chunks + last chunk in B2; full video stays on Agent)
+router.post('/b2/headtail-init', requireAuth, async (req, res) => {
+  try {
+    if (!isB2Configured()) {
+      return res.status(503).json({ error: 'Backblaze B2 is not configured', code: 'B2_NOT_CONFIGURED' });
+    }
+    const { deviceId, fileId, headTailSize = 0 } = req.body || {};
+    if (!deviceId || !fileId) {
+      return res.status(400).json({ error: 'deviceId and fileId are required' });
+    }
+    const devicesCol = await col('devices');
+    const own = await devicesCol.findOne({ id: String(deviceId), user_id: req.session.userId });
+    if (!own) return res.status(404).json({ error: 'Device not found' });
+
+    const incoming = Math.max(0, Number(headTailSize) || 0);
+    const used = await evictOldestB2HeadTails(req.session.userId, incoming);
+    if (used + incoming > config.b2.maxQuotaBytes) {
+      return res.status(507).json({
+        error: 'B2 Head+Tail cache quota reached',
+        code: 'STORAGE_QUOTA_EXCEEDED',
+      });
+    }
+
+    const cleanFileId = String(fileId).replace(/[^A-Za-z0-9_-]/g, '');
+    const headKey = `${req.session.userId}/${deviceId}/${cleanFileId}.ht.clde2`;
+    const uploadUrl = presignB2Url({ method: 'PUT', objectKey: headKey, expiresSec: 900 });
+    return res.status(201).json({ fileId: cleanFileId, headKey, uploadUrl });
+  } catch (err) {
+    return res.status(err.status || 500).json({ error: err.message || 'Head+Tail init failed' });
+  }
+});
+
+router.post('/b2/headtail-complete', requireAuth, async (req, res) => {
+  try {
+    const {
+      deviceId,
+      volumeKey = 'internal',
+      fileId,
+      headKey,
+      headSize = 0,
+      headChunkCount = 0,
+      tailChunkIndex = -1,
+    } = req.body || {};
+    if (!deviceId || !fileId || !headKey) {
+      return res.status(400).json({ error: 'deviceId, fileId, and headKey are required' });
+    }
+    const cacheCol = await col('file_metadata_cache');
+    const existing =
+      (await cacheCol.findOne({ id: `${deviceId}:${volumeKey}:${fileId}` })) ||
+      (await cacheCol.findOne({ device_id: String(deviceId), entry_id: String(fileId) }));
+    if (!existing) {
+      return res.status(404).json({ error: 'File metadata not found' });
+    }
+    await cacheCol.updateOne(
+      { id: existing.id },
+      {
+        $set: {
+          b2_head_key: String(headKey),
+          b2_head_size: Number(headSize || 0),
+          b2_head_chunks: Number(headChunkCount || 0),
+          b2_tail_chunk_index: Number(tailChunkIndex),
+          storage_backend: 'hybrid',
+        },
+      }
+    );
+    return res.json({ ok: true });
+  } catch (err) {
+    return res.status(500).json({ error: err.message || 'Head+Tail complete failed' });
+  }
+});
+
+// Stream plan: returns B2 Head+Tail URL for instant start and triggers Agent -> B2 staging for middle chunks
+router.get('/b2/stream-plan', requireAuth, async (req, res) => {
+  try {
+    if (!isB2Configured()) {
+      return res.status(503).json({ error: 'Backblaze B2 is not configured', code: 'B2_NOT_CONFIGURED' });
+    }
+    const deviceId = String(req.query.deviceId || '');
+    const volumeKey = String(req.query.volumeKey || 'internal');
+    const fileId = String(req.query.fileId || '');
+    if (!deviceId || !fileId) {
+      return res.status(400).json({ error: 'deviceId and fileId are required' });
+    }
+
+    const devicesCol = await col('devices');
+    const own = await devicesCol.findOne({ id: deviceId, user_id: req.session.userId });
+    if (!own) return res.status(404).json({ error: 'Device not found' });
+
+    const cacheCol = await col('file_metadata_cache');
+    const cached =
+      (await cacheCol.findOne({ id: `${deviceId}:${volumeKey}:${fileId}` })) ||
+      (await cacheCol.findOne({ device_id: deviceId, entry_id: fileId })) ||
+      (await cacheCol.findOne({ user_id: req.session.userId, entry_id: fileId }));
+    if (!cached) {
+      return res.status(404).json({ error: 'File not found' });
+    }
+
+    const chunkPlain = Number(cached.chunk_size || 1048576);
+    const cipherChunkSize = chunkPlain + 40;
+    const plainSize = Number(cached.plain_size || cached.size || 0);
+    const totalChunks = plainSize <= 0 ? 1 : Math.ceil(plainSize / chunkPlain);
+
+    const headKey = cached.b2_head_key || '';
+    const headChunkCount = headKey ? Number(cached.b2_head_chunks || 0) : 0;
+    const tailChunkIndex = headKey ? Number(cached.b2_tail_chunk_index ?? -1) : -1;
+    const headTailUrl = headKey ? presignB2Url({ method: 'GET', objectKey: headKey, expiresSec: 3600 }) : '';
+
+    // Determine if middle chunks (or full file if headKey was evicted) need staging from Redmi Agent -> B2
+    const hasTail = tailChunkIndex >= 0 && tailChunkIndex === totalChunks - 1;
+    const startChunk = headKey ? headChunkCount : 0;
+    const endChunk = headKey && hasTail ? totalChunks - 2 : totalChunks - 1;
+
+    let stageUrl = '';
+    let stageStartChunk = -1;
+    let stageEndChunk = -1;
+    let stageStatus = 'not_needed';
+
+    if (cached.storage_backend === 'b2' && cached.b2_object_key) {
+      // Legacy full-B2 file
+      stageUrl = presignB2Url({ method: 'GET', objectKey: cached.b2_object_key, expiresSec: 3600 });
+      stageStatus = 'ready';
+    } else if (startChunk <= endChunk) {
+      stageStartChunk = startChunk;
+      stageEndChunk = endChunk;
+      const stageKey = `${req.session.userId}/${deviceId}/${cached.entry_id}.st.clde2`;
+      stageUrl = presignB2Url({ method: 'GET', objectKey: stageKey, expiresSec: 3600 });
+      const stagePutUrl = presignB2Url({ method: 'PUT', objectKey: stageKey, expiresSec: 900 });
+
+      const presence = getDevicePresence(deviceId);
+      if (!presence.connected) {
+        stageStatus = 'agent_offline';
+      } else {
+        stageStatus = 'staging';
+        const startByte = startChunk * cipherChunkSize;
+        const totalCipherSize = Number(cached.size || totalChunks * cipherChunkSize);
+        const endByte =
+          endChunk === totalChunks - 1
+            ? totalCipherSize - 1
+            : (endChunk + 1) * cipherChunkSize - 1;
+
+        await cacheCol.updateOne({ id: cached.id }, { $set: { b2_stage_key: stageKey } });
+        sendDeviceRpc(
+          deviceId,
+          {
+            type: MSG.STAGE_TO_B2,
+            volumeKey: cached.volume_key || volumeKey,
+            path: cached.relative_path || `.cloudora-vault/${cached.entry_id}.clde2`,
+            fileId: cached.entry_id,
+            uploadUrl: stagePutUrl,
+            startByte,
+            endByte,
+          },
+          180000
+        ).catch(() => {});
+      }
+    }
+
+    return res.json({
+      fileId: cached.entry_id,
+      encryptionVersion: cached.encryption_version || 'e2ee-v2',
+      wrappedFek: cached.wrapped_fek,
+      keyVersion: cached.key_version || 1,
+      plainSize,
+      cipherSize: Number(cached.size || 0),
+      chunkPlainSize: chunkPlain,
+      totalChunks,
+      headTailUrl,
+      headChunkCount,
+      tailChunkIndex,
+      stageUrl,
+      stageStartChunk,
+      stageEndChunk,
+      stageStatus,
+    });
+  } catch (err) {
+    return res.status(err.status || 500).json({ error: err.message || 'Failed to build stream plan' });
+  }
+});
+
+router.post('/b2/stage-done', requireAuth, async (req, res) => {
+  try {
+    const { deviceId, volumeKey = 'internal', fileId } = req.body || {};
+    if (!deviceId || !fileId) {
+      return res.status(400).json({ error: 'deviceId and fileId are required' });
+    }
+    const cacheCol = await col('file_metadata_cache');
+    const cached =
+      (await cacheCol.findOne({ id: `${deviceId}:${volumeKey}:${fileId}` })) ||
+      (await cacheCol.findOne({ device_id: String(deviceId), entry_id: String(fileId) }));
+    if (cached?.b2_stage_key) {
+      await deleteB2Object(cached.b2_stage_key);
+      await cacheCol.updateOne({ id: cached.id }, { $unset: { b2_stage_key: '' } });
+    }
+    return res.json({ ok: true });
+  } catch (err) {
+    return res.status(500).json({ error: err.message || 'Failed to clean stage object' });
   }
 });
 

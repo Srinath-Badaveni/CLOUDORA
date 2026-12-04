@@ -1015,7 +1015,7 @@ fun NativeCloudBrowserScreen(
                                 val encPath = remember(item.relativePath) { Uri.encode(item.relativePath) }
                                 val encDev = remember(activeDevice?.id) { Uri.encode(activeDevice?.id ?: "") }
                                 val encVol = remember(volumeKey) { Uri.encode(volumeKey) }
-                                val thumbUrl = if (item.encryptionVersion == "e2ee-v1" && item.entryId.isNotBlank()) {
+                                val thumbUrl = if (item.encryptionVersion in setOf("e2ee-v1", "e2ee-v2") && item.entryId.isNotBlank()) {
                                     "$baseUrl/api/files/thumbnail?deviceId=$encDev&volumeKey=$encVol&entryId=${Uri.encode(item.entryId)}"
                                 } else {
                                     "$baseUrl/api/files/thumbnail?deviceId=$encDev&volumeKey=$encVol&path=$encPath"
@@ -1047,7 +1047,7 @@ fun NativeCloudBrowserScreen(
                             val encPath = remember(item.relativePath) { Uri.encode(item.relativePath) }
                             val encDev = remember(activeDevice?.id) { Uri.encode(activeDevice?.id ?: "") }
                             val encVol = remember(volumeKey) { Uri.encode(volumeKey) }
-                            val thumbUrl = if (item.encryptionVersion == "e2ee-v1" && item.entryId.isNotBlank()) {
+                            val thumbUrl = if (item.encryptionVersion in setOf("e2ee-v1", "e2ee-v2") && item.entryId.isNotBlank()) {
                                 "$baseUrl/api/files/thumbnail?deviceId=$encDev&volumeKey=$encVol&entryId=${Uri.encode(item.entryId)}"
                             } else {
                                 "$baseUrl/api/files/thumbnail?deviceId=$encDev&volumeKey=$encVol&path=$encPath"

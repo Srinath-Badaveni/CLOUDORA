@@ -11,7 +11,10 @@ process.env.B2_APPLICATION_KEY = 'K005testapplicationkeysecret123456';
 process.env.B2_MAX_QUOTA_BYTES = String(5 * 1024 * 1024); // 5 MiB cap for test
 
 const { createAppServer } = await import('../src/index.js');
+const { col } = await import('../src/db/mongo.js');
 const { isB2Configured, presignB2Url } = await import('../src/services/b2Storage.js');
+const { MSG } = await import('../src/ws/protocol.js');
+const { default: WebSocket } = await import('ws');
 
 async function runTests() {
   assert.equal(isB2Configured(), true);
@@ -120,7 +123,115 @@ async function runTests() {
     const quotaJson = await quotaRes.json();
     assert.equal(quotaJson.code, 'STORAGE_QUOTA_EXCEEDED');
 
-    console.log('✅ All 6 Backblaze B2, e2ee-v2 & Unified Auto-Pair Tests PASSED!');
+    // 7. Hybrid Head+Tail + STAGE_TO_B2 + zero-duplicate MongoDB doc test
+    const ws = new WebSocket(`ws://127.0.0.1:${port}/ws/agent`);
+    await new Promise((resolve, reject) => { ws.once('open', resolve); ws.once('error', reject); });
+    const regAckP = new Promise((resolve) => {
+      ws.on('message', function onM(raw, isBin) {
+        if (isBin) return;
+        const m = JSON.parse(raw.toString('utf8'));
+        if (m.type === MSG.DEVICE_REGISTER_ACK) { ws.off('message', onM); resolve(m); }
+      });
+    });
+    ws.send(JSON.stringify({
+      protocolVersion: '1.0',
+      type: MSG.DEVICE_REGISTER,
+      requestId: 'r1',
+      deviceId: paired.deviceId,
+      deviceToken: paired.deviceToken,
+      deviceName: 'Redmi Unified',
+      agentVersion: '1.0.0',
+      volumes: [],
+    }));
+    const regAck = await regAckP;
+    assert.equal(regAck.status, 'ok');
+
+    // Insert 10-chunk video metadata (e2ee-v2 on Agent)
+    const cacheCol = await col('file_metadata_cache');
+    const plainChunk = 1024 * 1024;
+    const totalChunks = 10;
+    const plainSize = totalChunks * plainChunk;
+    const cipherSize = totalChunks * (plainChunk + 40);
+    await cacheCol.updateOne(
+      { id: `${paired.deviceId}:internal:vid_hybrid_001` },
+      {
+        $set: {
+          id: `${paired.deviceId}:internal:vid_hybrid_001`,
+          user_id: (await cacheCol.findOne({ entry_id: 'vid_v2_001' })).user_id,
+          device_id: paired.deviceId,
+          volume_key: 'internal',
+          entry_id: 'vid_hybrid_001',
+          parent_id: 'root',
+          relative_path: '.cloudora-vault/vid_hybrid_001.clde2',
+          storage_backend: 'agent',
+          is_dir: false,
+          size: cipherSize,
+          plain_size: plainSize,
+          chunk_size: plainChunk,
+          encryption_version: 'e2ee-v2',
+          key_version: 1,
+          wrapped_fek: 'wfek_hybrid',
+          encrypted_meta: 'emeta_hybrid',
+          cached_at: new Date(),
+        },
+      },
+      { upsert: true }
+    );
+
+    const htInit = await fetch(`${baseUrl}/api/transfers/b2/headtail-init`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', Cookie: cookie },
+      body: JSON.stringify({ deviceId: paired.deviceId, fileId: 'vid_hybrid_001', headTailSize: 1024 }),
+    });
+    assert.equal(htInit.status, 201);
+    const htInitJson = await htInit.json();
+    assert.ok(htInitJson.headKey.endsWith('.ht.clde2'));
+
+    const htComp = await fetch(`${baseUrl}/api/transfers/b2/headtail-complete`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', Cookie: cookie },
+      body: JSON.stringify({
+        deviceId: paired.deviceId,
+        volumeKey: 'internal',
+        fileId: 'vid_hybrid_001',
+        headKey: htInitJson.headKey,
+        headSize: 1024,
+        headChunkCount: 4,
+        tailChunkIndex: 9,
+      }),
+    });
+    assert.equal(htComp.status, 200);
+
+    // Verify ZERO duplicate MongoDB docs for vid_hybrid_001
+    const docCount = await cacheCol.countDocuments({ entry_id: 'vid_hybrid_001' });
+    assert.equal(docCount, 1);
+
+    // Verify stream-plan dispatches STAGE_TO_B2 for chunks 4..8
+    const stageRpcP = new Promise((resolve) => {
+      ws.on('message', function onM(raw, isBin) {
+        if (isBin) return;
+        const m = JSON.parse(raw.toString('utf8'));
+        if (m.type === MSG.STAGE_TO_B2) { ws.off('message', onM); resolve(m); }
+      });
+    });
+    const planRes = await fetch(
+      `${baseUrl}/api/transfers/b2/stream-plan?deviceId=${paired.deviceId}&volumeKey=internal&fileId=vid_hybrid_001`,
+      { headers: { Cookie: cookie } }
+    );
+    assert.equal(planRes.status, 200);
+    const plan = await planRes.json();
+    assert.equal(plan.stageStatus, 'staging');
+    assert.equal(plan.stageStartChunk, 4);
+    assert.equal(plan.stageEndChunk, 8);
+    assert.ok(plan.headTailUrl.includes('X-Amz-Signature='));
+    assert.ok(plan.stageUrl.includes('X-Amz-Signature='));
+
+    const stageRpc = await stageRpcP;
+    assert.equal(stageRpc.startByte, 4 * (plainChunk + 40));
+    assert.equal(stageRpc.endByte, 9 * (plainChunk + 40) - 1);
+
+    ws.terminate();
+    console.log('✅ All 8 Backblaze B2, Hybrid Head/Tail & Unified Auto-Pair Tests PASSED!');
   } finally {
     await shutdown();
   }

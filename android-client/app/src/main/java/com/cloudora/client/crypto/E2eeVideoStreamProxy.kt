@@ -63,9 +63,11 @@ class E2eeVideoStreamProxy(
     private val blocksPresent = ConcurrentHashMap<Int, Boolean>()
     private val rangeFetchLock = Any()
     private var b2DownloadUrl: String = ""
+    private var b2StageStartChunk: Int = 0
     private var b2Fek: ByteArray? = null
     private var b2KeyVersion: Int = 1
     private var b2CipherSize: Long = 0L
+    private var b2UsedStaging: Boolean = false
     private var transitKey: ByteArray? = null
     private var clientEphPubB64: String = ""
     private var sealedKeyB64: String = ""
@@ -124,15 +126,14 @@ class E2eeVideoStreamProxy(
                 val encPath = URLEncoder.encode(path, "UTF-8")
                 val encEntryId = URLEncoder.encode(entryId, "UTF-8")
 
-                // Direct Backblaze B2 e2ee-v2 mode (zero Render/Agent video relay)
+                // Hybrid e2ee-v2 mode: Head+Tail (~5 MB) from B2 + middle chunks staged by Redmi Agent -> B2
                 if (encryptionVersion == E2eeCrypto.E2EE_VERSION_V2 && entryId.isNotBlank()) {
                     val vrk = E2eeCrypto.activeVrk ?: throw IllegalStateException("Vault is locked")
-                    val info = CloudApiClient.fetchB2DownloadInfo(serverUrl, cookie, deviceId, volumeKey.ifBlank { "internal" }, entryId)
-                    b2DownloadUrl = info.getString("downloadUrl")
-                    b2KeyVersion = info.optInt("keyVersion", 1)
-                    b2Fek = E2eeCrypto.unwrapFekBytes(vrk, info.getString("wrappedFek"), entryId, b2KeyVersion)
-                    b2CipherSize = info.optLong("size", 0L)
-                    val pSize = info.optLong("plainSize", plainSize)
+                    val plan = CloudApiClient.fetchB2StreamPlan(serverUrl, cookie, deviceId, volumeKey.ifBlank { "internal" }, entryId)
+                    b2KeyVersion = plan.optInt("keyVersion", 1)
+                    b2Fek = E2eeCrypto.unwrapFekBytes(vrk, plan.getString("wrappedFek"), entryId, b2KeyVersion)
+                    b2CipherSize = plan.optLong("cipherSize", 0L)
+                    val pSize = plan.optLong("plainSize", plainSize)
                     if (pSize > 0L) {
                         totalPlainSize.set(pSize)
                         synchronized(fileWriteLock) {
@@ -141,19 +142,72 @@ class E2eeVideoStreamProxy(
                             }
                         }
                     }
-                    blockSize = E2eeCrypto.V2_PLAIN_CHUNK_SIZE
+                    blockSize = plan.optInt("chunkPlainSize", E2eeCrypto.V2_PLAIN_CHUNK_SIZE)
+                    val headTailUrl = plan.optString("headTailUrl", "")
+                    b2DownloadUrl = plan.optString("stageUrl", "")
+                    val stageStatus = plan.optString("stageStatus", "not_needed")
+                    b2StageStartChunk = plan.optInt("stageStartChunk", 0).coerceAtLeast(0)
+                    b2UsedStaging = stageStatus == "staging" && b2DownloadUrl.isNotBlank()
+
+                    if (headTailUrl.isBlank() && stageStatus == "agent_offline") {
+                        throw IllegalStateException("Archived on your Redmi Agent, which is offline (503)")
+                    }
+
                     b2Mode.set(true)
                     rangeMode.set(true)
-                    fetchB2Chunk(file, 0)
+
+                    // 1. Fetch Head+Tail (~5 MB) directly from B2 -> instant <1s startup & moov atom
+                    if (headTailUrl.isNotBlank()) {
+                        val htReq = Request.Builder().url(headTailUrl).build()
+                        val htCall = CloudApiClient.streamHttp.newCall(htReq)
+                        activeCall = htCall
+                        htCall.execute().use { resp ->
+                            if (!resp.isSuccessful) throw IllegalStateException("B2 Head+Tail fetch failed (${resp.code})")
+                            val htBody = resp.body ?: throw IllegalStateException("Empty Head+Tail response")
+                            val dis = DataInputStream(htBody.byteStream())
+                            val count = dis.readInt()
+                            for (i in 0 until count) {
+                                if (stopped.get()) break
+                                val cIdx = dis.readInt()
+                                val cLen = dis.readInt()
+                                val cBytes = ByteArray(cLen)
+                                dis.readFully(cBytes)
+                                val plain = E2eeCrypto.decryptV2Chunk(b2Fek!!, entryId, b2KeyVersion, cIdx, cBytes)
+                                val writePos = cIdx.toLong() * blockSize
+                                synchronized(fileWriteLock) {
+                                    RandomAccessFile(file, "rw").use { raf ->
+                                        raf.seek(writePos)
+                                        raf.write(plain)
+                                    }
+                                }
+                                blocksPresent[cIdx] = true
+                                writtenBytes.addAndGet(plain.size.toLong())
+                                synchronized(dataLock) { dataLock.notifyAll() }
+                            }
+                        }
+                    } else if (stageStatus == "agent_offline") {
+                        throw IllegalStateException("Redmi Agent is offline (503)")
+                    }
+
+                    // 2. Prefetch middle chunks from B2 stageUrl (or full file if headTail was evicted)
                     val total = totalPlainSize.get()
                     val numChunks = if (total <= 0L) 1 else ((total + blockSize - 1) / blockSize).toInt()
-                    for (idx in 1 until numChunks) {
+                    for (idx in 0 until numChunks) {
                         if (stopped.get() || upstreamError.get() != null) break
                         if (!blocksPresent.containsKey(idx)) {
+                            if (b2DownloadUrl.isBlank()) {
+                                if (stageStatus == "agent_offline") {
+                                    throw IllegalStateException("Redmi Agent is offline for remaining chunks (503)")
+                                }
+                                break
+                            }
                             fetchB2Chunk(file, idx)
                         }
                     }
                     checkAndPromoteFullFile(file)
+                    if (b2UsedStaging) {
+                        CloudApiClient.notifyB2StageDone(serverUrl, cookie, deviceId, volumeKey.ifBlank { "internal" }, entryId)
+                    }
                     return@thread
                 }
 
@@ -251,36 +305,49 @@ class E2eeVideoStreamProxy(
         synchronized(rangeFetchLock) {
             if (stopped.get() || blocksPresent.containsKey(chunkIndex)) return
             val fek = b2Fek ?: throw IllegalStateException("Missing B2 FEK")
-            val cStart = chunkIndex.toLong() * E2eeCrypto.V2_CIPHER_CHUNK_SIZE
-            val cEnd = if (b2CipherSize > 0L) {
-                minOf(b2CipherSize - 1L, cStart + E2eeCrypto.V2_CIPHER_CHUNK_SIZE - 1L)
-            } else {
-                cStart + E2eeCrypto.V2_CIPHER_CHUNK_SIZE - 1L
-            }
-            if (cEnd < cStart) return
+            if (b2DownloadUrl.isBlank()) throw IllegalStateException("Agent device is offline for middle chunks (503)")
 
-            val req = Request.Builder()
-                .url(b2DownloadUrl)
-                .header("Range", "bytes=$cStart-$cEnd")
-                .build()
-            val call = CloudApiClient.streamHttp.newCall(req)
-            activeCall = call
-            call.execute().use { resp ->
-                if (!resp.isSuccessful && resp.code != 206) {
-                    throw IllegalStateException("B2 range fetch failed (${resp.code})")
-                }
-                val cipherBytes = resp.body?.bytes() ?: throw IllegalStateException("Empty B2 chunk")
-                val plain = E2eeCrypto.decryptV2Chunk(fek, entryId, b2KeyVersion, chunkIndex, cipherBytes)
-                val writePos = chunkIndex.toLong() * blockSize
-                synchronized(fileWriteLock) {
-                    RandomAccessFile(file, "rw").use { raf ->
-                        raf.seek(writePos)
-                        raf.write(plain)
+            val relIndex = (chunkIndex - b2StageStartChunk).coerceAtLeast(0)
+            val cStart = relIndex.toLong() * E2eeCrypto.V2_CIPHER_CHUNK_SIZE
+            val cEnd = cStart + E2eeCrypto.V2_CIPHER_CHUNK_SIZE - 1L
+
+            // Poll briefly on 404 while Redmi Agent finishes uploading the staged middle chunks to B2
+            var attempts = 0
+            while (!stopped.get() && attempts < 45) {
+                attempts++
+                val req = Request.Builder()
+                    .url(b2DownloadUrl)
+                    .header("Range", "bytes=$cStart-$cEnd")
+                    .build()
+                val call = CloudApiClient.streamHttp.newCall(req)
+                activeCall = call
+                var shouldWait = false
+                call.execute().use { resp ->
+                    if (resp.code == 404 && b2UsedStaging && attempts < 45) {
+                        shouldWait = true
+                        return@use
                     }
+                    if (!resp.isSuccessful && resp.code != 206) {
+                        throw IllegalStateException("B2 range fetch failed (${resp.code})")
+                    }
+                    val cipherBytes = resp.body?.bytes() ?: throw IllegalStateException("Empty B2 chunk")
+                    val plain = E2eeCrypto.decryptV2Chunk(fek, entryId, b2KeyVersion, chunkIndex, cipherBytes)
+                    val writePos = chunkIndex.toLong() * blockSize
+                    synchronized(fileWriteLock) {
+                        RandomAccessFile(file, "rw").use { raf ->
+                            raf.seek(writePos)
+                            raf.write(plain)
+                        }
+                    }
+                    blocksPresent[chunkIndex] = true
+                    writtenBytes.addAndGet(plain.size.toLong())
+                    synchronized(dataLock) { dataLock.notifyAll() }
                 }
-                blocksPresent[chunkIndex] = true
-                writtenBytes.addAndGet(plain.size.toLong())
-                synchronized(dataLock) { dataLock.notifyAll() }
+                if (shouldWait) {
+                    Thread.sleep(1000)
+                    continue
+                }
+                break
             }
             checkAndPromoteFullFile(file)
         }

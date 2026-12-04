@@ -43,6 +43,8 @@ object Protocol {
     const val TRANSFER_RESUME_RESULT = "TRANSFER_RESUME_RESULT"
     const val TRANSFER_CANCEL = "TRANSFER_CANCEL"
     const val TRANSFER_CANCEL_RESULT = "TRANSFER_CANCEL_RESULT"
+    const val STAGE_TO_B2 = "STAGE_TO_B2"
+    const val STAGE_TO_B2_RESULT = "STAGE_TO_B2_RESULT"
 
     data class BinaryFrame(val header: JSONObject, val payload: ByteArray)
 

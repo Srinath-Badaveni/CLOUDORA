@@ -1148,7 +1148,10 @@ router.get('/b2/download-url', requireAuth, async (req, res) => {
     if (!own) return res.status(404).json({ error: 'Device not found' });
 
     const cacheCol = await col('file_metadata_cache');
-    const cached = await cacheCol.findOne({ id: `${deviceId}:${volumeKey}:${fileId}` });
+    const cached =
+      (await cacheCol.findOne({ id: `${deviceId}:${volumeKey}:${fileId}` })) ||
+      (await cacheCol.findOne({ device_id: deviceId, entry_id: fileId, storage_backend: 'b2' })) ||
+      (await cacheCol.findOne({ user_id: req.session.userId, entry_id: fileId, storage_backend: 'b2' }));
     if (!cached || cached.storage_backend !== 'b2' || !cached.b2_object_key) {
       return res.status(404).json({ error: 'B2 file not found' });
     }

@@ -545,6 +545,7 @@ class MainActivity : ComponentActivity() {
                         }
                     }
                 }
+                }
 
                 if (showDockMenu) {
                     CloudoraBottomSheet(

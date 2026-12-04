@@ -9,7 +9,6 @@ import { Button, IconButton } from './components/Button';
 import { Card, StatusPill } from './components/Card';
 import { CommandPalette } from './components/CommandPalette';
 import { Skeleton } from './components/Skeleton';
-import { VaultBanner } from './components/VaultBanner';
 import { useVault, VaultProvider } from './crypto/vaultContext';
 import { usePwa } from './hooks/usePwa';
 import { AuthPage } from './pages/AuthPage';
@@ -65,6 +64,30 @@ const PageFallback: React.FC = () => (
     </div>
   </Card>
 );
+
+const CompactVaultNotice: React.FC<{ visible: boolean; onOpenSettings: () => void }> = ({ visible, onOpenSettings }) => {
+  const { status } = useVault();
+  if (!visible || status === 'unlocked' || status === 'loading') return null;
+  return (
+    <Card
+      style={{
+        padding: '10px 14px',
+        marginBottom: 12,
+        display: 'flex',
+        justifyContent: 'space-between',
+        alignItems: 'center',
+        gap: 12,
+      }}
+    >
+      <span style={{ fontSize: 'var(--text-sm)', color: 'var(--muted)' }}>
+        E2EE Vault is {status === 'uninitialized' ? 'not set up' : 'locked'}. Manage your encryption key in Settings.
+      </span>
+      <Button variant="primary" size="sm" onClick={onOpenSettings}>
+        Open Key Settings
+      </Button>
+    </Card>
+  );
+};
 
 const E2eeStatusPill: React.FC = () => {
   const { status } = useVault();
@@ -556,7 +579,7 @@ const AppAuthed: React.FC<AppAuthedProps> = ({
             </Card>
           )}
 
-          <VaultBanner />
+          <CompactVaultNotice visible={tab !== 'settings'} onOpenSettings={() => setTab('settings')} />
 
           <Suspense fallback={<PageFallback />}>
             <div key={tab} className="c-page-enter">

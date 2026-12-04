@@ -90,6 +90,11 @@ export function getDevicePresence(deviceId) {
   };
 }
 
+export function getDeviceAgentPubKey(deviceId) {
+  const entry = activeAgents.get(deviceId);
+  return entry?.agentBoxPub || null;
+}
+
 export function isDeviceConnected(deviceId) {
   return getDevicePresence(deviceId).connected;
 }
@@ -310,7 +315,7 @@ export function createAgentWss() {
       }
 
       if (msg.type === MSG.DEVICE_REGISTER) {
-        const { requestId, deviceId, deviceToken, deviceName, agentVersion, volumes } = msg;
+        const { requestId, deviceId, deviceToken, deviceName, agentVersion, volumes, agentBoxPub } = msg;
         if (!deviceId || !deviceToken || typeof deviceId !== 'string' || typeof deviceToken !== 'string') {
           ws.send(JSON.stringify({ type: MSG.DEVICE_REGISTER_ACK, requestId, status: 'error', error: 'Missing deviceId or deviceToken' }));
           ws.close(4002, 'Invalid registration payload');
@@ -366,6 +371,7 @@ export function createAgentWss() {
             userId: device.user_id,
             deviceName: safeName,
             agentVersion: safeVersion,
+            agentBoxPub: typeof agentBoxPub === 'string' ? agentBoxPub.slice(0, 128) : null,
             connectedAtMs: nowMs,
             lastHeartbeatMs: nowMs,
             telemetry: null,

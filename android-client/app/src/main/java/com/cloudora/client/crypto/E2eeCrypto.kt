@@ -4,6 +4,7 @@ import android.util.Base64
 import com.goterl.lazysodium.LazySodiumAndroid
 import com.goterl.lazysodium.SodiumAndroid
 import com.goterl.lazysodium.interfaces.AEAD
+import com.goterl.lazysodium.interfaces.Box
 import com.goterl.lazysodium.interfaces.GenericHash
 import com.goterl.lazysodium.interfaces.PwHash
 import com.goterl.lazysodium.interfaces.SecretStream
@@ -279,5 +280,82 @@ object E2eeCrypto {
             check(ok) { "Failed to encrypt chunk $chunkIndex" }
             return ct.copyOf(ctLen[0].toInt())
         }
+    }
+
+    data class BoxKeyPair(val publicKey: ByteArray, val secretKey: ByteArray, val publicKeyB64: String)
+
+    fun generateBoxKeyPair(): BoxKeyPair {
+        val pub = ByteArray(Box.PUBLICKEYBYTES)
+        val priv = ByteArray(Box.SECRETKEYBYTES)
+        check(sodium.cryptoBoxKeypair(pub, priv)) { "Failed to generate X25519 keypair" }
+        return BoxKeyPair(pub, priv, toB64Url(pub))
+    }
+
+    fun unwrapFekBytes(vrk: ByteArray, wrappedFekB64: String, fileId: String, keyVersion: Int): ByteArray {
+        val wrapKey = deriveSubkey(vrk, 4L, "CLDRFEKW")
+        return try {
+            aeadDecrypt(wrapKey, wrappedFekB64, "fek:$fileId:v$keyVersion")
+        } finally {
+            wrapKey.fill(0)
+        }
+    }
+
+    fun deriveTransitKey(clientPriv: ByteArray, clientPub: ByteArray, agentPubB64: String): ByteArray {
+        val agentPub = fromB64Url(agentPubB64)
+        require(agentPub.size == Box.PUBLICKEYBYTES) { "Invalid agent public key" }
+        val shared = ByteArray(Box.BEFORENMBYTES)
+        check(sodium.cryptoBoxBeforeNm(shared, agentPub, clientPriv)) { "ECDH key agreement failed" }
+        val contextBytes = ByteArray(shared.size + clientPub.size + agentPub.size)
+        System.arraycopy(shared, 0, contextBytes, 0, shared.size)
+        System.arraycopy(clientPub, 0, contextBytes, shared.size, clientPub.size)
+        System.arraycopy(agentPub, 0, contextBytes, shared.size + clientPub.size, agentPub.size)
+        shared.fill(0)
+        val out = ByteArray(32)
+        val domain = "CLDR_TX1".toByteArray(Charsets.UTF_8)
+        check(sodium.cryptoGenericHash(out, out.size, contextBytes, contextBytes.size.toLong(), domain, domain.size)) {
+            "Transit key derivation failed"
+        }
+        contextBytes.fill(0)
+        return out
+    }
+
+    fun sealKeyPayloadForAgent(
+        transitKey: ByteArray,
+        fek: ByteArray,
+        streamHeaderB64: String,
+        fileId: String,
+        keyVersion: Int,
+    ): String {
+        val payload = JSONObject().apply {
+            put("fekB64", toB64Url(fek))
+            put("streamHeader", streamHeaderB64)
+            put("keyVersion", keyVersion)
+        }.toString().toByteArray(Charsets.UTF_8)
+        return aeadEncrypt(transitKey, payload, "seal:$fileId")
+    }
+
+    fun decryptTransitChunk(transitKey: ByteArray, packedCipher: ByteArray, aad: String): ByteArray {
+        val npub = AEAD.XCHACHA20POLY1305_IETF_NPUBBYTES
+        require(packedCipher.size > npub + AEAD.XCHACHA20POLY1305_IETF_ABYTES) {
+            "INVALID_FRAME_LENGTH: transit chunk too short"
+        }
+        val nonce = packedCipher.copyOfRange(0, npub)
+        val ct = packedCipher.copyOfRange(npub, packedCipher.size)
+        val plain = ByteArray(ct.size - AEAD.XCHACHA20POLY1305_IETF_ABYTES)
+        val plainLen = longArrayOf(0L)
+        val adBytes = aad.toByteArray(Charsets.UTF_8)
+        val ok = sodium.cryptoAeadXChaCha20Poly1305IetfDecrypt(
+            plain,
+            plainLen,
+            null,
+            ct,
+            ct.size.toLong(),
+            adBytes,
+            adBytes.size.toLong(),
+            nonce,
+            transitKey,
+        )
+        check(ok) { "Transit chunk authentication failed" }
+        return plain.copyOf(plainLen[0].toInt())
     }
 }

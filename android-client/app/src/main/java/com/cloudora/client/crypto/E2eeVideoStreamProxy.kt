@@ -3,7 +3,9 @@ package com.cloudora.client.crypto
 import com.cloudora.client.CloudApiClient
 import okhttp3.Call
 import okhttp3.Request
+import org.json.JSONObject
 import java.io.BufferedReader
+import java.io.DataInputStream
 import java.io.File
 import java.io.FileOutputStream
 import java.io.InputStreamReader
@@ -11,18 +13,20 @@ import java.io.RandomAccessFile
 import java.net.InetAddress
 import java.net.ServerSocket
 import java.net.URLEncoder
+import java.nio.ByteBuffer
+import java.nio.ByteOrder
+import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicLong
 import java.util.concurrent.atomic.AtomicReference
 import kotlin.concurrent.thread
 
 /**
- * Localhost loopback HTTP proxy that streams an E2EE (or legacy) video
- * chunk-by-chunk from the relay using a single upstream download Call.
- * Decrypted plaintext bytes are appended sequentially to a temporary stream file
- * while serving HTTP Range / 206 Partial Content requests to VideoView/MediaPlayer.
- * Calling stop() immediately cancels the active OkHttp Call (triggering
- * TRANSFER_CANCEL on the storage agent) and deletes the temporary stream file.
+ * Localhost loopback HTTP proxy supporting:
+ * 1) Range-based Transit E2EE (Agent decrypts .clde locally -> ECDH X25519 + XChaCha20-Poly1305
+ *    per 512 KiB chunk over /api/transfers/range), enabling instant MP4 moov probes and seeking.
+ * 2) Automatic fallback to sequential /api/transfers/download when talking to an older Agent.
+ * Calling stop() immediately cancels active OkHttp calls, closes the local socket, and deletes temp files.
  */
 class E2eeVideoStreamProxy(
     private val serverUrl: String,
@@ -41,6 +45,7 @@ class E2eeVideoStreamProxy(
     private val totalPlainSize = AtomicLong(if (plainSize > 0L) plainSize else -1L)
     private val upstreamError = AtomicReference<String?>(null)
     private val dataLock = Object()
+    private val fileWriteLock = Any()
 
     @Volatile
     private var activeCall: Call? = null
@@ -50,6 +55,18 @@ class E2eeVideoStreamProxy(
 
     @Volatile
     private var onCompletedCallback: ((File) -> Unit)? = null
+
+    // Range-mode state
+    private val rangeMode = AtomicBoolean(false)
+    private val blockSize = 512 * 1024
+    private val blocksPresent = ConcurrentHashMap<Int, Boolean>()
+    private val rangeFetchLock = Any()
+    private var transitKey: ByteArray? = null
+    private var clientEphPubB64: String = ""
+    private var sealedKeyB64: String = ""
+    private var resolvedStoragePath: String = path
+    private var resolvedFileId: String = entryId
+    private val promoted = AtomicBoolean(false)
 
     fun getWrittenBytes(): Long = writtenBytes.get()
     fun getTotalBytes(): Long = totalPlainSize.get()
@@ -74,142 +91,101 @@ class E2eeVideoStreamProxy(
         return "http://127.0.0.1:$port/video.mp4"
     }
 
+    private fun parseServerError(code: Int, errBody: String): String {
+        val errJson = runCatching { JSONObject(errBody) }.getOrNull()
+        val serverCode = errJson?.optString("code")?.takeIf { it.isNotBlank() }
+        val serverMsg = errJson?.optString("error")?.takeIf { it.isNotBlank() }
+        return when (serverCode) {
+            "DEVICE_HEARTBEAT_TIMEOUT" -> "Agent heartbeat timed out (503)"
+            "DEVICE_NOT_CONNECTED" -> "Agent device is offline (503)"
+            "RATE_LIMIT_EXCEEDED" -> "Relay busy; too many concurrent transfers (429)"
+            "SOURCE_FILE_NOT_FOUND" -> "Encrypted file not found on agent (404)"
+            "TRANSFER_TIMEOUT" -> "Transfer timed out waiting for agent (504)"
+            else -> when (code) {
+                401, 403 -> "Permission denied or session expired ($code)"
+                404 -> "File not found ($code)"
+                in 500..599 -> serverMsg?.let { "$it ($code)" } ?: "Backend unavailable ($code)"
+                else -> serverMsg?.let { "$it ($code)" } ?: "HTTP $code"
+            }
+        }
+    }
+
     private fun startUpstreamProducer(file: File, port: Int) {
         thread(isDaemon = true, name = "cloudora-video-upstream-$port") {
             try {
                 val base = serverUrl.trimEnd('/')
-                val encodedDeviceId = URLEncoder.encode(deviceId, "UTF-8")
-                val encodedVolume = URLEncoder.encode(volumeKey.ifBlank { "internal" }, "UTF-8")
-                val encodedPath = URLEncoder.encode(path, "UTF-8")
-                val encodedEntryId = URLEncoder.encode(entryId, "UTF-8")
-                val remoteUrl = if (encryptionVersion == "e2ee-v1" && entryId.isNotBlank()) {
-                    "$base/api/transfers/download?deviceId=$encodedDeviceId&volumeKey=$encodedVolume&fileId=$encodedEntryId"
-                } else {
-                    "$base/api/transfers/download?deviceId=$encodedDeviceId&volumeKey=$encodedVolume&path=$encodedPath"
-                }
+                val encDevice = URLEncoder.encode(deviceId, "UTF-8")
+                val encVol = URLEncoder.encode(volumeKey.ifBlank { "internal" }, "UTF-8")
+                val encPath = URLEncoder.encode(path, "UTF-8")
+                val encEntryId = URLEncoder.encode(entryId, "UTF-8")
 
-                var attempt = 0
-                val maxAttempts = 3
-                while (!stopped.get() && attempt < maxAttempts) {
-                    attempt++
-                    try {
-                        val req = Request.Builder()
-                            .url(remoteUrl)
-                            .header("Cookie", cookie)
-                            .build()
+                // Probe /api/transfers/e2ee-meta to see if Agent supports Range + Transit ECDH
+                val metaUrl = "$base/api/transfers/e2ee-meta?deviceId=$encDevice&volumeKey=$encVol&fileId=$encEntryId&path=$encPath"
+                val metaReq = Request.Builder().url(metaUrl).header("Cookie", cookie).build()
+                val metaCall = CloudApiClient.http.newCall(metaReq)
+                activeCall = metaCall
+                var agentBoxPub = ""
+                var metaEncVer = encryptionVersion
+                var metaWrappedFek = ""
+                var metaStreamHeader = ""
+                var metaKeyVer = 1
 
-                        val call = CloudApiClient.streamHttp.newCall(req)
-                        activeCall = call
-
-                        var shouldRetry = false
-                        call.execute().use { resp ->
-                            if (!resp.isSuccessful) {
-                                if ((resp.code == 502 || resp.code == 503) && attempt < maxAttempts && writtenBytes.get() == 0L && !stopped.get()) {
-                                    shouldRetry = true
-                                    return@use
-                                }
-                                val errBody = runCatching { resp.body?.string() }.getOrNull().orEmpty()
-                                val errJson = runCatching { org.json.JSONObject(errBody) }.getOrNull()
-                                val serverCode = errJson?.optString("code")?.takeIf { it.isNotBlank() }
-                                val serverMsg = errJson?.optString("error")?.takeIf { it.isNotBlank() }
-                                val friendly = when (serverCode) {
-                                    "DEVICE_HEARTBEAT_TIMEOUT" -> "Agent heartbeat timed out (503)"
-                                    "DEVICE_NOT_CONNECTED" -> "Agent device is offline (503)"
-                                    "RATE_LIMIT_EXCEEDED" -> "Relay busy; too many concurrent transfers (429)"
-                                    "SOURCE_FILE_NOT_FOUND" -> "Encrypted file not found on agent (404)"
-                                    "TRANSFER_TIMEOUT" -> "Transfer timed out waiting for agent (504)"
-                                    else -> when (resp.code) {
-                                        401, 403 -> "Permission denied or session expired (${resp.code})"
-                                        404 -> "File not found (${resp.code})"
-                                        in 500..599 -> serverMsg?.let { "$it (${resp.code})" } ?: "Backend unavailable (${resp.code})"
-                                        else -> serverMsg?.let { "$it (${resp.code})" } ?: "HTTP ${resp.code}"
-                                    }
-                                }
-                                upstreamError.set(friendly)
-                                return@use
-                            }
-                            val body = resp.body ?: run {
-                                upstreamError.set("Empty response body")
-                                return@use
-                            }
-
-                            val isE2ee = resp.header("X-Cloudora-E2EE") == "e2ee-v1" ||
-                                encryptionVersion == "e2ee-v1"
-                            val fId = resp.header("X-Cloudora-File-Id").orEmpty().ifBlank { entryId }
-                            val wrappedFek = resp.header("X-Cloudora-Wrapped-Fek").orEmpty()
-                            val streamHeaderB64 = resp.header("X-Cloudora-Stream-Header").orEmpty()
-                            val keyVersion = resp.header("X-Cloudora-Key-Version")?.toIntOrNull() ?: 1
-
-                            FileOutputStream(file).use { fos ->
-                                if (isE2ee && wrappedFek.isNotBlank() && streamHeaderB64.isNotBlank()) {
-                                    val vrk = E2eeCrypto.activeVrk
-                                        ?: throw IllegalStateException("Vault is locked")
-                                    val decStream = E2eeCrypto.DecryptStream(
-                                        vrk = vrk,
-                                        wrappedFekB64 = wrappedFek,
-                                        streamHeaderB64 = streamHeaderB64,
-                                        fileId = fId,
-                                        keyVersion = keyVersion,
-                                    )
-                                    val encChunkSize = E2eeCrypto.PLAIN_CHUNK_SIZE + 17
-                                    val buf = ByteArray(encChunkSize)
-                                    var chunkIdx = 0
-
-                                    body.byteStream().use { input ->
-                                        while (!stopped.get()) {
-                                            var readTotal = 0
-                                            while (readTotal < buf.size && !stopped.get()) {
-                                                val n = input.read(buf, readTotal, buf.size - readTotal)
-                                                if (n < 0) break
-                                                readTotal += n
-                                            }
-                                            if (readTotal <= 0 || stopped.get()) break
-                                            if (readTotal <= 17) {
-                                                throw IllegalStateException("INVALID_FRAME_LENGTH: $readTotal bytes")
-                                            }
-                                            val plain = decStream.decryptChunk(buf, readTotal, chunkIdx)
-                                            fos.write(plain)
-                                            fos.flush()
-                                            writtenBytes.addAndGet(plain.size.toLong())
-                                            synchronized(dataLock) { dataLock.notifyAll() }
-                                            chunkIdx++
-                                        }
-                                    }
-                                    if (!stopped.get() && !decStream.finalized) {
-                                        throw IllegalStateException("ENCRYPTED_STREAM_TRUNCATED: missing TAG_FINAL")
-                                    }
-                                } else {
-                                    val buf = ByteArray(64 * 1024)
-                                    body.byteStream().use { input ->
-                                        while (!stopped.get()) {
-                                            val n = input.read(buf)
-                                            if (n <= 0) break
-                                            fos.write(buf, 0, n)
-                                            fos.flush()
-                                            writtenBytes.addAndGet(n.toLong())
-                                            synchronized(dataLock) { dataLock.notifyAll() }
-                                        }
-                                    }
-                                }
-                            }
-
-                            if (!stopped.get() && upstreamError.get() == null && writtenBytes.get() > 0L) {
-                                totalPlainSize.set(writtenBytes.get())
-                                onCompletedCallback?.invoke(file)
-                            }
-                        }
-                        if (shouldRetry) {
-                            Thread.sleep(1500)
-                            continue
-                        }
-                        break
-                    } catch (ioe: java.io.IOException) {
-                        if (stopped.get() || writtenBytes.get() > 0L || attempt >= maxAttempts) {
-                            throw ioe
-                        }
-                        Thread.sleep(1500)
+                metaCall.execute().use { resp ->
+                    if (!resp.isSuccessful) {
+                        val errBody = runCatching { resp.body?.string() }.getOrNull().orEmpty()
+                        upstreamError.set(parseServerError(resp.code, errBody))
+                        return@thread
                     }
+                    val j = JSONObject(resp.body?.string() ?: "{}")
+                    agentBoxPub = j.optString("agentBoxPub", "")
+                    resolvedStoragePath = j.optString("storagePath", path).ifBlank { path }
+                    resolvedFileId = j.optString("fileId", entryId).ifBlank { entryId }
+                    metaEncVer = j.optString("encryptionVersion", encryptionVersion)
+                    metaWrappedFek = j.optString("wrappedFek", "")
+                    metaStreamHeader = j.optString("streamHeader", "")
+                    metaKeyVer = j.optInt("keyVersion", 1)
                 }
+
+                if (agentBoxPub.isNotBlank() && !stopped.get()) {
+                    val clientEph = E2eeCrypto.generateBoxKeyPair()
+                    val tk = E2eeCrypto.deriveTransitKey(clientEph.secretKey, clientEph.publicKey, agentBoxPub)
+                    transitKey = tk
+                    clientEphPubB64 = clientEph.publicKeyB64
+                    if (metaEncVer == "e2ee-v1" && metaWrappedFek.isNotBlank()) {
+                        val vrk = E2eeCrypto.activeVrk ?: throw IllegalStateException("Vault is locked")
+                        val fek = E2eeCrypto.unwrapFekBytes(vrk, metaWrappedFek, resolvedFileId, metaKeyVer)
+                        try {
+                            sealedKeyB64 = E2eeCrypto.sealKeyPayloadForAgent(
+                                transitKey = tk,
+                                fek = fek,
+                                streamHeaderB64 = metaStreamHeader,
+                                fileId = resolvedFileId,
+                                keyVersion = metaKeyVer,
+                            )
+                        } finally {
+                            fek.fill(0)
+                        }
+                    }
+                    rangeMode.set(true)
+                    // Fetch initial 1 MiB window so VideoView starts immediately
+                    fetchRangeWindow(file, 0L, 1024L * 1024L)
+                    // Continue sequential background prefetch so full-view 7-day cache populates smoothly
+                    val total = totalPlainSize.get()
+                    var nextPos = 1024L * 1024L
+                    while (!stopped.get() && upstreamError.get() == null && (total <= 0L || nextPos < total)) {
+                        val blk = (nextPos / blockSize).toInt()
+                        if (!blocksPresent.containsKey(blk)) {
+                            fetchRangeWindow(file, nextPos, 1024L * 1024L)
+                        }
+                        nextPos += 1024L * 1024L
+                        if (totalPlainSize.get() > 0L && nextPos >= totalPlainSize.get()) break
+                    }
+                    checkAndPromoteFullFile(file)
+                    return@thread
+                }
+
+                // Fallback: sequential /api/transfers/download for older Agents
+                runSequentialDownload(file, base, encDevice, encVol, encPath, encEntryId)
             } catch (e: Throwable) {
                 if (!stopped.get()) {
                     val msg = e.message ?: "Stream error"
@@ -228,6 +204,217 @@ class E2eeVideoStreamProxy(
                 if (stopped.get() || upstreamError.get() != null) {
                     runCatching { file.delete() }
                 }
+            }
+        }
+    }
+
+    private fun fetchRangeWindow(file: File, offset: Long, length: Long) {
+        if (stopped.get()) return
+        synchronized(rangeFetchLock) {
+            if (stopped.get()) return
+            val base = serverUrl.trimEnd('/')
+            val encDevice = URLEncoder.encode(deviceId, "UTF-8")
+            val encVol = URLEncoder.encode(volumeKey.ifBlank { "internal" }, "UTF-8")
+            val encPath = URLEncoder.encode(resolvedStoragePath, "UTF-8")
+            val encFileId = URLEncoder.encode(resolvedFileId, "UTF-8")
+            val encEph = URLEncoder.encode(clientEphPubB64, "UTF-8")
+            val encSeal = URLEncoder.encode(sealedKeyB64, "UTF-8")
+
+            val url = "$base/api/transfers/range?deviceId=$encDevice&volumeKey=$encVol" +
+                "&fileId=$encFileId&path=$encPath&offset=$offset&length=$length" +
+                "&clientEphPub=$encEph&sealedKey=$encSeal"
+
+            val req = Request.Builder().url(url).header("Cookie", cookie).build()
+            val call = CloudApiClient.streamHttp.newCall(req)
+            activeCall = call
+
+            call.execute().use { resp ->
+                if (!resp.isSuccessful) {
+                    val errBody = runCatching { resp.body?.string() }.getOrNull().orEmpty()
+                    throw IllegalStateException(parseServerError(resp.code, errBody))
+                }
+                val body = resp.body ?: throw IllegalStateException("Empty range response")
+                val transferId = resp.header("X-Cloudora-Transfer-Id").orEmpty()
+                val plainTotalHdr = resp.header("X-Cloudora-Plain-Total")?.toLongOrNull()
+                if (plainTotalHdr != null && plainTotalHdr > 0L) {
+                    totalPlainSize.set(plainTotalHdr)
+                    synchronized(fileWriteLock) {
+                        RandomAccessFile(file, "rw").use { raf ->
+                            if (raf.length() < plainTotalHdr) raf.setLength(plainTotalHdr)
+                        }
+                    }
+                }
+
+                val tk = transitKey
+                val isTransitE2ee = resp.header("X-Cloudora-Transit-E2EE") == "transit-e2ee-v1" && tk != null
+                var writePos = offset
+
+                if (isTransitE2ee) {
+                    val dis = DataInputStream(body.byteStream())
+                    val hdrBuf = ByteArray(8)
+                    while (!stopped.get()) {
+                        val readHdr = runCatching {
+                            dis.readFully(hdrBuf)
+                            true
+                        }.getOrElse { false }
+                        if (!readHdr) break
+                        val bb = ByteBuffer.wrap(hdrBuf).order(ByteOrder.BIG_ENDIAN)
+                        val chunkIndex = bb.int
+                        val cipherLen = bb.int
+                        if (cipherLen <= 0 || cipherLen > 4 * 1024 * 1024) {
+                            throw IllegalStateException("INVALID_FRAME_LENGTH: $cipherLen")
+                        }
+                        val cipherBytes = ByteArray(cipherLen)
+                        dis.readFully(cipherBytes)
+                        val aad = "$transferId|$offset|$chunkIndex"
+                        val plain = E2eeCrypto.decryptTransitChunk(tk!!, cipherBytes, aad)
+                        synchronized(fileWriteLock) {
+                            RandomAccessFile(file, "rw").use { raf ->
+                                raf.seek(writePos)
+                                raf.write(plain)
+                            }
+                        }
+                        val startBlk = (writePos / blockSize).toInt()
+                        val endBlk = ((writePos + plain.size - 1).coerceAtLeast(writePos) / blockSize).toInt()
+                        for (b in startBlk..endBlk) blocksPresent[b] = true
+                        writePos += plain.size
+                        writtenBytes.addAndGet(plain.size.toLong())
+                        synchronized(dataLock) { dataLock.notifyAll() }
+                    }
+                } else {
+                    val buf = ByteArray(64 * 1024)
+                    body.byteStream().use { input ->
+                        while (!stopped.get()) {
+                            val n = input.read(buf)
+                            if (n <= 0) break
+                            synchronized(fileWriteLock) {
+                                RandomAccessFile(file, "rw").use { raf ->
+                                    raf.seek(writePos)
+                                    raf.write(buf, 0, n)
+                                }
+                            }
+                            val startBlk = (writePos / blockSize).toInt()
+                            val endBlk = ((writePos + n - 1).coerceAtLeast(writePos) / blockSize).toInt()
+                            for (b in startBlk..endBlk) blocksPresent[b] = true
+                            writePos += n
+                            writtenBytes.addAndGet(n.toLong())
+                            synchronized(dataLock) { dataLock.notifyAll() }
+                        }
+                    }
+                }
+            }
+            checkAndPromoteFullFile(file)
+        }
+    }
+
+    private fun checkAndPromoteFullFile(file: File) {
+        if (stopped.get() || upstreamError.get() != null || promoted.get()) return
+        val total = totalPlainSize.get()
+        if (total <= 0L) return
+        val totalBlocks = ((total + blockSize - 1) / blockSize).toInt()
+        if (blocksPresent.size >= totalBlocks && (0 until totalBlocks).all { blocksPresent.containsKey(it) }) {
+            if (promoted.compareAndSet(false, true)) {
+                onCompletedCallback?.invoke(file)
+            }
+        }
+    }
+
+    private fun runSequentialDownload(
+        file: File,
+        base: String,
+        encDevice: String,
+        encVol: String,
+        encPath: String,
+        encEntryId: String,
+    ) {
+        val remoteUrl = if (encryptionVersion == "e2ee-v1" && entryId.isNotBlank()) {
+            "$base/api/transfers/download?deviceId=$encDevice&volumeKey=$encVol&fileId=$encEntryId"
+        } else {
+            "$base/api/transfers/download?deviceId=$encDevice&volumeKey=$encVol&path=$encPath"
+        }
+        var attempt = 0
+        val maxAttempts = 3
+        while (!stopped.get() && attempt < maxAttempts) {
+            attempt++
+            try {
+                val req = Request.Builder().url(remoteUrl).header("Cookie", cookie).build()
+                val call = CloudApiClient.streamHttp.newCall(req)
+                activeCall = call
+                var shouldRetry = false
+                call.execute().use { resp ->
+                    if (!resp.isSuccessful) {
+                        if ((resp.code == 502 || resp.code == 503) && attempt < maxAttempts && writtenBytes.get() == 0L && !stopped.get()) {
+                            shouldRetry = true
+                            return@use
+                        }
+                        val errBody = runCatching { resp.body?.string() }.getOrNull().orEmpty()
+                        upstreamError.set(parseServerError(resp.code, errBody))
+                        return@use
+                    }
+                    val body = resp.body ?: run {
+                        upstreamError.set("Empty response body")
+                        return@use
+                    }
+                    val isE2ee = resp.header("X-Cloudora-E2EE") == "e2ee-v1" || encryptionVersion == "e2ee-v1"
+                    val fId = resp.header("X-Cloudora-File-Id").orEmpty().ifBlank { entryId }
+                    val wrappedFek = resp.header("X-Cloudora-Wrapped-Fek").orEmpty()
+                    val streamHeaderB64 = resp.header("X-Cloudora-Stream-Header").orEmpty()
+                    val keyVersion = resp.header("X-Cloudora-Key-Version")?.toIntOrNull() ?: 1
+
+                    FileOutputStream(file).use { fos ->
+                        if (isE2ee && wrappedFek.isNotBlank() && streamHeaderB64.isNotBlank()) {
+                            val vrk = E2eeCrypto.activeVrk ?: throw IllegalStateException("Vault is locked")
+                            val decStream = E2eeCrypto.DecryptStream(vrk, wrappedFek, streamHeaderB64, fId, keyVersion)
+                            val buf = ByteArray(E2eeCrypto.PLAIN_CHUNK_SIZE + 17)
+                            var chunkIdx = 0
+                            body.byteStream().use { input ->
+                                while (!stopped.get()) {
+                                    var readTotal = 0
+                                    while (readTotal < buf.size && !stopped.get()) {
+                                        val n = input.read(buf, readTotal, buf.size - readTotal)
+                                        if (n < 0) break
+                                        readTotal += n
+                                    }
+                                    if (readTotal <= 0 || stopped.get()) break
+                                    if (readTotal <= 17) throw IllegalStateException("INVALID_FRAME_LENGTH: $readTotal")
+                                    val plain = decStream.decryptChunk(buf, readTotal, chunkIdx)
+                                    fos.write(plain)
+                                    fos.flush()
+                                    writtenBytes.addAndGet(plain.size.toLong())
+                                    synchronized(dataLock) { dataLock.notifyAll() }
+                                    chunkIdx++
+                                }
+                            }
+                            if (!stopped.get() && !decStream.finalized) {
+                                throw IllegalStateException("ENCRYPTED_STREAM_TRUNCATED")
+                            }
+                        } else {
+                            val buf = ByteArray(64 * 1024)
+                            body.byteStream().use { input ->
+                                while (!stopped.get()) {
+                                    val n = input.read(buf)
+                                    if (n <= 0) break
+                                    fos.write(buf, 0, n)
+                                    fos.flush()
+                                    writtenBytes.addAndGet(n.toLong())
+                                    synchronized(dataLock) { dataLock.notifyAll() }
+                                }
+                            }
+                        }
+                    }
+                    if (!stopped.get() && upstreamError.get() == null && writtenBytes.get() > 0L) {
+                        totalPlainSize.set(writtenBytes.get())
+                        onCompletedCallback?.invoke(file)
+                    }
+                }
+                if (shouldRetry) {
+                    Thread.sleep(1500)
+                    continue
+                }
+                break
+            } catch (ioe: java.io.IOException) {
+                if (stopped.get() || writtenBytes.get() > 0L || attempt >= maxAttempts) throw ioe
+                Thread.sleep(1500)
             }
         }
     }
@@ -329,31 +516,55 @@ class E2eeVideoStreamProxy(
                                 while (!stopped.get()) {
                                     if (rangeEnd >= 0L && pos > rangeEnd) break
 
-                                    var avail = writtenBytes.get()
-                                    if (pos >= avail) {
-                                        if (upstreamDone.get() || stopped.get()) break
-                                        synchronized(dataLock) {
-                                            while (pos >= writtenBytes.get() && !upstreamDone.get() && !stopped.get()) {
-                                                dataLock.wait(250)
-                                            }
+                                    if (rangeMode.get()) {
+                                        val blk = (pos / blockSize).toInt()
+                                        if (!blocksPresent.containsKey(blk)) {
+                                            val alignedOffset = blk.toLong() * blockSize
+                                            fetchRangeWindow(file, alignedOffset, 1024L * 1024L)
                                         }
-                                        avail = writtenBytes.get()
+                                        val curTotal = totalPlainSize.get()
+                                        if (curTotal > 0L && pos >= curTotal) break
+                                        val blkEnd = ((blk.toLong() + 1L) * blockSize) - 1L
+                                        val maxPos = listOfNotNull(
+                                            if (rangeEnd >= 0L) rangeEnd else null,
+                                            if (curTotal > 0L) curTotal - 1L else null,
+                                            blkEnd,
+                                        ).minOrNull() ?: pos
+                                        val toRead = minOf(buf.size.toLong(), maxPos - pos + 1L).toInt()
+                                        if (toRead <= 0) break
+                                        val n = synchronized(fileWriteLock) {
+                                            raf.seek(pos)
+                                            raf.read(buf, 0, toRead)
+                                        }
+                                        if (n <= 0) break
+                                        out.write(buf, 0, n)
+                                        out.flush()
+                                        pos += n
+                                    } else {
+                                        var avail = writtenBytes.get()
                                         if (pos >= avail) {
                                             if (upstreamDone.get() || stopped.get()) break
-                                            continue
+                                            synchronized(dataLock) {
+                                                while (pos >= writtenBytes.get() && !upstreamDone.get() && !stopped.get()) {
+                                                    dataLock.wait(250)
+                                                }
+                                            }
+                                            avail = writtenBytes.get()
+                                            if (pos >= avail) {
+                                                if (upstreamDone.get() || stopped.get()) break
+                                                continue
+                                            }
                                         }
+                                        val remainingInRange = if (rangeEnd >= 0L) rangeEnd - pos + 1L else Long.MAX_VALUE
+                                        val toRead = minOf(buf.size.toLong(), avail - pos, remainingInRange).toInt()
+                                        if (toRead <= 0) break
+                                        raf.seek(pos)
+                                        val n = raf.read(buf, 0, toRead)
+                                        if (n <= 0) break
+                                        out.write(buf, 0, n)
+                                        out.flush()
+                                        pos += n
                                     }
-
-                                    val remainingInRange = if (rangeEnd >= 0L) rangeEnd - pos + 1L else Long.MAX_VALUE
-                                    val toRead = minOf(buf.size.toLong(), avail - pos, remainingInRange).toInt()
-                                    if (toRead <= 0) break
-
-                                    raf.seek(pos)
-                                    val n = raf.read(buf, 0, toRead)
-                                    if (n <= 0) break
-                                    out.write(buf, 0, n)
-                                    out.flush()
-                                    pos += n
                                 }
                             }
                         }
@@ -369,6 +580,8 @@ class E2eeVideoStreamProxy(
             activeCall = null
             runCatching { serverSocket?.close() }
             serverSocket = null
+            transitKey?.fill(0)
+            transitKey = null
             synchronized(dataLock) { dataLock.notifyAll() }
             runCatching { streamFile?.delete() }
             streamFile = null

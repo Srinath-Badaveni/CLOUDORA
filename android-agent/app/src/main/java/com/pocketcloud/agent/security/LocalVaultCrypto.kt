@@ -4,6 +4,8 @@ import android.util.Base64
 import com.goterl.lazysodium.LazySodiumAndroid
 import com.goterl.lazysodium.SodiumAndroid
 import com.goterl.lazysodium.interfaces.AEAD
+import com.goterl.lazysodium.interfaces.Box
+import com.goterl.lazysodium.interfaces.GenericHash
 import com.goterl.lazysodium.interfaces.PwHash
 import com.goterl.lazysodium.interfaces.SecretStream
 import org.json.JSONObject
@@ -193,5 +195,116 @@ object LocalVaultCrypto {
         } finally {
             fek.fill(0)
         }
+    }
+
+    data class BoxKeyPair(val publicKey: ByteArray, val secretKey: ByteArray, val publicKeyB64: String)
+
+    fun generateBoxKeyPair(): BoxKeyPair {
+        val pub = ByteArray(Box.PUBLICKEYBYTES)
+        val priv = ByteArray(Box.SECRETKEYBYTES)
+        check(sodium.cryptoBoxKeypair(pub, priv)) { "Failed to generate X25519 keypair" }
+        return BoxKeyPair(pub, priv, toB64Url(pub))
+    }
+
+    fun deriveTransitKey(
+        agentPriv: ByteArray,
+        agentPub: ByteArray,
+        clientPubB64: String,
+    ): ByteArray {
+        val clientPub = fromB64Url(clientPubB64)
+        require(clientPub.size == Box.PUBLICKEYBYTES) { "Invalid client public key" }
+        val shared = ByteArray(Box.BEFORENMBYTES)
+        check(sodium.cryptoBoxBeforeNm(shared, clientPub, agentPriv)) { "ECDH key agreement failed" }
+        val contextBytes = ByteArray(shared.size + clientPub.size + agentPub.size)
+        System.arraycopy(shared, 0, contextBytes, 0, shared.size)
+        System.arraycopy(clientPub, 0, contextBytes, shared.size, clientPub.size)
+        System.arraycopy(agentPub, 0, contextBytes, shared.size + clientPub.size, agentPub.size)
+        shared.fill(0)
+        val out = ByteArray(32)
+        val domain = "CLDR_TX1".toByteArray(Charsets.UTF_8)
+        check(sodium.cryptoGenericHash(out, out.size, contextBytes, contextBytes.size.toLong(), domain, domain.size)) {
+            "Transit key derivation failed"
+        }
+        contextBytes.fill(0)
+        return out
+    }
+
+    fun decryptSealedKeyPayload(transitKey: ByteArray, sealedKeyB64: String, fileId: String): JSONObject {
+        val plain = aeadDecrypt(transitKey, sealedKeyB64, "seal:$fileId")
+        return JSONObject(String(plain, Charsets.UTF_8))
+    }
+
+    fun encryptTransitChunk(transitKey: ByteArray, plain: ByteArray, plainLen: Int, aad: String): ByteArray {
+        val nonce = ByteArray(AEAD.XCHACHA20POLY1305_IETF_NPUBBYTES).also { rng.nextBytes(it) }
+        val ct = ByteArray(plainLen + AEAD.XCHACHA20POLY1305_IETF_ABYTES)
+        val ctLen = longArrayOf(0L)
+        val adBytes = aad.toByteArray(Charsets.UTF_8)
+        val ok = sodium.cryptoAeadXChaCha20Poly1305IetfEncrypt(
+            ct,
+            ctLen,
+            plain,
+            plainLen.toLong(),
+            adBytes,
+            adBytes.size.toLong(),
+            null,
+            nonce,
+            transitKey,
+        )
+        check(ok) { "Transit chunk encryption failed" }
+        val out = ByteArray(nonce.size + ctLen[0].toInt())
+        System.arraycopy(nonce, 0, out, 0, nonce.size)
+        System.arraycopy(ct, 0, out, nonce.size, ctLen[0].toInt())
+        return out
+    }
+
+    fun decryptCldeWithFekToStream(
+        fek: ByteArray,
+        streamHeaderB64: String,
+        fileId: String,
+        keyVersion: Int,
+        cipherIn: InputStream,
+        plainOut: OutputStream,
+    ) {
+        val header = fromB64Url(streamHeaderB64)
+        require(header.size == SecretStream.HEADERBYTES) { "Invalid secretstream header" }
+        val state = SecretStream.State()
+        check(sodium.cryptoSecretStreamInitPull(state, header, fek)) { "SecretStream init failed" }
+
+        val maxCipherChunk = PLAIN_CHUNK_SIZE + SecretStream.ABYTES
+        val buf = ByteArray(maxCipherChunk)
+        var chunkIdx = 0
+        var finalized = false
+
+        while (true) {
+            var readTotal = 0
+            while (readTotal < buf.size) {
+                val n = cipherIn.read(buf, readTotal, buf.size - readTotal)
+                if (n < 0) break
+                readTotal += n
+            }
+            if (readTotal <= 0) break
+            val slice = if (readTotal == buf.size) buf else buf.copyOf(readTotal)
+            val plain = ByteArray(readTotal - SecretStream.ABYTES)
+            val plainLen = longArrayOf(0L)
+            val tag = ByteArray(1)
+            val ad = "chunk:$fileId:v$keyVersion:$chunkIdx".toByteArray(Charsets.UTF_8)
+            val ok = sodium.cryptoSecretStreamPull(
+                state,
+                plain,
+                plainLen,
+                tag,
+                slice,
+                readTotal.toLong(),
+                ad,
+                ad.size.toLong(),
+            )
+            check(ok) { "Authentication failed on chunk $chunkIdx" }
+            plainOut.write(plain, 0, plainLen[0].toInt())
+            if (tag[0] == SecretStream.TAG_FINAL) {
+                finalized = true
+            }
+            chunkIdx++
+        }
+        check(finalized) { "Truncated ciphertext: missing TAG_FINAL" }
     }
 }

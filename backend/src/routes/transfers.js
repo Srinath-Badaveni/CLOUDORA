@@ -6,6 +6,7 @@ import { logAudit } from '../utils/audit.js';
 import {
   encodeBinaryFrame,
   getActiveDownloadCount,
+  getDeviceAgentPubKey,
   getDevicePresence,
   isDeviceConnected,
   registerDownloadStream,
@@ -525,6 +526,219 @@ router.get('/download', requireAuth, async (req, res) => {
     fileId: fileId || null,
     e2eeMeta,
     ip: req.ip,
+  });
+});
+
+// Fetch E2EE file metadata + Agent's ephemeral X25519 public key for range-based transit encryption
+router.get('/e2ee-meta', requireAuth, async (req, res) => {
+  const deviceId = String(req.query.deviceId || '');
+  const volumeKey = String(req.query.volumeKey || 'internal');
+  const fileId = String(req.query.fileId || '');
+  const rawPath = String(req.query.path || '').replace(/^\/+/, '');
+
+  if (!deviceId || !['internal', 'microsd'].includes(volumeKey) || (!fileId && !rawPath)) {
+    return res.status(400).json({ error: 'deviceId, volumeKey, and fileId (or path) are required' });
+  }
+
+  const devicesCol = await col('devices');
+  const own = await devicesCol.findOne({ id: deviceId, user_id: req.session.userId });
+  if (!own) return res.status(404).json({ error: 'Device not found' });
+  if (own.status === 'revoked') return res.status(403).json({ error: 'Device revoked' });
+
+  const presence = getDevicePresence(deviceId);
+  if (!presence.connected) {
+    return res.status(503).json({ error: presence.reason || 'Device is offline', code: presence.code });
+  }
+
+  let storagePath = rawPath;
+  let encryptionVersion = 'legacy';
+  let wrappedFek = '';
+  let streamHeader = '';
+  let keyVersion = 1;
+
+  if (fileId) {
+    const cacheCol = await col('file_metadata_cache');
+    const cached = await cacheCol.findOne({ id: `${deviceId}:${volumeKey}:${fileId}` });
+    if (cached) {
+      storagePath = cached.relative_path || `.cloudora-vault/${fileId}.clde`;
+      if (cached.encryption_version === 'e2ee-v1') {
+        encryptionVersion = 'e2ee-v1';
+        wrappedFek = cached.wrapped_fek || '';
+        streamHeader = cached.stream_header || '';
+        keyVersion = cached.key_version || 1;
+      }
+    } else if (!storagePath) {
+      storagePath = `.cloudora-vault/${fileId}.clde`;
+    }
+  }
+
+  return res.json({
+    fileId: fileId || null,
+    storagePath,
+    encryptionVersion,
+    wrappedFek,
+    streamHeader,
+    keyVersion,
+    agentBoxPub: getDeviceAgentPubKey(deviceId),
+  });
+});
+
+// Range-based encrypted transfer: Agent decrypts .clde locally (if e2ee-v1), seeks to offset,
+// and encrypts the requested byte range in transit using clientEphPub <-> agentBoxPub ECDH.
+router.get('/range', requireAuth, async (req, res) => {
+  const deviceId = String(req.query.deviceId || '');
+  const volumeKey = String(req.query.volumeKey || 'internal');
+  const fileId = String(req.query.fileId || '');
+  const rawPath = String(req.query.path || '').replace(/^\/+/, '');
+  const offset = Math.max(0, Number.parseInt(String(req.query.offset || '0'), 10) || 0);
+  const length = Math.min(2 * 1024 * 1024, Math.max(1, Number.parseInt(String(req.query.length || String(1024 * 1024)), 10) || 1024 * 1024));
+  const clientEphPub = String(req.query.clientEphPub || '');
+  const sealedKey = String(req.query.sealedKey || '');
+
+  if (!deviceId || !['internal', 'microsd'].includes(volumeKey) || (!fileId && !rawPath)) {
+    return res.status(400).json({ error: 'deviceId, volumeKey, and fileId (or path) are required' });
+  }
+  if (rawPath.includes('..') || rawPath.includes('\0')) {
+    return res.status(400).json({ error: 'Invalid path' });
+  }
+
+  const devicesCol = await col('devices');
+  const own = await devicesCol.findOne({ id: deviceId, user_id: req.session.userId });
+  if (!own) return res.status(404).json({ error: 'Device not found' });
+  if (own.status === 'revoked') return res.status(403).json({ error: 'Device revoked' });
+
+  const presence = getDevicePresence(deviceId);
+  if (!presence.connected) {
+    return res.status(503).json({ error: presence.reason || 'Device is offline', code: presence.code });
+  }
+  if (getActiveDownloadCount(deviceId) >= MAX_CONCURRENT_DOWNLOADS_PER_DEVICE) {
+    return res.status(429).json({ error: 'Too many concurrent downloads on this device', code: 'RATE_LIMIT_EXCEEDED' });
+  }
+  if (getActiveDownloadCount() >= MAX_CONCURRENT_DOWNLOADS_TOTAL) {
+    return res.status(429).json({ error: 'Server relay busy, please retry shortly', code: 'RATE_LIMIT_EXCEEDED' });
+  }
+
+  let storagePath = rawPath;
+  if (fileId) {
+    const cacheCol = await col('file_metadata_cache');
+    const cached = await cacheCol.findOne({ id: `${deviceId}:${volumeKey}:${fileId}` });
+    storagePath = cached?.relative_path || rawPath || `.cloudora-vault/${fileId}.clde`;
+  }
+
+  const transferId = crypto.randomUUID();
+  const startedAt = Date.now();
+  let headersSent = false;
+  let bytesSent = 0;
+  let chunkCount = 0;
+  let expectedChunkIndex = 0;
+  let finished = false;
+  let idleTimer = null;
+
+  return new Promise((resolve) => {
+    const cleanup = () => {
+      if (idleTimer) { clearTimeout(idleTimer); idleTimer = null; }
+      unregisterDownloadStream(transferId);
+    };
+
+    const failRange = (errMsg, errCode = 'TRANSFER_FAILED', httpStatus = 502) => {
+      if (finished) return;
+      finished = true;
+      cleanup();
+      if (isDeviceConnected(deviceId)) {
+        sendDeviceRpc(deviceId, { type: MSG.TRANSFER_CANCEL, transferId }, 5000).catch(() => {});
+      }
+      console.warn(`[RangeTransfer] failed id=${transferId} device=${deviceId} code=${errCode} ms=${Date.now() - startedAt}`);
+      if (!headersSent && !res.headersSent) {
+        res.status(httpStatus).json({ error: errMsg, code: errCode, transferId });
+      } else {
+        res.destroy(new Error(errMsg));
+      }
+      resolve();
+    };
+
+    const resetIdle = () => {
+      if (idleTimer) clearTimeout(idleTimer);
+      idleTimer = setTimeout(() => {
+        failRange('Range transfer timed out waiting for device', 'TRANSFER_TIMEOUT', 504);
+      }, TRANSFER_IDLE_TIMEOUT_MS);
+      if (typeof idleTimer.unref === 'function') idleTimer.unref();
+    };
+    resetIdle();
+
+    registerDownloadStream(transferId, deviceId, {
+      onChunk: (header, payload) => {
+        if (finished) return;
+        resetIdle();
+        if (typeof header.chunkIndex === 'number' && header.chunkIndex !== expectedChunkIndex) {
+          failRange(`Out-of-order range chunk (${header.chunkIndex})`, 'INVALID_CHUNK_ORDER', 502);
+          return;
+        }
+        expectedChunkIndex += 1;
+
+        if (!headersSent) {
+          headersSent = true;
+          res.setHeader('Content-Type', 'application/octet-stream');
+          res.setHeader('Cache-Control', 'no-store');
+          res.setHeader('X-Accel-Buffering', 'no');
+          res.setHeader('X-Cloudora-Transfer-Id', transferId);
+          res.setHeader('X-Cloudora-Transit-E2EE', clientEphPub ? 'transit-e2ee-v1' : 'legacy');
+          res.setHeader('X-Cloudora-Range-Offset', String(offset));
+          if (header.totalSize != null) {
+            res.setHeader('X-Cloudora-Plain-Total', String(header.totalSize));
+          }
+          res.flushHeaders?.();
+        }
+        chunkCount += 1;
+        bytesSent += payload.length;
+        res.write(payload);
+      },
+      onComplete: () => {
+        if (finished) return;
+        finished = true;
+        cleanup();
+        if (!headersSent) {
+          res.setHeader('Content-Type', 'application/octet-stream');
+          res.setHeader('X-Cloudora-Transfer-Id', transferId);
+        }
+        res.end();
+        console.info(`[RangeTransfer] completed id=${transferId} offset=${offset} chunks=${chunkCount} bytes=${bytesSent} ms=${Date.now() - startedAt}`);
+        resolve();
+      },
+      onError: (err) => {
+        const msg = err?.message || 'Range transfer failed';
+        const isNotFound = /not found|enoent|no such file/i.test(msg);
+        failRange(msg, isNotFound ? 'SOURCE_FILE_NOT_FOUND' : 'TRANSFER_FAILED', isNotFound ? 404 : 502);
+      },
+    });
+
+    res.on('close', () => {
+      if (finished) return;
+      finished = true;
+      cleanup();
+      if (isDeviceConnected(deviceId)) {
+        sendDeviceRpc(deviceId, { type: MSG.TRANSFER_CANCEL, transferId }, 5000).catch(() => {});
+      }
+      resolve();
+    });
+
+    sendDeviceRpc(
+      deviceId,
+      {
+        type: MSG.DOWNLOAD_RANGE_REQUEST,
+        transferId,
+        volumeKey,
+        path: storagePath,
+        fileId: fileId || '',
+        offset,
+        length,
+        clientEphPub,
+        sealedKey,
+        chunkSize: 512 * 1024,
+      },
+      10000
+    ).catch((err) => {
+      failRange(err?.message || 'Failed to dispatch range request', err?.code || 'DEVICE_NOT_CONNECTED', 503);
+    });
   });
 });
 

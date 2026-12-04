@@ -4,6 +4,7 @@ import android.content.Context
 import android.webkit.MimeTypeMap
 import androidx.documentfile.provider.DocumentFile
 import com.pocketcloud.agent.protocol.Protocol
+import com.pocketcloud.agent.security.LocalVaultCrypto
 import com.pocketcloud.agent.security.PathSanitizer
 import com.pocketcloud.agent.storage.SafStorageAdapter
 import kotlinx.coroutines.flow.MutableStateFlow
@@ -12,7 +13,13 @@ import kotlinx.coroutines.flow.asStateFlow
 import okhttp3.WebSocket
 import okio.ByteString.Companion.toByteString
 import org.json.JSONObject
+import java.io.File
+import java.io.FileInputStream
+import java.io.FileOutputStream
 import java.io.OutputStream
+import java.io.RandomAccessFile
+import java.nio.ByteBuffer
+import java.nio.ByteOrder
 import java.security.MessageDigest
 import java.util.concurrent.ConcurrentHashMap
 
@@ -403,6 +410,216 @@ class TransferEngine(
                 sha256 = finalSha,
             )
         )
+    }
+
+    private val plainCacheLocks = ConcurrentHashMap<String, Any>()
+
+    private fun prunePlainStreamCache() {
+        val dir = File(context.cacheDir, "stream_plain")
+        if (!dir.exists()) return
+        val cutoff = System.currentTimeMillis() - 30L * 60L * 1000L
+        dir.listFiles()?.forEach { f ->
+            if (f.isFile && f.lastModified() < cutoff) {
+                runCatching { f.delete() }
+            }
+        }
+    }
+
+    /**
+     * Decrypts .clde locally on the Agent (cached briefly in cacheDir/stream_plain) when sealedKey is
+     * supplied, seeks directly to [offset], and sends [length] bytes encrypted per-chunk in transit
+     * with the ephemeral ECDH transitKey. Supports instant MP4 moov probes and seeking.
+     */
+    fun streamRangeDownload(
+        transferId: String,
+        requestId: String,
+        deviceId: String,
+        volumeKey: String,
+        relPath: String,
+        fileId: String,
+        offset: Long,
+        length: Long,
+        clientEphPub: String,
+        sealedKey: String,
+        chunkSize: Int,
+        agentBoxKeyPair: LocalVaultCrypto.BoxKeyPair,
+        ws: WebSocket,
+    ) {
+        prunePlainStreamCache()
+        val adapter = adapters[volumeKey] ?: throw IllegalArgumentException("Unknown volume: $volumeKey")
+        val (doc, _) = adapter.openFileInputStream(relPath)
+        val effectiveChunk = chunkSize.coerceIn(64 * 1024, 512 * 1024)
+
+        var transitKey: ByteArray? = null
+        var fek: ByteArray? = null
+        try {
+            if (clientEphPub.isNotBlank()) {
+                transitKey = LocalVaultCrypto.deriveTransitKey(
+                    agentPriv = agentBoxKeyPair.secretKey,
+                    agentPub = agentBoxKeyPair.publicKey,
+                    clientPubB64 = clientEphPub,
+                )
+            }
+
+            val sourceFile: File?
+            if (sealedKey.isNotBlank()) {
+                val tk = transitKey ?: throw IllegalStateException("clientEphPub required for sealedKey")
+                val keyInfo = LocalVaultCrypto.decryptSealedKeyPayload(tk, sealedKey, fileId)
+                val fekB64 = keyInfo.getString("fekB64")
+                val streamHeader = keyInfo.getString("streamHeader")
+                val keyVersion = keyInfo.optInt("keyVersion", 1)
+                fek = LocalVaultCrypto.fromB64Url(fekB64)
+
+                val plainDir = File(context.cacheDir, "stream_plain").apply { if (!exists()) mkdirs() }
+                val safeId = fileId.replace(Regex("[^A-Za-z0-9_-]"), "_").ifBlank { "vid" }
+                val cachedPlain = File(plainDir, "${safeId}_${doc.length()}.mp4")
+                val lock = plainCacheLocks.getOrPut(cachedPlain.name) { Any() }
+                synchronized(lock) {
+                    if (!cachedPlain.exists() || cachedPlain.length() <= 0L) {
+                        val tmp = File(plainDir, "${cachedPlain.name}.${System.nanoTime()}.tmp")
+                        try {
+                            val (_, cipherStream) = adapter.openFileInputStream(relPath)
+                            cipherStream.use { cIn ->
+                                FileOutputStream(tmp).use { pOut ->
+                                    LocalVaultCrypto.decryptCldeWithFekToStream(
+                                        fek = fek!!,
+                                        streamHeaderB64 = streamHeader,
+                                        fileId = fileId,
+                                        keyVersion = keyVersion,
+                                        cipherIn = cIn,
+                                        plainOut = pOut,
+                                    )
+                                }
+                            }
+                            if (cachedPlain.exists()) cachedPlain.delete()
+                            if (!tmp.renameTo(cachedPlain)) {
+                                tmp.copyTo(cachedPlain, overwrite = true)
+                                tmp.delete()
+                            }
+                        } catch (e: Throwable) {
+                            runCatching { tmp.delete() }
+                            throw e
+                        }
+                    }
+                }
+                sourceFile = cachedPlain
+            } else {
+                sourceFile = null
+            }
+
+            val plainTotal: Long
+            var sentBytes = 0L
+            var chunkIndex = 0
+
+            val readAndSend: (readAt: (Long, ByteArray, Int) -> Int, totalLen: Long) -> Unit = { readFn, totalLen ->
+                val clampedOffset = offset.coerceIn(0L, totalLen)
+                val remainingAvail = (totalLen - clampedOffset).coerceAtLeast(0L)
+                val toSendTotal = minOf(length.coerceAtLeast(0L), remainingAvail)
+                var pos = clampedOffset
+                var left = toSendTotal
+                val buf = ByteArray(effectiveChunk)
+
+                while (left > 0L) {
+                    if (cancelled.contains(transferId)) {
+                        throw IllegalStateException("Range download cancelled")
+                    }
+                    var queueWaitMs = 0L
+                    while (ws.queueSize() > 16L * 1024L * 1024L) {
+                        if (cancelled.contains(transferId)) throw IllegalStateException("Range download cancelled")
+                        if (queueWaitMs >= 30_000L) throw IllegalStateException("WebSocket queue stalled")
+                        Thread.sleep(25)
+                        queueWaitMs += 25L
+                    }
+
+                    val want = minOf(buf.size.toLong(), left).toInt()
+                    val n = readFn(pos, buf, want)
+                    if (n <= 0) break
+
+                    val payload: ByteArray
+                    val payloadLen: Int
+                    val tk = transitKey
+                    if (tk != null) {
+                        val aad = "$transferId|$offset|$chunkIndex"
+                        val ct = LocalVaultCrypto.encryptTransitChunk(tk, buf, n, aad)
+                        val framed = ByteBuffer.allocate(8 + ct.size).order(ByteOrder.BIG_ENDIAN)
+                        framed.putInt(chunkIndex)
+                        framed.putInt(ct.size)
+                        framed.put(ct)
+                        payload = framed.array()
+                        payloadLen = payload.size
+                    } else {
+                        payload = buf
+                        payloadLen = n
+                    }
+
+                    val header = JSONObject().apply {
+                        put("protocolVersion", Protocol.VERSION)
+                        put("type", Protocol.DOWNLOAD_CHUNK)
+                        put("requestId", requestId)
+                        put("transferId", transferId)
+                        put("deviceId", deviceId)
+                        put("chunkIndex", chunkIndex)
+                        put("offset", pos)
+                        put("length", payloadLen)
+                        put("totalSize", totalLen)
+                    }
+                    val frame = Protocol.encodeBinaryFrame(header, payload, payloadLen)
+                    if (!ws.send(frame.toByteString())) {
+                        throw IllegalStateException("WebSocket send failed during range download")
+                    }
+                    pos += n
+                    left -= n
+                    sentBytes += n
+                    chunkIndex++
+                }
+            }
+
+            if (sourceFile != null) {
+                plainTotal = sourceFile.length()
+                RandomAccessFile(sourceFile, "r").use { raf ->
+                    readAndSend({ seekPos, dst, want ->
+                        raf.seek(seekPos)
+                        raf.read(dst, 0, want)
+                    }, plainTotal)
+                }
+            } else {
+                plainTotal = doc.length()
+                val pfd = context.contentResolver.openFileDescriptor(doc.uri, "r")
+                    ?: throw IllegalStateException("Cannot open file descriptor")
+                pfd.use { fd ->
+                    FileInputStream(fd.fileDescriptor).use { fis ->
+                        val ch = fis.channel
+                        readAndSend({ seekPos, dst, want ->
+                            ch.position(seekPos)
+                            val bb = ByteBuffer.wrap(dst, 0, want)
+                            var got = 0
+                            while (got < want) {
+                                val r = ch.read(bb)
+                                if (r < 0) break
+                                got += r
+                            }
+                            if (got == 0) -1 else got
+                        }, plainTotal)
+                    }
+                }
+            }
+
+            ws.send(
+                JSONObject().apply {
+                    put("protocolVersion", Protocol.VERSION)
+                    put("type", Protocol.DOWNLOAD_COMPLETE)
+                    put("requestId", requestId)
+                    put("transferId", transferId)
+                    put("deviceId", deviceId)
+                    put("status", "ok")
+                    put("totalSize", plainTotal)
+                    put("sentBytes", sentBytes)
+                }.toString()
+            )
+        } finally {
+            transitKey?.fill(0)
+            fek?.fill(0)
+        }
     }
 
     private fun sha256Hex(bytes: ByteArray): String =

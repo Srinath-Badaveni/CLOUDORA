@@ -51,6 +51,7 @@ class PocketCloudClient(
     private var webSocket: WebSocket? = null
     private val socketLock = Any()
     private val lastHeartbeatAckMs = java.util.concurrent.atomic.AtomicLong(0L)
+    private val agentBoxKeyPair = com.pocketcloud.agent.security.LocalVaultCrypto.generateBoxKeyPair()
     private var heartbeatJob: Job? = null
     private var reconnectJob: Job? = null
     private var reconnectAttempt = 0
@@ -201,6 +202,7 @@ class PocketCloudClient(
                         put("deviceToken", creds.deviceToken)
                         put("deviceName", creds.deviceName)
                         put("agentVersion", BuildConfig.VERSION_NAME)
+                        put("agentBoxPub", agentBoxKeyPair.publicKeyB64)
                         put("volumes", arr)
                         put("timestamp", Instant.now().toString())
                     }.toString()
@@ -468,6 +470,41 @@ class PocketCloudClient(
                                 put("deviceId", creds.deviceId)
                                 put("status", "error")
                                 put("error", err.message ?: "Download failed")
+                            }.toString()
+                        )
+                    }
+                }
+            }
+
+            Protocol.DOWNLOAD_RANGE_REQUEST -> {
+                val tid = msg.getString("transferId")
+                scope.launch(Dispatchers.IO) {
+                    runCatching {
+                        transferEngine.streamRangeDownload(
+                            transferId = tid,
+                            requestId = requestId,
+                            deviceId = creds.deviceId,
+                            volumeKey = msg.getString("volumeKey"),
+                            relPath = msg.getString("path"),
+                            fileId = msg.optString("fileId", ""),
+                            offset = msg.optLong("offset", 0L),
+                            length = msg.optLong("length", 1024L * 1024L),
+                            clientEphPub = msg.optString("clientEphPub", ""),
+                            sealedKey = msg.optString("sealedKey", ""),
+                            chunkSize = msg.optInt("chunkSize", 512 * 1024),
+                            agentBoxKeyPair = agentBoxKeyPair,
+                            ws = ws,
+                        )
+                    }.onFailure { err ->
+                        ws.send(
+                            JSONObject().apply {
+                                put("protocolVersion", Protocol.VERSION)
+                                put("type", Protocol.DOWNLOAD_COMPLETE)
+                                put("requestId", requestId)
+                                put("transferId", tid)
+                                put("deviceId", creds.deviceId)
+                                put("status", "error")
+                                put("error", err.message ?: "Range download failed")
                             }.toString()
                         )
                     }

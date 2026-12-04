@@ -271,7 +271,7 @@ async function runTests() {
     assert.equal(timeoutJson.code, 'DEVICE_HEARTBEAT_TIMEOUT');
     config.heartbeatTimeoutMs = origTimeout;
 
-    // 10. Reconnect after timeout restores ONLINE
+    // 10. Reconnect after timeout restores ONLINE and exposes agentBoxPub
     ws3 = await connectWs(wsUrl);
     const ack3P = nextJson(ws3, (m) => m.type === MSG.DEVICE_REGISTER_ACK);
     ws3.send(JSON.stringify({
@@ -282,13 +282,62 @@ async function runTests() {
       deviceToken,
       deviceName: 'Redmi Test',
       agentVersion: '1.0.0',
+      agentBoxPub: 'test-agent-x25519-pub-b64',
       volumes: [],
     }));
     const ack3 = await ack3P;
     assert.equal(ack3.status, 'ok');
     assert.equal(getDevicePresence(deviceId).code, 'ONLINE');
 
-    console.log('✅ All 10 Cloudora Connection & Video Transfer Reliability Tests PASSED!');
+    // 11. e2ee-meta returns agentBoxPub and /range dispatches DOWNLOAD_RANGE_REQUEST
+    const metaRes = await fetch(`${baseUrl}/api/transfers/e2ee-meta?deviceId=${deviceId}&volumeKey=internal&path=video.mp4`, {
+      headers: { Cookie: cookie },
+    });
+    assert.equal(metaRes.status, 200);
+    const metaJson = await metaRes.json();
+    assert.equal(metaJson.agentBoxPub, 'test-agent-x25519-pub-b64');
+
+    const rangeReqP = nextJson(ws3, (m) => m.type === MSG.DOWNLOAD_RANGE_REQUEST);
+    const rangeFetchP = fetch(
+      `${baseUrl}/api/transfers/range?deviceId=${deviceId}&volumeKey=internal&path=video.mp4&offset=1024&length=512&clientEphPub=client-eph-pub&sealedKey=sealed-fek`,
+      { headers: { Cookie: cookie } }
+    );
+    const rangeReq = await rangeReqP;
+    assert.equal(rangeReq.offset, 1024);
+    assert.equal(rangeReq.length, 512);
+    assert.equal(rangeReq.clientEphPub, 'client-eph-pub');
+    assert.equal(rangeReq.sealedKey, 'sealed-fek');
+
+    const rangeSlice = crypto.randomBytes(512);
+    ws3.send(encodeBinaryFrame({
+      protocolVersion: '1.0',
+      type: MSG.DOWNLOAD_CHUNK,
+      requestId: rangeReq.requestId,
+      transferId: rangeReq.transferId,
+      deviceId,
+      chunkIndex: 0,
+      offset: 1024,
+      length: rangeSlice.length,
+      totalSize: 1048576,
+    }, rangeSlice), { binary: true });
+    ws3.send(JSON.stringify({
+      protocolVersion: '1.0',
+      type: MSG.DOWNLOAD_COMPLETE,
+      requestId: rangeReq.requestId,
+      transferId: rangeReq.transferId,
+      deviceId,
+      status: 'ok',
+      totalSize: 1048576,
+    }));
+
+    const rangeRes = await rangeFetchP;
+    assert.equal(rangeRes.status, 200);
+    assert.equal(rangeRes.headers.get('x-cloudora-transit-e2ee'), 'transit-e2ee-v1');
+    assert.equal(rangeRes.headers.get('x-cloudora-plain-total'), '1048576');
+    const rangeBuf = Buffer.from(await rangeRes.arrayBuffer());
+    assert.equal(rangeBuf.equals(rangeSlice), true);
+
+    console.log('✅ All 11 Cloudora Connection & Video Transfer Reliability Tests PASSED!');
   } finally {
     try { ws1?.terminate(); } catch {}
     try { ws2?.terminate(); } catch {}

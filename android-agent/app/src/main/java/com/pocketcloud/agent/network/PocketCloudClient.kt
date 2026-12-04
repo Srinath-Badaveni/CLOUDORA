@@ -49,6 +49,8 @@ class PocketCloudClient(
 
     @Volatile
     private var webSocket: WebSocket? = null
+    private val socketLock = Any()
+    private val lastHeartbeatAckMs = java.util.concurrent.atomic.AtomicLong(0L)
     private var heartbeatJob: Job? = null
     private var reconnectJob: Job? = null
     private var reconnectAttempt = 0
@@ -103,9 +105,14 @@ class PocketCloudClient(
 
     fun reconnectNow() {
         if (stopped) return
-        webSocket?.close(1000, "Network changed")
-        webSocket = null
-        reconnectAttempt = 0
+        synchronized(socketLock) {
+            val old = webSocket
+            webSocket = null
+            old?.close(1000, "Network changed")
+            heartbeatJob?.cancel()
+            reconnectJob?.cancel()
+            reconnectAttempt = 0
+        }
         connect()
     }
 
@@ -175,8 +182,12 @@ class PocketCloudClient(
             }
         }
 
-        webSocket = httpClient.newWebSocket(request, object : WebSocketListener() {
+        val newWs = httpClient.newWebSocket(request, object : WebSocketListener() {
             override fun onOpen(webSocket: WebSocket, response: Response) {
+                if (this@PocketCloudClient.webSocket !== webSocket) {
+                    webSocket.close(1000, "Stale socket")
+                    return
+                }
                 val statuses = adapters.values.map { it.probeStatus() }
                 AgentStateStore.update { it.copy(volumes = statuses, connectionState = "Authenticating...") }
                 val arr = JSONArray().apply { statuses.forEach { put(it.toJson()) } }
@@ -197,10 +208,12 @@ class PocketCloudClient(
             }
 
             override fun onMessage(webSocket: WebSocket, text: String) {
+                if (this@PocketCloudClient.webSocket !== webSocket) return
                 eventChannel?.trySend(WsEvent.Text(webSocket, text))
             }
 
             override fun onMessage(webSocket: WebSocket, bytes: ByteString) {
+                if (this@PocketCloudClient.webSocket !== webSocket) return
                 eventChannel?.trySend(WsEvent.Binary(webSocket, bytes.toByteArray()))
             }
 
@@ -209,6 +222,8 @@ class PocketCloudClient(
             }
 
             override fun onClosed(webSocket: WebSocket, code: Int, reason: String) {
+                if (this@PocketCloudClient.webSocket !== webSocket) return
+                this@PocketCloudClient.webSocket = null
                 heartbeatJob?.cancel()
                 if (code == 4003) {
                     AgentStateStore.update {
@@ -216,10 +231,15 @@ class PocketCloudClient(
                     }
                     return
                 }
+                AgentStateStore.update {
+                    it.copy(connectionState = "Disconnected", lastError = reason.ifBlank { "Connection closed" })
+                }
                 scheduleReconnect()
             }
 
             override fun onFailure(webSocket: WebSocket, t: Throwable, response: Response?) {
+                if (this@PocketCloudClient.webSocket !== webSocket) return
+                this@PocketCloudClient.webSocket = null
                 heartbeatJob?.cancel()
                 AgentStateStore.update {
                     it.copy(connectionState = "Disconnected", lastError = t.message ?: "Connection failed")
@@ -227,6 +247,13 @@ class PocketCloudClient(
                 scheduleReconnect()
             }
         })
+        synchronized(socketLock) {
+            val prev = webSocket
+            webSocket = newWs
+            if (prev != null && prev !== newWs) {
+                prev.close(1000, "Superseded")
+            }
+        }
     }
 
     private fun handleTextMessage(ws: WebSocket, creds: PairedCredentials, raw: String) {
@@ -238,6 +265,7 @@ class PocketCloudClient(
             Protocol.DEVICE_REGISTER_ACK -> {
                 if (msg.optString("status") == "ok") {
                     reconnectAttempt = 0
+                    lastHeartbeatAckMs.set(System.currentTimeMillis())
                     AgentStateStore.update {
                         it.copy(connectionState = "Online", reconnectAttempt = 0, lastError = null)
                     }
@@ -252,7 +280,8 @@ class PocketCloudClient(
             }
 
             Protocol.HEARTBEAT_ACK -> {
-                AgentStateStore.update { it.copy(lastHeartbeat = Instant.now().toString()) }
+                lastHeartbeatAckMs.set(System.currentTimeMillis())
+                AgentStateStore.update { it.copy(lastHeartbeat = Instant.now().toString(), connectionState = "Online") }
             }
 
             Protocol.GET_STORAGE_STATUS -> {
@@ -449,15 +478,28 @@ class PocketCloudClient(
 
     private fun startHeartbeatLoop(ws: WebSocket, creds: PairedCredentials) {
         heartbeatJob?.cancel()
+        lastHeartbeatAckMs.set(System.currentTimeMillis())
         heartbeatJob = scope.launch(Dispatchers.IO) {
-            while (isActive && !stopped) {
+            while (isActive && !stopped && webSocket === ws) {
+                val nowMs = System.currentTimeMillis()
+                if (nowMs - lastHeartbeatAckMs.get() > 90_000L) {
+                    AgentStateStore.update {
+                        it.copy(connectionState = "Reconnecting (Timeout)", lastError = "Heartbeat ack timeout")
+                    }
+                    synchronized(socketLock) {
+                        if (webSocket === ws) webSocket = null
+                    }
+                    runCatching { ws.cancel() }
+                    scheduleReconnect()
+                    break
+                }
                 val (pct, temp) = readBatteryTelemetry()
                 AgentStateStore.update { it.copy(batteryPercent = pct, batteryTempC = temp) }
                 val batteryJson = JSONObject().apply {
                     if (pct != null) put("percentage", pct)
                     if (temp != null) put("temperature", temp)
                 }
-                ws.send(
+                val sent = ws.send(
                     JSONObject().apply {
                         put("protocolVersion", Protocol.VERSION)
                         put("type", Protocol.HEARTBEAT)
@@ -467,6 +509,17 @@ class PocketCloudClient(
                         put("timestamp", Instant.now().toString())
                     }.toString()
                 )
+                if (!sent) {
+                    AgentStateStore.update {
+                        it.copy(connectionState = "Disconnected", lastError = "Heartbeat send failed")
+                    }
+                    synchronized(socketLock) {
+                        if (webSocket === ws) webSocket = null
+                    }
+                    runCatching { ws.cancel() }
+                    scheduleReconnect()
+                    break
+                }
                 delay(30_000L)
             }
         }

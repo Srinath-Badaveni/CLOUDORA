@@ -313,9 +313,17 @@ class TransferEngine(
                     throw IllegalStateException("Download cancelled")
                 }
 
-                // Backpressure: pause if OkHttp send queue exceeds 16 MB
+                // Backpressure: pause if OkHttp send queue exceeds 16 MB (bounded wait + cancel check)
+                var queueWaitMs = 0L
                 while (ws.queueSize() > 16L * 1024L * 1024L) {
+                    if (cancelled.contains(transferId)) {
+                        throw IllegalStateException("Download cancelled")
+                    }
+                    if (queueWaitMs >= 30_000L) {
+                        throw IllegalStateException("WebSocket send queue stalled")
+                    }
                     Thread.sleep(25)
+                    queueWaitMs += 25L
                 }
 
                 var readTotal = 0
@@ -363,6 +371,10 @@ class TransferEngine(
                     )
                 )
             }
+        }
+
+        if (!doc.exists() || offset != totalSize) {
+            throw IllegalStateException("File modified or deleted during transfer ($offset/$totalSize bytes)")
         }
 
         val finalSha = fullDigest.digest().joinToString("") { "%02x".format(it) }

@@ -48,9 +48,50 @@ export function getConnectedDeviceCount() {
   return activeAgents.size;
 }
 
-export function isDeviceConnected(deviceId) {
+export function getDevicePresence(deviceId) {
   const entry = activeAgents.get(deviceId);
-  return Boolean(entry && entry.ws.readyState === 1);
+  if (!entry) {
+    return {
+      connected: false,
+      code: 'DEVICE_NOT_CONNECTED',
+      reason: 'Device is offline',
+      lastHeartbeatAt: null,
+      connectedAt: null,
+      connectionId: null,
+    };
+  }
+  if (entry.ws.readyState !== 1) {
+    return {
+      connected: false,
+      code: 'DEVICE_NOT_CONNECTED',
+      reason: 'Device socket is not open',
+      lastHeartbeatAt: new Date(entry.lastHeartbeatMs).toISOString(),
+      connectedAt: new Date(entry.connectedAtMs).toISOString(),
+      connectionId: entry.connectionId,
+    };
+  }
+  if (Date.now() - entry.lastHeartbeatMs > config.heartbeatTimeoutMs) {
+    return {
+      connected: false,
+      code: 'DEVICE_HEARTBEAT_TIMEOUT',
+      reason: 'Device heartbeat timed out',
+      lastHeartbeatAt: new Date(entry.lastHeartbeatMs).toISOString(),
+      connectedAt: new Date(entry.connectedAtMs).toISOString(),
+      connectionId: entry.connectionId,
+    };
+  }
+  return {
+    connected: true,
+    code: 'ONLINE',
+    reason: null,
+    lastHeartbeatAt: new Date(entry.lastHeartbeatMs).toISOString(),
+    connectedAt: new Date(entry.connectedAtMs).toISOString(),
+    connectionId: entry.connectionId,
+  };
+}
+
+export function isDeviceConnected(deviceId) {
+  return getDevicePresence(deviceId).connected;
 }
 
 export function disconnectDevice(deviceId, reason = 'Device revoked') {
@@ -145,6 +186,15 @@ export function unregisterDownloadStream(transferId) {
   activeDownloads.delete(transferId);
 }
 
+export function getActiveDownloadCount(deviceId = null) {
+  if (!deviceId) return activeDownloads.size;
+  let count = 0;
+  for (const dl of activeDownloads.values()) {
+    if (dl.deviceId === deviceId) count++;
+  }
+  return count;
+}
+
 async function persistStorageVolumes(deviceId, volumes) {
   const now = new Date();
   const volumesCol = await col('storage_volumes');
@@ -220,6 +270,7 @@ export function createAgentWss() {
   const wss = new WebSocketServer({ noServer: true, maxPayload: 16 * 1024 * 1024 });
 
   wss.on('connection', (ws, req) => {
+    const connectionId = crypto.randomUUID();
     let authedDeviceId = null;
     let authedUserId = null;
 
@@ -294,16 +345,11 @@ export function createAgentWss() {
 
           clearTimeout(authTimer);
 
-          const existing = activeAgents.get(deviceId);
-          if (existing && existing.ws !== ws) {
-            existing.ws.close(4000, 'Replaced by new agent connection');
-            activeAgents.delete(deviceId);
-          }
-
           authedDeviceId = deviceId;
           authedUserId = device.user_id;
 
           const now = new Date();
+          const nowMs = now.getTime();
           const safeName = device.device_name;
           const safeVersion =
             typeof agentVersion === 'string' ? agentVersion.slice(0, 32) : '1.0.0';
@@ -313,14 +359,25 @@ export function createAgentWss() {
             { $set: { status: 'online', device_name: safeName, agent_version: safeVersion, last_seen_at: now } }
           );
 
+          const existing = activeAgents.get(deviceId);
           activeAgents.set(deviceId, {
+            connectionId,
             ws,
             userId: device.user_id,
             deviceName: safeName,
             agentVersion: safeVersion,
-            lastHeartbeatMs: Date.now(),
+            connectedAtMs: nowMs,
+            lastHeartbeatMs: nowMs,
             telemetry: null,
           });
+
+          if (existing && existing.connectionId !== connectionId && existing.ws !== ws) {
+            try {
+              existing.ws.close(4000, 'Replaced by new agent connection');
+            } catch {
+              try { existing.ws.terminate(); } catch { /* ignore */ }
+            }
+          }
 
           await logAudit({ userId: device.user_id, deviceId, eventType: 'DEVICE_ONLINE', ipAddress: req.socket?.remoteAddress, details: { agentVersion: safeVersion } });
 
@@ -532,7 +589,7 @@ export function createAgentWss() {
       clearTimeout(authTimer);
       if (authedDeviceId) {
         const current = activeAgents.get(authedDeviceId);
-        if (current && current.ws === ws) {
+        if (current && current.connectionId === connectionId && current.ws === ws) {
           activeAgents.delete(authedDeviceId);
           const reason = reasonBuf?.toString('utf8') || 'Connection closed';
           await markDeviceOffline(authedDeviceId, authedUserId, reason);
@@ -540,20 +597,26 @@ export function createAgentWss() {
       }
     });
 
-    ws.on('error', () => ws.terminate());
+    ws.on('error', () => {
+      try { ws.terminate(); } catch { /* ignore */ }
+    });
   });
 
   const watchdog = setInterval(async () => {
     const nowMs = Date.now();
     for (const [deviceId, entry] of activeAgents.entries()) {
-      if (nowMs - entry.lastHeartbeatMs > config.heartbeatTimeoutMs) {
-        console.warn(`[AgentHub] Heartbeat timeout for device ${deviceId}`);
+      const stale = nowMs - entry.lastHeartbeatMs > config.heartbeatTimeoutMs;
+      const closed = entry.ws.readyState !== 1;
+      if (stale || closed) {
+        const reason = stale ? 'Heartbeat timeout' : 'Socket closed';
+        console.warn(`[AgentHub] Removing ${deviceId} (${reason})`);
         activeAgents.delete(deviceId);
         try { entry.ws.terminate(); } catch { /* ignore */ }
-        await markDeviceOffline(deviceId, entry.userId, 'Heartbeat timeout');
+        await markDeviceOffline(deviceId, entry.userId, reason);
       }
     }
   }, 15000);
+  if (typeof watchdog.unref === 'function') watchdog.unref();
 
   wss.on('close', () => clearInterval(watchdog));
   return wss;

@@ -69,6 +69,10 @@ class AgentForegroundService : Service() {
             override fun onAvailable(network: Network) {
                 sharedClient?.reconnectNow()
             }
+
+            override fun onLost(network: Network) {
+                AgentStateStore.update { it.copy(connectionState = "Waiting for network...") }
+            }
         }
         networkCallback = cb
         connectivityManager?.registerDefaultNetworkCallback(cb)

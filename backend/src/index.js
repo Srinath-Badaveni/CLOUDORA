@@ -21,8 +21,7 @@ import healthRoutes from './routes/health.js';
 import keyRoutes from './routes/keys.js';
 import transferRoutes, { streamFileFromDevice } from './routes/transfers.js';
 import { logAudit } from './utils/audit.js';
-import { isDeviceConnected } from './ws/agentHub.js';
-import { closeAllAgents, createAgentWss } from './ws/agentHub.js';
+import { closeAllAgents, createAgentWss, getDevicePresence, isDeviceConnected } from './ws/agentHub.js';
 import { closeAllClients, createClientWss } from './ws/clientHub.js';
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
@@ -156,8 +155,12 @@ export async function createAppServer() {
         return res.status(401).json({ error: 'Invalid share credentials' });
       }
 
-      if (!isDeviceConnected(link.device_id)) {
-        return res.status(503).json({ error: 'Storage device is offline' });
+      const sharePresence = getDevicePresence(link.device_id);
+      if (!sharePresence.connected) {
+        return res.status(503).json({
+          error: sharePresence.reason || 'Storage device is offline',
+          code: sharePresence.code,
+        });
       }
 
       await sharesCol.updateOne({ token: link.token }, { $set: { download_count: (link.download_count || 0) + 1 } });

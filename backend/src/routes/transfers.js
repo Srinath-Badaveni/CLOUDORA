@@ -5,6 +5,8 @@ import { requireAuth } from '../middleware/auth.js';
 import { logAudit } from '../utils/audit.js';
 import {
   encodeBinaryFrame,
+  getActiveDownloadCount,
+  getDevicePresence,
   isDeviceConnected,
   registerDownloadStream,
   sendBinaryToDevice,
@@ -16,6 +18,10 @@ import { MSG } from '../ws/protocol.js';
 const router = Router();
 // 4 MiB plaintext chunk + 17B crypto_secretstream_xchacha20poly1305 overhead = 4,194,321 bytes
 const CHUNK_SIZE = 4 * 1024 * 1024 + 17;
+const MAX_CONCURRENT_DOWNLOADS_PER_DEVICE = parseInt(process.env.MAX_DOWNLOADS_PER_DEVICE || '3', 10);
+const MAX_CONCURRENT_DOWNLOADS_TOTAL = parseInt(process.env.MAX_DOWNLOADS_TOTAL || '8', 10);
+const TRANSFER_IDLE_TIMEOUT_MS = parseInt(process.env.TRANSFER_IDLE_TIMEOUT_MS || '45000', 10);
+const MAX_HTTP_WRITE_BUFFER_BYTES = 8 * 1024 * 1024; // 8 MiB cap per stream for 512 MB Render Free
 
 router.get('/', requireAuth, async (req, res) => {
   try {
@@ -227,12 +233,26 @@ export async function streamFileFromDevice({
   e2eeMeta = null,
   ip,
 }) {
-  if (!isDeviceConnected(deviceId)) {
-    return res.status(503).json({ error: 'Device is offline' });
+  const presence = getDevicePresence(deviceId);
+  if (!presence.connected) {
+    return res.status(503).json({ error: presence.reason || 'Device is offline', code: presence.code });
+  }
+  if (getActiveDownloadCount(deviceId) >= MAX_CONCURRENT_DOWNLOADS_PER_DEVICE) {
+    return res.status(429).json({
+      error: 'Too many concurrent downloads on this device',
+      code: 'RATE_LIMIT_EXCEEDED',
+    });
+  }
+  if (getActiveDownloadCount() >= MAX_CONCURRENT_DOWNLOADS_TOTAL) {
+    return res.status(429).json({
+      error: 'Server relay busy, please retry shortly',
+      code: 'RATE_LIMIT_EXCEEDED',
+    });
   }
 
   const transferId = crypto.randomUUID();
   const transfersCol = await col('transfers');
+  const startedAt = Date.now();
 
   await transfersCol.insertOne({
     id: transferId,
@@ -253,18 +273,88 @@ export async function streamFileFromDevice({
 
   let headersSent = false;
   let bytesSent = 0;
+  let chunkCount = 0;
+  let expectedChunkIndex = 0;
+  let expectedOffset = 0;
+  let expectedTotalSize = null;
   let finished = false;
+  let idleTimer = null;
+  let drainTimer = null;
 
   return new Promise((resolve) => {
-    const cleanup = () => unregisterDownloadStream(transferId);
+    const clearTimers = () => {
+      if (idleTimer) { clearTimeout(idleTimer); idleTimer = null; }
+      if (drainTimer) { clearTimeout(drainTimer); drainTimer = null; }
+    };
+
+    const cleanup = () => {
+      clearTimers();
+      unregisterDownloadStream(transferId);
+    };
+
+    const failTransfer = async (errMsg, errCode = 'TRANSFER_FAILED', httpStatus = 502) => {
+      if (finished) return;
+      finished = true;
+      cleanup();
+      if (isDeviceConnected(deviceId)) {
+        sendDeviceRpc(deviceId, { type: MSG.TRANSFER_CANCEL, transferId }, 5000).catch(() => {});
+      }
+      await transfersCol.updateOne(
+        { id: transferId },
+        { $set: { status: 'failed', error_message: errMsg, error_code: errCode, updated_at: new Date() } }
+      ).catch(() => {});
+      console.warn(
+        `[Transfer] failed id=${transferId} device=${deviceId} code=${errCode} chunks=${chunkCount} bytes=${bytesSent} ms=${Date.now() - startedAt}`
+      );
+      if (!headersSent && !res.headersSent) {
+        res.status(httpStatus).json({ error: errMsg, code: errCode, transferId });
+      } else {
+        res.destroy(new Error(errMsg));
+      }
+      resolve();
+    };
+
+    const resetIdleTimer = () => {
+      if (idleTimer) clearTimeout(idleTimer);
+      idleTimer = setTimeout(() => {
+        failTransfer('Transfer timed out waiting for device chunk', 'TRANSFER_TIMEOUT', 504);
+      }, TRANSFER_IDLE_TIMEOUT_MS);
+      if (typeof idleTimer.unref === 'function') idleTimer.unref();
+    };
+
+    resetIdleTimer();
 
     registerDownloadStream(transferId, deviceId, {
       onChunk: (header, payload) => {
+        if (finished) return;
+        resetIdleTimer();
+
+        if (typeof header.chunkIndex === 'number' && header.chunkIndex !== expectedChunkIndex) {
+          failTransfer(
+            `Out-of-order chunk (expected ${expectedChunkIndex}, got ${header.chunkIndex})`,
+            'INVALID_CHUNK_ORDER',
+            502
+          );
+          return;
+        }
+        if (typeof header.offset === 'number' && header.offset !== expectedOffset) {
+          failTransfer(
+            `Unexpected chunk offset (expected ${expectedOffset}, got ${header.offset})`,
+            'INVALID_CHUNK_OFFSET',
+            502
+          );
+          return;
+        }
+        if (expectedTotalSize === null && typeof header.totalSize === 'number' && header.totalSize >= 0) {
+          expectedTotalSize = header.totalSize;
+        }
+
         if (!headersSent) {
           headersSent = true;
           res.setHeader('Content-Type', 'application/octet-stream');
           res.setHeader('Cache-Control', 'no-store');
           res.setHeader('X-Accel-Buffering', 'no');
+          res.setHeader('X-Cloudora-Transfer-Id', transferId);
           if (header.totalSize) {
             res.setHeader('Content-Length', String(header.totalSize));
           }
@@ -278,10 +368,36 @@ export async function streamFileFromDevice({
           }
           res.flushHeaders?.();
         }
+
+        expectedChunkIndex += 1;
+        expectedOffset += payload.length;
+        chunkCount += 1;
         bytesSent += payload.length;
-        res.write(payload);
+
+        const writableOk = res.write(payload);
+        if (!writableOk) {
+          if (res.writableLength > MAX_HTTP_WRITE_BUFFER_BYTES && !drainTimer) {
+            drainTimer = setTimeout(() => {
+              failTransfer('Client download too slow; buffer limit reached', 'CLIENT_DISCONNECTED', 504);
+            }, 30000);
+            if (typeof drainTimer.unref === 'function') drainTimer.unref();
+            res.once('drain', () => {
+              if (drainTimer) { clearTimeout(drainTimer); drainTimer = null; }
+            });
+          }
+        }
       },
       onComplete: async (msg) => {
+        if (finished) return;
+        const reportedTotal = typeof msg.totalSize === 'number' ? msg.totalSize : expectedTotalSize;
+        if (reportedTotal != null && bytesSent !== reportedTotal) {
+          await failTransfer(
+            `Truncated device stream (${bytesSent} of ${reportedTotal} bytes)`,
+            'ENCRYPTED_STREAM_TRUNCATED',
+            502
+          );
+          return;
+        }
         finished = true;
         cleanup();
         if (!headersSent) {
@@ -289,7 +405,7 @@ export async function streamFileFromDevice({
           res.setHeader('Content-Length', '0');
         }
         res.end();
-        const finalBytes = msg.totalSize || bytesSent;
+        const finalBytes = reportedTotal || bytesSent;
         await transfersCol.updateOne(
           { id: transferId },
           {
@@ -302,6 +418,9 @@ export async function streamFileFromDevice({
             },
           }
         );
+        console.info(
+          `[Transfer] completed id=${transferId} device=${deviceId} chunks=${chunkCount} bytes=${finalBytes} ms=${Date.now() - startedAt}`
+        );
         await logAudit({
           userId,
           deviceId,
@@ -312,27 +431,33 @@ export async function streamFileFromDevice({
         resolve();
       },
       onError: async (err) => {
-        finished = true;
-        cleanup();
-        await transfersCol.updateOne(
-          { id: transferId },
-          { $set: { status: 'failed', error_message: err.message, updated_at: new Date() } }
-        );
-        if (!headersSent) {
-          res.status(502).json({ error: err.message });
-        } else {
-          res.destroy(err);
-        }
-        resolve();
+        const msg = err?.message || 'Transfer failed';
+        const isNotFound = /not found|enoent|no such file/i.test(msg);
+        const code = err?.code || (isNotFound ? 'SOURCE_FILE_NOT_FOUND' : 'TRANSFER_FAILED');
+        const status = isNotFound ? 404 : 502;
+        await failTransfer(msg, code, status);
       },
     });
 
     res.on('close', () => {
+      if (finished) return;
+      finished = true;
       cleanup();
-      if (!finished && isDeviceConnected(deviceId)) {
+      if (isDeviceConnected(deviceId)) {
         sendDeviceRpc(deviceId, { type: MSG.TRANSFER_CANCEL, transferId }, 5000).catch(() => {});
       }
+      transfersCol.updateOne(
+        { id: transferId },
+        { $set: { status: 'cancelled', error_code: 'CLIENT_DISCONNECTED', updated_at: new Date() } }
+      ).catch(() => {});
+      console.info(
+        `[Transfer] cancelled_by_client id=${transferId} device=${deviceId} chunks=${chunkCount} bytes=${bytesSent} ms=${Date.now() - startedAt}`
+      );
       resolve();
+    });
+
+    res.on('error', (err) => {
+      failTransfer(err?.message || 'HTTP response error', 'CLIENT_DISCONNECTED', 500);
     });
 
     sendDeviceRpc(
@@ -346,7 +471,9 @@ export async function streamFileFromDevice({
         chunkSize: CHUNK_SIZE,
       },
       10000
-    ).catch(() => {});
+    ).catch((err) => {
+      failTransfer(err?.message || 'Failed to dispatch download request', err?.code || 'DEVICE_NOT_CONNECTED', 503);
+    });
   });
 }
 

@@ -109,8 +109,23 @@ class E2eeVideoStreamProxy(
                                     return@use
                                 }
                                 val errBody = runCatching { resp.body?.string() }.getOrNull().orEmpty()
-                                val serverMsg = runCatching { org.json.JSONObject(errBody).optString("error") }.getOrNull()?.takeIf { it.isNotBlank() }
-                                upstreamError.set(if (serverMsg != null) "$serverMsg (${resp.code})" else "HTTP ${resp.code}")
+                                val errJson = runCatching { org.json.JSONObject(errBody) }.getOrNull()
+                                val serverCode = errJson?.optString("code")?.takeIf { it.isNotBlank() }
+                                val serverMsg = errJson?.optString("error")?.takeIf { it.isNotBlank() }
+                                val friendly = when (serverCode) {
+                                    "DEVICE_HEARTBEAT_TIMEOUT" -> "Agent heartbeat timed out (503)"
+                                    "DEVICE_NOT_CONNECTED" -> "Agent device is offline (503)"
+                                    "RATE_LIMIT_EXCEEDED" -> "Relay busy; too many concurrent transfers (429)"
+                                    "SOURCE_FILE_NOT_FOUND" -> "Encrypted file not found on agent (404)"
+                                    "TRANSFER_TIMEOUT" -> "Transfer timed out waiting for agent (504)"
+                                    else -> when (resp.code) {
+                                        401, 403 -> "Permission denied or session expired (${resp.code})"
+                                        404 -> "File not found (${resp.code})"
+                                        in 500..599 -> serverMsg?.let { "$it (${resp.code})" } ?: "Backend unavailable (${resp.code})"
+                                        else -> serverMsg?.let { "$it (${resp.code})" } ?: "HTTP ${resp.code}"
+                                    }
+                                }
+                                upstreamError.set(friendly)
                                 return@use
                             }
                             val body = resp.body ?: run {
@@ -149,6 +164,9 @@ class E2eeVideoStreamProxy(
                                                 readTotal += n
                                             }
                                             if (readTotal <= 0 || stopped.get()) break
+                                            if (readTotal <= 17) {
+                                                throw IllegalStateException("INVALID_FRAME_LENGTH: $readTotal bytes")
+                                            }
                                             val plain = decStream.decryptChunk(buf, readTotal, chunkIdx)
                                             fos.write(plain)
                                             fos.flush()
@@ -156,6 +174,9 @@ class E2eeVideoStreamProxy(
                                             synchronized(dataLock) { dataLock.notifyAll() }
                                             chunkIdx++
                                         }
+                                    }
+                                    if (!stopped.get() && !decStream.finalized) {
+                                        throw IllegalStateException("ENCRYPTED_STREAM_TRUNCATED: missing TAG_FINAL")
                                     }
                                 } else {
                                     val buf = ByteArray(64 * 1024)
@@ -191,11 +212,22 @@ class E2eeVideoStreamProxy(
                 }
             } catch (e: Throwable) {
                 if (!stopped.get()) {
-                    upstreamError.set(e.message ?: "Stream error")
+                    val msg = e.message ?: "Stream error"
+                    val formatted = when {
+                        msg.contains("ENCRYPTED_STREAM_TRUNCATED") -> "Encrypted stream was truncated"
+                        msg.contains("INVALID_FRAME_LENGTH") -> "Invalid encrypted frame length"
+                        msg.contains("authentication failed", ignoreCase = true) -> "Decryption failed: integrity check failed"
+                        e is java.io.IOException -> "Network transfer interrupted ($msg)"
+                        else -> msg
+                    }
+                    upstreamError.set(formatted)
                 }
             } finally {
                 upstreamDone.set(true)
                 synchronized(dataLock) { dataLock.notifyAll() }
+                if (stopped.get() || upstreamError.get() != null) {
+                    runCatching { file.delete() }
+                }
             }
         }
     }

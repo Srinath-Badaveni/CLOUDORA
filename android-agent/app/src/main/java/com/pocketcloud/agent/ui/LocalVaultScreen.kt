@@ -373,7 +373,7 @@ fun LocalVaultScreen(
                 val parsed = mutableListOf<VaultFileEntry>()
                 for (i in 0 until arr.length()) {
                     val e = arr.getJSONObject(i)
-                    if (e.optString("encryptionVersion") != "e2ee-v1") continue
+                    if (e.optString("encryptionVersion") !in setOf("e2ee-v1", "e2ee-v2")) continue
                     val isDir = e.optBoolean("isDir", false)
                     val entryId = e.optString("entryId", "")
                     val encMeta = e.optString("encryptedMeta", "")

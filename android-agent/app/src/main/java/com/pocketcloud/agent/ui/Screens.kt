@@ -764,6 +764,120 @@ fun ServiceScreen(
             }
         }
 
+        // Encryption Keys & Vault Management (Settings)
+        item {
+            val credStore = remember { com.pocketcloud.agent.security.CredentialStore(context) }
+            var keySaved by remember { mutableStateOf(credStore.getOfflineWrappedVrk() != null) }
+            var recoveryInput by remember { mutableStateOf("") }
+            var localPinInput by remember { mutableStateOf("") }
+            var keyBusy by remember { mutableStateOf(false) }
+            var keyMsg by remember { mutableStateOf("") }
+            val keyScope = rememberCoroutineScope()
+
+            CloudoraCard {
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                    verticalAlignment = Alignment.CenterVertically,
+                ) {
+                    Column(modifier = Modifier.weight(1f)) {
+                        Text("Encryption Keys & Vault", style = MaterialTheme.typography.titleMedium, color = palette.text)
+                        Text(
+                            if (keySaved) "Vault key is saved locally in encrypted storage."
+                            else "Save your E2EE Vault key here to unlock Vault without re-logging in.",
+                            style = MaterialTheme.typography.bodySmall,
+                            color = palette.muted,
+                        )
+                    }
+                    StatusPill(
+                        text = if (keySaved) "Saved" else "Not Saved",
+                        tone = if (keySaved) StatusTone.Ok else StatusTone.Warn,
+                    )
+                }
+
+                Spacer(Modifier.height(CloudoraSpacing.sm))
+                if (keySaved) {
+                    CloudoraButton(
+                        text = "Clear Saved Encryption Key",
+                        variant = ButtonVariant.Danger,
+                        onClick = {
+                            credStore.clearOfflineWrappedVrk()
+                            AgentVaultSession.lock(context.cacheDir)
+                            keySaved = false
+                            keyMsg = "Saved key cleared."
+                        },
+                        modifier = Modifier.fillMaxWidth(),
+                    )
+                } else {
+                    OutlinedTextField(
+                        value = recoveryInput,
+                        onValueChange = { recoveryInput = it },
+                        label = { Text("Account Recovery Passphrase") },
+                        singleLine = true,
+                        modifier = Modifier.fillMaxWidth(),
+                    )
+                    Spacer(Modifier.height(CloudoraSpacing.xs))
+                    OutlinedTextField(
+                        value = localPinInput,
+                        onValueChange = { localPinInput = it },
+                        label = { Text("Local Quick-Unlock Passphrase (min 6)") },
+                        singleLine = true,
+                        modifier = Modifier.fillMaxWidth(),
+                    )
+                    if (keyMsg.isNotBlank()) {
+                        Spacer(Modifier.height(4.dp))
+                        Text(keyMsg, style = MaterialTheme.typography.bodySmall, color = palette.danger)
+                    }
+                    Spacer(Modifier.height(CloudoraSpacing.sm))
+                    CloudoraButton(
+                        text = if (keyBusy) "Saving Key..." else "Fetch & Save Encryption Key",
+                        enabled = !keyBusy && recoveryInput.isNotBlank() && localPinInput.length >= 6 && state.serverUrl.startsWith("http"),
+                        onClick = {
+                            val cookie = credStore.getClientCookie().orEmpty()
+                            if (cookie.isBlank()) {
+                                keyMsg = "Sign in with Account Login first."
+                                return@CloudoraButton
+                            }
+                            keyBusy = true
+                            keyMsg = ""
+                            keyScope.launch(kotlinx.coroutines.Dispatchers.IO) {
+                                val res = runCatching {
+                                    val base = state.serverUrl.trim().trimEnd('/')
+                                    val client = okhttp3.OkHttpClient()
+                                    val req = okhttp3.Request.Builder()
+                                        .url("$base/api/keys/recovery")
+                                        .header("Cookie", cookie)
+                                        .get()
+                                        .build()
+                                    val (saltB64, wrappedVrk, ver) = client.newCall(req).execute().use { resp ->
+                                        val j = org.json.JSONObject(resp.body?.string() ?: "{}")
+                                        if (!resp.isSuccessful) throw IllegalStateException(j.optString("error", "Failed (${resp.code})"))
+                                        Triple(j.getString("saltB64"), j.getString("wrappedVrk"), j.optInt("keyVersion", 1))
+                                    }
+                                    val unlocked = com.pocketcloud.agent.security.LocalVaultCrypto.unlockWithRecovery(recoveryInput, saltB64, wrappedVrk)
+                                    val (locSalt, locWrapped) = com.pocketcloud.agent.security.LocalVaultCrypto.wrapVrkWithLocalPassphrase(localPinInput, unlocked)
+                                    credStore.saveOfflineWrappedVrk(locSalt, locWrapped, ver)
+                                    AgentVaultSession.vrk = unlocked
+                                }
+                                kotlinx.coroutines.withContext(kotlinx.coroutines.Dispatchers.Main) {
+                                    keyBusy = false
+                                    res.onSuccess {
+                                        keySaved = true
+                                        recoveryInput = ""
+                                        localPinInput = ""
+                                        keyMsg = ""
+                                    }.onFailure { err ->
+                                        keyMsg = err.message ?: "Failed to save key"
+                                    }
+                                }
+                            }
+                        },
+                        modifier = Modifier.fillMaxWidth(),
+                    )
+                }
+            }
+        }
+
         // MIUI Reliability Checklist with Status Ticks + Single "Fix" Action
         item {
             CloudoraCard {

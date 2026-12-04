@@ -1019,9 +1019,8 @@ object CloudApiClient {
             }
             fek.fill(0)
             return@runCatching UploadOutcome(
-                fileId = fileId,
-                relativePath = objectKey,
-                size = v2CipherSize,
+                resumedFromBytes = 0L,
+                sha256 = fileSha256,
             )
         }
 

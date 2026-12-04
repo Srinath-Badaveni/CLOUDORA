@@ -91,10 +91,12 @@ class PocketCloudClient(
                 if (!resp.isSuccessful) {
                     throw IllegalStateException(j?.optString("error")?.ifBlank { null } ?: "Login failed (${resp.code})")
                 }
-                resp.headers("Set-Cookie")
+                val cookie = resp.headers("Set-Cookie")
                     .firstOrNull { it.startsWith("cloudora.sid=") }
                     ?.substringBefore(';')
                     ?: throw IllegalStateException("Missing session cookie from server")
+                credentialStore.saveClientCookie(cookie)
+                cookie
             }
 
             val pairJson = JSONObject().apply {

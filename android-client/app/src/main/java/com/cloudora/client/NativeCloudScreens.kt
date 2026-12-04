@@ -25,8 +25,10 @@ import androidx.compose.foundation.lazy.grid.GridCells
 import androidx.compose.foundation.lazy.grid.GridItemSpan
 import androidx.compose.foundation.lazy.grid.LazyVerticalGrid
 import androidx.compose.foundation.lazy.grid.items
+import androidx.compose.foundation.lazy.grid.itemsIndexed
 import androidx.compose.foundation.lazy.grid.rememberLazyGridState
 import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.lazy.itemsIndexed
 import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.CircleShape
@@ -1007,11 +1009,11 @@ fun NativeCloudBrowserScreen(
                                     )
                                 }
                             }
-                            items(
+                            itemsIndexed(
                                 items = secItems,
-                                key = { it.relativePath },
-                                contentType = { if (it.isDir) "dir" else it.mimeCategory },
-                            ) { item ->
+                                key = { idx, item -> "${item.entryId.ifBlank { item.relativePath }}#${item.isDir}#$idx" },
+                                contentType = { _, item -> if (item.isDir) "dir" else item.mimeCategory },
+                            ) { _, item ->
                                 val encPath = remember(item.relativePath) { Uri.encode(item.relativePath) }
                                 val encDev = remember(activeDevice?.id) { Uri.encode(activeDevice?.id ?: "") }
                                 val encVol = remember(volumeKey) { Uri.encode(volumeKey) }
@@ -1039,11 +1041,11 @@ fun NativeCloudBrowserScreen(
                             }
                         }
                     } else {
-                        items(
+                        itemsIndexed(
                             items = filtered,
-                            key = { it.relativePath },
-                            contentType = { if (it.isDir) "dir" else it.mimeCategory },
-                        ) { item ->
+                            key = { idx, item -> "${item.entryId.ifBlank { item.relativePath }}#${item.isDir}#$idx" },
+                            contentType = { _, item -> if (item.isDir) "dir" else item.mimeCategory },
+                        ) { _, item ->
                             val encPath = remember(item.relativePath) { Uri.encode(item.relativePath) }
                             val encDev = remember(activeDevice?.id) { Uri.encode(activeDevice?.id ?: "") }
                             val encVol = remember(volumeKey) { Uri.encode(volumeKey) }
@@ -1094,11 +1096,11 @@ fun NativeCloudBrowserScreen(
                                     )
                                 }
                             }
-                            items(
+                            itemsIndexed(
                                 items = secItems,
-                                key = { it.relativePath },
-                                contentType = { if (it.isDir) "dir" else it.mimeCategory },
-                            ) { item ->
+                                key = { idx, item -> "${item.entryId.ifBlank { item.relativePath }}#${item.isDir}#$idx" },
+                                contentType = { _, item -> if (item.isDir) "dir" else item.mimeCategory },
+                            ) { _, item ->
                                 FileListRow(
                                     item = item,
                                     isSelected = item.relativePath in selectedPaths,
@@ -1109,11 +1111,11 @@ fun NativeCloudBrowserScreen(
                             }
                         }
                     } else {
-                        items(
+                        itemsIndexed(
                             items = filtered,
-                            key = { it.relativePath },
-                            contentType = { if (it.isDir) "dir" else it.mimeCategory },
-                        ) { item ->
+                            key = { idx, item -> "${item.entryId.ifBlank { item.relativePath }}#${item.isDir}#$idx" },
+                            contentType = { _, item -> if (item.isDir) "dir" else item.mimeCategory },
+                        ) { _, item ->
                             FileListRow(
                                 item = item,
                                 isSelected = item.relativePath in selectedPaths,

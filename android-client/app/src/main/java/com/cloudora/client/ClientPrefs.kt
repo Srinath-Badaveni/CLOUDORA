@@ -33,7 +33,13 @@ class ClientPrefs(context: Context) {
     }
 
     fun setServerUrl(url: String) {
-        prefs.edit().putString("server_url", url.trim().trimEnd('/')).apply()
+        val cleaned = url.trim().trim('"', '\'').trimEnd('/')
+        val normalized = if (cleaned.isNotEmpty() && !cleaned.startsWith("http://", ignoreCase = true) && !cleaned.startsWith("https://", ignoreCase = true)) {
+            "https://$cleaned"
+        } else {
+            cleaned
+        }
+        prefs.edit().putString("server_url", normalized).apply()
     }
 
     fun getServerUrl(): String = prefs.getString("server_url", "") ?: ""

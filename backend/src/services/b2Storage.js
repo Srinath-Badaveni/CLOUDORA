@@ -31,13 +31,26 @@ export function presignB2Url({
   expiresSec = 900,
   overrideConfig = null,
 }) {
-  const b2 = overrideConfig || config.b2;
+  const rawB2 = overrideConfig || config.b2;
+  const cleanVal = (v) => String(v || '').trim().replace(/^["']|["']$/g, '');
+  const b2 = {
+    endpoint: cleanVal(rawB2.endpoint).replace(/\/+$/, ''),
+    region: cleanVal(rawB2.region),
+    bucket: cleanVal(rawB2.bucket),
+    keyId: cleanVal(rawB2.keyId),
+    applicationKey: cleanVal(rawB2.applicationKey),
+  };
   if (!b2.endpoint || !b2.region || !b2.bucket || !b2.keyId || !b2.applicationKey) {
     throw Object.assign(new Error('Backblaze B2 is not configured'), { status: 503, code: 'B2_NOT_CONFIGURED' });
   }
 
   const cleanMethod = method.toUpperCase();
-  const baseUrl = new URL(b2.endpoint.startsWith('http') ? b2.endpoint : `https://${b2.endpoint}`);
+  let baseUrl;
+  try {
+    baseUrl = new URL(b2.endpoint.startsWith('http') ? b2.endpoint : `https://${b2.endpoint}`);
+  } catch {
+    throw Object.assign(new Error(`Invalid B2_ENDPOINT URL: ${b2.endpoint}`), { status: 500, code: 'B2_INVALID_ENDPOINT' });
+  }
   const host = baseUrl.host;
   const cleanKey = String(objectKey).replace(/^\/+/, '');
   const canonicalUri = `/${encodeURIComponent(b2.bucket)}/${encodeS3Path(cleanKey)}`;

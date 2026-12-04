@@ -93,6 +93,16 @@ export const VaultProvider: React.FC<{ userId: string | null; children: React.Re
         return;
       }
 
+      // Check local IndexedDB keystore first so unlocking with Recovery Key persists across refreshes
+      // even if this browser is still marked pending_approval on the server.
+      const local = await loadVaultKeyLocally();
+      if (local && local.keyVersion >= (keyStatus.currentKeyVersion || 1)) {
+        setVrk(local.vrk);
+        setKeyVersion(local.keyVersion);
+        setStatus('unlocked');
+        return;
+      }
+
       // Register this browser device as pending_approval if not yet registered
       if (!thisDev) {
         const regRes = await apiFetch<{
@@ -118,15 +128,6 @@ export const VaultProvider: React.FC<{ userId: string | null; children: React.Re
 
       if (thisDev?.status === 'pending_approval') {
         setStatus('pending_approval');
-        return;
-      }
-
-      // Trusted device: try local keystore first
-      const local = await loadVaultKeyLocally();
-      if (local && local.keyVersion >= (keyStatus.currentKeyVersion || 1)) {
-        setVrk(local.vrk);
-        setKeyVersion(local.keyVersion);
-        setStatus('unlocked');
         return;
       }
 

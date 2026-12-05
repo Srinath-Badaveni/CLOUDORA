@@ -1042,8 +1042,12 @@ object CloudApiClient {
                     val isFinal = (plainOff + readTotal) >= resolvedTotalSize
                     val ct = if (useV2) {
                         com.cloudora.client.crypto.E2eeCrypto.encryptV2Chunk(
-                            fek, fileId, keyVersion, cIdx,
-                            if (readTotal == plainBuf.size) plainBuf else plainBuf.copyOf(readTotal)
+                            fek = fek,
+                            fileId = fileId,
+                            keyVersion = keyVersion,
+                            chunkIndex = cIdx,
+                            plain = plainBuf,
+                            plainLen = readTotal,
                         )
                     } else {
                         encStream.encryptChunk(plainBuf, readTotal, cIdx, isFinal)

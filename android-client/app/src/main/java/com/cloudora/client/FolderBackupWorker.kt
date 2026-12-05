@@ -13,6 +13,9 @@ class FolderBackupWorker(
 
     override suspend fun doWork(): Result {
         val prefs = ClientPrefs(applicationContext)
+        if (com.cloudora.client.crypto.E2eeCrypto.activeVrk == null) {
+            prefs.getVaultKey()?.let { com.cloudora.client.crypto.E2eeCrypto.activeVrk = it.first }
+        }
         val base = prefs.getServerUrl().trimEnd('/')
         val cookie = prefs.getCookie() ?: run {
             val msg = "Not signed in — open Cloud or Auto-Backup and sign in."

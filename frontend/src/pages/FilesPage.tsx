@@ -1045,9 +1045,34 @@ export const FilesPage: React.FC<Props> = ({
 
       const chunkMap = new Map<number, Uint8Array>();
 
+      const directAgentDownload = async (): Promise<{ blob: Blob; isPartialPreview: boolean }> => {
+        const entryId = entry.entryId || '';
+        if (!entry.wrappedFek || !entryId) throw new Error('Missing wrapped FEK for e2ee-v2 file');
+        const dlQs = new URLSearchParams({ deviceId, volumeKey, fileId: entryId });
+        const dlResp = await fetch(`/api/transfers/download?${dlQs.toString()}`, { credentials: 'include' });
+        if (!dlResp.ok) {
+          const d = await dlResp.json().catch(() => ({}));
+          throw new Error(d.error || `Download failed (${dlResp.status})`);
+        }
+        const cipherBytes = new Uint8Array(await dlResp.arrayBuffer());
+        const parts: BlobPart[] = [];
+        let off = 0;
+        let idx = 0;
+        while (off < cipherBytes.length) {
+          const end = Math.min(cipherBytes.length, off + V2_CIPHER_CHUNK_SIZE);
+          const pt = await decryptV2Chunk(fek, entryId, keyVer, idx, cipherBytes.subarray(off, end));
+          parts.push(new Uint8Array(pt));
+          off = end;
+          idx += 1;
+        }
+        return { blob: new Blob(parts, { type: mime }), isPartialPreview: false };
+      };
+
       if (plan.headTailUrl) {
         const htResp = await fetch(plan.headTailUrl);
-        if (!htResp.ok) throw new Error(`Failed to fetch B2 cache (${htResp.status})`);
+        if (!htResp.ok) {
+          return directAgentDownload();
+        }
         const htBuf = new Uint8Array(await htResp.arrayBuffer());
         const encodedMap = decodeHeadTailBundle(htBuf);
         for (const [idx, ct] of encodedMap.entries()) {

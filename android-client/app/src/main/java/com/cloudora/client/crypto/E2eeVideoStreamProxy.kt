@@ -172,39 +172,51 @@ class E2eeVideoStreamProxy(
                     rangeMode.set(true)
 
                     // 1. Fetch 360p preview or Head+Tail directly from B2 -> instant <1s startup
+                    var headTailFailed = false
                     if (headTailUrl.isNotBlank()) {
                         val htReq = Request.Builder().url(headTailUrl).build()
                         val htCall = CloudApiClient.streamHttp.newCall(htReq)
                         activeCall = htCall
-                        htCall.execute().use { resp ->
-                            if (!resp.isSuccessful) throw IllegalStateException("B2 Head+Tail fetch failed (${resp.code})")
-                            val htBody = resp.body ?: throw IllegalStateException("Empty Head+Tail response")
-                            val dis = DataInputStream(htBody.byteStream())
-                            val count = dis.readInt()
-                            for (i in 0 until count) {
-                                if (stopped.get()) break
-                                val cIdx = dis.readInt()
-                                val cLen = dis.readInt()
-                                val cBytes = ByteArray(cLen)
-                                dis.readFully(cBytes)
-                                val plain = E2eeCrypto.decryptV2Chunk(b2Fek!!, htFileId, b2KeyVersion, cIdx, cBytes)
-                                val writePos = cIdx.toLong() * blockSize
-                                synchronized(fileWriteLock) {
-                                    RandomAccessFile(file, "rw").use { raf ->
-                                        raf.seek(writePos)
-                                        raf.write(plain)
+                        val htRes = runCatching {
+                            htCall.execute().use { resp ->
+                                if (!resp.isSuccessful) throw IllegalStateException("B2 Head+Tail fetch failed (${resp.code})")
+                                val htBody = resp.body ?: throw IllegalStateException("Empty Head+Tail response")
+                                val dis = DataInputStream(htBody.byteStream())
+                                val count = dis.readInt()
+                                for (i in 0 until count) {
+                                    if (stopped.get()) break
+                                    val cIdx = dis.readInt()
+                                    val cLen = dis.readInt()
+                                    val cBytes = ByteArray(cLen)
+                                    dis.readFully(cBytes)
+                                    val plain = E2eeCrypto.decryptV2Chunk(b2Fek!!, htFileId, b2KeyVersion, cIdx, cBytes)
+                                    val writePos = cIdx.toLong() * blockSize
+                                    synchronized(fileWriteLock) {
+                                        RandomAccessFile(file, "rw").use { raf ->
+                                            raf.seek(writePos)
+                                            raf.write(plain)
+                                        }
                                     }
+                                    blocksPresent[cIdx] = true
+                                    writtenBytes.addAndGet(plain.size.toLong())
+                                    synchronized(dataLock) { dataLock.notifyAll() }
                                 }
-                                blocksPresent[cIdx] = true
-                                writtenBytes.addAndGet(plain.size.toLong())
-                                synchronized(dataLock) { dataLock.notifyAll() }
+                            }
+                            if (isPreview && !stopped.get()) {
+                                totalPlainSize.set(writtenBytes.get())
                             }
                         }
-                        if (isPreview && !stopped.get()) {
-                            totalPlainSize.set(writtenBytes.get())
+                        if (htRes.isFailure) {
+                            headTailFailed = true
                         }
                     } else if (stageStatus == "agent_offline") {
                         throw IllegalStateException("Redmi Agent is offline (503)")
+                    }
+                    if (headTailFailed) {
+                        b2Mode.set(false)
+                        rangeMode.set(false)
+                        runSequentialDownload(file, base, encDevice, encVol, encPath, encEntryId)
+                        return@thread
                     }
 
                     // 2. Prefetch middle chunks from B2 stageUrl (or full file if headTail was evicted)

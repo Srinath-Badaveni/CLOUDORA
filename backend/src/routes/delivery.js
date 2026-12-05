@@ -1,0 +1,507 @@
+import argon2 from 'argon2';
+import crypto from 'crypto';
+import { Router } from 'express';
+import { config } from '../config.js';
+import { col } from '../db/mongo.js';
+import { requireAuth } from '../middleware/auth.js';
+import { runDeliveryCleanup } from '../services/deliveryCleanup.js';
+import { redisCoordinator } from '../services/redisCoordinator.js';
+import { BackblazeB2EmergencyProvider } from '../services/storage/BackblazeB2EmergencyProvider.js';
+import { getStagingUsageSummary, selectStagingProvider } from '../services/storage/StorageProviderRouter.js';
+import { TigrisStorageProvider } from '../services/storage/TigrisStorageProvider.js';
+import { logAudit } from '../utils/audit.js';
+import { isDeviceConnected, sendDeviceRpc } from '../ws/agentHub.js';
+import { MSG } from '../ws/protocol.js';
+
+const router = Router();
+
+const VALID_TRANSITIONS = {
+  QUEUED_LOCAL: new Set(['WAITING_UPLOAD', 'UPLOADING_TO_STAGING', 'FAILED_PERMANENT']),
+  WAITING_FOR_STORAGE: new Set(['WAITING_UPLOAD', 'UPLOADING_TO_STAGING', 'FAILED_PERMANENT', 'EXPIRED']),
+  WAITING_UPLOAD: new Set(['UPLOADING_TO_STAGING', 'STAGED', 'WAITING_FOR_AGENT', 'FAILED_RETRYABLE', 'EXPIRED']),
+  UPLOADING_TO_STAGING: new Set(['STAGED', 'WAITING_FOR_AGENT', 'FAILED_RETRYABLE', 'FAILED_PERMANENT', 'EXPIRED']),
+  STAGED: new Set(['WAITING_FOR_AGENT', 'AGENT_CONNECTED', 'DELIVERING', 'EXPIRED']),
+  WAITING_FOR_AGENT: new Set(['AGENT_CONNECTED', 'DELIVERING', 'DELIVERED', 'FAILED_RETRYABLE', 'EXPIRED']),
+  AGENT_CONNECTED: new Set(['DELIVERING', 'DELIVERED', 'FAILED_RETRYABLE', 'EXPIRED']),
+  DELIVERING: new Set(['VERIFYING', 'DELIVERED', 'FAILED_RETRYABLE', 'FAILED_PERMANENT']),
+  VERIFYING: new Set(['DELIVERED', 'FAILED_RETRYABLE', 'FAILED_PERMANENT']),
+  FAILED_RETRYABLE: new Set(['WAITING_UPLOAD', 'WAITING_FOR_AGENT', 'DELIVERING', 'FAILED_PERMANENT', 'EXPIRED']),
+  DELIVERED: new Set([]),
+  FAILED_PERMANENT: new Set([]),
+  EXPIRED: new Set([]),
+};
+
+function getProvider(providerName) {
+  if (providerName === 'tigris') return new TigrisStorageProvider();
+  if (providerName === 'b2_emergency') return new BackblazeB2EmergencyProvider();
+  return null;
+}
+
+function canTransition(from, to) {
+  if (from === to) return true;
+  return Boolean(VALID_TRANSITIONS[from]?.has(to));
+}
+
+async function requireAuthOrAgentDevice(req, res, next) {
+  if (req.session && req.session.userId) {
+    req.authUserId = req.session.userId;
+    return next();
+  }
+  const deviceId = String(req.headers['x-device-id'] || '').trim();
+  const deviceToken = String(req.headers['x-device-token'] || '').trim();
+  if (!deviceId || !deviceToken) {
+    return res.status(401).json({ error: 'Authentication required' });
+  }
+  try {
+    const devicesCol = await col('devices');
+    const device = await devicesCol.findOne({ id: deviceId });
+    if (!device || !device.token_hash) {
+      return res.status(401).json({ error: 'Invalid device credentials' });
+    }
+    const valid = await argon2.verify(device.token_hash, deviceToken);
+    if (!valid) {
+      return res.status(401).json({ error: 'Invalid device credentials' });
+    }
+    req.authUserId = String(device.user_id);
+    req.authDeviceId = String(device.id);
+    return next();
+  } catch (err) {
+    return res.status(500).json({ error: err.message || 'Device auth failed' });
+  }
+}
+
+async function assertUserOwnsDevice(userId, deviceId) {
+  const devicesCol = await col('devices');
+  const dev = await devicesCol.findOne({ id: String(deviceId), user_id: userId });
+  if (!dev) {
+    throw Object.assign(new Error('Device not found'), { status: 404 });
+  }
+  if (dev.status === 'revoked') {
+    throw Object.assign(new Error('Device revoked'), { status: 403 });
+  }
+  return dev;
+}
+
+// Provider storage & request budget monitor
+router.get('/usage', requireAuth, async (_req, res) => {
+  try {
+    const summary = await getStagingUsageSummary();
+    return res.json({
+      ...summary,
+      redis: redisCoordinator.status(),
+      retentionDays: config.staging.retentionDays,
+    });
+  } catch (err) {
+    return res.status(500).json({ error: err.message || 'Failed to read provider usage' });
+  }
+});
+
+// List delivery jobs for the authenticated user
+router.get('/jobs', requireAuth, async (req, res) => {
+  try {
+    const jobsCol = await col('delivery_jobs');
+    const jobs = await jobsCol
+      .find({ user_id: req.session.userId })
+      .sort({ created_at: -1 })
+      .limit(100)
+      .toArray();
+    return res.json({ jobs });
+  } catch (err) {
+    return res.status(500).json({ error: err.message || 'Failed to load delivery jobs' });
+  }
+});
+
+// Agent HTTP polling fallback for pending deliveries (used on reconnect or if WS notification missed)
+router.get('/jobs/pending', requireAuth, async (req, res) => {
+  try {
+    const deviceId = String(req.query.deviceId || '');
+    if (!deviceId) return res.status(400).json({ error: 'deviceId is required' });
+    await assertUserOwnsDevice(req.session.userId, deviceId);
+
+    const jobsCol = await col('delivery_jobs');
+    const jobs = await jobsCol
+      .find({
+        user_id: req.session.userId,
+        dest_device_id: deviceId,
+        status: { $in: ['STAGED', 'WAITING_FOR_AGENT', 'AGENT_CONNECTED', 'FAILED_RETRYABLE'] },
+      })
+      .sort({ created_at: 1 })
+      .limit(50)
+      .toArray();
+    return res.json({ jobs });
+  } catch (err) {
+    return res.status(err.status || 500).json({ error: err.message || 'Failed to fetch pending deliveries' });
+  }
+});
+
+/**
+ * Create an offline-first encrypted delivery job (idempotent by userId + idempotencyKey).
+ * Enforces priority: Direct (if online & requested) -> Tigris -> Wait -> B2 emergency fallback (only if enabled).
+ */
+router.post('/jobs', requireAuth, async (req, res) => {
+  try {
+    const {
+      sourceDeviceId = 'web-client',
+      destDeviceId,
+      volumeKey = 'internal',
+      fileId,
+      parentId = 'root',
+      idempotencyKey,
+      encryptionVersion = 'e2ee-v1',
+      keyVersion = 1,
+      wrappedFek,
+      streamHeader = '',
+      encryptedMeta,
+      plainSize = 0,
+      encryptedSize = 0,
+      plainSha256 = '',
+      mimeCategory = 'file',
+      multipartParts = 1,
+      allowEmergencyFallback = false,
+    } = req.body || {};
+
+    if (!destDeviceId || !fileId || !wrappedFek || !encryptedMeta) {
+      return res.status(400).json({
+        error: 'destDeviceId, fileId, wrappedFek, and encryptedMeta are required',
+      });
+    }
+    await assertUserOwnsDevice(req.session.userId, destDeviceId);
+
+    const jobsCol = await col('delivery_jobs');
+    const idemKey = String(idempotencyKey || `${destDeviceId}:${volumeKey}:${fileId}`);
+    const existing = await jobsCol.findOne({ user_id: req.session.userId, idempotency_key: idemKey });
+    if (existing) {
+      return res.status(200).json({
+        deduplicated: true,
+        job: existing,
+      });
+    }
+
+    const destOnline = isDeviceConnected(String(destDeviceId));
+    const selection = await selectStagingProvider({
+      encryptedSize: Number(encryptedSize),
+      destOnline,
+      allowEmergencyFallback: Boolean(allowEmergencyFallback),
+    });
+
+    const jobId = crypto.randomUUID();
+    const now = new Date();
+    const expiresAt = new Date(now.getTime() + config.staging.retentionDays * 24 * 60 * 60 * 1000);
+
+    if (!selection.ok) {
+      const waitingDoc = {
+        id: jobId,
+        user_id: req.session.userId,
+        source_device_id: String(sourceDeviceId),
+        dest_device_id: String(destDeviceId),
+        volume_key: String(volumeKey),
+        file_id: String(fileId),
+        parent_id: String(parentId),
+        idempotency_key: idemKey,
+        provider: null,
+        object_key: '',
+        multipart_upload_id: null,
+        encryption_version: String(encryptionVersion),
+        key_version: Number(keyVersion || 1),
+        wrapped_fek: String(wrappedFek),
+        stream_header: String(streamHeader || ''),
+        encrypted_meta: String(encryptedMeta),
+        plain_size: Number(plainSize || 0),
+        encrypted_size: Number(encryptedSize || 0),
+        plain_sha256: String(plainSha256 || '').toLowerCase(),
+        mime_category: String(mimeCategory || 'file'),
+        status: 'WAITING_FOR_STORAGE',
+        retry_count: 0,
+        last_error: selection.reason,
+        exceeds_free_allowance: Boolean(selection.exceedsFreeAllowance),
+        staging_cleaned: false,
+        created_at: now,
+        updated_at: now,
+        expires_at: expiresAt,
+      };
+      await jobsCol.insertOne(waitingDoc);
+      return res.status(202).json({
+        waiting: true,
+        reason: selection.reason,
+        exceedsFreeAllowance: Boolean(selection.exceedsFreeAllowance),
+        job: waitingDoc,
+      });
+    }
+
+    const prefix = selection.providerName === 'b2_emergency' ? 'emergency-staging' : 'staging';
+    const objectKey = `${prefix}/${req.session.userId}/${jobId}/${String(fileId).replace(/[^a-zA-Z0-9_-]/g, '')}`;
+
+    let uploadUrl = '';
+    let multipartUploadId = null;
+    let partUrls = [];
+
+    if (Number(multipartParts) > 1 && selection.providerName === 'tigris') {
+      const mp = await selection.provider.initMultipart({ objectKey });
+      multipartUploadId = mp.uploadId;
+      const partCount = Math.min(1000, Math.max(2, Number(multipartParts)));
+      for (let p = 1; p <= partCount; p += 1) {
+        const pUrl = await selection.provider.presignPart({
+          objectKey,
+          uploadId: multipartUploadId,
+          partNumber: p,
+          expiresSec: 1800,
+        });
+        partUrls.push({ partNumber: p, uploadUrl: pUrl });
+      }
+    } else {
+      uploadUrl = await selection.provider.presignUpload({
+        objectKey,
+        expiresSec: 1800,
+        contentLength: Number(encryptedSize || 0),
+      });
+    }
+
+    const jobDoc = {
+      id: jobId,
+      user_id: req.session.userId,
+      source_device_id: String(sourceDeviceId),
+      dest_device_id: String(destDeviceId),
+      volume_key: String(volumeKey),
+      file_id: String(fileId),
+      parent_id: String(parentId),
+      idempotency_key: idemKey,
+      provider: selection.providerName,
+      object_key: objectKey,
+      multipart_upload_id: multipartUploadId,
+      encryption_version: String(encryptionVersion),
+      key_version: Number(keyVersion || 1),
+      wrapped_fek: String(wrappedFek),
+      stream_header: String(streamHeader || ''),
+      encrypted_meta: String(encryptedMeta),
+      plain_size: Number(plainSize || 0),
+      encrypted_size: Number(encryptedSize || 0),
+      plain_sha256: String(plainSha256 || '').toLowerCase(),
+      mime_category: String(mimeCategory || 'file'),
+      status: 'UPLOADING_TO_STAGING',
+      retry_count: 0,
+      last_error: selection.fallbackReason || null,
+      fallback_reason: selection.fallbackReason || null,
+      staging_cleaned: false,
+      created_at: now,
+      updated_at: now,
+      expires_at: expiresAt,
+    };
+    await jobsCol.insertOne(jobDoc);
+
+    await logAudit({
+      userId: req.session.userId,
+      deviceId: destDeviceId,
+      eventType: 'DELIVERY_JOB_CREATED',
+      ipAddress: req.ip,
+      details: { jobId, provider: selection.providerName, encryptedSize: Number(encryptedSize || 0) },
+    });
+
+    return res.status(201).json({
+      job: jobDoc,
+      provider: selection.providerName,
+      uploadUrl,
+      multipartUploadId,
+      partUrls,
+    });
+  } catch (err) {
+    return res.status(err.status || 500).json({ error: err.message || 'Failed to create delivery job' });
+  }
+});
+
+// Complete Tigris multipart upload before marking job STAGED
+router.post('/jobs/:id/multipart-complete', requireAuth, async (req, res) => {
+  try {
+    const jobsCol = await col('delivery_jobs');
+    const job = await jobsCol.findOne({ id: req.params.id, user_id: req.session.userId });
+    if (!job) return res.status(404).json({ error: 'Delivery job not found' });
+    if (!job.multipart_upload_id) return res.status(400).json({ error: 'Job is not a multipart upload' });
+
+    const { parts = [] } = req.body || {};
+    const provider = getProvider(job.provider);
+    if (!provider) return res.status(503).json({ error: 'Provider unavailable' });
+
+    await provider.completeMultipart({
+      objectKey: job.object_key,
+      uploadId: job.multipart_upload_id,
+      parts,
+    });
+    return res.json({ ok: true });
+  } catch (err) {
+    return res.status(500).json({ error: err.message || 'Multipart complete failed' });
+  }
+});
+
+// Mark encrypted staging upload complete and notify destination Agent if online
+router.post('/jobs/:id/staged', requireAuth, async (req, res) => {
+  try {
+    const jobsCol = await col('delivery_jobs');
+    const job = await jobsCol.findOne({ id: req.params.id, user_id: req.session.userId });
+    if (!job) return res.status(404).json({ error: 'Delivery job not found' });
+    if (!canTransition(job.status, 'WAITING_FOR_AGENT')) {
+      return res.status(409).json({ error: `Invalid transition from ${job.status}` });
+    }
+
+    const destOnline = isDeviceConnected(job.dest_device_id);
+    const nextStatus = destOnline ? 'AGENT_CONNECTED' : 'WAITING_FOR_AGENT';
+    const now = new Date();
+    await jobsCol.updateOne(
+      { id: job.id },
+      { $set: { status: nextStatus, staged_at: now, updated_at: now } }
+    );
+
+    if (destOnline) {
+      sendDeviceRpc(
+        job.dest_device_id,
+        {
+          type: MSG.DELIVERY_AVAILABLE,
+          jobId: job.id,
+          volumeKey: job.volume_key,
+          fileId: job.file_id,
+          provider: job.provider,
+        },
+        15000
+      ).catch(() => {});
+    }
+    await redisCoordinator.publish(`user:${req.session.userId}:delivery`, {
+      jobId: job.id,
+      status: nextStatus,
+    });
+
+    return res.json({ ok: true, status: nextStatus, destOnline });
+  } catch (err) {
+    return res.status(500).json({ error: err.message || 'Failed to mark staged' });
+  }
+});
+
+// Issue short-lived presigned download URL for destination Agent
+router.post('/jobs/:id/download-url', requireAuthOrAgentDevice, async (req, res) => {
+  try {
+    const jobsCol = await col('delivery_jobs');
+    const query = { id: req.params.id, user_id: req.authUserId };
+    if (req.authDeviceId) query.dest_device_id = req.authDeviceId;
+    const job = await jobsCol.findOne(query);
+    if (!job) return res.status(404).json({ error: 'Delivery job not found' });
+    const provider = getProvider(job.provider);
+    if (!provider || !job.object_key) {
+      return res.status(503).json({ error: 'Staging provider unavailable' });
+    }
+
+    const downloadUrl = await provider.presignDownload({ objectKey: job.object_key, expiresSec: 900 });
+    await jobsCol.updateOne({ id: job.id }, { $set: { status: 'DELIVERING', updated_at: new Date() } });
+
+    return res.json({
+      downloadUrl,
+      provider: job.provider,
+      objectKey: job.object_key,
+      encryptionVersion: job.encryption_version,
+      keyVersion: job.key_version,
+      wrappedFek: job.wrapped_fek,
+      streamHeader: job.stream_header,
+      encryptedMeta: job.encrypted_meta,
+      plainSize: job.plain_size,
+      encryptedSize: job.encrypted_size,
+      plainSha256: job.plain_sha256,
+    });
+  } catch (err) {
+    return res.status(500).json({ error: err.message || 'Failed to generate download URL' });
+  }
+});
+
+// Acknowledge verified original-format delivery on Agent and trigger prompt staging cleanup
+router.post('/jobs/:id/ack', requireAuthOrAgentDevice, async (req, res) => {
+  try {
+    const { verifiedSha256 = '', localPath = '', immediateCleanup = true } = req.body || {};
+    const jobsCol = await col('delivery_jobs');
+    const query = { id: req.params.id, user_id: req.authUserId };
+    if (req.authDeviceId) query.dest_device_id = req.authDeviceId;
+    const job = await jobsCol.findOne(query);
+    if (!job) return res.status(404).json({ error: 'Delivery job not found' });
+
+    if (job.plain_sha256 && verifiedSha256 && job.plain_sha256 !== String(verifiedSha256).toLowerCase()) {
+      await jobsCol.updateOne(
+        { id: job.id },
+        {
+          $set: {
+            status: 'FAILED_RETRYABLE',
+            last_error: 'SHA-256 verification mismatch on destination Agent',
+            retry_count: (job.retry_count || 0) + 1,
+            updated_at: new Date(),
+          },
+        }
+      );
+      return res.status(422).json({ error: 'Checksum mismatch' });
+    }
+
+    const now = new Date();
+    const provider = getProvider(job.provider);
+    let stagingCleaned = false;
+    if (immediateCleanup && provider && job.object_key) {
+      stagingCleaned = await provider.deleteObject(job.object_key);
+    }
+
+    await jobsCol.updateOne(
+      { id: job.id },
+      {
+        $set: {
+          status: 'DELIVERED',
+          local_path: String(localPath || ''),
+          delivered_at: now,
+          staging_cleaned: stagingCleaned,
+          cleaned_at: stagingCleaned ? now : null,
+          updated_at: now,
+        },
+      }
+    );
+
+    await logAudit({
+      userId: req.authUserId,
+      deviceId: job.dest_device_id,
+      eventType: 'DELIVERY_JOB_ACKED',
+      ipAddress: req.ip,
+      details: { jobId: job.id, provider: job.provider, stagingCleaned },
+    });
+
+    return res.json({ ok: true, status: 'DELIVERED', stagingCleaned });
+  } catch (err) {
+    return res.status(500).json({ error: err.message || 'Failed to acknowledge delivery' });
+  }
+});
+
+// Report recoverable or permanent delivery failure
+router.post('/jobs/:id/fail', requireAuth, async (req, res) => {
+  try {
+    const { error = 'Delivery failed', permanent = false } = req.body || {};
+    const jobsCol = await col('delivery_jobs');
+    const job = await jobsCol.findOne({ id: req.params.id, user_id: req.session.userId });
+    if (!job) return res.status(404).json({ error: 'Delivery job not found' });
+
+    const retries = (job.retry_count || 0) + 1;
+    const nextStatus = permanent || retries >= 8 ? 'FAILED_PERMANENT' : 'FAILED_RETRYABLE';
+    await jobsCol.updateOne(
+      { id: job.id },
+      {
+        $set: {
+          status: nextStatus,
+          retry_count: retries,
+          last_error: String(error).slice(0, 512),
+          updated_at: new Date(),
+        },
+      }
+    );
+    return res.json({ ok: true, status: nextStatus, retryCount: retries });
+  } catch (err) {
+    return res.status(500).json({ error: err.message || 'Failed to record failure' });
+  }
+});
+
+// Manual cleanup trigger (also invoked on periodic interval)
+router.post('/cleanup', requireAuth, async (_req, res) => {
+  try {
+    const result = await runDeliveryCleanup();
+    return res.json({ ok: true, ...result });
+  } catch (err) {
+    return res.status(500).json({ error: err.message || 'Cleanup failed' });
+  }
+});
+
+export default router;

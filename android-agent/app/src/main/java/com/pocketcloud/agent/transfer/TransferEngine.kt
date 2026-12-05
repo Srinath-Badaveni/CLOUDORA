@@ -7,6 +7,7 @@ import com.pocketcloud.agent.protocol.Protocol
 import com.pocketcloud.agent.security.LocalVaultCrypto
 import com.pocketcloud.agent.security.PathSanitizer
 import com.pocketcloud.agent.storage.SafStorageAdapter
+import com.pocketcloud.agent.ui.AgentVaultSession
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
@@ -294,8 +295,9 @@ class TransferEngine(
         ws: WebSocket,
     ) {
         val adapter = adapters[volumeKey] ?: throw IllegalArgumentException("Unknown volume: $volumeKey")
-        val (doc, inputStream) = adapter.openFileInputStream(relPath)
-        val totalSize = doc.length()
+        val extractedFileId = relPath.substringAfterLast('/').substringBefore('.')
+        val resolved = resolveOutboundEncryptedSource(adapter, volumeKey, relPath, extractedFileId)
+        val totalSize = resolved.totalSize
         val effectiveChunk = chunkSize.coerceIn(64 * 1024, 512 * 1024)
         val buffer = ByteArray(effectiveChunk)
         val fullDigest = MessageDigest.getInstance("SHA-256")
@@ -306,7 +308,7 @@ class TransferEngine(
             TransferRecordUi(
                 transferId = transferId,
                 direction = "download",
-                fileName = doc.name ?: relPath.substringAfterLast('/'),
+                fileName = resolved.displayName,
                 volumeKey = volumeKey,
                 bytesTransferred = 0L,
                 totalSize = totalSize,
@@ -314,102 +316,106 @@ class TransferEngine(
             )
         )
 
-        inputStream.use { stream ->
-            while (true) {
-                if (cancelled.contains(transferId)) {
-                    throw IllegalStateException("Download cancelled")
-                }
-
-                // Backpressure: pause if OkHttp send queue exceeds 16 MB (bounded wait + cancel check)
-                var queueWaitMs = 0L
-                while (ws.queueSize() > 16L * 1024L * 1024L) {
+        try {
+            resolved.inputStream.use { stream ->
+                while (true) {
                     if (cancelled.contains(transferId)) {
                         throw IllegalStateException("Download cancelled")
                     }
-                    if (queueWaitMs >= 30_000L) {
-                        throw IllegalStateException("WebSocket send queue stalled")
+
+                    // Backpressure: pause if OkHttp send queue exceeds 16 MB (bounded wait + cancel check)
+                    var queueWaitMs = 0L
+                    while (ws.queueSize() > 16L * 1024L * 1024L) {
+                        if (cancelled.contains(transferId)) {
+                            throw IllegalStateException("Download cancelled")
+                        }
+                        if (queueWaitMs >= 30_000L) {
+                            throw IllegalStateException("WebSocket send queue stalled")
+                        }
+                        Thread.sleep(25)
+                        queueWaitMs += 25L
                     }
-                    Thread.sleep(25)
-                    queueWaitMs += 25L
+
+                    var readTotal = 0
+                    while (readTotal < effectiveChunk) {
+                        val n = stream.read(buffer, readTotal, effectiveChunk - readTotal)
+                        if (n < 0) break
+                        readTotal += n
+                    }
+                    if (readTotal <= 0) break
+
+                    val slice = if (readTotal == buffer.size) buffer else buffer.copyOf(readTotal)
+                    fullDigest.update(slice)
+                    val chunkSha = sha256Hex(slice)
+
+                    val header = JSONObject().apply {
+                        put("protocolVersion", Protocol.VERSION)
+                        put("type", Protocol.DOWNLOAD_CHUNK)
+                        put("requestId", requestId)
+                        put("transferId", transferId)
+                        put("deviceId", deviceId)
+                        put("chunkIndex", chunkIndex)
+                        put("offset", offset)
+                        put("length", readTotal)
+                        put("totalSize", totalSize)
+                        put("chunkSha256", chunkSha)
+                    }
+
+                    val frame = Protocol.encodeBinaryFrame(header, slice, readTotal)
+                    if (!ws.send(frame.toByteString())) {
+                        throw IllegalStateException("WebSocket send failed during download")
+                    }
+
+                    offset += readTotal
+                    chunkIndex++
+
+                    upsertRecord(
+                        TransferRecordUi(
+                            transferId = transferId,
+                            direction = "download",
+                            fileName = resolved.displayName,
+                            volumeKey = volumeKey,
+                            bytesTransferred = offset,
+                            totalSize = totalSize,
+                            status = "transferring",
+                        )
+                    )
                 }
+            }
 
-                var readTotal = 0
-                while (readTotal < effectiveChunk) {
-                    val n = stream.read(buffer, readTotal, effectiveChunk - readTotal)
-                    if (n < 0) break
-                    readTotal += n
-                }
-                if (readTotal <= 0) break
+            if (offset != totalSize) {
+                throw IllegalStateException("File modified or deleted during transfer ($offset/$totalSize bytes)")
+            }
 
-                val slice = if (readTotal == buffer.size) buffer else buffer.copyOf(readTotal)
-                fullDigest.update(slice)
-                val chunkSha = sha256Hex(slice)
-
-                val header = JSONObject().apply {
+            val finalSha = fullDigest.digest().joinToString("") { "%02x".format(it) }
+            ws.send(
+                JSONObject().apply {
                     put("protocolVersion", Protocol.VERSION)
-                    put("type", Protocol.DOWNLOAD_CHUNK)
+                    put("type", Protocol.DOWNLOAD_COMPLETE)
                     put("requestId", requestId)
                     put("transferId", transferId)
                     put("deviceId", deviceId)
-                    put("chunkIndex", chunkIndex)
-                    put("offset", offset)
-                    put("length", readTotal)
+                    put("status", "ok")
                     put("totalSize", totalSize)
-                    put("chunkSha256", chunkSha)
-                }
-
-                val frame = Protocol.encodeBinaryFrame(header, slice, readTotal)
-                if (!ws.send(frame.toByteString())) {
-                    throw IllegalStateException("WebSocket send failed during download")
-                }
-
-                offset += readTotal
-                chunkIndex++
-
-                upsertRecord(
-                    TransferRecordUi(
-                        transferId = transferId,
-                        direction = "download",
-                        fileName = doc.name ?: relPath.substringAfterLast('/'),
-                        volumeKey = volumeKey,
-                        bytesTransferred = offset,
-                        totalSize = totalSize,
-                        status = "transferring",
-                    )
-                )
-            }
-        }
-
-        if (!doc.exists() || offset != totalSize) {
-            throw IllegalStateException("File modified or deleted during transfer ($offset/$totalSize bytes)")
-        }
-
-        val finalSha = fullDigest.digest().joinToString("") { "%02x".format(it) }
-        ws.send(
-            JSONObject().apply {
-                put("protocolVersion", Protocol.VERSION)
-                put("type", Protocol.DOWNLOAD_COMPLETE)
-                put("requestId", requestId)
-                put("transferId", transferId)
-                put("deviceId", deviceId)
-                put("status", "ok")
-                put("totalSize", totalSize)
-                put("sha256", finalSha)
-            }.toString()
-        )
-
-        upsertRecord(
-            TransferRecordUi(
-                transferId = transferId,
-                direction = "download",
-                fileName = doc.name ?: relPath.substringAfterLast('/'),
-                volumeKey = volumeKey,
-                bytesTransferred = totalSize,
-                totalSize = totalSize,
-                status = "completed",
-                sha256 = finalSha,
+                    put("sha256", finalSha)
+                }.toString()
             )
-        )
+
+            upsertRecord(
+                TransferRecordUi(
+                    transferId = transferId,
+                    direction = "download",
+                    fileName = resolved.displayName,
+                    volumeKey = volumeKey,
+                    bytesTransferred = totalSize,
+                    totalSize = totalSize,
+                    status = "completed",
+                    sha256 = finalSha,
+                )
+            )
+        } finally {
+            resolved.cleanupTempFile?.delete()
+        }
     }
 
     private val plainCacheLocks = ConcurrentHashMap<String, Any>()
@@ -447,19 +453,11 @@ class TransferEngine(
     ) {
         prunePlainStreamCache()
         val adapter = adapters[volumeKey] ?: throw IllegalArgumentException("Unknown volume: $volumeKey")
-        val doc = runCatching { adapter.openFileInputStream(relPath).also { it.second.close() }.first }
-            .getOrElse {
-                if (fileId.isNotBlank()) {
-                    adapter.openVaultFileInputStream(fileId)?.also { it.second.close() }?.first
-                        ?: throw it
-                } else {
-                    throw it
-                }
-            }
         val effectiveChunk = chunkSize.coerceIn(64 * 1024, 512 * 1024)
 
         var transitKey: ByteArray? = null
         var fek: ByteArray? = null
+        var outboundCleanup: File? = null
         try {
             if (clientEphPub.isNotBlank()) {
                 transitKey = LocalVaultCrypto.deriveTransitKey(
@@ -470,6 +468,7 @@ class TransferEngine(
             }
 
             val sourceFile: File?
+            val directDoc: androidx.documentfile.provider.DocumentFile?
             if (sealedKey.isNotBlank()) {
                 val tk = transitKey ?: throw IllegalStateException("clientEphPub required for sealedKey")
                 val keyInfo = LocalVaultCrypto.decryptSealedKeyPayload(tk, sealedKey, fileId)
@@ -478,48 +477,72 @@ class TransferEngine(
                 val keyVersion = keyInfo.optInt("keyVersion", 1)
                 fek = LocalVaultCrypto.fromB64Url(fekB64)
 
-                val plainDir = File(context.cacheDir, "stream_plain").apply { if (!exists()) mkdirs() }
-                val safeId = fileId.replace(Regex("[^A-Za-z0-9_-]"), "_").ifBlank { "vid" }
-                val cachedPlain = File(plainDir, "${safeId}_${doc.length()}.mp4")
-                val lock = plainCacheLocks.getOrPut(cachedPlain.name) { Any() }
-                synchronized(lock) {
-                    if (!cachedPlain.exists() || cachedPlain.length() <= 0L) {
-                        val tmp = File(plainDir, "${cachedPlain.name}.${System.nanoTime()}.tmp")
-                        try {
-                            val (_, cipherStream) = runCatching { adapter.openFileInputStream(relPath) }
-                                .getOrElse {
-                                    if (fileId.isNotBlank()) {
-                                        adapter.openVaultFileInputStream(fileId) ?: throw it
-                                    } else {
-                                        throw it
+                val directCipher = runCatching { adapter.openFileInputStream(relPath) }.getOrNull()
+                    ?: if (fileId.isNotBlank()) adapter.openVaultFileInputStream(fileId) else null
+
+                if (directCipher != null) {
+                    val doc = directCipher.first
+                    val plainDir = File(context.cacheDir, "stream_plain").apply { if (!exists()) mkdirs() }
+                    val safeId = fileId.replace(Regex("[^A-Za-z0-9_-]"), "_").ifBlank { "vid" }
+                    val cachedPlain = File(plainDir, "${safeId}_${doc.length()}.mp4")
+                    val lock = plainCacheLocks.getOrPut(cachedPlain.name) { Any() }
+                    synchronized(lock) {
+                        if (!cachedPlain.exists() || cachedPlain.length() <= 0L) {
+                            val tmp = File(plainDir, "${cachedPlain.name}.${System.nanoTime()}.tmp")
+                            try {
+                                directCipher.second.use { cIn ->
+                                    FileOutputStream(tmp).use { pOut ->
+                                        LocalVaultCrypto.decryptCldeWithFekToStream(
+                                            fek = fek!!,
+                                            streamHeaderB64 = streamHeader,
+                                            fileId = fileId,
+                                            keyVersion = keyVersion,
+                                            cipherIn = cIn,
+                                            plainOut = pOut,
+                                        )
                                     }
                                 }
-                            cipherStream.use { cIn ->
-                                FileOutputStream(tmp).use { pOut ->
-                                    LocalVaultCrypto.decryptCldeWithFekToStream(
-                                        fek = fek!!,
-                                        streamHeaderB64 = streamHeader,
-                                        fileId = fileId,
-                                        keyVersion = keyVersion,
-                                        cipherIn = cIn,
-                                        plainOut = pOut,
-                                    )
+                                if (cachedPlain.exists()) cachedPlain.delete()
+                                if (!tmp.renameTo(cachedPlain)) {
+                                    tmp.copyTo(cachedPlain, overwrite = true)
+                                    tmp.delete()
                                 }
+                            } catch (e: Throwable) {
+                                runCatching { tmp.delete() }
+                                throw e
                             }
-                            if (cachedPlain.exists()) cachedPlain.delete()
-                            if (!tmp.renameTo(cachedPlain)) {
-                                tmp.copyTo(cachedPlain, overwrite = true)
-                                tmp.delete()
-                            }
-                        } catch (e: Throwable) {
-                            runCatching { tmp.delete() }
-                            throw e
+                        } else {
+                            runCatching { directCipher.second.close() }
                         }
                     }
+                    sourceFile = cachedPlain
+                    directDoc = null
+                } else {
+                    val entry = lookupPlainIndexEntry(fileId)
+                        ?: throw IllegalStateException("File not found in vault or plaintext index ($relPath)")
+                    val plainRelPath = entry.getString("plainRelPath")
+                    directDoc = adapter.openFileInputStream(plainRelPath).also { it.second.close() }.first
+                    sourceFile = null
                 }
-                sourceFile = cachedPlain
             } else {
-                sourceFile = null
+                val outbound = resolveOutboundEncryptedSource(adapter, volumeKey, relPath, fileId)
+                runCatching { outbound.inputStream.close() }
+                if (outbound.cleanupTempFile != null) {
+                    outboundCleanup = outbound.cleanupTempFile
+                    sourceFile = outbound.cleanupTempFile
+                    directDoc = null
+                } else {
+                    sourceFile = null
+                    directDoc = runCatching { adapter.openFileInputStream(relPath).also { it.second.close() }.first }
+                        .getOrElse {
+                            if (fileId.isNotBlank()) {
+                                adapter.openVaultFileInputStream(fileId)?.also { it.second.close() }?.first
+                                    ?: throw it
+                            } else {
+                                throw it
+                            }
+                        }
+                }
             }
 
             val plainTotal: Long
@@ -598,6 +621,7 @@ class TransferEngine(
                     }, plainTotal)
                 }
             } else {
+                val doc = directDoc ?: throw IllegalStateException("No source document for range download")
                 plainTotal = doc.length()
                 val pfd = context.contentResolver.openFileDescriptor(doc.uri, "r")
                     ?: throw IllegalStateException("Cannot open file descriptor")
@@ -634,6 +658,7 @@ class TransferEngine(
         } finally {
             transitKey?.fill(0)
             fek?.fill(0)
+            runCatching { outboundCleanup?.delete() }
         }
     }
 
@@ -646,19 +671,29 @@ class TransferEngine(
         endByte: Long,
     ) {
         val adapter = adapters[volumeKey] ?: throw IllegalArgumentException("Unknown volume: $volumeKey")
-        val doc = runCatching { adapter.openFileInputStream(relPath).also { it.second.close() }.first }
+        val directDoc = runCatching { adapter.openFileInputStream(relPath).also { it.second.close() }.first }
             .getOrElse {
                 if (fileId.isNotBlank()) {
-                    adapter.openVaultFileInputStream(fileId)?.also { it.second.close() }?.first ?: throw it
+                    adapter.openVaultFileInputStream(fileId)?.also { it.second.close() }?.first
                 } else {
-                    throw it
+                    null
                 }
             }
-        val fileLen = doc.length()
+        val tempReenc: File? = if (directDoc == null && fileId.isNotBlank()) {
+            val resolved = resolveOutboundEncryptedSource(adapter, volumeKey, relPath, fileId)
+            resolved.inputStream.close()
+            resolved.cleanupTempFile
+        } else {
+            null
+        }
+        val fileLen = directDoc?.length() ?: tempReenc?.length() ?: throw IllegalStateException("Source file not found")
         val safeStart = startByte.coerceIn(0L, fileLen)
         val safeEnd = if (endByte < 0L || endByte >= fileLen) fileLen - 1L else endByte
         val totalToSend = (safeEnd - safeStart + 1L).coerceAtLeast(0L)
-        if (totalToSend <= 0L) return
+        if (totalToSend <= 0L) {
+            tempReenc?.delete()
+            return
+        }
 
         val client = okhttp3.OkHttpClient.Builder()
             .connectTimeout(25, java.util.concurrent.TimeUnit.SECONDS)
@@ -670,35 +705,310 @@ class TransferEngine(
             override fun contentType() = null
             override fun contentLength() = totalToSend
             override fun writeTo(sink: okio.BufferedSink) {
-                val pfd = context.contentResolver.openFileDescriptor(doc.uri, "r")
-                    ?: throw IllegalStateException("Cannot open file descriptor")
-                pfd.use { fd ->
-                    FileInputStream(fd.fileDescriptor).use { fis ->
-                        val ch = fis.channel
-                        ch.position(safeStart)
-                        val buf = ByteArray(128 * 1024)
-                        val bb = ByteBuffer.wrap(buf)
-                        var remaining = totalToSend
-                        while (remaining > 0L) {
-                            bb.clear()
-                            val want = minOf(buf.size.toLong(), remaining).toInt()
-                            bb.limit(want)
-                            val n = ch.read(bb)
-                            if (n <= 0) break
-                            sink.write(buf, 0, n)
-                            remaining -= n
-                        }
-                        sink.flush()
+                val fis = if (directDoc != null) {
+                    val pfd = context.contentResolver.openFileDescriptor(directDoc.uri, "r")
+                        ?: throw IllegalStateException("Cannot open file descriptor")
+                    FileInputStream(pfd.fileDescriptor)
+                } else {
+                    FileInputStream(tempReenc!!)
+                }
+                fis.use { stream ->
+                    val ch = stream.channel
+                    ch.position(safeStart)
+                    val buf = ByteArray(128 * 1024)
+                    val bb = ByteBuffer.wrap(buf)
+                    var remaining = totalToSend
+                    while (remaining > 0L) {
+                        bb.clear()
+                        val want = minOf(buf.size.toLong(), remaining).toInt()
+                        bb.limit(want)
+                        val n = ch.read(bb)
+                        if (n <= 0) break
+                        sink.write(buf, 0, n)
+                        remaining -= n
                     }
+                    sink.flush()
                 }
             }
         }
 
-        val req = okhttp3.Request.Builder().url(uploadUrl).put(body).build()
-        client.newCall(req).execute().use { resp ->
-            if (!resp.isSuccessful) {
-                throw IllegalStateException("B2 stage PUT failed (${resp.code})")
+        try {
+            val req = okhttp3.Request.Builder().url(uploadUrl).put(body).build()
+            client.newCall(req).execute().use { resp ->
+                if (!resp.isSuccessful) {
+                    throw IllegalStateException("B2 stage PUT failed (${resp.code})")
+                }
             }
+        } finally {
+            tempReenc?.delete()
+        }
+    }
+
+    private data class OutboundCipherSource(
+        val displayName: String,
+        val totalSize: Long,
+        val inputStream: java.io.InputStream,
+        val cleanupTempFile: File? = null,
+    )
+
+    private fun indexFile(): File = File(context.filesDir, "cloudora_plain_index.json")
+
+    private fun savePlainIndexEntry(
+        fileId: String,
+        volumeKey: String,
+        plainRelPath: String,
+        encryptionVersion: String,
+        keyVersion: Int,
+        wrappedFek: String,
+    ) {
+        if (fileId.isBlank()) return
+        synchronized(this) {
+            val f = indexFile()
+            val root = runCatching { JSONObject(if (f.exists()) f.readText() else "{}") }.getOrElse { JSONObject() }
+            root.put(
+                fileId,
+                JSONObject().apply {
+                    put("volumeKey", volumeKey)
+                    put("plainRelPath", plainRelPath)
+                    put("encryptionVersion", encryptionVersion)
+                    put("keyVersion", keyVersion)
+                    put("wrappedFek", wrappedFek)
+                }
+            )
+            f.writeText(root.toString())
+        }
+    }
+
+    private fun lookupPlainIndexEntry(fileId: String): JSONObject? {
+        if (fileId.isBlank()) return null
+        synchronized(this) {
+            val f = indexFile()
+            if (!f.exists()) return null
+            val root = runCatching { JSONObject(f.readText()) }.getOrNull() ?: return null
+            return root.optJSONObject(fileId)
+        }
+    }
+
+    /**
+     * Resolves an outbound transfer source as ENCRYPTED bytes only:
+     * - If the ciphertext blob exists directly in .cloudora-vault/, streams it directly.
+     * - If the file was decrypted & saved in original plaintext format under cloudora/,
+     *   re-encrypts it on the fly with E2EE (e2ee-v2) before any bytes leave the Agent.
+     */
+    private fun resolveOutboundEncryptedSource(
+        adapter: SafStorageAdapter,
+        volumeKey: String,
+        relPath: String,
+        fileId: String,
+    ): OutboundCipherSource {
+        val direct = runCatching { adapter.openFileInputStream(relPath) }.getOrNull()
+            ?: if (fileId.isNotBlank()) adapter.openVaultFileInputStream(fileId) else null
+        if (direct != null) {
+            return OutboundCipherSource(
+                displayName = direct.first.name ?: relPath.substringAfterLast('/'),
+                totalSize = direct.first.length(),
+                inputStream = direct.second,
+            )
+        }
+
+        val entry = lookupPlainIndexEntry(fileId)
+            ?: throw IllegalStateException("File not found in vault or plaintext index ($relPath)")
+        val vrk = AgentVaultSession.vrk
+            ?: throw IllegalStateException("Agent Vault is locked; unlock to re-encrypt original file for transfer")
+        val plainRelPath = entry.getString("plainRelPath")
+        val wrappedFek = entry.getString("wrappedFek")
+        val keyVersion = entry.optInt("keyVersion", 1)
+        val (_, plainIn) = adapter.openFileInputStream(plainRelPath)
+        val encDir = File(context.cacheDir, "outbound_enc").apply { mkdirs() }
+        val outEnc = File(encDir, "${PathSanitizer.sanitizeName(fileId)}_${System.nanoTime()}.clde2")
+        plainIn.use { input ->
+            FileOutputStream(outEnc).use { out ->
+                LocalVaultCrypto.encryptV2FileStream(vrk, wrappedFek, fileId, keyVersion, input, out)
+            }
+        }
+        return OutboundCipherSource(
+            displayName = plainRelPath.substringAfterLast('/'),
+            totalSize = outEnc.length(),
+            inputStream = FileInputStream(outEnc),
+            cleanupTempFile = outEnc,
+        )
+    }
+
+    private fun categoryFolderFor(mimeCategory: String): String = when (mimeCategory.lowercase()) {
+        "image", "photo" -> "cloudora/Photos"
+        "video" -> "cloudora/Videos"
+        "pdf", "text", "document" -> "cloudora/Documents"
+        "audio" -> "cloudora/Audio"
+        "archive" -> "cloudora/Archives"
+        else -> "cloudora/Other"
+    }
+
+    /**
+     * Downloads an encrypted staged object directly from Tigris (or B2 emergency fallback),
+     * decrypts it locally when the Agent vault key is unlocked, verifies plaintext SHA-256,
+     * and atomically saves the original-format file under `cloudora/<Category>/<originalName>`.
+     * Outbound transfers from this device always re-encrypt before leaving the device.
+     */
+    fun downloadStagedObject(
+        jobId: String,
+        volumeKey: String,
+        fileId: String,
+        downloadUrl: String,
+        encryptionVersion: String = "e2ee-v2",
+        keyVersion: Int = 1,
+        wrappedFek: String = "",
+        streamHeader: String = "",
+        encryptedMeta: String = "",
+        plainSha256: String = "",
+        expectedCipherSize: Long = 0L,
+    ): String {
+        val adapter = adapters[volumeKey] ?: throw IllegalArgumentException("Unknown volume: $volumeKey")
+        val status = adapter.probeStatus()
+        if (!status.writable) {
+            throw IllegalStateException("${adapter.label} is not writable (${status.status})")
+        }
+        val tmpDir = adapter.getOrCreateTempDir()
+        val partName = "${PathSanitizer.sanitizeName(jobId)}.stagepart"
+        tmpDir.findFile(partName)?.delete()
+        val tempCipherDoc = tmpDir.createFile("application/octet-stream", partName)
+            ?: throw IllegalStateException("Cannot create staging temp file")
+
+        val client = okhttp3.OkHttpClient.Builder()
+            .connectTimeout(30, java.util.concurrent.TimeUnit.SECONDS)
+            .readTimeout(180, java.util.concurrent.TimeUnit.SECONDS)
+            .build()
+
+        var received = 0L
+        upsertRecord(
+            TransferRecordUi(
+                transferId = jobId,
+                direction = "download",
+                fileName = fileId,
+                volumeKey = volumeKey,
+                bytesTransferred = 0L,
+                totalSize = expectedCipherSize,
+                status = "transferring",
+            )
+        )
+
+        try {
+            val req = okhttp3.Request.Builder().url(downloadUrl).get().build()
+            client.newCall(req).execute().use { resp ->
+                if (!resp.isSuccessful) {
+                    throw IllegalStateException("Staging download failed (${resp.code})")
+                }
+                val body = resp.body ?: throw IllegalStateException("Empty staging response")
+                val buf = ByteArray(64 * 1024)
+                adapter.openOutputStream(tempCipherDoc, append = false).use { out ->
+                    body.byteStream().use { input ->
+                        while (true) {
+                            val n = input.read(buf)
+                            if (n < 0) break
+                            out.write(buf, 0, n)
+                            received += n
+                        }
+                        out.flush()
+                    }
+                }
+            }
+
+            val vrk = AgentVaultSession.vrk
+            if (vrk != null && wrappedFek.isNotBlank() && encryptedMeta.isNotBlank()) {
+                val meta = LocalVaultCrypto.decryptMetadata(vrk, encryptedMeta, fileId)
+                val originalName = PathSanitizer.sanitizeName(meta.optString("name", fileId), fileId)
+                val mimeCat = meta.optString("mimeCategory", "file")
+                val targetFolder = categoryFolderFor(mimeCat)
+                val plainPartName = "${PathSanitizer.sanitizeName(jobId)}.plainpart"
+                tmpDir.findFile(plainPartName)?.delete()
+                val tempPlainDoc = tmpDir.createFile("application/octet-stream", plainPartName)
+                    ?: throw IllegalStateException("Cannot create plaintext temp file")
+
+                try {
+                    context.contentResolver.openInputStream(tempCipherDoc.uri)?.use { cIn ->
+                        adapter.openOutputStream(tempPlainDoc, append = false).use { pOut ->
+                            if (encryptionVersion == "e2ee-v2") {
+                                LocalVaultCrypto.decryptV2FileStream(vrk, wrappedFek, fileId, keyVersion, cIn, pOut)
+                            } else {
+                                LocalVaultCrypto.decryptFileStream(vrk, wrappedFek, streamHeader, fileId, keyVersion, cIn, pOut)
+                            }
+                            pOut.flush()
+                        }
+                    } ?: throw IllegalStateException("Cannot read downloaded staging ciphertext")
+
+                    val plainDigest = MessageDigest.getInstance("SHA-256")
+                    val hBuf = ByteArray(64 * 1024)
+                    context.contentResolver.openInputStream(tempPlainDoc.uri)?.use { pIn ->
+                        while (true) {
+                            val n = pIn.read(hBuf)
+                            if (n < 0) break
+                            plainDigest.update(hBuf, 0, n)
+                        }
+                    }
+                    val actualPlainSha = plainDigest.digest().joinToString("") { "%02x".format(it) }
+                    if (plainSha256.isNotBlank() && !plainSha256.equals(actualPlainSha, ignoreCase = true)) {
+                        throw IllegalStateException("Plaintext SHA-256 mismatch after decryption")
+                    }
+
+                    val ext = originalName.substringAfterLast('.', "").lowercase()
+                    val mime = MimeTypeMap.getSingleton().getMimeTypeFromExtension(ext) ?: "application/octet-stream"
+                    val destDir = adapter.resolveDirectory(targetFolder)
+                    destDir.findFile(originalName)?.delete()
+                    adapter.moveTempToTarget(tempPlainDoc, destDir, originalName, mime)
+                    tempCipherDoc.delete()
+
+                    val finalRelPath = "$targetFolder/$originalName"
+                    savePlainIndexEntry(fileId, volumeKey, finalRelPath, encryptionVersion, keyVersion, wrappedFek)
+                    upsertRecord(
+                        TransferRecordUi(
+                            transferId = jobId,
+                            direction = "download",
+                            fileName = originalName,
+                            volumeKey = volumeKey,
+                            bytesTransferred = received,
+                            totalSize = received,
+                            status = "completed",
+                            sha256 = actualPlainSha,
+                        )
+                    )
+                    return finalRelPath
+                } catch (t: Throwable) {
+                    runCatching { tempPlainDoc.delete() }
+                    throw t
+                }
+            } else {
+                val ext = if (encryptionVersion == "e2ee-v2") "clde2" else "clde"
+                val vaultName = "${PathSanitizer.sanitizeName(fileId)}.$ext"
+                val vaultDir = adapter.resolveDirectory(".cloudora-vault")
+                vaultDir.findFile(vaultName)?.delete()
+                adapter.moveTempToTarget(tempCipherDoc, vaultDir, vaultName, "application/octet-stream")
+                upsertRecord(
+                    TransferRecordUi(
+                        transferId = jobId,
+                        direction = "download",
+                        fileName = vaultName,
+                        volumeKey = volumeKey,
+                        bytesTransferred = received,
+                        totalSize = received,
+                        status = "completed",
+                    )
+                )
+                return ".cloudora-vault/$vaultName"
+            }
+        } catch (t: Throwable) {
+            runCatching { tempCipherDoc.delete() }
+            upsertRecord(
+                TransferRecordUi(
+                    transferId = jobId,
+                    direction = "download",
+                    fileName = fileId,
+                    volumeKey = volumeKey,
+                    bytesTransferred = received,
+                    totalSize = expectedCipherSize,
+                    status = "failed",
+                    error = t.message,
+                )
+            )
+            throw t
         }
     }
 

@@ -1,5 +1,5 @@
-import React, { useState } from 'react';
-import { ArrowDownLeft, ArrowUpDown, ArrowUpRight, CheckCircle2, Clock, RefreshCw, XCircle } from 'lucide-react';
+import React, { useCallback, useEffect, useState } from 'react';
+import { AlertTriangle, ArrowDownLeft, ArrowUpDown, ArrowUpRight, CheckCircle2, Clock, Database, RefreshCw, XCircle } from 'lucide-react';
 import { apiFetch, formatBytes, formatTime } from '../api/client';
 import { Button, IconButton } from '../components/Button';
 import { Card, StatusPill } from '../components/Card';
@@ -14,9 +14,61 @@ interface Props {
   onReload: () => void;
 }
 
+interface DeliveryJob {
+  id: string;
+  dest_device_id: string;
+  provider: string | null;
+  encrypted_size: number;
+  status: string;
+  expires_at?: string;
+  last_error?: string | null;
+  exceeds_free_allowance?: boolean;
+}
+
+interface UsageSummary {
+  tigris: {
+    configured: boolean;
+    activeBytes: number;
+    activeJobs: number;
+    budgetBytes: number;
+    remainingBytes: number;
+    classARequests: number;
+    classALimit: number;
+    classBRequests: number;
+    classBLimit: number;
+  };
+  b2EmergencyFallback: {
+    enabled: boolean;
+    configured: boolean;
+    activeBytes: number;
+    activeJobs: number;
+  };
+  warnings: string[];
+  retentionDays: number;
+}
+
 export const TransfersPage: React.FC<Props> = ({ transfers, onReload }) => {
   const [filter, setFilter] = useState<'all' | 'transferring' | 'completed' | 'failed'>('all');
+  const [usage, setUsage] = useState<UsageSummary | null>(null);
+  const [deliveryJobs, setDeliveryJobs] = useState<DeliveryJob[]>([]);
   const { showToast } = useToast();
+
+  const loadDeliveryStatus = useCallback(async () => {
+    try {
+      const [u, j] = await Promise.all([
+        apiFetch<UsageSummary>('/api/delivery/usage'),
+        apiFetch<{ jobs: DeliveryJob[] }>('/api/delivery/jobs'),
+      ]);
+      setUsage(u);
+      setDeliveryJobs(j.jobs || []);
+    } catch {
+      // Non-blocking if delivery monitor unavailable
+    }
+  }, []);
+
+  useEffect(() => {
+    loadDeliveryStatus();
+  }, [loadDeliveryStatus]);
 
   const handleCancel = async (id: string) => {
     try {
@@ -68,12 +120,103 @@ export const TransfersPage: React.FC<Props> = ({ transfers, onReload }) => {
             />
           </div>
 
-          <Button variant="secondary" size="sm" onClick={onReload}>
+          <Button
+            variant="secondary"
+            size="sm"
+            onClick={() => {
+              onReload();
+              loadDeliveryStatus();
+            }}
+          >
             <RefreshCw size={14} strokeWidth={1.75} />
             Refresh
           </Button>
         </div>
       </Card>
+
+      {usage && (
+        <Card>
+          <div style={{ display: 'flex', flexWrap: 'wrap', justifyContent: 'space-between', alignItems: 'center', gap: 12, marginBottom: 12 }}>
+            <div style={{ display: 'flex', alignItems: 'center', gap: 8 }}>
+              <Database size={18} strokeWidth={1.75} />
+              <strong>Temporary Staging Pool (Tigris Primary)</strong>
+            </div>
+            <div style={{ display: 'flex', gap: 8, flexWrap: 'wrap' }}>
+              <StatusPill tone={usage.tigris.configured ? 'ok' : 'warn'}>
+                {usage.tigris.configured ? 'Tigris Configured' : 'Tigris Not Configured'}
+              </StatusPill>
+              <StatusPill tone={usage.b2EmergencyFallback.enabled ? 'warn' : 'accent'}>
+                B2 Emergency Fallback: {usage.b2EmergencyFallback.enabled ? 'Enabled' : 'Disabled'}
+              </StatusPill>
+            </div>
+          </div>
+
+          <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fit, minmax(180px, 1fr))', gap: 12, marginBottom: 12 }}>
+            <div>
+              <div style={{ fontSize: 'var(--text-xs)', color: 'var(--muted)' }}>Tigris Active Staging</div>
+              <div style={{ fontWeight: 600 }}>
+                {formatBytes(usage.tigris.activeBytes)} / {formatBytes(usage.tigris.budgetBytes)}
+              </div>
+              <ProgressBar
+                percent={usage.tigris.budgetBytes > 0 ? Math.min(100, Math.round((usage.tigris.activeBytes / usage.tigris.budgetBytes) * 100)) : 0}
+              />
+            </div>
+            <div>
+              <div style={{ fontSize: 'var(--text-xs)', color: 'var(--muted)' }}>Monthly Requests (Class A / B)</div>
+              <div style={{ fontWeight: 600 }}>
+                {usage.tigris.classARequests}/{usage.tigris.classALimit} A · {usage.tigris.classBRequests}/{usage.tigris.classBLimit} B
+              </div>
+            </div>
+            <div>
+              <div style={{ fontSize: 'var(--text-xs)', color: 'var(--muted)' }}>Pending Offline Deliveries</div>
+              <div style={{ fontWeight: 600 }}>
+                {deliveryJobs.filter((j) => j.status !== 'DELIVERED' && j.status !== 'EXPIRED').length} active ({usage.retentionDays}-day max retention)
+              </div>
+            </div>
+          </div>
+
+          {usage.warnings.length > 0 && (
+            <div style={{ display: 'flex', flexDirection: 'column', gap: 6, marginTop: 8 }}>
+              {usage.warnings.map((w) => (
+                <div key={w} style={{ display: 'flex', alignItems: 'center', gap: 6, color: 'var(--warn)', fontSize: 'var(--text-xs)' }}>
+                  <AlertTriangle size={14} />
+                  <span>{w}</span>
+                </div>
+              ))}
+            </div>
+          )}
+
+          {deliveryJobs.length > 0 && (
+            <div style={{ marginTop: 12, display: 'flex', flexDirection: 'column', gap: 6 }}>
+              {deliveryJobs.slice(0, 6).map((job) => (
+                <div
+                  key={job.id}
+                  style={{
+                    display: 'flex',
+                    flexWrap: 'wrap',
+                    justifyContent: 'space-between',
+                    alignItems: 'center',
+                    gap: 8,
+                    padding: '8px 10px',
+                    borderRadius: 10,
+                    background: 'var(--surface-2)',
+                    fontSize: 'var(--text-xs)',
+                  }}
+                >
+                  <span>
+                    <strong>{job.provider || 'waiting'}</strong> · {formatBytes(job.encrypted_size)} → {job.dest_device_id}
+                    {job.last_error ? ` (${job.last_error})` : ''}
+                  </span>
+                  <div style={{ display: 'flex', alignItems: 'center', gap: 8 }}>
+                    {job.expires_at && <span style={{ color: 'var(--muted)' }}>Exp {formatTime(job.expires_at)}</span>}
+                    {renderStatus(job.status)}
+                  </div>
+                </div>
+              ))}
+            </div>
+          )}
+        </Card>
+      )}
 
       {filtered.length === 0 ? (
         <Card>

@@ -1504,4 +1504,79 @@ object CloudApiClient {
             .build()
         http.newCall(req).execute().close()
     }
+
+    /**
+     * Creates an offline-first encrypted delivery job on the V3 control plane (Tigris primary staging,
+     * with B2 emergency fallback only if enabled on the server) and uploads ciphertext directly to the
+     * presigned object-storage URL without routing file bodies through Render.
+     */
+    fun stageEncryptedBytesForOfflineDelivery(
+        serverUrl: String,
+        cookie: String,
+        destDeviceId: String,
+        volumeKey: String,
+        fileId: String,
+        parentId: String,
+        encryptionVersion: String,
+        keyVersion: Int,
+        wrappedFek: String,
+        streamHeader: String,
+        encryptedMeta: String,
+        plainSize: Long,
+        plainSha256: String,
+        mimeCategory: String,
+        cipherBytes: ByteArray,
+    ): Result<String> = runCatching {
+        val base = serverUrl.trim().trimEnd('/')
+        val createJson = JSONObject().apply {
+            put("sourceDeviceId", "android-client")
+            put("destDeviceId", destDeviceId)
+            put("volumeKey", volumeKey)
+            put("fileId", fileId)
+            put("parentId", parentId)
+            put("encryptionVersion", encryptionVersion)
+            put("keyVersion", keyVersion)
+            put("wrappedFek", wrappedFek)
+            put("streamHeader", streamHeader)
+            put("encryptedMeta", encryptedMeta)
+            put("plainSize", plainSize)
+            put("encryptedSize", cipherBytes.size.toLong())
+            put("plainSha256", plainSha256)
+            put("mimeCategory", mimeCategory)
+        }
+        val createReq = Request.Builder()
+            .url("$base/api/delivery/jobs")
+            .header("Cookie", cookie)
+            .post(createJson.toString().toRequestBody("application/json".toMediaType()))
+            .build()
+        val (jobId, uploadUrl, waitingReason) = http.newCall(createReq).execute().use { resp ->
+            val j = JSONObject(resp.body?.string() ?: "{}")
+            if (!resp.isSuccessful) throw IllegalStateException(j.optString("error", "Delivery init failed (${resp.code})"))
+            val jobObj = j.optJSONObject("job") ?: JSONObject()
+            Triple(
+                jobObj.optString("id", ""),
+                j.optString("uploadUrl", ""),
+                j.optString("reason", ""),
+            )
+        }
+        if (uploadUrl.isBlank()) {
+            throw IllegalStateException(waitingReason.ifBlank { "Staging storage unavailable; queued waiting for storage" })
+        }
+        val putReq = Request.Builder()
+            .url(uploadUrl)
+            .put(cipherBytes.toRequestBody("application/octet-stream".toMediaType()))
+            .build()
+        streamHttp.newCall(putReq).execute().use { resp ->
+            if (!resp.isSuccessful) throw IllegalStateException("Staging upload failed (${resp.code})")
+        }
+        val stagedReq = Request.Builder()
+            .url("$base/api/delivery/jobs/$jobId/staged")
+            .header("Cookie", cookie)
+            .post("{}".toRequestBody("application/json".toMediaType()))
+            .build()
+        http.newCall(stagedReq).execute().use { resp ->
+            if (!resp.isSuccessful) throw IllegalStateException("Mark staged failed (${resp.code})")
+        }
+        jobId
+    }
 }

@@ -30,6 +30,15 @@ function createInMemoryDb() {
       if (v && typeof v === 'object' && !(v instanceof Date) && '$in' in v) {
         return Array.isArray(v.$in) && v.$in.includes(doc[k]);
       }
+      if (v && typeof v === 'object' && !(v instanceof Date) && ('$lt' in v || '$lte' in v || '$gt' in v || '$gte' in v)) {
+        const dv = doc[k] instanceof Date ? doc[k].getTime() : doc[k];
+        if (dv === undefined || dv === null) return false;
+        if ('$lt' in v && !(dv < (v.$lt instanceof Date ? v.$lt.getTime() : v.$lt))) return false;
+        if ('$lte' in v && !(dv <= (v.$lte instanceof Date ? v.$lte.getTime() : v.$lte))) return false;
+        if ('$gt' in v && !(dv > (v.$gt instanceof Date ? v.$gt.getTime() : v.$gt))) return false;
+        if ('$gte' in v && !(dv >= (v.$gte instanceof Date ? v.$gte.getTime() : v.$gte))) return false;
+        return true;
+      }
       return doc[k] === v;
     });
   };
@@ -195,6 +204,13 @@ export async function initSchema() {
   await db.collection('vault_envelopes').createIndex({ user_id: 1 });
 
   await db.collection('recovery_envelopes').createIndex({ user_id: 1 }, { unique: true });
+
+  await db.collection('delivery_jobs').createIndex({ id: 1 }, { unique: true });
+  await db.collection('delivery_jobs').createIndex({ user_id: 1, idempotency_key: 1 }, { unique: true });
+  await db.collection('delivery_jobs').createIndex({ dest_device_id: 1, status: 1, created_at: 1 });
+  await db.collection('delivery_jobs').createIndex({ provider: 1, status: 1, expires_at: 1 });
+
+  await db.collection('storage_provider_usage').createIndex({ id: 1 }, { unique: true });
 
   // Reset any stale online devices to offline on server boot
   await db.collection('devices').updateMany({ status: 'online' }, { $set: { status: 'offline' } });

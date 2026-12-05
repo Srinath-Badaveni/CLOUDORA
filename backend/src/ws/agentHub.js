@@ -4,6 +4,7 @@ import { WebSocketServer } from 'ws';
 import { col } from '../db/mongo.js';
 import { config } from '../config.js';
 import { logAudit } from '../utils/audit.js';
+import { redisCoordinator } from '../services/redisCoordinator.js';
 import { MSG, validateStorageVolumes } from './protocol.js';
 import { broadcastToUser } from './clientHub.js';
 
@@ -258,6 +259,7 @@ async function markDeviceOffline(deviceId, userId, reason) {
       { id: deviceId, status: { $ne: 'revoked' } },
       { $set: { status: 'offline', last_seen_at: now } }
     );
+    await redisCoordinator.setPresence(deviceId, false);
     if (userId) {
       broadcastToUser(userId, {
         type: MSG.DEVICE_OFFLINE,
@@ -364,6 +366,7 @@ export function createAgentWss() {
             { id: deviceId },
             { $set: { status: 'online', device_name: safeName, agent_version: safeVersion, last_seen_at: now } }
           );
+          await redisCoordinator.setPresence(deviceId, true);
 
           const existing = activeAgents.get(deviceId);
           activeAgents.set(deviceId, {
@@ -426,6 +429,35 @@ export function createAgentWss() {
                 } catch {
                   // Keep in queue for next reconnect if Agent failed or disconnected
                 }
+              }
+
+              // Reconcile pending V3 delivery_jobs waiting for this Agent
+              const jobsCol = await col('delivery_jobs');
+              const pendingJobs = await jobsCol
+                .find({
+                  dest_device_id: deviceId,
+                  status: { $in: ['STAGED', 'WAITING_FOR_AGENT', 'FAILED_RETRYABLE'] },
+                })
+                .sort({ created_at: 1 })
+                .limit(20)
+                .toArray();
+              for (const job of pendingJobs) {
+                if (!isDeviceConnected(deviceId)) break;
+                await jobsCol.updateOne(
+                  { id: job.id },
+                  { $set: { status: 'AGENT_CONNECTED', updated_at: new Date() } }
+                );
+                sendDeviceRpc(
+                  deviceId,
+                  {
+                    type: MSG.DELIVERY_AVAILABLE,
+                    jobId: job.id,
+                    volumeKey: job.volume_key,
+                    fileId: job.file_id,
+                    provider: job.provider,
+                  },
+                  15000
+                ).catch(() => {});
               }
             } catch { /* ignore */ }
           });

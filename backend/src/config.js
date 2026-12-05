@@ -30,6 +30,33 @@ export const config = {
     // Hard 9.5 GiB cap by default to stay safely within Backblaze B2's 10 GB free tier
     maxQuotaBytes: parseInt(process.env.B2_MAX_QUOTA_BYTES || String(Math.floor(9.5 * 1024 * 1024 * 1024)), 10),
   },
+  tigris: {
+    endpoint: process.env.TIGRIS_ENDPOINT || 'https://fly.storage.tigris.dev',
+    region: process.env.TIGRIS_REGION || 'auto',
+    bucket: process.env.TIGRIS_BUCKET || '',
+    accessKeyId: process.env.TIGRIS_ACCESS_KEY_ID || '',
+    secretAccessKey: process.env.TIGRIS_SECRET_ACCESS_KEY || '',
+    // Stay safely below Tigris's 5 GB published free Standard storage allowance
+    freeStorageBudgetBytes: parseInt(
+      process.env.TIGRIS_FREE_STORAGE_BUDGET_BYTES || String(Math.floor(4.5 * 1024 * 1024 * 1024)),
+      10
+    ),
+    classAMonthlyLimit: parseInt(process.env.TIGRIS_CLASS_A_MONTHLY_LIMIT || '9000', 10),
+    classBMonthlyLimit: parseInt(process.env.TIGRIS_CLASS_B_MONTHLY_LIMIT || '90000', 10),
+  },
+  staging: {
+    retentionDays: parseInt(process.env.STAGING_RETENTION_DAYS || '7', 10),
+    maxConcurrentUploads: parseInt(process.env.STAGING_MAX_CONCURRENT_UPLOADS || '4', 10),
+    maxConcurrentDownloads: parseInt(process.env.STAGING_MAX_CONCURRENT_DOWNLOADS || '4', 10),
+    enableB2OfflineSharingFallback: process.env.ENABLE_B2_OFFLINE_SHARING_FALLBACK === 'true',
+    b2EmergencyDailyEgressBudgetBytes: parseInt(
+      process.env.B2_EMERGENCY_DAILY_EGRESS_BUDGET_BYTES || String(800 * 1024 * 1024),
+      10
+    ),
+  },
+  redis: {
+    url: process.env.REDIS_URL || '',
+  },
 };
 
 if (config.isProd && !config.sessionSecret) {

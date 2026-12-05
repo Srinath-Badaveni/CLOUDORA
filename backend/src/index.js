@@ -15,7 +15,9 @@ import { closeDb, col, getMongoClient, initSchema } from './db/mongo.js';
 import { csrfOriginGuard } from './middleware/csrf.js';
 import { apiLimiter, authLimiter } from './middleware/rateLimit.js';
 import authRoutes from './routes/auth.js';
+import deliveryRoutes from './routes/delivery.js';
 import deviceRoutes from './routes/devices.js';
+import { runDeliveryCleanup } from './services/deliveryCleanup.js';
 import fileRoutes from './routes/files.js';
 import healthRoutes from './routes/health.js';
 import keyRoutes from './routes/keys.js';
@@ -91,6 +93,7 @@ export async function createAppServer() {
   app.use('/api/health', healthRoutes);
   app.use('/api/auth', authRoutes);
   app.use('/api/devices', deviceRoutes);
+  app.use('/api/delivery', deliveryRoutes);
   app.use('/api/keys', keyRoutes);
   app.use('/api/files', fileRoutes);
   app.use('/api/transfers', transferRoutes);
@@ -244,8 +247,14 @@ export async function createAppServer() {
     socket.destroy();
   });
 
+  const cleanupTimer = setInterval(() => {
+    runDeliveryCleanup().catch(() => {});
+  }, 15 * 60 * 1000);
+  if (typeof cleanupTimer.unref === 'function') cleanupTimer.unref();
+
   const shutdown = async () => {
     console.log('[Server] Graceful shutdown initiated...');
+    clearInterval(cleanupTimer);
     closeAllAgents();
     closeAllClients();
     agentWss.close();

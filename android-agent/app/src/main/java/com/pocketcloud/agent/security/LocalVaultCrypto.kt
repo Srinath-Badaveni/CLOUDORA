@@ -251,6 +251,59 @@ object LocalVaultCrypto {
         }
     }
 
+    fun encryptV2FileStream(
+        vrk: ByteArray,
+        wrappedFekB64: String,
+        fileId: String,
+        keyVersion: Int,
+        plainIn: InputStream,
+        cipherOut: OutputStream,
+    ) {
+        val wrapKey = deriveSubkey(vrk, 4L, "CLDRFEKW")
+        val fek = try {
+            aeadDecrypt(wrapKey, wrappedFekB64, "fek:$fileId:v$keyVersion")
+        } finally {
+            wrapKey.fill(0)
+        }
+        try {
+            val npub = AEAD.XCHACHA20POLY1305_IETF_NPUBBYTES
+            val abytes = AEAD.XCHACHA20POLY1305_IETF_ABYTES
+            val buf = ByteArray(1024 * 1024)
+            var chunkIdx = 0
+            while (true) {
+                var readTotal = 0
+                while (readTotal < buf.size) {
+                    val n = plainIn.read(buf, readTotal, buf.size - readTotal)
+                    if (n < 0) break
+                    readTotal += n
+                }
+                if (readTotal <= 0) break
+                val nonce = ByteArray(npub).also { rng.nextBytes(it) }
+                val ct = ByteArray(readTotal + abytes)
+                val ctLen = longArrayOf(0L)
+                val ad = "v2:$fileId:v$keyVersion:$chunkIdx".toByteArray(Charsets.UTF_8)
+                val ok = sodium.cryptoAeadXChaCha20Poly1305IetfEncrypt(
+                    ct,
+                    ctLen,
+                    buf,
+                    readTotal.toLong(),
+                    ad,
+                    ad.size.toLong(),
+                    null,
+                    nonce,
+                    fek,
+                )
+                check(ok) { "v2 chunk $chunkIdx encryption failed" }
+                cipherOut.write(nonce)
+                cipherOut.write(ct, 0, ctLen[0].toInt())
+                chunkIdx++
+            }
+            cipherOut.flush()
+        } finally {
+            fek.fill(0)
+        }
+    }
+
     data class BoxKeyPair(val publicKey: ByteArray, val secretKey: ByteArray, val publicKeyB64: String)
 
     fun generateBoxKeyPair(): BoxKeyPair {

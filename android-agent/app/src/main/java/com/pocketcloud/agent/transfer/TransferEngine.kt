@@ -248,8 +248,7 @@ class TransferEngine(
         if (vrk != null && state.fileId.isNotBlank() && state.wrappedFek.isNotBlank() && state.encryptedMeta.isNotBlank()) {
             val meta = LocalVaultCrypto.decryptMetadata(vrk, state.encryptedMeta, state.fileId)
             val originalName = PathSanitizer.sanitizeName(meta.optString("name", state.desiredName), state.desiredName)
-            val mimeCat = meta.optString("mimeCategory", "file")
-            val targetFolder = categoryFolderFor(mimeCat)
+            val targetFolder = resolveTargetFolderFromMeta(meta)
             val tmpDir = adapter.getOrCreateTempDir()
             val plainPartName = "${PathSanitizer.sanitizeName(transferId)}.plainpart"
             tmpDir.findFile(plainPartName)?.delete()
@@ -274,7 +273,7 @@ class TransferEngine(
                 val mimeType = MimeTypeMap.getSingleton().getMimeTypeFromExtension(ext) ?: "application/octet-stream"
                 moveTempDocToTarget(adapter, tempPlainDoc, destDir, finalName, mimeType)
                 runCatching { state.tempDoc.delete() }
-                finalRel = "$targetFolder/$finalName"
+                finalRel = if (targetFolder.isBlank()) finalName else "$targetFolder/$finalName"
                 savePlainIndexEntry(
                     fileId = state.fileId,
                     volumeKey = state.volumeKey,
@@ -915,13 +914,17 @@ class TransferEngine(
         runCatching { tempDoc.delete() }
     }
 
-    private fun categoryFolderFor(mimeCategory: String): String = when (mimeCategory.lowercase()) {
-        "image", "photo" -> "cloudora/Photos"
-        "video" -> "cloudora/Videos"
-        "pdf", "text", "document" -> "cloudora/Documents"
-        "audio" -> "cloudora/Audio"
-        "archive" -> "cloudora/Archives"
-        else -> "cloudora/Other"
+    private fun resolveTargetFolderFromMeta(meta: JSONObject): String {
+        val rawParent = meta.optString("parentPath", "").trim().trim('/')
+        if (rawParent.isNotBlank()) {
+            return PathSanitizer.normalizeRelativePath(rawParent).joinToString("/")
+        }
+        val relPath = meta.optString("relativePath", "").trim().trim('/')
+        if (relPath.contains('/')) {
+            val derived = relPath.substringBeforeLast('/', "").trim('/')
+            return PathSanitizer.normalizeRelativePath(derived).joinToString("/")
+        }
+        return ""
     }
 
     /**
@@ -997,8 +1000,7 @@ class TransferEngine(
             if (vrk != null && wrappedFek.isNotBlank() && encryptedMeta.isNotBlank()) {
                 val meta = LocalVaultCrypto.decryptMetadata(vrk, encryptedMeta, fileId)
                 val originalName = PathSanitizer.sanitizeName(meta.optString("name", fileId), fileId)
-                val mimeCat = meta.optString("mimeCategory", "file")
-                val targetFolder = categoryFolderFor(mimeCat)
+                val targetFolder = resolveTargetFolderFromMeta(meta)
                 val plainPartName = "${PathSanitizer.sanitizeName(jobId)}.plainpart"
                 tmpDir.findFile(plainPartName)?.delete()
                 val tempPlainDoc = tmpDir.createFile("application/octet-stream", plainPartName)
@@ -1037,7 +1039,7 @@ class TransferEngine(
                     moveTempDocToTarget(adapter, tempPlainDoc, destDir, originalName, mime)
                     tempCipherDoc.delete()
 
-                    val finalRelPath = "$targetFolder/$originalName"
+                    val finalRelPath = if (targetFolder.isBlank()) originalName else "$targetFolder/$originalName"
                     savePlainIndexEntry(fileId, volumeKey, finalRelPath, encryptionVersion, keyVersion, wrappedFek)
                     upsertRecord(
                         TransferRecordUi(

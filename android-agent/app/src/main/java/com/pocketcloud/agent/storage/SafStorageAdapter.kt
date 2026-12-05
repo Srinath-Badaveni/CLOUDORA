@@ -417,15 +417,20 @@ class SafStorageAdapter(
     }
 
     fun resolveDirectory(relPath: String): DocumentFile {
-        if (relPath == ".cloudora-vault") {
-            val root = resolveRootDoc() ?: throw IllegalStateException("$label is not mounted or accessible")
-            return root.findFile(".cloudora-vault")
-                ?: root.createDirectory(".cloudora-vault")
-                ?: throw IllegalStateException("Cannot create .cloudora-vault directory")
+        val root = resolveRootDoc() ?: throw IllegalStateException("$label is not mounted or accessible")
+        val segments = PathSanitizer.normalizeRelativePath(relPath)
+        var current = root
+        for (seg in segments) {
+            val existing = current.findFile(seg)
+            current = if (existing != null) {
+                if (!existing.isDirectory) throw IllegalArgumentException("Target is not a directory: $seg")
+                existing
+            } else {
+                current.createDirectory(seg)
+                    ?: throw IllegalStateException("Cannot create directory: $seg")
+            }
         }
-        val doc = resolvePath(relPath)
-        if (!doc.isDirectory) throw IllegalArgumentException("Target is not a directory")
-        return doc
+        return current
     }
 
     fun openOutputStream(doc: DocumentFile, append: Boolean = false): OutputStream {

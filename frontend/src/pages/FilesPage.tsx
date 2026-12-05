@@ -371,14 +371,19 @@ export const FilesPage: React.FC<Props> = ({
       const fek = await generateFileKey();
       const stream = await createEncryptStream(fek, fileId, keyVersion);
       const mimeCat = inferCategory(job.file.name);
-      const relPath = currentPath ? `${currentPath}/${job.file.name}` : job.file.name;
-      const parentId = currentPath ? await computeBlindIndex(vrk, currentPath) : 'root';
+      const wkRel = (job.file as File & { webkitRelativePath?: string }).webkitRelativePath || '';
+      const subFolder = wkRel.includes('/') ? wkRel.split('/').slice(0, -1).join('/') : '';
+      const effectiveParentPath = currentPath
+        ? (subFolder ? `${currentPath}/${subFolder}` : currentPath)
+        : subFolder;
+      const relPath = effectiveParentPath ? `${effectiveParentPath}/${job.file.name}` : job.file.name;
+      const parentId = effectiveParentPath ? await computeBlindIndex(vrk, effectiveParentPath) : 'root';
       const encryptedMeta = await encryptMetadata(
         vrk,
         {
           name: job.file.name,
           relativePath: relPath,
-          parentPath: currentPath,
+          parentPath: effectiveParentPath,
           mimeCategory: mimeCat,
           size: job.file.size,
           modifiedAt: new Date(job.file.lastModified || Date.now()).toISOString(),

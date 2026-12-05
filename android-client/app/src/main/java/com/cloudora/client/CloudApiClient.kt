@@ -405,7 +405,7 @@ object CloudApiClient {
         val all = mutableListOf<RemoteEntryDto>()
         var page = 1
         while (page <= 25) {
-            val (entries, stale) = listFiles(
+            val (entries, _) = listFiles(
                 serverUrl = serverUrl,
                 cookie = cookie,
                 deviceId = deviceId,
@@ -417,7 +417,6 @@ object CloudApiClient {
                 page = page,
                 pageSize = 500,
             ).getOrThrow()
-            if (stale) throw IllegalStateException("Agent device is offline or stale")
             all.addAll(entries)
             if (entries.size < 500) break
             page++

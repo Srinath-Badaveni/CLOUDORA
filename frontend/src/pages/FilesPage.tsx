@@ -808,6 +808,51 @@ export const FilesPage: React.FC<Props> = ({
     if (fileInputRef.current) fileInputRef.current.value = '';
     if (folderInputRef.current) folderInputRef.current.value = '';
 
+    if (vrk) {
+      const createdDirs = new Set<string>();
+      for (const job of newJobs) {
+        const wkRel = (job.file as File & { webkitRelativePath?: string }).webkitRelativePath || '';
+        if (!wkRel.includes('/')) continue;
+        const parts = wkRel.split('/').slice(0, -1).filter(Boolean);
+        let acc = currentPath;
+        for (const seg of parts) {
+          const nextPath = acc ? `${acc}/${seg}` : seg;
+          if (!createdDirs.has(nextPath)) {
+            createdDirs.add(nextPath);
+            try {
+              const pId = acc ? await computeBlindIndex(vrk, acc) : 'root';
+              const eId = await computeBlindIndex(vrk, nextPath);
+              const encMeta = await encryptMetadata(
+                vrk,
+                {
+                  name: seg,
+                  relativePath: nextPath,
+                  parentPath: acc,
+                  mimeCategory: 'folder',
+                  size: 0,
+                  modifiedAt: new Date().toISOString(),
+                },
+                eId
+              );
+              await apiFetch('/api/files/folder', {
+                method: 'POST',
+                body: JSON.stringify({
+                  deviceId,
+                  volumeKey,
+                  parentId: pId,
+                  entryId: eId,
+                  encryptedMeta: encMeta,
+                }),
+              });
+            } catch {
+              // ignore non-fatal folder cache error
+            }
+          }
+          acc = nextPath;
+        }
+      }
+    }
+
     for (const job of newJobs) {
       await runChunkedUpload(job);
     }

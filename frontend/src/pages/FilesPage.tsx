@@ -387,6 +387,86 @@ export const FilesPage: React.FC<Props> = ({
       );
       const wrappedFek = await wrapFileKey(vrk, fek, fileId, keyVersion);
 
+      if (!isOnline) {
+        const plainBufAll = new Uint8Array(await job.file.arrayBuffer());
+        const hashBuf = await crypto.subtle.digest('SHA-256', plainBufAll);
+        const plainSha256 = Array.from(new Uint8Array(hashBuf))
+          .map((b) => b.toString(16).padStart(2, '0'))
+          .join('');
+
+        const cipherParts: Uint8Array[] = [];
+        let totalCipherLen = 0;
+        const useV2 = mimeCat === 'video';
+        if (useV2) {
+          let off = 0;
+          let idx = 0;
+          while (off < plainBufAll.length || (plainBufAll.length === 0 && idx === 0)) {
+            const end = Math.min(plainBufAll.length, off + V2_PLAIN_CHUNK_SIZE);
+            const ct = await encryptV2Chunk(fek, fileId, keyVersion, idx, plainBufAll.subarray(off, end));
+            cipherParts.push(ct);
+            totalCipherLen += ct.length;
+            off = end;
+            idx += 1;
+            if (plainBufAll.length === 0) break;
+          }
+        } else {
+          let off = 0;
+          let idx = 0;
+          while (off < plainBufAll.length || (plainBufAll.length === 0 && idx === 0)) {
+            const end = Math.min(plainBufAll.length, off + plainChunkSize);
+            const isFinal = end >= plainBufAll.length;
+            const ct = stream.encryptChunk(plainBufAll.subarray(off, end), idx, isFinal);
+            cipherParts.push(ct);
+            totalCipherLen += ct.length;
+            off = end;
+            idx += 1;
+            if (plainBufAll.length === 0) break;
+          }
+        }
+        const cipherBlob = new Blob(cipherParts as BlobPart[], { type: 'application/octet-stream' });
+
+        const jobResp = await apiFetch<{ job: { id: string }; provider: string; uploadUrl: string }>(
+          '/api/delivery/jobs',
+          {
+            method: 'POST',
+            body: JSON.stringify({
+              sourceDeviceId: 'web-client',
+              destDeviceId: deviceId,
+              volumeKey,
+              fileId,
+              parentId,
+              encryptionVersion: useV2 ? E2EE_VERSION_V2 : E2EE_VERSION,
+              keyVersion,
+              wrappedFek,
+              streamHeader: useV2 ? '' : stream.headerB64,
+              encryptedMeta,
+              plainSize: job.file.size,
+              encryptedSize: totalCipherLen,
+              plainSha256,
+              mimeCategory: mimeCat,
+              idempotencyKey: fileId,
+            }),
+          }
+        );
+        updateJob(job.id, { offset: Math.floor(job.file.size * 0.5), transferId: jobResp.job.id });
+
+        const putResp = await fetch(jobResp.uploadUrl, {
+          method: 'PUT',
+          headers: { 'Content-Type': 'application/octet-stream' },
+          body: cipherBlob,
+        });
+        if (!putResp.ok) {
+          throw new Error(`Staging upload failed (${putResp.status})`);
+        }
+        await apiFetch(`/api/delivery/jobs/${encodeURIComponent(jobResp.job.id)}/staged`, {
+          method: 'POST',
+          body: JSON.stringify({}),
+        });
+        updateJob(job.id, { status: 'completed', offset: job.file.size, error: undefined });
+        showToast(`${job.file.name} staged on ${jobResp.provider} for automatic delivery when online`, 'info');
+        return;
+      }
+
       if (mimeCat === 'video') {
         const v2NumChunks = job.file.size === 0 ? 1 : Math.ceil(job.file.size / V2_PLAIN_CHUNK_SIZE);
         const v2CipherSize = job.file.size + v2NumChunks * V2_OVERHEAD_BYTES;
@@ -1658,7 +1738,7 @@ export const FilesPage: React.FC<Props> = ({
           <div style={{ display: 'flex', alignItems: 'center', gap: 10, color: 'var(--warn)', fontSize: 'var(--text-xs)' }}>
             <AlertTriangle size={18} strokeWidth={1.75} />
             <span>
-              Redmi is offline — showing cached metadata (stale). Uploads, downloads, and file mutations are disabled until it reconnects.
+              Redmi is offline — showing cached metadata. Downloads and file mutations wait for reconnect, while uploads are staged via Tigris for automatic delivery.
             </span>
           </div>
         </Card>

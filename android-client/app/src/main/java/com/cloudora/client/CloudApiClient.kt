@@ -1021,6 +1021,61 @@ object CloudApiClient {
         )
         val wrappedFek = com.cloudora.client.crypto.E2eeCrypto.wrapFileKey(vrk, fek, fileId, keyVersion)
 
+        fun stageUriOffline(): UploadOutcome {
+            val useV2 = mimeCat == "video"
+            val baos = java.io.ByteArrayOutputStream()
+            val plainBuf = ByteArray(
+                if (useV2) com.cloudora.client.crypto.E2eeCrypto.V2_PLAIN_CHUNK_SIZE
+                else com.cloudora.client.crypto.E2eeCrypto.PLAIN_CHUNK_SIZE
+            )
+            context.contentResolver.openInputStream(sourceUri)?.use { input ->
+                var plainOff = 0L
+                var cIdx = 0
+                while (true) {
+                    var readTotal = 0
+                    while (readTotal < plainBuf.size) {
+                        val n = input.read(plainBuf, readTotal, plainBuf.size - readTotal)
+                        if (n < 0) break
+                        readTotal += n
+                    }
+                    if (readTotal <= 0 && cIdx > 0) break
+                    val isFinal = (plainOff + readTotal) >= resolvedTotalSize
+                    val ct = if (useV2) {
+                        com.cloudora.client.crypto.E2eeCrypto.encryptV2Chunk(
+                            fek, fileId, keyVersion, cIdx,
+                            if (readTotal == plainBuf.size) plainBuf else plainBuf.copyOf(readTotal)
+                        )
+                    } else {
+                        encStream.encryptChunk(plainBuf, readTotal, cIdx, isFinal)
+                    }
+                    baos.write(ct)
+                    plainOff += readTotal
+                    cIdx++
+                    onProgress(plainOff.coerceAtMost(resolvedTotalSize), resolvedTotalSize)
+                    if (resolvedTotalSize == 0L || readTotal <= 0) break
+                }
+            } ?: throw IllegalStateException("Cannot read selected file")
+            stageEncryptedBytesForOfflineDelivery(
+                serverUrl = base,
+                cookie = cookie,
+                destDeviceId = deviceId,
+                volumeKey = cleanVolume,
+                fileId = fileId,
+                parentId = parentId,
+                encryptionVersion = if (useV2) com.cloudora.client.crypto.E2eeCrypto.E2EE_VERSION_V2 else com.cloudora.client.crypto.E2eeCrypto.E2EE_VERSION,
+                keyVersion = keyVersion,
+                wrappedFek = wrappedFek,
+                streamHeader = if (useV2) "" else encStream.headerB64,
+                encryptedMeta = encryptedMeta,
+                plainSize = resolvedTotalSize,
+                plainSha256 = fileSha256,
+                mimeCategory = mimeCat,
+                cipherBytes = baos.toByteArray(),
+            ).getOrThrow()
+            onProgress(resolvedTotalSize, resolvedTotalSize)
+            return UploadOutcome(resumedFromBytes = 0L, sha256 = fileSha256)
+        }
+
         // Videos use e2ee-v2 (1 MiB independent chunks) stored permanently on Redmi Agent,
         // plus only a ~5 MB Head+Tail cache (chunks 0..3 + last chunk) in Backblaze B2 for <1s startup.
         if (mimeCat == "video") {
@@ -1047,12 +1102,18 @@ object CloudApiClient {
                 .header("Cookie", cookie)
                 .post(initJson.toString().toRequestBody("application/json".toMediaType()))
                 .build()
-            val v2TransferId = withNetworkRetry {
-                http.newCall(initReq).execute().use { resp ->
-                    val body = JSONObject(resp.body?.string() ?: "{}")
-                    if (!resp.isSuccessful) throw IllegalStateException(body.optString("error", "Video upload init failed (${resp.code})"))
-                    body.getString("transferId")
+            val v2TransferId = try {
+                withNetworkRetry {
+                    http.newCall(initReq).execute().use { resp ->
+                        val body = JSONObject(resp.body?.string() ?: "{}")
+                        if (resp.code == 503) throw IllegalStateException("OFFLINE_STAGE")
+                        if (!resp.isSuccessful) throw IllegalStateException(body.optString("error", "Video upload init failed (${resp.code})"))
+                        body.getString("transferId")
+                    }
                 }
+            } catch (e: IllegalStateException) {
+                if (e.message == "OFFLINE_STAGE") return@runCatching stageUriOffline()
+                throw e
             }
             onProgress(0L, resolvedTotalSize)
 
@@ -1314,6 +1375,7 @@ object CloudApiClient {
                 http.newCall(initReq).execute().use { resp ->
                     val raw = resp.body?.string().orEmpty()
                     val body = runCatching { JSONObject(raw.ifBlank { "{}" }) }.getOrNull() ?: JSONObject()
+                    if (resp.code == 503) throw IllegalStateException("OFFLINE_STAGE")
                     if (!resp.isSuccessful) {
                         throw IllegalStateException(body.optString("error", "Upload init failed (${resp.code})"))
                     }
@@ -1328,7 +1390,12 @@ object CloudApiClient {
 
         // Sequential secretstream (e2ee-v1) cannot resume mid-stream with a new EncryptStream header;
         // always start a clean transferId so chunks 0..N match streamHeader and TAG_FINAL.
-        val initTriple = callInit(null)
+        val initTriple = try {
+            callInit(null)
+        } catch (e: IllegalStateException) {
+            if (e.message == "OFFLINE_STAGE") return@runCatching stageUriOffline()
+            throw e
+        }
         transferId = initTriple.first
         serverOffset = 0L
         chunkSize = initTriple.third

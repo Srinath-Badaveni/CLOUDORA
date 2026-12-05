@@ -40,6 +40,11 @@ class TransferEngine(
     private val context: Context,
     private val adapters: Map<String, SafStorageAdapter>,
 ) {
+    private val credentialStore = com.pocketcloud.agent.security.CredentialStore(context)
+
+    private fun resolveVrk(): ByteArray? =
+        AgentVaultSession.vrk ?: credentialStore.getRawVrk()?.also { AgentVaultSession.vrk = it }
+
     private data class ActiveUpload(
         val transferId: String,
         val volumeKey: String,
@@ -51,6 +56,12 @@ class TransferEngine(
         val expectedSha256: String?,
         val digest: MessageDigest,
         var bytesReceived: Long = 0L,
+        val fileId: String = "",
+        val encryptionVersion: String = "",
+        val keyVersion: Int = 1,
+        val wrappedFek: String = "",
+        val streamHeader: String = "",
+        val encryptedMeta: String = "",
     )
 
     private val activeUploads = ConcurrentHashMap<String, ActiveUpload>()
@@ -130,6 +141,12 @@ class TransferEngine(
             expectedSha256 = expectedSha256?.lowercase(),
             digest = digest,
             bytesReceived = initialOffset,
+            fileId = msg.optString("fileId", ""),
+            encryptionVersion = msg.optString("encryptionVersion", ""),
+            keyVersion = msg.optInt("keyVersion", 1),
+            wrappedFek = msg.optString("wrappedFek", ""),
+            streamHeader = msg.optString("streamHeader", ""),
+            encryptedMeta = msg.optString("encryptedMeta", ""),
         )
 
         upsertRecord(
@@ -224,24 +241,71 @@ class TransferEngine(
         }
 
         val adapter = adapters[state.volumeKey]!!
-        val targetDir = adapter.resolveDirectory(state.targetDirRel)
-        val existing = targetDir.listFiles().mapNotNull { it.name }.toSet()
-        val finalName = PathSanitizer.uniqueName(existing, state.desiredName)
-        val ext = finalName.substringAfterLast('.', "").lowercase()
-        val mimeType = MimeTypeMap.getSingleton().getMimeTypeFromExtension(ext) ?: "application/octet-stream"
-        val finalDoc = targetDir.createFile(mimeType, finalName)
-            ?: throw IllegalStateException("Cannot create final file $finalName")
+        val vrk = resolveVrk()
+        val finalName: String
+        val finalRel: String
 
-        // Stream from verified .part file to final SAF destination, then delete .part
-        context.contentResolver.openInputStream(state.tempDoc.uri)?.use { input ->
-            adapter.openOutputStream(finalDoc, append = false).use { output ->
-                input.copyTo(output, bufferSize = 64 * 1024)
+        if (vrk != null && state.fileId.isNotBlank() && state.wrappedFek.isNotBlank() && state.encryptedMeta.isNotBlank()) {
+            val meta = LocalVaultCrypto.decryptMetadata(vrk, state.encryptedMeta, state.fileId)
+            val originalName = PathSanitizer.sanitizeName(meta.optString("name", state.desiredName), state.desiredName)
+            val mimeCat = meta.optString("mimeCategory", "file")
+            val targetFolder = categoryFolderFor(mimeCat)
+            val tmpDir = adapter.getOrCreateTempDir()
+            val plainPartName = "${PathSanitizer.sanitizeName(transferId)}.plainpart"
+            tmpDir.findFile(plainPartName)?.delete()
+            val tempPlainDoc = tmpDir.createFile("application/octet-stream", plainPartName)
+                ?: throw IllegalStateException("Cannot create plaintext temp file")
+            try {
+                context.contentResolver.openInputStream(state.tempDoc.uri)?.use { cIn ->
+                    adapter.openOutputStream(tempPlainDoc, append = false).use { pOut ->
+                        if (state.encryptionVersion == "e2ee-v2") {
+                            LocalVaultCrypto.decryptV2FileStream(vrk, state.wrappedFek, state.fileId, state.keyVersion, cIn, pOut)
+                        } else {
+                            LocalVaultCrypto.decryptFileStream(vrk, state.wrappedFek, state.streamHeader, state.fileId, state.keyVersion, cIn, pOut)
+                        }
+                        pOut.flush()
+                    }
+                } ?: throw IllegalStateException("Failed to read uploaded ciphertext")
+
+                val destDir = adapter.resolveDirectory(targetFolder)
+                val existing = destDir.listFiles().mapNotNull { it.name }.toSet()
+                finalName = PathSanitizer.uniqueName(existing, originalName)
+                val ext = finalName.substringAfterLast('.', "").lowercase()
+                val mimeType = MimeTypeMap.getSingleton().getMimeTypeFromExtension(ext) ?: "application/octet-stream"
+                moveTempDocToTarget(adapter, tempPlainDoc, destDir, finalName, mimeType)
+                runCatching { state.tempDoc.delete() }
+                finalRel = "$targetFolder/$finalName"
+                savePlainIndexEntry(
+                    fileId = state.fileId,
+                    volumeKey = state.volumeKey,
+                    plainRelPath = finalRel,
+                    encryptionVersion = state.encryptionVersion.ifBlank { "e2ee-v2" },
+                    keyVersion = state.keyVersion,
+                    wrappedFek = state.wrappedFek,
+                )
+            } catch (t: Throwable) {
+                runCatching { tempPlainDoc.delete() }
+                throw t
             }
-        } ?: throw IllegalStateException("Failed to finalize upload from temp file")
+        } else {
+            val targetDir = adapter.resolveDirectory(state.targetDirRel)
+            val existing = targetDir.listFiles().mapNotNull { it.name }.toSet()
+            finalName = PathSanitizer.uniqueName(existing, state.desiredName)
+            val ext = finalName.substringAfterLast('.', "").lowercase()
+            val mimeType = MimeTypeMap.getSingleton().getMimeTypeFromExtension(ext) ?: "application/octet-stream"
+            val finalDoc = targetDir.createFile(mimeType, finalName)
+                ?: throw IllegalStateException("Cannot create final file $finalName")
 
-        runCatching { state.tempDoc.delete() }
+            // Stream from verified .part file to final SAF destination, then delete .part
+            context.contentResolver.openInputStream(state.tempDoc.uri)?.use { input ->
+                adapter.openOutputStream(finalDoc, append = false).use { output ->
+                    input.copyTo(output, bufferSize = 64 * 1024)
+                }
+            } ?: throw IllegalStateException("Failed to finalize upload from temp file")
 
-        val finalRel = if (state.targetDirRel.isEmpty()) finalName else "${state.targetDirRel}/$finalName"
+            runCatching { state.tempDoc.delete() }
+            finalRel = if (state.targetDirRel.isEmpty()) finalName else "${state.targetDirRel}/$finalName"
+        }
 
         upsertRecord(
             TransferRecordUi(
@@ -813,8 +877,8 @@ class TransferEngine(
 
         val entry = lookupPlainIndexEntry(fileId)
             ?: throw IllegalStateException("File not found in vault or plaintext index ($relPath)")
-        val vrk = AgentVaultSession.vrk
-            ?: throw IllegalStateException("Agent Vault is locked; unlock to re-encrypt original file for transfer")
+        val vrk = resolveVrk()
+            ?: throw IllegalStateException("Cloudora encryption key is not saved on Agent; save it in Service settings to re-encrypt original file for transfer")
         val plainRelPath = entry.getString("plainRelPath")
         val wrappedFek = entry.getString("wrappedFek")
         val keyVersion = entry.optInt("keyVersion", 1)
@@ -929,7 +993,7 @@ class TransferEngine(
                 }
             }
 
-            val vrk = AgentVaultSession.vrk
+            val vrk = resolveVrk()
             if (vrk != null && wrappedFek.isNotBlank() && encryptedMeta.isNotBlank()) {
                 val meta = LocalVaultCrypto.decryptMetadata(vrk, encryptedMeta, fileId)
                 val originalName = PathSanitizer.sanitizeName(meta.optString("name", fileId), fileId)

@@ -160,12 +160,38 @@ class CredentialStore(context: Context) {
         return Triple(salt, wrapped, ver)
     }
 
+    fun saveRawVrk(vrk: ByteArray, keyVersion: Int = 1) {
+        val b64 = android.util.Base64.encodeToString(vrk, android.util.Base64.NO_WRAP)
+        prefs.edit()
+            .putString("raw_vrk_b64", b64)
+            .putInt("raw_vrk_ver", keyVersion)
+            .apply()
+    }
+
+    fun getRawVrk(): ByteArray? {
+        val b64 = prefs.getString("raw_vrk_b64", null) ?: return null
+        return runCatching { android.util.Base64.decode(b64, android.util.Base64.NO_WRAP) }.getOrNull()
+    }
+
+    fun getRawVrkVersion(): Int = prefs.getInt("raw_vrk_ver", 1)
+
+    fun hasSavedEncryptionKey(): Boolean = prefs.getString("raw_vrk_b64", null) != null
+
+    fun clearRawVrk() {
+        prefs.edit()
+            .remove("raw_vrk_b64")
+            .remove("raw_vrk_ver")
+            .apply()
+    }
+
     fun clearOfflineWrappedVrk() {
         prefs.edit()
             .remove("offline_vault_salt")
             .remove("offline_vault_wrapped")
             .remove("offline_vault_ver")
             .remove("vault_catalog_cache")
+            .remove("raw_vrk_b64")
+            .remove("raw_vrk_ver")
             .apply()
     }
 

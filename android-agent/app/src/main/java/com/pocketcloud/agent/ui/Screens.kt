@@ -765,12 +765,11 @@ fun ServiceScreen(
             }
         }
 
-        // Encryption Keys & Vault Management (Settings)
+        // Cloudora E2EE Key Management (used to decrypt incoming files & re-encrypt outbound transfers)
         item {
             val credStore = remember { com.pocketcloud.agent.security.CredentialStore(context) }
-            var keySaved by remember { mutableStateOf(credStore.getOfflineWrappedVrk() != null) }
+            var keySaved by remember { mutableStateOf(credStore.hasSavedEncryptionKey()) }
             var recoveryInput by remember { mutableStateOf("") }
-            var localPinInput by remember { mutableStateOf("") }
             var keyBusy by remember { mutableStateOf(false) }
             var keyMsg by remember { mutableStateOf("") }
             val keyScope = rememberCoroutineScope()
@@ -782,10 +781,10 @@ fun ServiceScreen(
                     verticalAlignment = Alignment.CenterVertically,
                 ) {
                     Column(modifier = Modifier.weight(1f)) {
-                        Text("Encryption Keys & Vault", style = MaterialTheme.typography.titleMedium, color = palette.text)
+                        Text("Cloudora Encryption Key", style = MaterialTheme.typography.titleMedium, color = palette.text)
                         Text(
-                            if (keySaved) "Vault key is saved locally in encrypted storage."
-                            else "Save your E2EE Vault key here to unlock Vault without re-logging in.",
+                            if (keySaved) "Encryption key saved in secure storage. Incoming files are decrypted to original format automatically."
+                            else "Save your Cloudora recovery passphrase once so incoming files are decrypted & saved in original format.",
                             style = MaterialTheme.typography.bodySmall,
                             color = palette.muted,
                         )
@@ -817,14 +816,6 @@ fun ServiceScreen(
                         singleLine = true,
                         modifier = Modifier.fillMaxWidth(),
                     )
-                    Spacer(Modifier.height(CloudoraSpacing.xs))
-                    OutlinedTextField(
-                        value = localPinInput,
-                        onValueChange = { localPinInput = it },
-                        label = { Text("Local Quick-Unlock Passphrase (min 6)") },
-                        singleLine = true,
-                        modifier = Modifier.fillMaxWidth(),
-                    )
                     if (keyMsg.isNotBlank()) {
                         Spacer(Modifier.height(4.dp))
                         Text(keyMsg, style = MaterialTheme.typography.bodySmall, color = palette.danger)
@@ -832,7 +823,7 @@ fun ServiceScreen(
                     Spacer(Modifier.height(CloudoraSpacing.sm))
                     CloudoraButton(
                         text = if (keyBusy) "Saving Key..." else "Fetch & Save Encryption Key",
-                        enabled = !keyBusy && recoveryInput.isNotBlank() && localPinInput.length >= 6 && state.serverUrl.startsWith("http"),
+                        enabled = !keyBusy && recoveryInput.isNotBlank() && state.serverUrl.startsWith("http"),
                         onClick = {
                             val cookie = credStore.getClientCookie().orEmpty()
                             if (cookie.isBlank()) {
@@ -856,8 +847,7 @@ fun ServiceScreen(
                                         Triple(j.getString("saltB64"), j.getString("wrappedVrk"), j.optInt("keyVersion", 1))
                                     }
                                     val unlocked = com.pocketcloud.agent.security.LocalVaultCrypto.unlockWithRecovery(recoveryInput, saltB64, wrappedVrk)
-                                    val (locSalt, locWrapped) = com.pocketcloud.agent.security.LocalVaultCrypto.wrapVrkWithLocalPassphrase(unlocked, localPinInput)
-                                    credStore.saveOfflineWrappedVrk(locSalt, locWrapped, ver)
+                                    credStore.saveRawVrk(unlocked, ver)
                                     AgentVaultSession.vrk = unlocked
                                 }
                                 kotlinx.coroutines.withContext(kotlinx.coroutines.Dispatchers.Main) {
@@ -865,7 +855,6 @@ fun ServiceScreen(
                                     res.onSuccess {
                                         keySaved = true
                                         recoveryInput = ""
-                                        localPinInput = ""
                                         keyMsg = ""
                                     }.onFailure { err ->
                                         keyMsg = err.message ?: "Failed to save key"

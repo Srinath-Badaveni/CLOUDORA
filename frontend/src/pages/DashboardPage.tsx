@@ -207,7 +207,7 @@ export const DashboardPage: React.FC<Props> = ({
               Agent v{primaryDevice.agentVersion || '—'} · Last sync {formatTime(primaryDevice.lastSyncAt || primaryDevice.lastSeenAt)}
             </div>
             <div style={{ display: 'flex', flexWrap: 'wrap', gap: 10, marginTop: 8 }}>
-              <Button variant="primary" size="sm" disabled={primaryDevice.status !== 'online'} onClick={onUploadShortcut}>
+              <Button variant="primary" size="sm" onClick={onUploadShortcut}>
                 <Upload size={14} strokeWidth={1.75} />
                 Upload Files
               </Button>

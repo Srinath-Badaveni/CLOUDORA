@@ -260,6 +260,7 @@ class MainActivity : ComponentActivity() {
         enableEdgeToEdge()
 
         credentialStore = CredentialStore(this)
+        credentialStore.getRawVrk()?.let { com.pocketcloud.agent.ui.AgentVaultSession.vrk = it }
         adapters = mapOf(
             "internal" to SafStorageAdapter(this, credentialStore, "internal", "Internal Storage"),
             "microsd" to SafStorageAdapter(this, credentialStore, "microsd", "Portable microSD"),
@@ -319,7 +320,7 @@ class MainActivity : ComponentActivity() {
                 val uiState by AgentStateStore.state.collectAsStateWithLifecycle()
                 val transfers by (AgentForegroundService.sharedClient?.transferEngine?.records ?: tempEngine.records)
                     .collectAsStateWithLifecycle()
-                var selectedTab by remember { mutableIntStateOf(if (uiState.isPaired) 0 else 3) }
+                var selectedTab by remember { mutableIntStateOf(if (uiState.isPaired) 0 else 2) }
                 var dashSubTab by remember { mutableIntStateOf(0) }
                 var settingsSubTab by remember { mutableIntStateOf(if (uiState.isPaired) 0 else 1) }
                 val tabStateHolder = rememberSaveableStateHolder()
@@ -335,8 +336,7 @@ class MainActivity : ComponentActivity() {
                             items = listOf(
                                 DockWheelItem(0, "Dash", Icons.Rounded.Home),
                                 DockWheelItem(1, "Storage", Icons.Rounded.Folder),
-                                DockWheelItem(2, "Vault", Icons.Rounded.Lock),
-                                DockWheelItem(3, "Service", Icons.Rounded.Settings),
+                                DockWheelItem(2, "Service", Icons.Rounded.Settings),
                             ),
                             selectedId = selectedTab,
                             onSelect = { tabId -> selectedTab = tabId },
@@ -381,7 +381,7 @@ class MainActivity : ComponentActivity() {
                                         onReconnect = { AgentForegroundService.sharedClient?.reconnectNow() ?: AgentForegroundService.start(this@MainActivity) },
                                         onRefreshStorage = { refreshStorageStatuses() },
                                         onOpenStorage = { selectedTab = 1 },
-                                        onOpenService = { selectedTab = 3; settingsSubTab = 0 },
+                                        onOpenService = { selectedTab = 2; settingsSubTab = 0 },
                                         onOpenTransfers = { dashSubTab = 1 },
                                     )
                                 } else {
@@ -431,13 +431,7 @@ class MainActivity : ComponentActivity() {
                                     onRefresh = { refreshStorageStatuses() },
                                 )
                             }
-                            2 -> LocalVaultScreen(
-                                credentialStore = credentialStore,
-                                adapters = adapters,
-                                serverUrl = uiState.serverUrl,
-                                deviceId = uiState.deviceId,
-                            )
-                            3 -> Column(modifier = Modifier.fillMaxSize()) {
+                            2 -> Column(modifier = Modifier.fillMaxSize()) {
                                 Row(
                                     modifier = Modifier
                                         .fillMaxWidth()

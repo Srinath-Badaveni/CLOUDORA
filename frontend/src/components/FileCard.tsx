@@ -8,10 +8,13 @@ import { formatBytes } from '../api/client';
 import {
   createDecryptStream,
   decryptThumbnail,
+  decryptV2Chunk,
   encryptThumbnail,
   PLAIN_CHUNK_SIZE,
   SECRETSTREAM_ABYTES,
   unwrapFileKey,
+  V2_OVERHEAD_BYTES,
+  V2_PLAIN_CHUNK_SIZE,
 } from '../crypto/e2ee';
 import { useVault } from '../crypto/vaultContext';
 import { FileEntry } from '../types';
@@ -107,7 +110,7 @@ export const FileCard: React.FC<FileCardProps> = React.memo(
       }
 
       // Legacy pre-E2EE file thumbnail
-      if (entry.encryptionVersion !== 'e2ee-v1') {
+      if (entry.encryptionVersion !== 'e2ee-v1' && entry.encryptionVersion !== 'e2ee-v2') {
         if (!isOnline) {
           setThumbObjUrl(null);
           return;
@@ -145,10 +148,9 @@ export const FileCard: React.FC<FileCardProps> = React.memo(
           if (
             r.status === 404 &&
             isImage &&
-            isOnline &&
             entry.size <= 12 * 1024 * 1024 &&
             entry.wrappedFek &&
-            entry.streamHeader
+            (entry.encryptionVersion === 'e2ee-v2' || entry.streamHeader)
           ) {
             const dlQs = new URLSearchParams({
               deviceId,
@@ -160,15 +162,23 @@ export const FileCard: React.FC<FileCardProps> = React.memo(
             const cipherBytes = new Uint8Array(await dlResp.arrayBuffer());
             const keyVer = entry.keyVersion || 1;
             const fek = await unwrapFileKey(vrk, entry.wrappedFek, entry.entryId!, keyVer);
-            const stream = await createDecryptStream(fek, entry.streamHeader, entry.entryId!, keyVer);
-            const maxC = PLAIN_CHUNK_SIZE + SECRETSTREAM_ABYTES;
             const parts: BlobPart[] = [];
-            for (let off = 0, idx = 0; off < cipherBytes.length; off += maxC, idx++) {
-              const slice = cipherBytes.subarray(off, Math.min(cipherBytes.length, off + maxC));
-              const { plaintext } = stream.decryptChunk(slice, idx);
-              parts.push(new Uint8Array(plaintext));
+            if (dlResp.headers.get('X-Cloudora-E2EE') === 'e2ee-v2' || entry.encryptionVersion === 'e2ee-v2') {
+              const maxV2 = V2_PLAIN_CHUNK_SIZE + V2_OVERHEAD_BYTES;
+              for (let off = 0, idx = 0; off < cipherBytes.length; off += maxV2, idx++) {
+                const pt = await decryptV2Chunk(fek, entry.entryId!, keyVer, idx, cipherBytes.subarray(off, Math.min(cipherBytes.length, off + maxV2)));
+                parts.push(new Uint8Array(pt));
+              }
+            } else {
+              const stream = await createDecryptStream(fek, entry.streamHeader!, entry.entryId!, keyVer);
+              const maxC = PLAIN_CHUNK_SIZE + SECRETSTREAM_ABYTES;
+              for (let off = 0, idx = 0; off < cipherBytes.length; off += maxC, idx++) {
+                const slice = cipherBytes.subarray(off, Math.min(cipherBytes.length, off + maxC));
+                const { plaintext } = stream.decryptChunk(slice, idx);
+                parts.push(new Uint8Array(plaintext));
+              }
+              if (!stream.isFinalized()) throw new Error('truncated');
             }
-            if (!stream.isFinalized()) throw new Error('truncated');
             const imgBlob = new Blob(parts, { type: 'image/*' });
             const bmp = await createImageBitmap(imgBlob);
             const ratio = Math.min(1, 240 / Math.max(bmp.width, bmp.height));

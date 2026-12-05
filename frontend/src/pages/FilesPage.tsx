@@ -1084,12 +1084,6 @@ export const FilesPage: React.FC<Props> = ({
       const isPartialPreview = Boolean(isPreview && plan.isPartialPreview);
       const htFileId = isPreview ? `prev_${entry.entryId}` : entry.entryId;
 
-      if (!plan.headTailUrl && plan.stageStatus === 'agent_offline') {
-        throw new Error('Archived on your Redmi Agent, which is offline (503)');
-      }
-
-      const chunkMap = new Map<number, Uint8Array>();
-
       const directAgentDownload = async (): Promise<{ blob: Blob; isPartialPreview: boolean }> => {
         const entryId = entry.entryId || '';
         if (!entry.wrappedFek || !entryId) throw new Error('Missing wrapped FEK for e2ee-v2 file');
@@ -1112,6 +1106,16 @@ export const FilesPage: React.FC<Props> = ({
         }
         return { blob: new Blob(parts, { type: mime }), isPartialPreview: false };
       };
+
+      if (!plan.headTailUrl && plan.stageStatus === 'agent_offline') {
+        try {
+          return await directAgentDownload();
+        } catch {
+          throw new Error('Archived on your Redmi Agent, which is offline (503)');
+        }
+      }
+
+      const chunkMap = new Map<number, Uint8Array>();
 
       if (plan.headTailUrl) {
         const htResp = await fetch(plan.headTailUrl);
@@ -1699,7 +1703,6 @@ export const FilesPage: React.FC<Props> = ({
               <IconButton
                 aria-label="New Folder"
                 title="New Folder"
-                disabled={!isOnline}
                 onClick={() => {
                   setNewFolderName('');
                   setNewFolderOpen(true);
@@ -1855,13 +1858,13 @@ export const FilesPage: React.FC<Props> = ({
         style={{ padding: layout === 'list' ? 0 : 16, overflow: 'hidden' }}
         onDragOver={(e) => {
           e.preventDefault();
-          if (isOnline) setIsDragging(true);
+          setIsDragging(true);
         }}
         onDragLeave={() => setIsDragging(false)}
         onDrop={(e) => {
           e.preventDefault();
           setIsDragging(false);
-          if (isOnline && e.dataTransfer.files?.length) {
+          if (e.dataTransfer.files?.length) {
             handleUpload(e.dataTransfer.files);
           }
         }}
@@ -1884,12 +1887,10 @@ export const FilesPage: React.FC<Props> = ({
             title="This folder is empty"
             description="Drag and drop files here or click Upload to store files directly on your Redmi."
             action={
-              isOnline ? (
-                <Button variant="primary" onClick={() => fileInputRef.current?.click()}>
-                  <Upload size={15} strokeWidth={1.75} />
-                  Upload Files
-                </Button>
-              ) : undefined
+              <Button variant="primary" onClick={() => fileInputRef.current?.click()}>
+                <Upload size={15} strokeWidth={1.75} />
+                Upload Files
+              </Button>
             }
           />
         ) : layout === 'list' ? (
@@ -2555,16 +2556,14 @@ export const FilesPage: React.FC<Props> = ({
       </BottomSheet>
 
       {/* Mobile Upload FAB */}
-      {isOnline && (
-        <button
-          type="button"
-          className="c-fab"
-          aria-label="Upload files"
-          onClick={() => fileInputRef.current?.click()}
-        >
-          <Upload size={22} strokeWidth={1.75} />
-        </button>
-      )}
+      <button
+        type="button"
+        className="c-fab"
+        aria-label="Upload files"
+        onClick={() => fileInputRef.current?.click()}
+      >
+        <Upload size={22} strokeWidth={1.75} />
+      </button>
     </div>
   );
 };

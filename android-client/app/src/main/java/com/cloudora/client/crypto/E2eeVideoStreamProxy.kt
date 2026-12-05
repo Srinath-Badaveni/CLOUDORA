@@ -220,12 +220,25 @@ class E2eeVideoStreamProxy(
                     }
 
                     // 2. Prefetch middle chunks from B2 stageUrl (or full file if headTail was evicted)
+                    // If Agent is offline after B2 Head+Tail/preview chunks loaded, play the B2 chunks we have!
+                    if (stageStatus == "agent_offline" && writtenBytes.get() > 0L) {
+                        totalPlainSize.set(writtenBytes.get())
+                        partialPreview.set(true)
+                        upstreamDone.set(true)
+                        synchronized(dataLock) { dataLock.notifyAll() }
+                        return@thread
+                    }
                     val total = totalPlainSize.get()
                     val numChunks = if (total <= 0L) 1 else ((total + blockSize - 1) / blockSize).toInt()
                     for (idx in 0 until numChunks) {
                         if (stopped.get() || upstreamError.get() != null) break
                         if (!blocksPresent.containsKey(idx)) {
                             if (b2DownloadUrl.isBlank()) {
+                                if (writtenBytes.get() > 0L) {
+                                    totalPlainSize.set(writtenBytes.get())
+                                    partialPreview.set(true)
+                                    break
+                                }
                                 if (stageStatus == "agent_offline") {
                                     throw IllegalStateException("Redmi Agent is offline for remaining chunks (503)")
                                 }

@@ -4,6 +4,8 @@ import { config } from '../config.js';
 import { col } from '../db/mongo.js';
 import { requireAuth } from '../middleware/auth.js';
 import { deleteB2Object, isB2Configured, presignB2Url } from '../services/b2Storage.js';
+import { BackblazeB2EmergencyProvider } from '../services/storage/BackblazeB2EmergencyProvider.js';
+import { TigrisStorageProvider } from '../services/storage/TigrisStorageProvider.js';
 import { logAudit } from '../utils/audit.js';
 import {
   encodeBinaryFrame,
@@ -525,6 +527,51 @@ router.get('/download', requireAuth, async (req, res) => {
       }
     } else if (!storagePath) {
       storagePath = `.cloudora-vault/${fileId}.clde`;
+    }
+  }
+
+  if (!isDeviceConnected(deviceId) && fileId) {
+    const jobsCol = await col('delivery_jobs');
+    const stagedJob = await jobsCol.findOne({
+      user_id: req.session.userId,
+      dest_device_id: deviceId,
+      file_id: fileId,
+      status: { $in: ['STAGED', 'WAITING_FOR_AGENT', 'AGENT_CONNECTED', 'DELIVERING', 'FAILED_RETRYABLE'] },
+    });
+    if (stagedJob?.object_key) {
+      const provider =
+        stagedJob.provider === 'tigris'
+          ? new TigrisStorageProvider()
+          : stagedJob.provider === 'b2_emergency'
+          ? new BackblazeB2EmergencyProvider()
+          : null;
+      if (provider && provider.isConfigured()) {
+        try {
+          const dlUrl = await provider.presignDownload({ objectKey: stagedJob.object_key, expiresSec: 600 });
+          const stResp = await fetch(dlUrl);
+          if (stResp.ok && stResp.body) {
+            res.setHeader('Content-Type', 'application/octet-stream');
+            res.setHeader('Cache-Control', 'no-store');
+            const cLen = stResp.headers.get('content-length');
+            if (cLen) res.setHeader('Content-Length', cLen);
+            res.setHeader('X-Cloudora-E2EE', stagedJob.encryption_version || 'e2ee-v2');
+            res.setHeader('X-Cloudora-File-Id', stagedJob.file_id || fileId);
+            res.setHeader('X-Cloudora-Wrapped-Fek', stagedJob.wrapped_fek || '');
+            res.setHeader('X-Cloudora-Stream-Header', stagedJob.stream_header || '');
+            res.setHeader('X-Cloudora-Key-Version', String(stagedJob.key_version || 1));
+            const reader = stResp.body.getReader();
+            while (true) {
+              const { done, value } = await reader.read();
+              if (done) break;
+              if (value) res.write(Buffer.from(value));
+            }
+            res.end();
+            return;
+          }
+        } catch {
+          // Fall through to standard device offline handling
+        }
+      }
     }
   }
 
@@ -1446,7 +1493,27 @@ router.get('/b2/stream-plan', requireAuth, async (req, res) => {
         cached.b2_stage_at &&
         Date.now() - new Date(cached.b2_stage_at).getTime() < 5 * 60 * 1000;
       if (!presence.connected && !recentlyStaged) {
-        stageStatus = 'agent_offline';
+        const jobsCol = await col('delivery_jobs');
+        const stagedJob = await jobsCol.findOne({
+          user_id: req.session.userId,
+          dest_device_id: deviceId,
+          file_id: cached.entry_id,
+          status: { $in: ['STAGED', 'WAITING_FOR_AGENT', 'AGENT_CONNECTED', 'DELIVERING', 'FAILED_RETRYABLE'] },
+        });
+        const stagedProvider =
+          stagedJob?.provider === 'tigris'
+            ? new TigrisStorageProvider()
+            : stagedJob?.provider === 'b2_emergency'
+            ? new BackblazeB2EmergencyProvider()
+            : null;
+        if (stagedJob?.object_key && stagedProvider?.isConfigured()) {
+          stageUrl = await stagedProvider.presignDownload({ objectKey: stagedJob.object_key, expiresSec: 3600 });
+          stageStartChunk = 0;
+          stageEndChunk = totalChunks - 1;
+          stageStatus = 'ready';
+        } else {
+          stageStatus = 'agent_offline';
+        }
       } else {
         stageStatus = 'staging';
         if (!recentlyStaged) {

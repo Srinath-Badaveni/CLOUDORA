@@ -225,7 +225,7 @@ object LocalVaultCrypto {
                     readTotal += n
                 }
                 if (readTotal <= 0) break
-                require(readTotal > overhead) { "Corrupt v2 chunk $chunkIdx ($readTotal bytes)" }
+                require(readTotal >= overhead) { "Corrupt v2 chunk $chunkIdx ($readTotal bytes)" }
                 val nonce = buf.copyOfRange(0, npub)
                 val ct = buf.copyOfRange(npub, readTotal)
                 val plain = ByteArray(ct.size - AEAD.XCHACHA20POLY1305_IETF_ABYTES)

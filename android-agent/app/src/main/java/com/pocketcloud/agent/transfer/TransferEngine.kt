@@ -357,10 +357,12 @@ class TransferEngine(
         fileId: String = "",
         chunkSize: Int,
         ws: WebSocket,
+        wrappedFekHint: String = "",
+        keyVersionHint: Int = 1,
     ) {
         val adapter = adapters[volumeKey] ?: throw IllegalArgumentException("Unknown volume: $volumeKey")
         val extractedFileId = fileId.ifBlank { relPath.substringAfterLast('/').substringBefore('.') }
-        val resolved = resolveOutboundEncryptedSource(adapter, volumeKey, relPath, extractedFileId)
+        val resolved = resolveOutboundEncryptedSource(adapter, volumeKey, relPath, extractedFileId, wrappedFekHint, keyVersionHint)
         val totalSize = resolved.totalSize
         val effectiveChunk = chunkSize.coerceIn(64 * 1024, 512 * 1024)
         val buffer = ByteArray(effectiveChunk)
@@ -736,20 +738,23 @@ class TransferEngine(
         uploadUrl: String,
         startByte: Long,
         endByte: Long,
+        wrappedFekHint: String = "",
+        keyVersionHint: Int = 1,
     ) {
         val adapter = adapters[volumeKey] ?: throw IllegalArgumentException("Unknown volume: $volumeKey")
-        val directDoc = runCatching { adapter.openFileInputStream(relPath).also { it.second.close() }.first }
-            .getOrElse {
-                if (fileId.isNotBlank()) {
-                    adapter.openVaultFileInputStream(fileId)?.also { it.second.close() }?.first
-                } else {
-                    null
+        val resolved = resolveOutboundEncryptedSource(adapter, volumeKey, relPath, fileId, wrappedFekHint, keyVersionHint)
+        resolved.inputStream.close()
+        val tempReenc: File? = resolved.cleanupTempFile
+        val directDoc = if (tempReenc == null) {
+            runCatching { adapter.openFileInputStream(relPath).also { it.second.close() }.first }
+                .getOrElse {
+                    if (fileId.isNotBlank()) {
+                        adapter.openVaultFileInputStream(fileId)?.also { it.second.close() }?.first
+                    } else {
+                        null
+                    }
                 }
-            }
-        val tempReenc: File? = if (directDoc == null && fileId.isNotBlank()) {
-            val resolved = resolveOutboundEncryptedSource(adapter, volumeKey, relPath, fileId)
-            resolved.inputStream.close()
-            resolved.cleanupTempFile
+        } else null
         } else {
             null
         }
@@ -868,6 +873,8 @@ class TransferEngine(
         volumeKey: String,
         relPath: String,
         fileId: String,
+        wrappedFekHint: String = "",
+        keyVersionHint: Int = 1,
     ): OutboundCipherSource {
         val entry = lookupPlainIndexEntry(fileId)
         if (entry != null) {
@@ -904,6 +911,29 @@ class TransferEngine(
                 totalSize = direct.first.length(),
                 inputStream = direct.second,
             )
+        }
+
+        if (wrappedFekHint.isNotBlank() && fileId.isNotBlank() && relPath.isNotBlank()) {
+            val plainAttempt = runCatching { adapter.openFileInputStream(relPath) }.getOrNull()
+            if (plainAttempt != null) {
+                val vrk = resolveVrk()
+                    ?: throw IllegalStateException("Cloudora encryption key is not saved on Agent; save it in Service settings to re-encrypt original file for transfer")
+                val encDir = File(context.cacheDir, "outbound_enc").apply { mkdirs() }
+                val outEnc = File(encDir, "${PathSanitizer.sanitizeName(fileId)}_${System.nanoTime()}.clde2")
+                plainAttempt.second.use { input ->
+                    FileOutputStream(outEnc).use { out ->
+                        LocalVaultCrypto.encryptV2FileStream(vrk, wrappedFekHint, fileId, keyVersionHint, input, out)
+                    }
+                }
+                savePlainIndexEntry(fileId, volumeKey, relPath, "e2ee-v2", keyVersionHint, wrappedFekHint)
+                return OutboundCipherSource(
+                    displayName = relPath.substringAfterLast('/'),
+                    totalSize = outEnc.length(),
+                    inputStream = FileInputStream(outEnc),
+                    cleanupTempFile = outEnc,
+                    encryptionVersion = "e2ee-v2",
+                )
+            }
         }
 
         throw IllegalStateException("File not found in vault or plaintext index ($relPath)")

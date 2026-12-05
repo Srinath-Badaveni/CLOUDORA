@@ -433,10 +433,14 @@ export function createAgentWss() {
 
               // Reconcile pending V3 delivery_jobs waiting for this Agent
               const jobsCol = await col('delivery_jobs');
+              const twoMinAgo = new Date(Date.now() - 2 * 60 * 1000);
               const pendingJobs = await jobsCol
                 .find({
                   dest_device_id: deviceId,
-                  status: { $in: ['STAGED', 'WAITING_FOR_AGENT', 'FAILED_RETRYABLE'] },
+                  $or: [
+                    { status: { $in: ['STAGED', 'WAITING_FOR_AGENT', 'AGENT_CONNECTED', 'FAILED_RETRYABLE'] } },
+                    { status: 'DELIVERING', updated_at: { $lt: twoMinAgo } },
+                  ],
                 })
                 .sort({ created_at: 1 })
                 .limit(20)
@@ -554,12 +558,31 @@ export function createAgentWss() {
         const batch = Array.isArray(msg.entries) ? msg.entries : [];
         if (['internal', 'microsd'].includes(volumeKey) && batch.length > 0) {
           const cacheCol = await col('file_metadata_cache');
+          const e2eeDocs = await cacheCol
+            .find(
+              {
+                device_id: authedDeviceId,
+                volume_key: volumeKey,
+                encryption_version: { $in: ['e2ee-v1', 'e2ee-v2'] },
+              },
+              { projection: { relative_path: 1 } }
+            )
+            .toArray();
+          const e2eePaths = new Set(
+            e2eeDocs.map((d) => String(d.relative_path || '').replace(/^\/+/, '')).filter(Boolean)
+          );
           const now = new Date();
           const ops = [];
           for (const e of batch) {
             const rel = String(e.relativePath || '').replace(/^\/+/, '');
-            // Never overwrite E2EE vault metadata or store plaintext names for .clde objects
-            if (rel.startsWith('.cloudora-vault/') || rel.endsWith('.clde')) {
+            // Never overwrite E2EE vault metadata or store plaintext names for .clde/.clde2 objects
+            if (rel.startsWith('.cloudora-vault/') || rel.endsWith('.clde') || rel.endsWith('.clde2')) {
+              continue;
+            }
+            if (e2eePaths.has(rel)) {
+              continue;
+            }
+            if (e.isDir && Array.from(e2eePaths).some((p) => p.startsWith(`${rel}/`))) {
               continue;
             }
             const parent = rel.includes('/') ? rel.slice(0, rel.lastIndexOf('/')) : '';
@@ -605,7 +628,8 @@ export function createAgentWss() {
           await cacheCol.deleteMany({
             device_id: authedDeviceId,
             volume_key: volumeKey,
-            encryption_version: { $ne: 'e2ee-v1' },
+            encryption_version: { $nin: ['e2ee-v1', 'e2ee-v2'] },
+            storage_backend: { $ne: 'staged' },
             sync_id: { $ne: syncId },
           });
           const devicesCol = await col('devices');

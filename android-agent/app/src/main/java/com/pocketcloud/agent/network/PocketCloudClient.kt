@@ -466,28 +466,32 @@ class PocketCloudClient(
             }
 
             Protocol.UPLOAD_START -> {
-                val reply = runCatching {
-                    transferEngine.startUpload(msg).apply {
-                        put("protocolVersion", Protocol.VERSION)
-                        put("type", Protocol.UPLOAD_START_ACK)
-                        put("requestId", requestId)
-                        put("status", "ok")
-                    }
-                }.getOrElse { errorReply(Protocol.UPLOAD_START_ACK, requestId, it) }
-                ws.send(reply.toString())
+                scope.launch(Dispatchers.IO) {
+                    val reply = runCatching {
+                        transferEngine.startUpload(msg).apply {
+                            put("protocolVersion", Protocol.VERSION)
+                            put("type", Protocol.UPLOAD_START_ACK)
+                            put("requestId", requestId)
+                            put("status", "ok")
+                        }
+                    }.getOrElse { errorReply(Protocol.UPLOAD_START_ACK, requestId, it) }
+                    ws.send(reply.toString())
+                }
             }
 
             Protocol.UPLOAD_COMPLETE -> {
-                val reply = runCatching {
-                    transferEngine.completeUpload(msg.getString("transferId")).apply {
-                        adapters.values.forEach { it.invalidateCache() }
-                        put("protocolVersion", Protocol.VERSION)
-                        put("type", Protocol.UPLOAD_COMPLETE)
-                        put("requestId", requestId)
-                        put("status", "ok")
-                    }
-                }.getOrElse { errorReply(Protocol.UPLOAD_COMPLETE, requestId, it) }
-                ws.send(reply.toString())
+                scope.launch(Dispatchers.IO) {
+                    val reply = runCatching {
+                        transferEngine.completeUpload(msg.getString("transferId")).apply {
+                            adapters.values.forEach { it.invalidateCache() }
+                            put("protocolVersion", Protocol.VERSION)
+                            put("type", Protocol.UPLOAD_COMPLETE)
+                            put("requestId", requestId)
+                            put("status", "ok")
+                        }
+                    }.getOrElse { errorReply(Protocol.UPLOAD_COMPLETE, requestId, it) }
+                    ws.send(reply.toString())
+                }
             }
 
             Protocol.TRANSFER_CANCEL -> {
@@ -514,6 +518,8 @@ class PocketCloudClient(
                             uploadUrl = msg.getString("uploadUrl"),
                             startByte = msg.optLong("startByte", 0L),
                             endByte = msg.optLong("endByte", -1L),
+                            wrappedFekHint = msg.optString("wrappedFek", ""),
+                            keyVersionHint = msg.optInt("keyVersion", 1),
                         )
                         JSONObject().apply {
                             put("protocolVersion", Protocol.VERSION)
@@ -604,6 +610,8 @@ class PocketCloudClient(
                             fileId = msg.optString("fileId", ""),
                             chunkSize = msg.optInt("chunkSize", 4 * 1024 * 1024),
                             ws = ws,
+                            wrappedFekHint = msg.optString("wrappedFek", ""),
+                            keyVersionHint = msg.optInt("keyVersion", 1),
                         )
                     }.onFailure { err ->
                         ws.send(

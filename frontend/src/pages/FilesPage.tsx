@@ -476,7 +476,7 @@ export const FilesPage: React.FC<Props> = ({
         }
       };
 
-      if (!isOnline) {
+      const stageOffline = async () => {
         const plainBufAll = new Uint8Array(await job.file.arrayBuffer());
         const hashBuf = await crypto.subtle.digest('SHA-256', plainBufAll);
         const plainSha256 = Array.from(new Uint8Array(hashBuf))
@@ -551,6 +551,10 @@ export const FilesPage: React.FC<Props> = ({
         updateJob(job.id, { status: 'completed', offset: job.file.size, error: undefined });
         showToast(`${job.file.name} staged on ${jobResp.provider} for automatic delivery when online`, 'info');
         loadFiles();
+      };
+
+      if (!isOnline) {
+        await stageOffline();
         return;
       }
 
@@ -558,26 +562,36 @@ export const FilesPage: React.FC<Props> = ({
         const v2NumChunks = job.file.size === 0 ? 1 : Math.ceil(job.file.size / V2_PLAIN_CHUNK_SIZE);
         const v2CipherSize = job.file.size + v2NumChunks * V2_OVERHEAD_BYTES;
 
-        const initRes = await apiFetch<{ transferId: string }>(
-          '/api/transfers/upload/init',
-          {
-            method: 'POST',
-            body: JSON.stringify({
-              deviceId,
-              volumeKey,
-              fileId,
-              parentId,
-              encryptionVersion: E2EE_VERSION_V2,
-              wrappedFek,
-              streamHeader: '',
-              encryptedMeta,
-              keyVersion,
-              totalSize: v2CipherSize,
-              plainSize: job.file.size,
-              chunkSize: V2_PLAIN_CHUNK_SIZE,
-            }),
+        let initRes: { transferId: string };
+        try {
+          initRes = await apiFetch<{ transferId: string }>(
+            '/api/transfers/upload/init',
+            {
+              method: 'POST',
+              body: JSON.stringify({
+                deviceId,
+                volumeKey,
+                fileId,
+                parentId,
+                encryptionVersion: E2EE_VERSION_V2,
+                wrappedFek,
+                streamHeader: '',
+                encryptedMeta,
+                keyVersion,
+                totalSize: v2CipherSize,
+                plainSize: job.file.size,
+                chunkSize: V2_PLAIN_CHUNK_SIZE,
+              }),
+            }
+          );
+        } catch (initErr) {
+          const msg = initErr instanceof Error ? initErr.message : '';
+          if (/offline|503/i.test(msg)) {
+            await stageOffline();
+            return;
           }
-        );
+          throw initErr;
+        }
         transferId = initRes.transferId;
         updateJob(job.id, { transferId, offset: 0, chunkSize: V2_PLAIN_CHUNK_SIZE });
 
@@ -661,26 +675,36 @@ export const FilesPage: React.FC<Props> = ({
       const expectedCipherSize = job.file.size + numChunks * V2_OVERHEAD_BYTES;
 
       if (!transferId) {
-        const initRes = await apiFetch<{ transferId: string; offset: number; chunkSize: number }>(
-          '/api/transfers/upload/init',
-          {
-            method: 'POST',
-            body: JSON.stringify({
-              deviceId,
-              volumeKey,
-              fileId,
-              parentId,
-              encryptionVersion: E2EE_VERSION_V2,
-              wrappedFek,
-              streamHeader: '',
-              encryptedMeta,
-              keyVersion,
-              totalSize: expectedCipherSize,
-              plainSize: job.file.size,
-              chunkSize: V2_PLAIN_CHUNK_SIZE,
-            }),
+        let initRes: { transferId: string; offset: number; chunkSize: number };
+        try {
+          initRes = await apiFetch<{ transferId: string; offset: number; chunkSize: number }>(
+            '/api/transfers/upload/init',
+            {
+              method: 'POST',
+              body: JSON.stringify({
+                deviceId,
+                volumeKey,
+                fileId,
+                parentId,
+                encryptionVersion: E2EE_VERSION_V2,
+                wrappedFek,
+                streamHeader: '',
+                encryptedMeta,
+                keyVersion,
+                totalSize: expectedCipherSize,
+                plainSize: job.file.size,
+                chunkSize: V2_PLAIN_CHUNK_SIZE,
+              }),
+            }
+          );
+        } catch (initErr) {
+          const msg = initErr instanceof Error ? initErr.message : '';
+          if (/offline|503/i.test(msg)) {
+            await stageOffline();
+            return;
           }
-        );
+          throw initErr;
+        }
         transferId = initRes.transferId;
         plainOffset = 0;
         chunkIndex = 0;

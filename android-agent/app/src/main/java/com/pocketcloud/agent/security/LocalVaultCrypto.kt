@@ -277,7 +277,7 @@ object LocalVaultCrypto {
                     if (n < 0) break
                     readTotal += n
                 }
-                if (readTotal <= 0) break
+                if (readTotal <= 0 && chunkIdx > 0) break
                 val nonce = ByteArray(npub).also { rng.nextBytes(it) }
                 val ct = ByteArray(readTotal + abytes)
                 val ctLen = longArrayOf(0L)

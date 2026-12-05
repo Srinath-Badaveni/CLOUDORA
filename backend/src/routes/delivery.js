@@ -349,6 +349,36 @@ router.post('/jobs/:id/staged', requireAuth, async (req, res) => {
       { $set: { status: nextStatus, staged_at: now, updated_at: now } }
     );
 
+    if (job.file_id && job.encrypted_meta) {
+      const cacheCol = await col('file_metadata_cache');
+      await cacheCol.updateOne(
+        { id: `${job.dest_device_id}:${job.volume_key}:${job.file_id}` },
+        {
+          $setOnInsert: {
+            id: `${job.dest_device_id}:${job.volume_key}:${job.file_id}`,
+            user_id: req.session.userId,
+            device_id: job.dest_device_id,
+            volume_key: job.volume_key,
+            entry_id: job.file_id,
+            parent_id: job.parent_id || 'root',
+            relative_path: '',
+            storage_backend: 'staged',
+            is_dir: false,
+            size: Number(job.encrypted_size || job.plain_size || 0),
+            plain_size: Number(job.plain_size || 0),
+            modified_at: now,
+            encryption_version: job.encryption_version || 'e2ee-v2',
+            key_version: Number(job.key_version || 1),
+            wrapped_fek: job.wrapped_fek || '',
+            stream_header: job.stream_header || '',
+            encrypted_meta: job.encrypted_meta,
+            cached_at: now,
+          },
+        },
+        { upsert: true }
+      );
+    }
+
     if (destOnline) {
       sendDeviceRpc(
         job.dest_device_id,
@@ -455,6 +485,7 @@ router.post('/jobs/:id/ack', requireAuthOrAgentDevice, async (req, res) => {
 
     if (job.file_id && job.encrypted_meta) {
       const cacheCol = await col('file_metadata_cache');
+      const existingCache = await cacheCol.findOne({ id: `${job.dest_device_id}:${job.volume_key}:${job.file_id}` });
       await cacheCol.updateOne(
         { id: `${job.dest_device_id}:${job.volume_key}:${job.file_id}` },
         {
@@ -466,7 +497,7 @@ router.post('/jobs/:id/ack', requireAuthOrAgentDevice, async (req, res) => {
             entry_id: job.file_id,
             parent_id: job.parent_id || 'root',
             relative_path: String(localPath || ''),
-            storage_backend: 'agent',
+            storage_backend: existingCache?.b2_head_key ? 'hybrid' : 'agent',
             is_dir: false,
             size: Number(job.encrypted_size || job.plain_size || 0),
             plain_size: Number(job.plain_size || 0),

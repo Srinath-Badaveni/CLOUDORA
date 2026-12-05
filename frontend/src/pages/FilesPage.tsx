@@ -392,6 +392,90 @@ export const FilesPage: React.FC<Props> = ({
       );
       const wrappedFek = await wrapFileKey(vrk, fek, fileId, keyVersion);
 
+      const uploadVideoB2PreviewAndThumb = async (
+        file: File,
+        fId: string,
+        fKey: Uint8Array,
+        headChunks: Array<{ index: number; bytes: Uint8Array }>,
+        tailChunk: { index: number; bytes: Uint8Array } | null
+      ) => {
+        const probe = await probeVideoAndThumb(file);
+        try {
+          const b2Stat = await apiFetch<{ enabled: boolean }>('/api/transfers/b2/status');
+          if (b2Stat.enabled && headChunks.length > 0) {
+            const isSmall360 =
+              probe.height > 0 &&
+              probe.height <= 360 &&
+              probe.durationMs > 0 &&
+              probe.durationMs <= PREVIEW_CLIP_DURATION_MS;
+            let uploadIsPreview = false;
+            let bundleItems: Array<{ index: number; bytes: Uint8Array }>;
+            if (isSmall360) {
+              const prevList: Array<{ index: number; bytes: Uint8Array }> = [];
+              let pOff = 0;
+              let pIdx = 0;
+              while (pOff < file.size) {
+                const pEnd = Math.min(file.size, pOff + V2_PLAIN_CHUNK_SIZE);
+                const pPlain = new Uint8Array(await file.slice(pOff, pEnd).arrayBuffer());
+                const pCt = await encryptV2Chunk(fKey, `prev_${fId}`, keyVersion, pIdx, pPlain);
+                prevList.push({ index: pIdx, bytes: pCt });
+                pOff = pEnd;
+                pIdx += 1;
+              }
+              bundleItems = prevList;
+              uploadIsPreview = prevList.length > 0;
+            } else {
+              bundleItems = [...headChunks, ...(tailChunk ? [tailChunk] : [])];
+            }
+
+            const htBytes = encodeHeadTailBundle(bundleItems);
+            const htInit = await apiFetch<{ alreadyExists?: boolean; headKey: string; uploadUrl: string }>(
+              '/api/transfers/b2/headtail-init',
+              {
+                method: 'POST',
+                body: JSON.stringify({ deviceId, volumeKey, fileId: fId, headTailSize: htBytes.length }),
+              }
+            );
+            if (htInit.uploadUrl) {
+              const putResp = await fetch(htInit.uploadUrl, {
+                method: 'PUT',
+                headers: { 'Content-Type': 'application/octet-stream' },
+                body: new Uint8Array(htBytes),
+              });
+              if (!putResp.ok) throw new Error(`HeadTail PUT failed (${putResp.status})`);
+              await apiFetch('/api/transfers/b2/headtail-complete', {
+                method: 'POST',
+                body: JSON.stringify({
+                  deviceId,
+                  volumeKey,
+                  fileId: fId,
+                  headKey: htInit.headKey,
+                  headSize: htBytes.length,
+                  headChunkCount: uploadIsPreview ? bundleItems.length : headChunks.length,
+                  tailChunkIndex: uploadIsPreview ? -1 : (tailChunk?.index ?? -1),
+                  isPreview: uploadIsPreview,
+                  isPartialPreview: false,
+                }),
+              });
+            }
+          }
+        } catch {
+          // B2 head/tail cache is optional
+        }
+
+        if (probe.thumbnailBytes) {
+          try {
+            const encryptedThumb = await encryptThumbnail(vrk, probe.thumbnailBytes, fId);
+            await apiFetch('/api/files/thumbnail', {
+              method: 'POST',
+              body: JSON.stringify({ deviceId, volumeKey, entryId: fId, encryptedThumb }),
+            });
+          } catch {
+            // non-critical thumbnail failure
+          }
+        }
+      };
+
       if (!isOnline) {
         const plainBufAll = new Uint8Array(await job.file.arrayBuffer());
         const hashBuf = await crypto.subtle.digest('SHA-256', plainBufAll);
@@ -400,33 +484,23 @@ export const FilesPage: React.FC<Props> = ({
           .join('');
 
         const cipherParts: Uint8Array[] = [];
+        const headChunks: Array<{ index: number; bytes: Uint8Array }> = [];
+        let tailChunk: { index: number; bytes: Uint8Array } | null = null;
         let totalCipherLen = 0;
-        const useV2 = mimeCat === 'video';
-        if (useV2) {
-          let off = 0;
-          let idx = 0;
-          while (off < plainBufAll.length || (plainBufAll.length === 0 && idx === 0)) {
-            const end = Math.min(plainBufAll.length, off + V2_PLAIN_CHUNK_SIZE);
-            const ct = await encryptV2Chunk(fek, fileId, keyVersion, idx, plainBufAll.subarray(off, end));
-            cipherParts.push(ct);
-            totalCipherLen += ct.length;
-            off = end;
-            idx += 1;
-            if (plainBufAll.length === 0) break;
+        let off = 0;
+        let idx = 0;
+        while (off < plainBufAll.length || (plainBufAll.length === 0 && idx === 0)) {
+          const end = Math.min(plainBufAll.length, off + V2_PLAIN_CHUNK_SIZE);
+          const ct = await encryptV2Chunk(fek, fileId, keyVersion, idx, plainBufAll.subarray(off, end));
+          if (mimeCat === 'video') {
+            if (idx < 4) headChunks.push({ index: idx, bytes: ct });
+            else tailChunk = { index: idx, bytes: ct };
           }
-        } else {
-          let off = 0;
-          let idx = 0;
-          while (off < plainBufAll.length || (plainBufAll.length === 0 && idx === 0)) {
-            const end = Math.min(plainBufAll.length, off + plainChunkSize);
-            const isFinal = end >= plainBufAll.length;
-            const ct = stream.encryptChunk(plainBufAll.subarray(off, end), idx, isFinal);
-            cipherParts.push(ct);
-            totalCipherLen += ct.length;
-            off = end;
-            idx += 1;
-            if (plainBufAll.length === 0) break;
-          }
+          cipherParts.push(ct);
+          totalCipherLen += ct.length;
+          off = end;
+          idx += 1;
+          if (plainBufAll.length === 0) break;
         }
         const cipherBlob = new Blob(cipherParts as BlobPart[], { type: 'application/octet-stream' });
 
@@ -440,10 +514,10 @@ export const FilesPage: React.FC<Props> = ({
               volumeKey,
               fileId,
               parentId,
-              encryptionVersion: useV2 ? E2EE_VERSION_V2 : E2EE_VERSION,
+              encryptionVersion: E2EE_VERSION_V2,
               keyVersion,
               wrappedFek,
-              streamHeader: useV2 ? '' : stream.headerB64,
+              streamHeader: '',
               encryptedMeta,
               plainSize: job.file.size,
               encryptedSize: totalCipherLen,
@@ -467,8 +541,16 @@ export const FilesPage: React.FC<Props> = ({
           method: 'POST',
           body: JSON.stringify({}),
         });
+
+        if (mimeCat === 'video') {
+          await uploadVideoB2PreviewAndThumb(job.file, fileId, fek, headChunks, tailChunk);
+        } else {
+          await createEncryptedThumbIfImage(job.file, fileId);
+        }
+
         updateJob(job.id, { status: 'completed', offset: job.file.size, error: undefined });
         showToast(`${job.file.name} staged on ${jobResp.provider} for automatic delivery when online`, 'info');
+        loadFiles();
         return;
       }
 
@@ -567,81 +649,7 @@ export const FilesPage: React.FC<Props> = ({
           body: JSON.stringify({ transferId }),
         });
 
-        const probe = await probeVideoAndThumb(job.file);
-        try {
-          const b2Stat = await apiFetch<{ enabled: boolean }>('/api/transfers/b2/status');
-          if (b2Stat.enabled && headChunks.length > 0) {
-            const isSmall360 =
-              probe.height > 0 &&
-              probe.height <= 360 &&
-              probe.durationMs > 0 &&
-              probe.durationMs <= PREVIEW_CLIP_DURATION_MS;
-            let uploadIsPreview = false;
-            let bundleItems: Array<{ index: number; bytes: Uint8Array }>;
-            if (isSmall360) {
-              const prevList: Array<{ index: number; bytes: Uint8Array }> = [];
-              let pOff = 0;
-              let pIdx = 0;
-              while (pOff < job.file.size) {
-                const pEnd = Math.min(job.file.size, pOff + V2_PLAIN_CHUNK_SIZE);
-                const pPlain = new Uint8Array(await job.file.slice(pOff, pEnd).arrayBuffer());
-                const pCt = await encryptV2Chunk(fek, `prev_${fileId}`, keyVersion, pIdx, pPlain);
-                prevList.push({ index: pIdx, bytes: pCt });
-                pOff = pEnd;
-                pIdx += 1;
-              }
-              bundleItems = prevList;
-              uploadIsPreview = prevList.length > 0;
-            } else {
-              bundleItems = [...headChunks, ...(tailChunk ? [tailChunk] : [])];
-            }
-
-            const htBytes = encodeHeadTailBundle(bundleItems);
-            const htInit = await apiFetch<{ alreadyExists?: boolean; headKey: string; uploadUrl: string }>(
-              '/api/transfers/b2/headtail-init',
-              {
-                method: 'POST',
-                body: JSON.stringify({ deviceId, volumeKey, fileId, headTailSize: htBytes.length }),
-              }
-            );
-            if (htInit.uploadUrl) {
-              const putResp = await fetch(htInit.uploadUrl, {
-                method: 'PUT',
-                headers: { 'Content-Type': 'application/octet-stream' },
-                body: new Uint8Array(htBytes),
-              });
-              if (!putResp.ok) throw new Error(`HeadTail PUT failed (${putResp.status})`);
-              await apiFetch('/api/transfers/b2/headtail-complete', {
-                method: 'POST',
-                body: JSON.stringify({
-                  deviceId,
-                  volumeKey,
-                  fileId,
-                  headKey: htInit.headKey,
-                  headSize: htBytes.length,
-                  headChunkCount: uploadIsPreview ? bundleItems.length : headChunks.length,
-                  tailChunkIndex: uploadIsPreview ? -1 : (tailChunk?.index ?? -1),
-                  isPreview: uploadIsPreview,
-                  isPartialPreview: false,
-                }),
-              });
-            }
-          }
-        } catch {
-          // B2 head/tail cache is optional; Agent already holds 100% original .clde2
-        }
-
-        if (probe.thumbnailBytes) {
-          try {
-            const encryptedThumb = await encryptThumbnail(vrk, probe.thumbnailBytes, fileId);
-            await apiFetch('/api/files/thumbnail', {
-              method: 'POST',
-              body: JSON.stringify({ deviceId, volumeKey, entryId: fileId, encryptedThumb }),
-            });
-          } catch {
-            // non-critical thumbnail failure
-          }
-        }
+        await uploadVideoB2PreviewAndThumb(job.file, fileId, fek, headChunks, tailChunk);
 
         updateJob(job.id, { status: 'completed', offset: job.file.size, speedBps: 0 });
         showToast(`Encrypted & uploaded ${job.file.name} (e2ee-v2)`, 'ok');
@@ -649,8 +657,8 @@ export const FilesPage: React.FC<Props> = ({
         return;
       }
 
-      const numChunks = job.file.size === 0 ? 1 : Math.ceil(job.file.size / plainChunkSize);
-      const expectedCipherSize = job.file.size + numChunks * SECRETSTREAM_ABYTES;
+      const numChunks = job.file.size === 0 ? 1 : Math.ceil(job.file.size / V2_PLAIN_CHUNK_SIZE);
+      const expectedCipherSize = job.file.size + numChunks * V2_OVERHEAD_BYTES;
 
       if (!transferId) {
         const initRes = await apiFetch<{ transferId: string; offset: number; chunkSize: number }>(
@@ -662,19 +670,21 @@ export const FilesPage: React.FC<Props> = ({
               volumeKey,
               fileId,
               parentId,
-              encryptionVersion: E2EE_VERSION,
+              encryptionVersion: E2EE_VERSION_V2,
               wrappedFek,
-              streamHeader: stream.headerB64,
+              streamHeader: '',
               encryptedMeta,
               keyVersion,
               totalSize: expectedCipherSize,
+              plainSize: job.file.size,
+              chunkSize: V2_PLAIN_CHUNK_SIZE,
             }),
           }
         );
         transferId = initRes.transferId;
         plainOffset = 0;
         chunkIndex = 0;
-        updateJob(job.id, { transferId, offset: 0, chunkSize: plainChunkSize });
+        updateJob(job.id, { transferId, offset: 0, chunkSize: V2_PLAIN_CHUNK_SIZE });
       }
 
       let cipherOffset = 0;
@@ -684,10 +694,9 @@ export const FilesPage: React.FC<Props> = ({
           return;
         }
 
-        const end = Math.min(job.file.size, plainOffset + plainChunkSize);
-        const isFinal = end >= job.file.size;
+        const end = Math.min(job.file.size, plainOffset + V2_PLAIN_CHUNK_SIZE);
         const plainBuf = new Uint8Array(await job.file.slice(plainOffset, end).arrayBuffer());
-        const cipherBytes = stream.encryptChunk(plainBuf, chunkIndex, isFinal);
+        const cipherBytes = await encryptV2Chunk(fek, fileId, keyVersion, chunkIndex, plainBuf);
         const t0 = performance.now();
 
         let attempts = 0;
@@ -757,7 +766,7 @@ export const FilesPage: React.FC<Props> = ({
   };
 
   const handleUpload = async (files: FileList | null, skipExisting = true) => {
-    if (!files || files.length === 0 || !deviceId || !isOnline) return;
+    if (!files || files.length === 0 || !deviceId) return;
     setError('');
     const existingMap = new Map(entries.filter((e) => !e.isDir).map((e) => [e.name, e.size]));
     const seenBatch = new Set<string>();
@@ -982,10 +991,10 @@ export const FilesPage: React.FC<Props> = ({
 
       const mime = isVideoPreview(entry) ? inferVideoMime(entry.name) : 'application/octet-stream';
 
-      // Fallback to direct Agent download if B2 is not configured or file has no B2 head/tail cache
+      // Fallback to direct Agent download whenever B2 stream-plan is unavailable (404/503/507/403/etc.)
       if (!planResp.ok) {
         const errJson = await planResp.json().catch(() => ({}));
-        if (planResp.status === 404 || (planResp.status === 503 && errJson.code === 'B2_NOT_CONFIGURED')) {
+        if (planResp.status !== 401) {
           if (!entry.wrappedFek) throw new Error('Missing wrapped FEK for e2ee-v2 file');
           const dlQs = new URLSearchParams({ deviceId, volumeKey, fileId: entry.entryId });
           const dlResp = await fetch(`/api/transfers/download?${dlQs.toString()}`, { credentials: 'include' });

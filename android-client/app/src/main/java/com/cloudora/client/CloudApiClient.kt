@@ -1022,12 +1022,10 @@ object CloudApiClient {
         val wrappedFek = com.cloudora.client.crypto.E2eeCrypto.wrapFileKey(vrk, fek, fileId, keyVersion)
 
         fun stageUriOffline(): UploadOutcome {
-            val useV2 = mimeCat == "video"
             val baos = java.io.ByteArrayOutputStream()
-            val plainBuf = ByteArray(
-                if (useV2) com.cloudora.client.crypto.E2eeCrypto.V2_PLAIN_CHUNK_SIZE
-                else com.cloudora.client.crypto.E2eeCrypto.PLAIN_CHUNK_SIZE
-            )
+            val plainBuf = ByteArray(com.cloudora.client.crypto.E2eeCrypto.V2_PLAIN_CHUNK_SIZE)
+            val headChunks = mutableListOf<Pair<Int, ByteArray>>()
+            var tailChunk: Pair<Int, ByteArray>? = null
             context.contentResolver.openInputStream(sourceUri)?.use { input ->
                 var plainOff = 0L
                 var cIdx = 0
@@ -1039,18 +1037,16 @@ object CloudApiClient {
                         readTotal += n
                     }
                     if (readTotal <= 0 && cIdx > 0) break
-                    val isFinal = (plainOff + readTotal) >= resolvedTotalSize
-                    val ct = if (useV2) {
-                        com.cloudora.client.crypto.E2eeCrypto.encryptV2Chunk(
-                            fek = fek,
-                            fileId = fileId,
-                            keyVersion = keyVersion,
-                            chunkIndex = cIdx,
-                            plain = plainBuf,
-                            plainLen = readTotal,
-                        )
-                    } else {
-                        encStream.encryptChunk(plainBuf, readTotal, cIdx, isFinal)
+                    val ct = com.cloudora.client.crypto.E2eeCrypto.encryptV2Chunk(
+                        fek = fek,
+                        fileId = fileId,
+                        keyVersion = keyVersion,
+                        chunkIndex = cIdx,
+                        plain = plainBuf,
+                        plainLen = readTotal,
+                    )
+                    if (mimeCat == "video") {
+                        if (cIdx < 4) headChunks.add(cIdx to ct) else tailChunk = cIdx to ct
                     }
                     baos.write(ct)
                     plainOff += readTotal
@@ -1066,16 +1062,84 @@ object CloudApiClient {
                 volumeKey = cleanVolume,
                 fileId = fileId,
                 parentId = parentId,
-                encryptionVersion = if (useV2) com.cloudora.client.crypto.E2eeCrypto.E2EE_VERSION_V2 else com.cloudora.client.crypto.E2eeCrypto.E2EE_VERSION,
+                encryptionVersion = com.cloudora.client.crypto.E2eeCrypto.E2EE_VERSION_V2,
                 keyVersion = keyVersion,
                 wrappedFek = wrappedFek,
-                streamHeader = if (useV2) "" else encStream.headerB64,
+                streamHeader = "",
                 encryptedMeta = encryptedMeta,
                 plainSize = resolvedTotalSize,
                 plainSha256 = fileSha256,
                 mimeCategory = mimeCat,
                 cipherBytes = baos.toByteArray(),
             ).getOrThrow()
+
+            if (mimeCat == "image" || mimeCat == "video") {
+                runCatching {
+                    uploadEncryptedMediaThumbnail(context, base, cookie, deviceId, cleanVolume, fileId, sourceUri, vrk, isVideo = mimeCat == "video")
+                }
+            }
+            if (mimeCat == "video" && headChunks.isNotEmpty()) {
+                runCatching {
+                    val items = mutableListOf<Pair<Int, ByteArray>>().apply {
+                        addAll(headChunks)
+                        tailChunk?.let { add(it) }
+                    }
+                    val htBaos = java.io.ByteArrayOutputStream()
+                    val dos = java.io.DataOutputStream(htBaos)
+                    dos.writeInt(items.size)
+                    for ((idx, bytes) in items) {
+                        dos.writeInt(idx)
+                        dos.writeInt(bytes.size)
+                        dos.write(bytes)
+                    }
+                    dos.flush()
+                    val htBytes = htBaos.toByteArray()
+                    val htInitReq = Request.Builder()
+                        .url("$base/api/transfers/b2/headtail-init")
+                        .header("Cookie", cookie)
+                        .post(
+                            JSONObject().apply {
+                                put("deviceId", deviceId)
+                                put("volumeKey", cleanVolume)
+                                put("fileId", fileId)
+                                put("headTailSize", htBytes.size)
+                            }.toString().toRequestBody("application/json".toMediaType())
+                        )
+                        .build()
+                    val (headKey, headPutUrl) = http.newCall(htInitReq).execute().use { resp ->
+                        val j = JSONObject(resp.body?.string() ?: "{}")
+                        if (!resp.isSuccessful) throw IllegalStateException(j.optString("error", "HeadTail init failed"))
+                        j.getString("headKey") to j.optString("uploadUrl", "")
+                    }
+                    if (headPutUrl.isNotBlank()) {
+                        val putHtReq = Request.Builder()
+                            .url(headPutUrl)
+                            .put(htBytes.toRequestBody("application/octet-stream".toMediaType()))
+                            .build()
+                        streamHttp.newCall(putHtReq).execute().use { resp ->
+                            if (!resp.isSuccessful) throw IllegalStateException("HeadTail PUT failed (${resp.code})")
+                        }
+                        val htCompReq = Request.Builder()
+                            .url("$base/api/transfers/b2/headtail-complete")
+                            .header("Cookie", cookie)
+                            .post(
+                                JSONObject().apply {
+                                    put("deviceId", deviceId)
+                                    put("volumeKey", cleanVolume)
+                                    put("fileId", fileId)
+                                    put("headKey", headKey)
+                                    put("headSize", htBytes.size)
+                                    put("headChunkCount", headChunks.size)
+                                    put("tailChunkIndex", tailChunk?.first ?: -1)
+                                    put("isPreview", false)
+                                    put("isPartialPreview", false)
+                                }.toString().toRequestBody("application/json".toMediaType())
+                            )
+                            .build()
+                        http.newCall(htCompReq).execute().close()
+                    }
+                }
+            }
             onProgress(resolvedTotalSize, resolvedTotalSize)
             return UploadOutcome(resumedFromBytes = 0L, sha256 = fileSha256)
         }
@@ -1334,8 +1398,8 @@ object CloudApiClient {
             )
         }
 
-        val numChunks = if (resolvedTotalSize == 0L) 1L else (resolvedTotalSize + com.cloudora.client.crypto.E2eeCrypto.PLAIN_CHUNK_SIZE - 1) / com.cloudora.client.crypto.E2eeCrypto.PLAIN_CHUNK_SIZE
-        val expectedCipherSize = resolvedTotalSize + numChunks * com.cloudora.client.crypto.E2eeCrypto.SECRETSTREAM_ABYTES
+        val numChunks = if (resolvedTotalSize == 0L) 1L else (resolvedTotalSize + com.cloudora.client.crypto.E2eeCrypto.V2_PLAIN_CHUNK_SIZE - 1) / com.cloudora.client.crypto.E2eeCrypto.V2_PLAIN_CHUNK_SIZE
+        val expectedCipherSize = resolvedTotalSize + numChunks * com.cloudora.client.crypto.E2eeCrypto.V2_OVERHEAD_BYTES
 
         val transferKey = prefs?.buildTransferKey(
             deviceId = deviceId,
@@ -1358,12 +1422,14 @@ object CloudApiClient {
                 put("volumeKey", cleanVolume)
                 put("fileId", fileId)
                 put("parentId", parentId)
-                put("encryptionVersion", com.cloudora.client.crypto.E2eeCrypto.E2EE_VERSION)
+                put("encryptionVersion", com.cloudora.client.crypto.E2eeCrypto.E2EE_VERSION_V2)
                 put("wrappedFek", wrappedFek)
-                put("streamHeader", encStream.headerB64)
+                put("streamHeader", "")
                 put("encryptedMeta", encryptedMeta)
                 put("keyVersion", keyVersion)
                 put("totalSize", expectedCipherSize)
+                put("plainSize", resolvedTotalSize)
+                put("chunkSize", com.cloudora.client.crypto.E2eeCrypto.V2_PLAIN_CHUNK_SIZE)
                 if (usePending != null) {
                     put("transferId", usePending.transferId)
                     put("resume", true)
@@ -1406,7 +1472,7 @@ object CloudApiClient {
 
         onProgress(0L, resolvedTotalSize)
 
-        val buffer = ByteArray(com.cloudora.client.crypto.E2eeCrypto.PLAIN_CHUNK_SIZE)
+        val buffer = ByteArray(com.cloudora.client.crypto.E2eeCrypto.V2_PLAIN_CHUNK_SIZE)
         var uploadedBytes = 0L
         context.contentResolver.openInputStream(sourceUri)?.use { input ->
             var plainOffset = 0L
@@ -1419,9 +1485,15 @@ object CloudApiClient {
                     if (n < 0) break
                     readTotal += n
                 }
-                if (readTotal <= 0) break
-                val isFinal = (plainOffset + readTotal) >= resolvedTotalSize
-                val cipherBytes = encStream.encryptChunk(buffer, readTotal, chunkIdx, isFinal)
+                if (readTotal <= 0 && chunkIdx > 0) break
+                val cipherBytes = com.cloudora.client.crypto.E2eeCrypto.encryptV2Chunk(
+                    fek = fek,
+                    fileId = fileId,
+                    keyVersion = keyVersion,
+                    chunkIndex = chunkIdx,
+                    plain = buffer,
+                    plainLen = readTotal,
+                )
 
                 val chunkUrl = "$base/api/transfers/upload/chunk?transferId=${enc(transferId)}&offset=$offset&chunkIndex=$chunkIdx"
                 val chunkReq = Request.Builder()
@@ -1469,6 +1541,7 @@ object CloudApiClient {
                 }
                 val effectiveTotal = maxOf(resolvedTotalSize, uploadedBytes)
                 onProgress(uploadedBytes, effectiveTotal)
+                if (resolvedTotalSize == 0L || readTotal <= 0) break
             }
         } ?: throw IllegalStateException("Cannot read selected file")
 

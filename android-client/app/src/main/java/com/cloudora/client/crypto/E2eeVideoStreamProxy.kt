@@ -135,14 +135,7 @@ class E2eeVideoStreamProxy(
                 val planOrNull = if (isVideoEntry && encryptionVersion == E2eeCrypto.E2EE_VERSION_V2 && entryId.isNotBlank()) {
                     runCatching {
                         CloudApiClient.fetchB2StreamPlan(serverUrl, cookie, deviceId, volumeKey.ifBlank { "internal" }, entryId, quality = quality)
-                    }.getOrElse { err ->
-                        val msg = err.message.orEmpty()
-                        if (msg.contains("404") || msg.contains("not found", ignoreCase = true) || msg.contains("B2_NOT_CONFIGURED", ignoreCase = true)) {
-                            null
-                        } else {
-                            throw err
-                        }
-                    }
+                    }.getOrNull()
                 } else null
                 if (planOrNull != null) {
                     val vrk = E2eeCrypto.activeVrk ?: throw IllegalStateException("Vault is locked")

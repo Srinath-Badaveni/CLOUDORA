@@ -61,7 +61,7 @@ object CloudApiClient {
         .protocols(listOf(okhttp3.Protocol.HTTP_1_1))
         .connectTimeout(25, TimeUnit.SECONDS)
         .readTimeout(180, TimeUnit.SECONDS)
-        .writeTimeout(90, TimeUnit.SECONDS)
+        .writeTimeout(180, TimeUnit.SECONDS)
         .retryOnConnectionFailure(true)
         .build()
 
@@ -1635,10 +1635,13 @@ object CloudApiClient {
         }
         val putReq = Request.Builder()
             .url(uploadUrl)
+            .header("Connection", "close")
             .put(cipherBytes.toRequestBody("application/octet-stream".toMediaType()))
             .build()
-        streamHttp.newCall(putReq).execute().use { resp ->
-            if (!resp.isSuccessful) throw IllegalStateException("Staging upload failed (${resp.code})")
+        withNetworkRetry(maxAttempts = 3) {
+            streamHttp.newCall(putReq).execute().use { resp ->
+                if (!resp.isSuccessful) throw IllegalStateException("Staging upload failed (${resp.code})")
+            }
         }
         val stagedReq = Request.Builder()
             .url("$base/api/delivery/jobs/$jobId/staged")

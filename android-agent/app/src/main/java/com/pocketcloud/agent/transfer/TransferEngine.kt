@@ -958,8 +958,10 @@ class TransferEngine(
             ?: throw IllegalStateException("Cannot create staging temp file")
 
         val client = okhttp3.OkHttpClient.Builder()
+            .protocols(listOf(okhttp3.Protocol.HTTP_1_1))
             .connectTimeout(30, java.util.concurrent.TimeUnit.SECONDS)
             .readTimeout(180, java.util.concurrent.TimeUnit.SECONDS)
+            .retryOnConnectionFailure(true)
             .build()
 
         var received = 0L
@@ -976,25 +978,42 @@ class TransferEngine(
         )
 
         try {
-            val req = okhttp3.Request.Builder().url(downloadUrl).get().build()
-            client.newCall(req).execute().use { resp ->
-                if (!resp.isSuccessful) {
-                    throw IllegalStateException("Staging download failed (${resp.code})")
-                }
-                val body = resp.body ?: throw IllegalStateException("Empty staging response")
-                val buf = ByteArray(64 * 1024)
-                adapter.openOutputStream(tempCipherDoc, append = false).use { out ->
-                    body.byteStream().use { input ->
-                        while (true) {
-                            val n = input.read(buf)
-                            if (n < 0) break
-                            out.write(buf, 0, n)
-                            received += n
+            val req = okhttp3.Request.Builder()
+                .url(downloadUrl)
+                .header("Connection", "close")
+                .get()
+                .build()
+            var lastIoErr: java.io.IOException? = null
+            var downloaded = false
+            for (attempt in 0..2) {
+                received = 0L
+                try {
+                    client.newCall(req).execute().use { resp ->
+                        if (!resp.isSuccessful) {
+                            throw IllegalStateException("Staging download failed (${resp.code})")
                         }
-                        out.flush()
+                        val body = resp.body ?: throw IllegalStateException("Empty staging response")
+                        val buf = ByteArray(64 * 1024)
+                        adapter.openOutputStream(tempCipherDoc, append = false).use { out ->
+                            body.byteStream().use { input ->
+                                while (true) {
+                                    val n = input.read(buf)
+                                    if (n < 0) break
+                                    out.write(buf, 0, n)
+                                    received += n
+                                }
+                                out.flush()
+                            }
+                        }
                     }
+                    downloaded = true
+                    break
+                } catch (e: java.io.IOException) {
+                    lastIoErr = e
+                    if (attempt < 2) Thread.sleep(1000L * (attempt + 1))
                 }
             }
+            if (!downloaded) throw lastIoErr ?: java.io.IOException("Staging download failed")
 
             val vrk = resolveVrk()
             if (vrk != null && wrappedFek.isNotBlank() && encryptedMeta.isNotBlank()) {

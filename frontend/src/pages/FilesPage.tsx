@@ -982,10 +982,10 @@ export const FilesPage: React.FC<Props> = ({
 
       const mime = isVideoPreview(entry) ? inferVideoMime(entry.name) : 'application/octet-stream';
 
-      // Fallback to direct Agent download if B2 is not configured
+      // Fallback to direct Agent download if B2 is not configured or file has no B2 head/tail cache
       if (!planResp.ok) {
         const errJson = await planResp.json().catch(() => ({}));
-        if (planResp.status === 503 && errJson.code === 'B2_NOT_CONFIGURED') {
+        if (planResp.status === 404 || (planResp.status === 503 && errJson.code === 'B2_NOT_CONFIGURED')) {
           if (!entry.wrappedFek) throw new Error('Missing wrapped FEK for e2ee-v2 file');
           const dlQs = new URLSearchParams({ deviceId, volumeKey, fileId: entry.entryId });
           const dlResp = await fetch(`/api/transfers/download?${dlQs.toString()}`, { credentials: 'include' });
@@ -1114,10 +1114,10 @@ export const FilesPage: React.FC<Props> = ({
         }
         return { blob: await resp.blob(), isPartialPreview: false };
       }
-      if (entry.encryptionVersion === 'e2ee-v2') {
+      if (entry.encryptionVersion === 'e2ee-v2' && isVideoPreview(entry)) {
         return fetchAndDecryptV2Entry(entry, quality, mode);
       }
-      if (!vrk || !entry.entryId || !entry.wrappedFek || !entry.streamHeader) {
+      if (!vrk || !entry.entryId || !entry.wrappedFek || (entry.encryptionVersion === 'e2ee-v1' && !entry.streamHeader)) {
         throw new Error('Vault locked or missing E2EE key envelope');
       }
       const qs = new URLSearchParams({
@@ -1136,7 +1136,7 @@ export const FilesPage: React.FC<Props> = ({
       const serverE2ee = resp.headers.get('X-Cloudora-E2EE');
       const plainParts: BlobPart[] = [];
 
-      if (serverE2ee === 'e2ee-v2') {
+      if (serverE2ee === 'e2ee-v2' || entry.encryptionVersion === 'e2ee-v2') {
         const v2ChunkMax = V2_PLAIN_CHUNK_SIZE + V2_OVERHEAD_BYTES;
         let offset = 0;
         let chunkIndex = 0;
@@ -1148,7 +1148,7 @@ export const FilesPage: React.FC<Props> = ({
           chunkIndex += 1;
         }
       } else {
-        const stream = await createDecryptStream(fek, entry.streamHeader, entry.entryId, keyVer);
+        const stream = await createDecryptStream(fek, entry.streamHeader || '', entry.entryId, keyVer);
         const cipherChunkMax = PLAIN_CHUNK_SIZE + SECRETSTREAM_ABYTES;
         let offset = 0;
         let chunkIndex = 0;

@@ -129,10 +129,24 @@ class E2eeVideoStreamProxy(
                 val encPath = URLEncoder.encode(path, "UTF-8")
                 val encEntryId = URLEncoder.encode(entryId, "UTF-8")
 
-                // Hybrid e2ee-v2 mode: Head+Tail (~5 MB) from B2 + middle chunks staged by Redmi Agent -> B2
-                if (encryptionVersion == E2eeCrypto.E2EE_VERSION_V2 && entryId.isNotBlank()) {
+                // Hybrid e2ee-v2 mode (videos only): Head+Tail (~5 MB) from B2 + middle chunks staged by Redmi Agent -> B2
+                val extLower = path.substringAfterLast('.', "").lowercase()
+                val isVideoEntry = extLower in setOf("mp4", "mkv", "mov", "avi", "webm", "3gp", "m4v")
+                val planOrNull = if (isVideoEntry && encryptionVersion == E2eeCrypto.E2EE_VERSION_V2 && entryId.isNotBlank()) {
+                    runCatching {
+                        CloudApiClient.fetchB2StreamPlan(serverUrl, cookie, deviceId, volumeKey.ifBlank { "internal" }, entryId, quality = quality)
+                    }.getOrElse { err ->
+                        val msg = err.message.orEmpty()
+                        if (msg.contains("404") || msg.contains("not found", ignoreCase = true) || msg.contains("B2_NOT_CONFIGURED", ignoreCase = true)) {
+                            null
+                        } else {
+                            throw err
+                        }
+                    }
+                } else null
+                if (planOrNull != null) {
                     val vrk = E2eeCrypto.activeVrk ?: throw IllegalStateException("Vault is locked")
-                    val plan = CloudApiClient.fetchB2StreamPlan(serverUrl, cookie, deviceId, volumeKey.ifBlank { "internal" }, entryId, quality = quality)
+                    val plan = planOrNull
                     b2KeyVersion = plan.optInt("keyVersion", 1)
                     val isPreview = plan.optBoolean("isPreview", false)
                     partialPreview.set(isPreview && plan.optBoolean("isPartialPreview", false))

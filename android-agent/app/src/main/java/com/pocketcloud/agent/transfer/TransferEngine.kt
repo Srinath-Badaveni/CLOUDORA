@@ -422,6 +422,9 @@ class TransferEngine(
                         put("length", readTotal)
                         put("totalSize", totalSize)
                         put("chunkSha256", chunkSha)
+                        if (outbound.encryptionVersion.isNotBlank()) {
+                            put("encryptionVersion", outbound.encryptionVersion)
+                        }
                     }
 
                     val frame = Protocol.encodeBinaryFrame(header, slice, readTotal)
@@ -812,6 +815,7 @@ class TransferEngine(
         val totalSize: Long,
         val inputStream: java.io.InputStream,
         val cleanupTempFile: File? = null,
+        val encryptionVersion: String = "",
     )
 
     private fun indexFile(): File = File(context.filesDir, "cloudora_plain_index.json")
@@ -894,6 +898,7 @@ class TransferEngine(
             totalSize = outEnc.length(),
             inputStream = FileInputStream(outEnc),
             cleanupTempFile = outEnc,
+            encryptionVersion = "e2ee-v2",
         )
     }
 

@@ -369,7 +369,8 @@ export async function streamFileFromDevice({
           }
           res.setHeader('X-Content-Type-Options', 'nosniff');
           if (e2eeMeta) {
-            res.setHeader('X-Cloudora-E2EE', 'e2ee-v1');
+            const effectiveE2ee = header.encryptionVersion || e2eeMeta.encryptionVersion || 'e2ee-v1';
+            res.setHeader('X-Cloudora-E2EE', effectiveE2ee);
             res.setHeader('X-Cloudora-File-Id', e2eeMeta.fileId || '');
             res.setHeader('X-Cloudora-Wrapped-Fek', e2eeMeta.wrappedFek || '');
             res.setHeader('X-Cloudora-Stream-Header', e2eeMeta.streamHeader || '');
@@ -512,11 +513,12 @@ router.get('/download', requireAuth, async (req, res) => {
     const cached = await cacheCol.findOne({ id: `${deviceId}:${volumeKey}:${fileId}` });
     if (cached) {
       storagePath = cached.relative_path || `.cloudora-vault/${fileId}.clde`;
-      if (cached.encryption_version === 'e2ee-v1') {
+      if (cached.encryption_version === 'e2ee-v1' || cached.encryption_version === 'e2ee-v2') {
         e2eeMeta = {
+          encryptionVersion: cached.encryption_version,
           fileId: cached.entry_id,
           wrappedFek: cached.wrapped_fek,
-          streamHeader: cached.stream_header,
+          streamHeader: cached.stream_header || '',
           keyVersion: cached.key_version || 1,
         };
       }
@@ -974,10 +976,14 @@ router.post('/upload/finish', requireAuth, async (req, res) => {
           plain_size: Number(tr.plain_size || completeAck.size || tr.total_size),
           chunk_size: Number(tr.chunk_size || 0),
           modified_at: now,
-          encryption_version: tr.encryption_version || 'e2ee-v1',
+          encryption_version: String(completeAck.relativePath || '').startsWith('.cloudora-vault/')
+            ? (tr.encryption_version || 'e2ee-v1')
+            : 'e2ee-v2',
           key_version: tr.key_version || 1,
           wrapped_fek: tr.wrapped_fek,
-          stream_header: tr.stream_header || '',
+          stream_header: String(completeAck.relativePath || '').startsWith('.cloudora-vault/')
+            ? (tr.stream_header || '')
+            : '',
           encrypted_meta: tr.encrypted_meta,
           cached_at: now,
         },

@@ -471,10 +471,14 @@ router.post('/jobs/:id/ack', requireAuthOrAgentDevice, async (req, res) => {
             size: Number(job.encrypted_size || job.plain_size || 0),
             plain_size: Number(job.plain_size || 0),
             modified_at: now,
-            encryption_version: job.encryption_version || 'e2ee-v2',
+            encryption_version: String(localPath || '').startsWith('.cloudora-vault/')
+              ? (job.encryption_version || 'e2ee-v2')
+              : 'e2ee-v2',
             key_version: Number(job.key_version || 1),
             wrapped_fek: job.wrapped_fek || '',
-            stream_header: job.stream_header || '',
+            stream_header: String(localPath || '').startsWith('.cloudora-vault/')
+              ? (job.stream_header || '')
+              : '',
             encrypted_meta: job.encrypted_meta,
             cached_at: now,
           },

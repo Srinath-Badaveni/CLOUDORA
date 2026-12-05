@@ -1133,22 +1133,36 @@ export const FilesPage: React.FC<Props> = ({
       const cipherBytes = new Uint8Array(await resp.arrayBuffer());
       const keyVer = entry.keyVersion || 1;
       const fek = await unwrapFileKey(vrk, entry.wrappedFek, entry.entryId, keyVer);
-      const stream = await createDecryptStream(fek, entry.streamHeader, entry.entryId, keyVer);
-
-      const cipherChunkMax = PLAIN_CHUNK_SIZE + SECRETSTREAM_ABYTES;
+      const serverE2ee = resp.headers.get('X-Cloudora-E2EE');
       const plainParts: BlobPart[] = [];
-      let offset = 0;
-      let chunkIndex = 0;
-      while (offset < cipherBytes.length) {
-        const end = Math.min(cipherBytes.length, offset + cipherChunkMax);
-        const slice = cipherBytes.subarray(offset, end);
-        const { plaintext } = stream.decryptChunk(slice, chunkIndex);
-        plainParts.push(new Uint8Array(plaintext));
-        offset = end;
-        chunkIndex += 1;
-      }
-      if (!stream.isFinalized()) {
-        throw new Error('Ciphertext truncated: missing authenticated TAG_FINAL');
+
+      if (serverE2ee === 'e2ee-v2') {
+        const v2ChunkMax = V2_PLAIN_CHUNK_SIZE + V2_OVERHEAD_BYTES;
+        let offset = 0;
+        let chunkIndex = 0;
+        while (offset < cipherBytes.length) {
+          const end = Math.min(cipherBytes.length, offset + v2ChunkMax);
+          const pt = await decryptV2Chunk(fek, entry.entryId, keyVer, chunkIndex, cipherBytes.subarray(offset, end));
+          plainParts.push(new Uint8Array(pt));
+          offset = end;
+          chunkIndex += 1;
+        }
+      } else {
+        const stream = await createDecryptStream(fek, entry.streamHeader, entry.entryId, keyVer);
+        const cipherChunkMax = PLAIN_CHUNK_SIZE + SECRETSTREAM_ABYTES;
+        let offset = 0;
+        let chunkIndex = 0;
+        while (offset < cipherBytes.length) {
+          const end = Math.min(cipherBytes.length, offset + cipherChunkMax);
+          const slice = cipherBytes.subarray(offset, end);
+          const { plaintext } = stream.decryptChunk(slice, chunkIndex);
+          plainParts.push(new Uint8Array(plaintext));
+          offset = end;
+          chunkIndex += 1;
+        }
+        if (!stream.isFinalized()) {
+          throw new Error('Ciphertext truncated: missing authenticated TAG_FINAL');
+        }
       }
       const mime =
         entry.mimeCategory === 'image'

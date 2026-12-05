@@ -526,7 +526,7 @@ class E2eeVideoStreamProxy(
                     FileOutputStream(file).use { fos ->
                         if (isV2 && wrappedFek.isNotBlank()) {
                             val vrk = E2eeCrypto.activeVrk ?: throw IllegalStateException("Vault is locked")
-                            val fek = E2eeCrypto.unwrapFileKey(vrk, wrappedFek, fId, keyVersion)
+                            val fek = E2eeCrypto.unwrapFekBytes(vrk, wrappedFek, fId, keyVersion)
                             try {
                                 val buf = ByteArray(E2eeCrypto.V2_PLAIN_CHUNK_SIZE + E2eeCrypto.V2_OVERHEAD_BYTES)
                                 var chunkIdx = 0

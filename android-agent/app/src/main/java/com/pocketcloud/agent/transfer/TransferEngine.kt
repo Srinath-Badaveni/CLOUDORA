@@ -422,8 +422,8 @@ class TransferEngine(
                         put("length", readTotal)
                         put("totalSize", totalSize)
                         put("chunkSha256", chunkSha)
-                        if (outbound.encryptionVersion.isNotBlank()) {
-                            put("encryptionVersion", outbound.encryptionVersion)
+                        if (resolved.encryptionVersion.isNotBlank()) {
+                            put("encryptionVersion", resolved.encryptionVersion)
                         }
                     }
 

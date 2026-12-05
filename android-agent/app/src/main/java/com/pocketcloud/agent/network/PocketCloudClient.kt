@@ -601,6 +601,7 @@ class PocketCloudClient(
                             deviceId = creds.deviceId,
                             volumeKey = msg.getString("volumeKey"),
                             relPath = msg.getString("path"),
+                            fileId = msg.optString("fileId", ""),
                             chunkSize = msg.optInt("chunkSize", 4 * 1024 * 1024),
                             ws = ws,
                         )

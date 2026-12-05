@@ -477,6 +477,7 @@ export async function streamFileFromDevice({
         transferId,
         volumeKey,
         path: relPath,
+        fileId: fileId || '',
         offset: 0,
         chunkSize: CHUNK_SIZE,
       },

@@ -834,6 +834,23 @@ class TransferEngine(
         )
     }
 
+    private fun moveTempDocToTarget(
+        adapter: SafStorageAdapter,
+        tempDoc: androidx.documentfile.provider.DocumentFile,
+        targetDir: androidx.documentfile.provider.DocumentFile,
+        finalName: String,
+        mimeType: String,
+    ) {
+        val finalDoc = targetDir.createFile(mimeType, finalName)
+            ?: throw IllegalStateException("Cannot create final file $finalName")
+        context.contentResolver.openInputStream(tempDoc.uri)?.use { input ->
+            adapter.openOutputStream(finalDoc, append = false).use { output ->
+                input.copyTo(output, bufferSize = 64 * 1024)
+            }
+        } ?: throw IllegalStateException("Failed to finalize file from temp document")
+        runCatching { tempDoc.delete() }
+    }
+
     private fun categoryFolderFor(mimeCategory: String): String = when (mimeCategory.lowercase()) {
         "image", "photo" -> "cloudora/Photos"
         "video" -> "cloudora/Videos"
@@ -953,7 +970,7 @@ class TransferEngine(
                     val mime = MimeTypeMap.getSingleton().getMimeTypeFromExtension(ext) ?: "application/octet-stream"
                     val destDir = adapter.resolveDirectory(targetFolder)
                     destDir.findFile(originalName)?.delete()
-                    adapter.moveTempToTarget(tempPlainDoc, destDir, originalName, mime)
+                    moveTempDocToTarget(adapter, tempPlainDoc, destDir, originalName, mime)
                     tempCipherDoc.delete()
 
                     val finalRelPath = "$targetFolder/$originalName"
@@ -980,7 +997,7 @@ class TransferEngine(
                 val vaultName = "${PathSanitizer.sanitizeName(fileId)}.$ext"
                 val vaultDir = adapter.resolveDirectory(".cloudora-vault")
                 vaultDir.findFile(vaultName)?.delete()
-                adapter.moveTempToTarget(tempCipherDoc, vaultDir, vaultName, "application/octet-stream")
+                moveTempDocToTarget(adapter, tempCipherDoc, vaultDir, vaultName, "application/octet-stream")
                 upsertRecord(
                     TransferRecordUi(
                         transferId = jobId,

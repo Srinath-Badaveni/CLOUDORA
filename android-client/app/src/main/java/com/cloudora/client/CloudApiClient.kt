@@ -702,46 +702,8 @@ object CloudApiClient {
         entryId: String = "",
         encryptionVersion: String = "legacy",
     ): Result<ByteArray> {
-        if (encryptionVersion == "e2ee-v2" && entryId.isNotBlank()) {
-            return runCatching {
-                val vrk = com.cloudora.client.crypto.E2eeCrypto.activeVrk
-                    ?: throw IllegalStateException("E2EE Vault locked: unlock your vault to preview")
-                val info = fetchB2DownloadInfo(serverUrl, cookie, deviceId, volumeKey, entryId)
-                val dlUrl = info.getString("downloadUrl")
-                val wrappedFek = info.getString("wrappedFek")
-                val kVer = info.optInt("keyVersion", 1)
-                val fek = com.cloudora.client.crypto.E2eeCrypto.unwrapFekBytes(vrk, wrappedFek, entryId, kVer)
-                try {
-                    val req = Request.Builder().url(dlUrl).get().build()
-                    streamHttp.newCall(req).execute().use { resp ->
-                        if (!resp.isSuccessful) throw IllegalStateException("B2 preview failed (${resp.code})")
-                        val body = resp.body ?: throw IllegalStateException("Empty B2 body")
-                        val out = java.io.ByteArrayOutputStream()
-                        val buf = ByteArray(com.cloudora.client.crypto.E2eeCrypto.V2_CIPHER_CHUNK_SIZE)
-                        var idx = 0
-                        body.byteStream().use { input ->
-                            while (true) {
-                                var readTotal = 0
-                                while (readTotal < buf.size) {
-                                    val n = input.read(buf, readTotal, buf.size - readTotal)
-                                    if (n < 0) break
-                                    readTotal += n
-                                }
-                                if (readTotal <= 0) break
-                                val plain = com.cloudora.client.crypto.E2eeCrypto.decryptV2Chunk(fek, entryId, kVer, idx, buf, readTotal)
-                                out.write(plain)
-                                idx++
-                            }
-                        }
-                        out.toByteArray()
-                    }
-                } finally {
-                    fek.fill(0)
-                }
-            }
-        }
         val base = serverUrl.trim().trimEnd('/')
-        val url = if (encryptionVersion == "e2ee-v1" && entryId.isNotBlank()) {
+        val url = if (encryptionVersion in setOf("e2ee-v1", "e2ee-v2") && entryId.isNotBlank()) {
             "$base/api/transfers/download?deviceId=${enc(deviceId)}&volumeKey=${enc(volumeKey)}&fileId=${enc(entryId)}"
         } else {
             "$base/api/transfers/download?deviceId=${enc(deviceId)}&volumeKey=${enc(volumeKey)}&path=${enc(path)}&preview=1"
@@ -751,7 +713,33 @@ object CloudApiClient {
             streamHttp.newCall(req).execute().use { resp ->
                 if (!resp.isSuccessful) throw IllegalStateException("Preview failed (${resp.code})")
                 val rawBytes = resp.body?.bytes() ?: ByteArray(0)
-                if (resp.header("X-Cloudora-E2EE") == "e2ee-v1") {
+                val e2eeHdr = resp.header("X-Cloudora-E2EE").orEmpty()
+                if (e2eeHdr == "e2ee-v2") {
+                    val vrk = com.cloudora.client.crypto.E2eeCrypto.activeVrk
+                        ?: throw IllegalStateException("E2EE Vault locked: unlock your vault to preview")
+                    val fId = resp.header("X-Cloudora-File-Id").orEmpty().ifBlank { entryId }
+                    val wFek = resp.header("X-Cloudora-Wrapped-Fek").orEmpty()
+                    val kVer = resp.header("X-Cloudora-Key-Version")?.toIntOrNull() ?: 1
+                    val fek = com.cloudora.client.crypto.E2eeCrypto.unwrapFekBytes(vrk, wFek, fId, kVer)
+                    try {
+                        val out = java.io.ByteArrayOutputStream()
+                        val maxChunk = com.cloudora.client.crypto.E2eeCrypto.V2_CIPHER_CHUNK_SIZE
+                        var off = 0
+                        var idx = 0
+                        while (off < rawBytes.size) {
+                            val end = minOf(rawBytes.size, off + maxChunk)
+                            val pt = com.cloudora.client.crypto.E2eeCrypto.decryptV2Chunk(
+                                fek, fId, kVer, idx, rawBytes.copyOfRange(off, end)
+                            )
+                            out.write(pt)
+                            off = end
+                            idx++
+                        }
+                        out.toByteArray()
+                    } finally {
+                        fek.fill(0)
+                    }
+                } else if (e2eeHdr == "e2ee-v1") {
                     val vrk = com.cloudora.client.crypto.E2eeCrypto.activeVrk
                         ?: throw IllegalStateException("E2EE Vault locked: unlock your vault to preview")
                     val fId = resp.header("X-Cloudora-File-Id").orEmpty().ifBlank { entryId }
@@ -785,11 +773,15 @@ object CloudApiClient {
         encryptionVersion: String = "legacy",
         quality: String = "original",
     ): Result<Long> {
-        if (encryptionVersion == "e2ee-v2" && entryId.isNotBlank()) {
-            return runCatching {
-                val vrk = com.cloudora.client.crypto.E2eeCrypto.activeVrk
-                    ?: throw IllegalStateException("E2EE Vault locked: unlock your vault to download")
-                val plan = fetchB2StreamPlan(serverUrl, cookie, deviceId, volumeKey, entryId, quality)
+        if (encryptionVersion == "e2ee-v2" && entryId.isNotBlank() && inferCategory(path) == "video") {
+            val b2Plan = runCatching {
+                fetchB2StreamPlan(serverUrl, cookie, deviceId, volumeKey, entryId, quality)
+            }.getOrNull()
+            if (b2Plan != null) {
+                return runCatching {
+                    val vrk = com.cloudora.client.crypto.E2eeCrypto.activeVrk
+                        ?: throw IllegalStateException("E2EE Vault locked: unlock your vault to download")
+                    val plan = b2Plan
                 val kVer = plan.optInt("keyVersion", 1)
                 val isPreview = plan.optBoolean("isPreview", false)
                 val htFileId = if (isPreview) "prev_$entryId" else entryId
@@ -879,9 +871,10 @@ object CloudApiClient {
                     fek.fill(0)
                 }
             }
+            }
         }
         val base = serverUrl.trim().trimEnd('/')
-        val url = if (encryptionVersion == "e2ee-v1" && entryId.isNotBlank()) {
+        val url = if (encryptionVersion in setOf("e2ee-v1", "e2ee-v2") && entryId.isNotBlank()) {
             "$base/api/transfers/download?deviceId=${enc(deviceId)}&volumeKey=${enc(volumeKey)}&fileId=${enc(entryId)}"
         } else {
             "$base/api/transfers/download?deviceId=${enc(deviceId)}&volumeKey=${enc(volumeKey)}&path=${enc(path)}"
@@ -891,7 +884,41 @@ object CloudApiClient {
             streamHttp.newCall(req).execute().use { resp ->
                 if (!resp.isSuccessful) throw IllegalStateException("Download failed (${resp.code})")
                 val body = resp.body ?: throw IllegalStateException("Empty body")
-                if (resp.header("X-Cloudora-E2EE") == "e2ee-v1") {
+                val e2eeHdr = resp.header("X-Cloudora-E2EE").orEmpty()
+                if (e2eeHdr == "e2ee-v2") {
+                    val vrk = com.cloudora.client.crypto.E2eeCrypto.activeVrk
+                        ?: throw IllegalStateException("E2EE Vault locked: unlock your vault to download")
+                    val fId = resp.header("X-Cloudora-File-Id").orEmpty().ifBlank { entryId }
+                    val wFek = resp.header("X-Cloudora-Wrapped-Fek").orEmpty()
+                    val kVer = resp.header("X-Cloudora-Key-Version")?.toIntOrNull() ?: 1
+                    val fek = com.cloudora.client.crypto.E2eeCrypto.unwrapFekBytes(vrk, wFek, fId, kVer)
+                    try {
+                        val buf = ByteArray(com.cloudora.client.crypto.E2eeCrypto.V2_CIPHER_CHUNK_SIZE)
+                        var chunkIdx = 0
+                        var totalPlain = 0L
+                        context.contentResolver.openOutputStream(destUri)?.use { out ->
+                            body.byteStream().use { input ->
+                                while (true) {
+                                    var readTotal = 0
+                                    while (readTotal < buf.size) {
+                                        val n = input.read(buf, readTotal, buf.size - readTotal)
+                                        if (n < 0) break
+                                        readTotal += n
+                                    }
+                                    if (readTotal <= 0) break
+                                    val plain = com.cloudora.client.crypto.E2eeCrypto.decryptV2Chunk(fek, fId, kVer, chunkIdx, buf, readTotal)
+                                    out.write(plain)
+                                    totalPlain += plain.size
+                                    chunkIdx++
+                                }
+                            }
+                        } ?: throw IllegalStateException("Cannot write destination file")
+                        return@use totalPlain
+                    } finally {
+                        fek.fill(0)
+                    }
+                }
+                if (e2eeHdr == "e2ee-v1") {
                     val vrk = com.cloudora.client.crypto.E2eeCrypto.activeVrk
                         ?: throw IllegalStateException("E2EE Vault locked: unlock your vault to download")
                     val fId = resp.header("X-Cloudora-File-Id").orEmpty().ifBlank { entryId }

@@ -55,8 +55,8 @@ class FolderBackupWorker(
         val targetDev = devices.firstOrNull { it.id == deviceId }
             ?: devices.firstOrNull { it.status == "online" }
             ?: devices.firstOrNull()
-        if (targetDev == null || targetDev.status != "online") {
-            val msg = "Paused: Redmi is offline. Will retry automatically."
+        if (targetDev == null) {
+            val msg = "Paused: No storage device paired. Pair Redmi Agent first."
             prefs.setSummary(msg)
             UploadProgressTracker.finishSession(msg, lastError = msg)
             UploadNotificationHelper.postCompleted(applicationContext, UploadProgressTracker.state.value)
@@ -65,14 +65,7 @@ class FolderBackupWorker(
         val activeDeviceId = targetDev.id
         val targetVol = targetDev.volumes.firstOrNull { it.volumeKey == volumeKey && it.status == "writable" }
             ?: targetDev.volumes.firstOrNull { it.status == "writable" }
-        if (targetVol == null) {
-            val msg = "Paused: No writable storage volume on ${targetDev.deviceName}. Select a folder in Redmi Agent."
-            prefs.setSummary(msg)
-            UploadProgressTracker.finishSession(msg, lastError = msg)
-            UploadNotificationHelper.postCompleted(applicationContext, UploadProgressTracker.state.value)
-            return Result.success()
-        }
-        val activeVolumeKey = targetVol.volumeKey
+        val activeVolumeKey = targetVol?.volumeKey ?: volumeKey.ifBlank { "internal" }
         if (activeDeviceId != deviceId || activeVolumeKey != volumeKey) {
             prefs.saveBackupTarget(activeDeviceId, activeVolumeKey, customDir, prefs.isBackupEnabled())
         }

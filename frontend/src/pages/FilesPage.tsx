@@ -1642,7 +1642,6 @@ export const FilesPage: React.FC<Props> = ({
                 variant="secondary"
                 size="sm"
                 className="c-desktop-flex"
-                disabled={!isOnline}
                 onClick={() => folderInputRef.current?.click()}
                 title="Backup new files from a folder"
               >
@@ -1653,7 +1652,6 @@ export const FilesPage: React.FC<Props> = ({
                 variant="primary"
                 size="sm"
                 className="c-desktop-flex"
-                disabled={!isOnline}
                 onClick={() => fileInputRef.current?.click()}
               >
                 <Upload size={14} strokeWidth={1.75} />

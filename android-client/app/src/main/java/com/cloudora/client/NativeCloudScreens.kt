@@ -1022,7 +1022,7 @@ fun NativeCloudBrowserScreen(
                                 } else {
                                     "$baseUrl/api/files/thumbnail?deviceId=$encDev&volumeKey=$encVol&path=$encPath"
                                 }
-                                val previewUrl = if (item.encryptionVersion == "e2ee-v1" && item.entryId.isNotBlank()) {
+                                val previewUrl = if (item.encryptionVersion in setOf("e2ee-v1", "e2ee-v2") && item.entryId.isNotBlank()) {
                                     "$baseUrl/api/transfers/download?deviceId=$encDev&volumeKey=$encVol&fileId=${Uri.encode(item.entryId)}"
                                 } else {
                                     "$baseUrl/api/transfers/download?deviceId=$encDev&volumeKey=$encVol&path=$encPath&preview=1"
@@ -1054,7 +1054,7 @@ fun NativeCloudBrowserScreen(
                             } else {
                                 "$baseUrl/api/files/thumbnail?deviceId=$encDev&volumeKey=$encVol&path=$encPath"
                             }
-                            val previewUrl = if (item.encryptionVersion == "e2ee-v1" && item.entryId.isNotBlank()) {
+                            val previewUrl = if (item.encryptionVersion in setOf("e2ee-v1", "e2ee-v2") && item.entryId.isNotBlank()) {
                                 "$baseUrl/api/transfers/download?deviceId=$encDev&volumeKey=$encVol&fileId=${Uri.encode(item.entryId)}"
                             } else {
                                 "$baseUrl/api/transfers/download?deviceId=$encDev&volumeKey=$encVol&path=$encPath&preview=1"

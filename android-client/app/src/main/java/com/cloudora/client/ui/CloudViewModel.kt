@@ -172,6 +172,40 @@ fun buildCloudoraImageLoader(context: Context, cookieProvider: () -> String?): I
                                 .build()
                         }
                     }
+                } else if (resp.header("X-Cloudora-E2EE") == "e2ee-v2") {
+                    val fId = resp.header("X-Cloudora-File-Id").orEmpty()
+                    val wFek = resp.header("X-Cloudora-Wrapped-Fek").orEmpty()
+                    val kVer = resp.header("X-Cloudora-Key-Version")?.toIntOrNull() ?: 1
+                    val cipherBytes = resp.body?.bytes()
+                    if (cipherBytes != null && fId.isNotBlank() && wFek.isNotBlank()) {
+                        val plainBytes = runCatching {
+                            val fek = com.cloudora.client.crypto.E2eeCrypto.unwrapFekBytes(vrk, wFek, fId, kVer)
+                            try {
+                                val out = java.io.ByteArrayOutputStream()
+                                val maxChunk = com.cloudora.client.crypto.E2eeCrypto.V2_PLAIN_CHUNK_SIZE + com.cloudora.client.crypto.E2eeCrypto.V2_OVERHEAD_BYTES
+                                var off = 0
+                                var idx = 0
+                                while (off < cipherBytes.size) {
+                                    val end = minOf(cipherBytes.size, off + maxChunk)
+                                    val pt = com.cloudora.client.crypto.E2eeCrypto.decryptV2Chunk(
+                                        fek, fId, kVer, idx, cipherBytes.copyOfRange(off, end)
+                                    )
+                                    out.write(pt)
+                                    off = end
+                                    idx++
+                                }
+                                out.toByteArray()
+                            } finally {
+                                fek.fill(0)
+                            }
+                        }.getOrNull()
+                        if (plainBytes != null) {
+                            return@addInterceptor resp.newBuilder()
+                                .body(plainBytes.toResponseBody("image/*".toMediaType()))
+                                .header("Content-Type", "image/*")
+                                .build()
+                        }
+                    }
                 } else if (resp.header("X-Cloudora-E2EE") == "e2ee-v1") {
                     val fId = resp.header("X-Cloudora-File-Id").orEmpty()
                     val wFek = resp.header("X-Cloudora-Wrapped-Fek").orEmpty()

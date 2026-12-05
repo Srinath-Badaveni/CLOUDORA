@@ -755,9 +755,6 @@ class TransferEngine(
                     }
                 }
         } else null
-        } else {
-            null
-        }
         val fileLen = directDoc?.length() ?: tempReenc?.length() ?: throw IllegalStateException("Source file not found")
         val safeStart = startByte.coerceIn(0L, fileLen)
         val safeEnd = if (endByte < 0L || endByte >= fileLen) fileLen - 1L else endByte

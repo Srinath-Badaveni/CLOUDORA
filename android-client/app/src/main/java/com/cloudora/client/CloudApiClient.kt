@@ -1094,6 +1094,7 @@ object CloudApiClient {
                 plainSha256 = fileSha256,
                 mimeCategory = mimeCat,
                 cipherBytes = baos.toByteArray(),
+                idempotencyKey = "$deviceId:$cleanVolume:$relPath:$resolvedTotalSize",
             ).getOrThrow()
 
             if (mimeCat == "image" || mimeCat == "video") {
@@ -1693,6 +1694,7 @@ object CloudApiClient {
         plainSha256: String,
         mimeCategory: String,
         cipherBytes: ByteArray,
+        idempotencyKey: String = "",
     ): Result<String> = runCatching {
         val base = serverUrl.trim().trimEnd('/')
         val createJson = JSONObject().apply {
@@ -1701,6 +1703,7 @@ object CloudApiClient {
             put("volumeKey", volumeKey)
             put("fileId", fileId)
             put("parentId", parentId)
+            if (idempotencyKey.isNotBlank()) put("idempotencyKey", idempotencyKey)
             put("encryptionVersion", encryptionVersion)
             put("keyVersion", keyVersion)
             put("wrappedFek", wrappedFek)

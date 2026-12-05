@@ -267,8 +267,8 @@ class TransferEngine(
                 } ?: throw IllegalStateException("Failed to read uploaded ciphertext")
 
                 val destDir = adapter.resolveDirectory(targetFolder)
-                val existing = destDir.listFiles().mapNotNull { it.name }.toSet()
-                finalName = PathSanitizer.uniqueName(existing, originalName)
+                destDir.findFile(originalName)?.delete()
+                finalName = originalName
                 val ext = finalName.substringAfterLast('.', "").lowercase()
                 val mimeType = MimeTypeMap.getSingleton().getMimeTypeFromExtension(ext) ?: "application/octet-stream"
                 moveTempDocToTarget(adapter, tempPlainDoc, destDir, finalName, mimeType)

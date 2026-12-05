@@ -1007,6 +1007,15 @@ router.post('/upload/finish', requireAuth, async (req, res) => {
 
     const now = new Date();
     const cacheCol = await col('file_metadata_cache');
+    if (completeAck.relativePath) {
+      await cacheCol.deleteMany({
+        device_id: tr.device_id,
+        volume_key: tr.volume_key,
+        relative_path: completeAck.relativePath,
+        is_dir: false,
+        entry_id: { $ne: tr.file_id },
+      });
+    }
     await cacheCol.updateOne(
       { id: `${tr.device_id}:${tr.volume_key}:${tr.file_id}` },
       {

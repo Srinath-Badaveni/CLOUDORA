@@ -485,6 +485,15 @@ router.post('/jobs/:id/ack', requireAuthOrAgentDevice, async (req, res) => {
 
     if (job.file_id && job.encrypted_meta) {
       const cacheCol = await col('file_metadata_cache');
+      if (localPath) {
+        await cacheCol.deleteMany({
+          device_id: job.dest_device_id,
+          volume_key: job.volume_key,
+          relative_path: String(localPath),
+          is_dir: false,
+          entry_id: { $ne: job.file_id },
+        });
+      }
       const existingCache = await cacheCol.findOne({ id: `${job.dest_device_id}:${job.volume_key}:${job.file_id}` });
       await cacheCol.updateOne(
         { id: `${job.dest_device_id}:${job.volume_key}:${job.file_id}` },

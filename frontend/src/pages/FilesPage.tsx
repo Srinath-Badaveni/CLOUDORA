@@ -523,7 +523,7 @@ export const FilesPage: React.FC<Props> = ({
               encryptedSize: totalCipherLen,
               plainSha256,
               mimeCategory: mimeCat,
-              idempotencyKey: fileId,
+              idempotencyKey: `${deviceId}:${volumeKey}:${relPath}:${job.file.size}`,
             }),
           }
         );
@@ -769,20 +769,65 @@ export const FilesPage: React.FC<Props> = ({
     if (!files || files.length === 0 || !deviceId) return;
     setError('');
     const existingMap = new Map(entries.filter((e) => !e.isDir).map((e) => [e.name, e.size]));
+    const existingRelMap = new Map<string, number>();
+    const hasFolderUpload = Array.from(files).some(
+      (f) => ((f as File & { webkitRelativePath?: string }).webkitRelativePath || '').includes('/')
+    );
+    if (hasFolderUpload && vrk) {
+      try {
+        const recQs = new URLSearchParams({
+          deviceId,
+          volumeKey,
+          recursive: 'true',
+          pageSize: '500',
+        });
+        const recData = await apiFetch<{ entries: Array<{ entryId: string; isDir: boolean; size: number; plainSize?: number; encryptionVersion?: string; encryptedMeta?: string; relativePath?: string }> }>(
+          `/api/files/list?${recQs.toString()}`
+        );
+        for (const raw of recData.entries || []) {
+          if (raw.isDir) continue;
+          if ((raw.encryptionVersion === 'e2ee-v1' || raw.encryptionVersion === 'e2ee-v2') && raw.encryptedMeta && raw.entryId) {
+            try {
+              const meta = await decryptMetadata(vrk, raw.encryptedMeta, raw.entryId);
+              if (meta.relativePath) {
+                existingRelMap.set(meta.relativePath, meta.size ?? raw.plainSize ?? raw.size);
+              }
+            } catch {
+              // ignore unreadable metadata
+            }
+          } else if (raw.relativePath) {
+            existingRelMap.set(raw.relativePath, raw.plainSize ?? raw.size);
+          }
+        }
+      } catch {
+        // fallback to current-directory existingMap
+      }
+    }
     const seenBatch = new Set<string>();
     let skippedCount = 0;
     const filtered = Array.from(files).filter((f) => {
-      const batchKey = `${f.name}:${f.size}`;
+      const wkRel = (f as File & { webkitRelativePath?: string }).webkitRelativePath || '';
+      const subFolder = wkRel.includes('/') ? wkRel.split('/').slice(0, -1).join('/') : '';
+      const effParent = currentPath ? (subFolder ? `${currentPath}/${subFolder}` : currentPath) : subFolder;
+      const effRel = effParent ? `${effParent}/${f.name}` : f.name;
+      const batchKey = `${effRel}:${f.size}`;
       if (seenBatch.has(batchKey)) {
         skippedCount += 1;
         return false;
       }
       seenBatch.add(batchKey);
       if (skipExisting) {
-        const existingSize = existingMap.get(f.name);
-        if (existingSize !== undefined && existingSize === f.size) {
+        const existingRelSize = existingRelMap.get(effRel);
+        if (existingRelSize !== undefined && existingRelSize === f.size) {
           skippedCount += 1;
           return false;
+        }
+        if (!wkRel.includes('/')) {
+          const existingSize = existingMap.get(f.name);
+          if (existingSize !== undefined && existingSize === f.size) {
+            skippedCount += 1;
+            return false;
+          }
         }
       }
       return true;

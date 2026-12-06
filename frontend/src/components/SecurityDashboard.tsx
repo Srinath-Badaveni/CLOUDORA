@@ -256,7 +256,7 @@ export const SecurityDashboard: React.FC = () => {
                     {d.deviceName} ({d.platform})
                   </div>
                   <div style={{ color: 'var(--muted)' }}>
-                    Security: <code>{d.hardwareSecurityLevel}</code> · ARK v{d.arkVersion}
+                    Custody: <code>{d.keyWrapAlgorithm || (d.rsaPublicKey ? 'rsa-oaep-2048+x25519' : 'x25519')}</code> · Security: <code>{d.hardwareSecurityLevel}</code> · ARK v{d.arkVersion}
                     {d.lastAuthorizedAt ? ` · Last active ${formatTime(d.lastAuthorizedAt)}` : ''}
                   </div>
                 </div>
@@ -266,9 +266,9 @@ export const SecurityDashboard: React.FC = () => {
                   </StatusPill>
                   {d.enrollmentStatus !== 'revoked' && (d.enrollmentStatus === 'pending_approval' || !d.hasEnvelope) && d.deviceId !== vault.identity?.deviceId && (
                     <Button
-                      variant="secondary"
+                      variant="primary"
                       size="sm"
-                      disabled={busy || !vault.hierarchyInitialized}
+                      disabled={busy || (!vault.hierarchyInitialized && !vault.vrk)}
                       onClick={async () => {
                         setBusy(true);
                         setErr('');

@@ -188,6 +188,8 @@ router.post('/initialize', async (req, res) => {
             platform: String(device.platform || 'web').slice(0, 32),
             box_public_key: String(device.publicKeyBox),
             sign_public_key: String(device.publicKeySign),
+            ...(device.publicKeyRsa ? { rsa_public_key: String(device.publicKeyRsa) } : {}),
+            key_wrap_algorithm: String(device.keyWrapAlgorithm || (device.publicKeyRsa ? 'rsa-oaep-2048+x25519' : 'x25519')),
             fingerprint: String(device.fingerprint || '').slice(0, 64),
             hardware_security_level: String(device.hardwareSecurityLevel || 'webcrypto_non_extractable'),
             encrypted_key_envelope: device.encryptedKeyEnvelope ? String(device.encryptedKeyEnvelope) : null,
@@ -289,6 +291,8 @@ router.get('/metadata', async (req, res) => {
         platform: d.platform,
         boxPublicKey: d.box_public_key,
         signPublicKey: d.sign_public_key,
+        rsaPublicKey: d.rsa_public_key || null,
+        keyWrapAlgorithm: d.key_wrap_algorithm || (d.rsa_public_key ? 'rsa-oaep-2048+x25519' : 'x25519'),
         fingerprint: d.fingerprint,
         hardwareSecurityLevel: d.hardware_security_level,
         enrollmentStatus: d.enrollment_status,
@@ -394,6 +398,8 @@ router.post('/device/enroll', async (req, res) => {
       platform = 'web',
       publicKeyBox,
       publicKeySign,
+      publicKeyRsa = null,
+      keyWrapAlgorithm = '',
       fingerprint = '',
       hardwareSecurityLevel = 'software',
       encryptedKeyEnvelope = null,
@@ -412,10 +418,16 @@ router.post('/device/enroll', async (req, res) => {
     }
 
     const now = new Date();
+    const resolvedRsaPub = publicKeyRsa ? String(publicKeyRsa) : existing?.rsa_public_key || null;
+    const resolvedAlgo = keyWrapAlgorithm
+      ? String(keyWrapAlgorithm).slice(0, 48)
+      : resolvedRsaPub
+      ? 'rsa-oaep-2048+x25519'
+      : 'x25519';
     const allUserDevices = await devKeyCol.find({ user_id: userId }).toArray();
     const hasActiveDevice = allUserDevices.some((d) => d.enrollment_status === 'enrolled' && d.device_id !== deviceId);
     const nextStatus =
-      markEnrolled || !hasActiveDevice || Boolean(encryptedKeyEnvelope)
+      markEnrolled || (!hasActiveDevice && !publicKeyRsa && existing?.enrollment_status === 'enrolled') || Boolean(encryptedKeyEnvelope)
         ? 'enrolled'
         : existing?.enrollment_status || 'pending_approval';
 
@@ -430,6 +442,8 @@ router.post('/device/enroll', async (req, res) => {
           platform: String(platform).slice(0, 32),
           box_public_key: String(publicKeyBox),
           sign_public_key: String(publicKeySign),
+          ...(resolvedRsaPub ? { rsa_public_key: resolvedRsaPub } : {}),
+          key_wrap_algorithm: resolvedAlgo,
           fingerprint: String(fingerprint).slice(0, 64),
           hardware_security_level: String(hardwareSecurityLevel).slice(0, 48),
           ...(encryptedKeyEnvelope !== null ? { encrypted_key_envelope: String(encryptedKeyEnvelope) } : {}),
@@ -509,9 +523,14 @@ router.get('/devices', async (req, res) => {
         deviceId: d.device_id,
         deviceName: d.device_name,
         platform: d.platform,
+        boxPublicKey: d.box_public_key,
+        signPublicKey: d.sign_public_key,
+        rsaPublicKey: d.rsa_public_key || null,
+        keyWrapAlgorithm: d.key_wrap_algorithm || (d.rsa_public_key ? 'rsa-oaep-2048+x25519' : 'x25519'),
         fingerprint: d.fingerprint,
         hardwareSecurityLevel: d.hardware_security_level,
         enrollmentStatus: d.enrollment_status,
+        hasEnvelope: Boolean(d.encrypted_key_envelope),
         arkVersion: Number(d.ark_version || 1),
         lastAuthorizedAt: d.last_authorized_at,
         revokedAt: d.revoked_at || null,

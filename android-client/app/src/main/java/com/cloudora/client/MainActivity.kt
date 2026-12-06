@@ -473,15 +473,23 @@ class MainActivity : ComponentActivity() {
                 )
             }
             withContext(Dispatchers.Main) {
-                val banner = result.fold(
+                val (banner, errMsg) = result.fold(
                     onSuccess = { (up, skip, fail) ->
-                        onUploadCompleteCallback?.invoke()
-                        "Folder upload done: $up uploaded, $skip skipped, $fail failed"
+                        if (up > 0 || skip > 0) onUploadCompleteCallback?.invoke()
+                        val msg = if (fail > 0) {
+                            "Folder upload: $up uploaded, $skip skipped, $fail failed"
+                        } else {
+                            "Folder upload done: $up uploaded, $skip skipped"
+                        }
+                        msg to (if (fail > 0) "$fail file(s) failed" else null)
                     },
-                    onFailure = { err -> "Folder upload failed: ${err.message}" }
+                    onFailure = { err ->
+                        val msg = "Folder upload failed: ${err.message}"
+                        msg to (err.message ?: "Folder upload failed")
+                    }
                 )
                 uploadBannerState = banner
-                UploadProgressTracker.finishSession(banner, result.exceptionOrNull()?.message)
+                UploadProgressTracker.finishSession(banner, errMsg)
                 delay(3500L)
                 if (uploadBannerState == banner) uploadBannerState = null
             }

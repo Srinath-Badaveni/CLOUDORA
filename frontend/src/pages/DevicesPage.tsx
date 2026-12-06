@@ -24,7 +24,19 @@ export const DevicesPage: React.FC<Props> = ({ devices, onReload }) => {
   const [confirmAction, setConfirmAction] = useState<{ type: 'revoke' | 'delete'; device: Device } | null>(null);
   const [qrDataUrl, setQrDataUrl] = useState<string>('');
   const { showToast } = useToast();
-  const { status: vaultStatus, identity, keyDevices, keyVersion, approveDevice, revokeAndRotate } = useVault();
+  const {
+    status: vaultStatus,
+    identity,
+    keyDevices,
+    keyVersion,
+    encryptionMeta,
+    vrk,
+    hierarchyInitialized,
+    approveDevice,
+    approveEnrolledDevice,
+    revokeAndRotate,
+    revokeEnrolledDevice,
+  } = useVault();
 
   useEffect(() => {
     if (!identity) return;
@@ -331,6 +343,69 @@ export const DevicesPage: React.FC<Props> = ({ devices, onReload }) => {
                     }}
                   >
                     <ShieldAlert size={14} /> Revoke &amp; Rotate
+                  </Button>
+                )}
+              </div>
+            </div>
+          ))}
+
+          {(encryptionMeta?.devices || []).map((ed) => (
+            <div
+              key={`v3_${ed.deviceId}`}
+              style={{
+                display: 'flex',
+                justifyContent: 'space-between',
+                alignItems: 'center',
+                flexWrap: 'wrap',
+                gap: 10,
+                padding: '10px 12px',
+                borderRadius: 10,
+                border: '1px solid var(--border)',
+                background: 'var(--surface)',
+              }}
+            >
+              <div>
+                <div style={{ display: 'flex', alignItems: 'center', gap: 8, flexWrap: 'wrap' }}>
+                  <strong style={{ fontSize: 'var(--text-sm)' }}>{ed.deviceName} ({ed.platform})</strong>
+                  <StatusPill tone={ed.enrollmentStatus === 'enrolled' ? 'ok' : ed.enrollmentStatus === 'revoked' ? 'danger' : 'warn'} dot>
+                    {ed.enrollmentStatus}
+                  </StatusPill>
+                  <StatusPill tone="muted">
+                    {ed.keyWrapAlgorithm || (ed.rsaPublicKey ? 'rsa-oaep-2048+x25519' : 'x25519')}
+                  </StatusPill>
+                  {ed.deviceId === identity?.deviceId && <StatusPill tone="muted">This Device</StatusPill>}
+                </div>
+                <div style={{ fontSize: 'var(--text-xs)', color: 'var(--muted)', fontFamily: 'monospace', marginTop: 3 }}>
+                  FP: {ed.fingerprint} · ARK v{ed.arkVersion} · {ed.hardwareSecurityLevel}
+                </div>
+              </div>
+              <div style={{ display: 'flex', gap: 8 }}>
+                {ed.enrollmentStatus !== 'revoked' && ed.deviceId !== identity?.deviceId && (ed.enrollmentStatus === 'pending_approval' || !ed.hasEnvelope) && (hierarchyInitialized || Boolean(vrk)) && (
+                  <Button
+                    variant="primary"
+                    size="sm"
+                    onClick={async () => {
+                      try {
+                        await approveEnrolledDevice(ed);
+                        showToast(`Approved ${ed.deviceName} (${ed.rsaPublicKey ? 'RSA-2048 + X25519' : 'X25519'}) & synced keys`, 'ok');
+                      } catch (e) {
+                        showToast(e instanceof Error ? e.message : 'Approve failed', 'danger');
+                      }
+                    }}
+                  >
+                    <ShieldCheck size={14} /> Approve &amp; Sync Keys
+                  </Button>
+                )}
+                {ed.enrollmentStatus !== 'revoked' && ed.deviceId !== identity?.deviceId && (
+                  <Button
+                    variant="danger"
+                    size="sm"
+                    onClick={async () => {
+                      await revokeEnrolledDevice(ed.deviceId);
+                      showToast(`Revoked ${ed.deviceName}`, 'info');
+                    }}
+                  >
+                    <ShieldAlert size={14} /> Revoke
                   </Button>
                 )}
               </div>

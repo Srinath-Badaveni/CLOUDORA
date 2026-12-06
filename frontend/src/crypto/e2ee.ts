@@ -756,6 +756,36 @@ export async function wrapV3SyncEnvelopeForDevice(
   }
 }
 
+export async function unwrapV3SyncEnvelopeFromDevice(
+  envelopeJson: string,
+  recipientIdentity: DeviceIdentity
+): Promise<Uint8Array> {
+  const s = await getSodium();
+  const env = JSON.parse(envelopeJson) as {
+    senderDeviceId: string;
+    senderBoxPublicKey: string;
+    targetDeviceId?: string;
+    arkVersion?: number;
+    ciphertext: string;
+  };
+  const myPub = fromB64(recipientIdentity.boxPublicKey);
+  const senderPub = fromB64(env.senderBoxPublicKey);
+  const shared = s.crypto_box_beforenm(senderPub, fromB64(recipientIdentity.boxSecretKey));
+  const ctx = new Uint8Array(shared.length + myPub.length + senderPub.length);
+  ctx.set(shared, 0);
+  ctx.set(myPub, shared.length);
+  ctx.set(senderPub, shared.length + myPub.length);
+  zeroizeBytes(shared);
+  const syncKey = s.crypto_generichash(32, ctx, s.from_string('CLDR_TX1'));
+  zeroizeBytes(ctx);
+  try {
+    const aad = `v3-dev-env:${recipientIdentity.deviceId}:${env.senderDeviceId}:${env.arkVersion ?? 1}:${recipientIdentity.boxPublicKey}:${env.senderBoxPublicKey}`;
+    return await aeadDecrypt(syncKey, env.ciphertext, aad);
+  } finally {
+    zeroizeBytes(syncKey);
+  }
+}
+
 export async function unlockArkWithPassword(params: {
   password: string;
   encryptedArkBackup: string;

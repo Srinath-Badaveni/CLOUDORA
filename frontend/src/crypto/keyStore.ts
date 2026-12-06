@@ -173,3 +173,132 @@ export async function initializeNewVault(): Promise<{ vrk: Uint8Array; keyVersio
 export function decodeVrkB64(vrkB64: string): Uint8Array {
   return fromB64(vrkB64);
 }
+
+interface StoredRsaKeypairRecord {
+  id: 'rsa_device_keypair';
+  privateKey: CryptoKey;
+  publicKey: CryptoKey;
+  publicKeySpkiB64: string;
+}
+
+function bytesToStdB64(bytes: Uint8Array): string {
+  let bin = '';
+  for (let i = 0; i < bytes.length; i += 1) bin += String.fromCharCode(bytes[i]);
+  return btoa(bin);
+}
+
+function stdB64ToBytes(b64: string): Uint8Array {
+  const bin = atob(b64.trim());
+  const out = new Uint8Array(bin.length);
+  for (let i = 0; i < bin.length; i += 1) out[i] = bin.charCodeAt(i);
+  return out;
+}
+
+/**
+ * Loads or generates a non-extractable RSA-OAEP-2048 (SHA-256) keypair inside IndexedDB
+ * for top-level hardware/browser-bound cross-device ARK & VRK envelope wrapping.
+ */
+export async function loadOrCreateDeviceRsaKeypair(): Promise<StoredRsaKeypairRecord> {
+  const db = await openDb();
+  const existing = await idbGet<StoredRsaKeypairRecord>(db, 'rsa_device_keypair');
+  if (existing?.privateKey && existing?.publicKey && existing?.publicKeySpkiB64) {
+    return existing;
+  }
+  const kp = await crypto.subtle.generateKey(
+    {
+      name: 'RSA-OAEP',
+      modulusLength: 2048,
+      publicExponent: new Uint8Array([1, 0, 1]),
+      hash: 'SHA-256',
+    },
+    false, // non-extractable private key!
+    ['encrypt', 'decrypt']
+  );
+  const spki = await crypto.subtle.exportKey('spki', kp.publicKey);
+  const rec: StoredRsaKeypairRecord = {
+    id: 'rsa_device_keypair',
+    privateKey: kp.privateKey,
+    publicKey: kp.publicKey,
+    publicKeySpkiB64: bytesToStdB64(new Uint8Array(spki)),
+  };
+  await idbPut(db, rec);
+  return rec;
+}
+
+export async function rsaWrapHybridForDevice(
+  rsaPublicKeySpkiB64: string,
+  plaintextBytes: Uint8Array
+): Promise<{ rsaWrappedKeyB64: string; payloadIvB64: string; payloadCipherB64: string }> {
+  const ewkRaw = crypto.getRandomValues(new Uint8Array(32));
+  try {
+    const spkiBytes = stdB64ToBytes(rsaPublicKeySpkiB64);
+    const pubKey = await crypto.subtle.importKey(
+      'spki',
+      spkiBytes.buffer as ArrayBuffer,
+      { name: 'RSA-OAEP', hash: 'SHA-256' },
+      false,
+      ['encrypt']
+    );
+    const rsaWrappedBuf = await crypto.subtle.encrypt(
+      { name: 'RSA-OAEP' },
+      pubKey,
+      ewkRaw.buffer as ArrayBuffer
+    );
+    const aesKey = await crypto.subtle.importKey(
+      'raw',
+      ewkRaw.buffer as ArrayBuffer,
+      { name: 'AES-GCM' },
+      false,
+      ['encrypt']
+    );
+    const iv = crypto.getRandomValues(new Uint8Array(12));
+    const ptCopy = new Uint8Array(plaintextBytes);
+    const ctBuf = await crypto.subtle.encrypt(
+      { name: 'AES-GCM', iv },
+      aesKey,
+      ptCopy.buffer as ArrayBuffer
+    );
+    return {
+      rsaWrappedKeyB64: bytesToStdB64(new Uint8Array(rsaWrappedBuf)),
+      payloadIvB64: bytesToStdB64(iv),
+      payloadCipherB64: bytesToStdB64(new Uint8Array(ctBuf)),
+    };
+  } finally {
+    ewkRaw.fill(0);
+  }
+}
+
+export async function rsaUnwrapHybridLocally(params: {
+  rsaWrappedKeyB64: string;
+  payloadIvB64: string;
+  payloadCipherB64: string;
+}): Promise<Uint8Array> {
+  const kp = await loadOrCreateDeviceRsaKeypair();
+  const rsaBytes = stdB64ToBytes(params.rsaWrappedKeyB64);
+  const ewkRaw = new Uint8Array(
+    await crypto.subtle.decrypt(
+      { name: 'RSA-OAEP' },
+      kp.privateKey,
+      rsaBytes.buffer as ArrayBuffer
+    )
+  );
+  try {
+    const aesKey = await crypto.subtle.importKey(
+      'raw',
+      ewkRaw.buffer as ArrayBuffer,
+      { name: 'AES-GCM' },
+      false,
+      ['decrypt']
+    );
+    const iv = stdB64ToBytes(params.payloadIvB64);
+    const ct = stdB64ToBytes(params.payloadCipherB64);
+    const pt = await crypto.subtle.decrypt(
+      { name: 'AES-GCM', iv: iv.buffer as ArrayBuffer },
+      aesKey,
+      ct.buffer as ArrayBuffer
+    );
+    return new Uint8Array(pt);
+  } finally {
+    ewkRaw.fill(0);
+  }
+}

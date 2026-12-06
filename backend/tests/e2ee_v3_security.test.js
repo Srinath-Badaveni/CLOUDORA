@@ -925,6 +925,93 @@ async function runV3SecurityTests() {
     assert.equal(decryptedSync.arkB64, toB64(newArk));
     assert.equal(decryptedSync.vrkB64, toB64(vrk));
 
+    // TEST 10: Top-level RSA-OAEP-2048 + AES-256-GCM hardware-custody device approval
+    const rsaKp = crypto.generateKeyPairSync('rsa', {
+      modulusLength: 2048,
+      publicKeyEncoding: { type: 'spki', format: 'der' },
+      privateKeyEncoding: { type: 'pkcs8', format: 'der' },
+    });
+    const rsaSpkiB64 = Buffer.from(rsaKp.publicKey).toString('base64');
+    const rsaMobId = 'android-rsa-device-01';
+    const rsaEnrollRes = await fetch(`${baseUrl}/api/encryption/device/enroll`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', Cookie: cookie },
+      body: JSON.stringify({
+        deviceId: rsaMobId,
+        deviceName: 'Redmi RSA-2048',
+        platform: 'android',
+        publicKeyBox: toB64(mobileBox.publicKey),
+        publicKeySign: toB64(mobileSign.publicKey),
+        publicKeyRsa: rsaSpkiB64,
+        keyWrapAlgorithm: 'rsa-oaep-2048+x25519',
+        fingerprint: 'RSA-FP-2048',
+        hardwareSecurityLevel: 'strongbox_keystore_aes256',
+        arkVersion: 2,
+        markEnrolled: false,
+      }),
+    });
+    assert.equal(rsaEnrollRes.status, 201);
+    const rsaEnrollJson = await rsaEnrollRes.json();
+    assert.equal(rsaEnrollJson.enrollmentStatus, 'pending_approval');
+
+    const metaWithRsa = await (await fetch(`${baseUrl}/api/encryption/metadata`, { headers: { Cookie: cookie } })).json();
+    const rsaTarget = metaWithRsa.devices.find((d) => d.deviceId === rsaMobId);
+    assert.equal(rsaTarget.rsaPublicKey, rsaSpkiB64);
+    assert.equal(rsaTarget.enrollmentStatus, 'pending_approval');
+
+    // Web encrypts ephemeral AES-256-GCM key with RSA-OAEP-2048 (SHA-256) public key
+    const ewk = crypto.randomBytes(32);
+    const ivGcm = crypto.randomBytes(12);
+    const cipherGcm = crypto.createCipheriv('aes-256-gcm', ewk, ivGcm);
+    const plainPayload = Buffer.from(JSON.stringify({ arkB64: toB64(newArk), arkVersion: 2, vrkB64: toB64(vrk), vrkVersion: 1 }), 'utf8');
+    const ctGcm = Buffer.concat([cipherGcm.update(plainPayload), cipherGcm.final()]);
+    const tagGcm = cipherGcm.getAuthTag();
+    const rsaPubKeyObj = crypto.createPublicKey({ key: Buffer.from(rsaTarget.rsaPublicKey, 'base64'), format: 'der', type: 'spki' });
+    const rsaWrappedKey = crypto.publicEncrypt(
+      { key: rsaPubKeyObj, padding: crypto.constants.RSA_PKCS1_OAEP_PADDING, oaepHash: 'sha256' },
+      ewk
+    );
+    const rsaEnvelopeJson = JSON.stringify({
+      format: 'rsa-oaep-2048+x25519',
+      rsaEnvelope: {
+        rsaWrappedKeyB64: rsaWrappedKey.toString('base64'),
+        payloadIvB64: ivGcm.toString('base64'),
+        payloadCipherB64: Buffer.concat([ctGcm, tagGcm]).toString('base64'),
+      },
+    });
+    const approveRsaRes = await fetch(`${baseUrl}/api/encryption/device/enroll`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', Cookie: cookie },
+      body: JSON.stringify({
+        deviceId: rsaMobId,
+        deviceName: 'Redmi RSA-2048',
+        platform: 'android',
+        publicKeyBox: toB64(mobileBox.publicKey),
+        publicKeySign: toB64(mobileSign.publicKey),
+        publicKeyRsa: rsaSpkiB64,
+        arkVersion: 2,
+        markEnrolled: true,
+        encryptedKeyEnvelope: rsaEnvelopeJson,
+      }),
+    });
+    assert.equal(approveRsaRes.status, 201);
+
+    const metaAfterApprove = await (await fetch(`${baseUrl}/api/encryption/metadata`, { headers: { Cookie: cookie } })).json();
+    const approvedDev = metaAfterApprove.devices.find((d) => d.deviceId === rsaMobId);
+    assert.equal(approvedDev.enrollmentStatus, 'enrolled');
+    const recEnv = JSON.parse(approvedDev.encryptedKeyEnvelope).rsaEnvelope;
+    const rsaPrivKeyObj = crypto.createPrivateKey({ key: rsaKp.privateKey, format: 'der', type: 'pkcs8' });
+    const unwrappedEwk = crypto.privateDecrypt(
+      { key: rsaPrivKeyObj, padding: crypto.constants.RSA_PKCS1_OAEP_PADDING, oaepHash: 'sha256' },
+      Buffer.from(recEnv.rsaWrappedKeyB64, 'base64')
+    );
+    const combinedCt = Buffer.from(recEnv.payloadCipherB64, 'base64');
+    const decGcm = crypto.createDecipheriv('aes-256-gcm', unwrappedEwk, Buffer.from(recEnv.payloadIvB64, 'base64'));
+    decGcm.setAuthTag(combinedCt.subarray(combinedCt.length - 16));
+    const recoveredFromRsa = JSON.parse(Buffer.concat([decGcm.update(combinedCt.subarray(0, combinedCt.length - 16)), decGcm.final()]).toString('utf8'));
+    assert.equal(recoveredFromRsa.arkB64, toB64(newArk));
+    assert.equal(recoveredFromRsa.vrkB64, toB64(vrk));
+
     assert.equal(seenBackendErrors.length, 0, `Unexpected Agent errors: ${seenBackendErrors.join('; ')}`);
     console.log('ALL E2EE-V3 SECURITY & KEY ISOLATION TESTS PASSED');
   } finally {

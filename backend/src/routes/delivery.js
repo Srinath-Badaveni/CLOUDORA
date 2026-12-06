@@ -209,46 +209,54 @@ router.post('/jobs', requireAuth, async (req, res) => {
         // Clear stale failed/waiting job so re-upload re-evaluates live storage & issues a fresh uploadUrl
         await jobsCol.deleteOne({ id: existing.id });
       } else {
-        let retryUploadUrl = '';
-        let latestJob = existing;
-        if (
-          (existing.status === 'UPLOADING_TO_STAGING' || existing.status === 'WAITING_UPLOAD') &&
-          existing.provider &&
-          existing.object_key
-        ) {
-          if (String(wrappedFek) !== String(existing.wrapped_fek)) {
-            const updateFields = {
-              file_id: String(fileId),
-              parent_id: String(parentId),
-              encryption_version: String(encryptionVersion),
-              key_version: Number(keyVersion || 1),
-              wrapped_fek: String(wrappedFek),
-              stream_header: String(streamHeader || ''),
-              encrypted_meta: String(encryptedMeta),
-              plain_size: Number(plainSize || 0),
-              encrypted_size: Number(encryptedSize || 0),
-              ...(plainSha256 ? { plain_sha256: String(plainSha256).toLowerCase() } : {}),
-              mime_category: String(mimeCategory || 'file'),
-              updated_at: new Date(),
-            };
-            await jobsCol.updateOne({ id: existing.id }, { $set: updateFields });
-            latestJob = { ...existing, ...updateFields };
-          }
-
-          const prov = getProvider(existing.provider);
-          if (prov && prov.isConfigured()) {
-            retryUploadUrl = await prov.presignUpload({
-              objectKey: existing.object_key,
-              expiresSec: 1800,
-              contentLength: Number(encryptedSize || 0),
-            });
-          }
-        }
-        return res.status(200).json({
-          deduplicated: true,
-          job: latestJob,
-          ...(retryUploadUrl ? { uploadUrl: retryUploadUrl, provider: existing.provider } : {}),
+        const cacheCol = await col('file_metadata_cache');
+        const stillIndexed = await cacheCol.findOne({
+          id: `${destDeviceId}:${volumeKey}:${existing.file_id}`,
         });
+        if (['DELIVERED', 'STAGED', 'WAITING_FOR_AGENT', 'AGENT_CONNECTED'].includes(existing.status) && !stillIndexed) {
+          await jobsCol.deleteOne({ id: existing.id });
+        } else {
+          let retryUploadUrl = '';
+          let latestJob = existing;
+          if (
+            (existing.status === 'UPLOADING_TO_STAGING' || existing.status === 'WAITING_UPLOAD') &&
+            existing.provider &&
+            existing.object_key
+          ) {
+            if (String(wrappedFek) !== String(existing.wrapped_fek)) {
+              const updateFields = {
+                file_id: String(fileId),
+                parent_id: String(parentId),
+                encryption_version: String(encryptionVersion),
+                key_version: Number(keyVersion || 1),
+                wrapped_fek: String(wrappedFek),
+                stream_header: String(streamHeader || ''),
+                encrypted_meta: String(encryptedMeta),
+                plain_size: Number(plainSize || 0),
+                encrypted_size: Number(encryptedSize || 0),
+                ...(plainSha256 ? { plain_sha256: String(plainSha256).toLowerCase() } : {}),
+                mime_category: String(mimeCategory || 'file'),
+                updated_at: new Date(),
+              };
+              await jobsCol.updateOne({ id: existing.id }, { $set: updateFields });
+              latestJob = { ...existing, ...updateFields };
+            }
+
+            const prov = getProvider(existing.provider);
+            if (prov && prov.isConfigured()) {
+              retryUploadUrl = await prov.presignUpload({
+                objectKey: existing.object_key,
+                expiresSec: 1800,
+                contentLength: Number(encryptedSize || 0),
+              });
+            }
+          }
+          return res.status(200).json({
+            deduplicated: true,
+            job: latestJob,
+            ...(retryUploadUrl ? { uploadUrl: retryUploadUrl, provider: existing.provider } : {}),
+          });
+        }
       }
     }
 
@@ -480,6 +488,7 @@ router.post('/jobs/:id/staged', requireAuth, async (req, res) => {
             modified_at: now,
             encryption_version: job.encryption_version || 'e2ee-v2',
             key_version: Number(job.key_version || 1),
+            ...(job.vault_key_version ? { vault_key_version: Number(job.vault_key_version) } : {}),
             wrapped_fek: job.wrapped_fek || '',
             ...(job.key_wrap_nonce ? { key_wrap_nonce: job.key_wrap_nonce } : {}),
             ...(job.vault_id ? { vault_id: job.vault_id } : {}),

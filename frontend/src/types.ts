@@ -105,6 +105,8 @@ export interface EnrolledDeviceMetadataDto {
   platform: string;
   boxPublicKey?: string;
   signPublicKey?: string;
+  rsaPublicKey?: string | null;
+  keyWrapAlgorithm?: string;
   fingerprint: string;
   hardwareSecurityLevel: string;
   enrollmentStatus: 'enrolled' | 'pending_approval' | 'revoked';

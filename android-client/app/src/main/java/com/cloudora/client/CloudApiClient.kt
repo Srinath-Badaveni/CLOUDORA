@@ -208,12 +208,17 @@ object CloudApiClient {
                             put("arkVersion", 1)
                             put("vaults", vaultsPayload)
                             put("recoveryBackups", backupsArr)
+                            val rsaPub = runCatching { com.cloudora.client.crypto.KeystoreManager.getRsaPublicKeySpkiB64() }.getOrNull()
                             put("device", JSONObject().apply {
                                 put("deviceId", devId.deviceId)
                                 put("deviceName", deviceName.trim().ifBlank { "Android Client" })
                                 put("platform", "android")
                                 put("publicKeyBox", devId.boxPublicKey)
                                 put("publicKeySign", devId.signPublicKey)
+                                if (!rsaPub.isNullOrBlank()) {
+                                    put("publicKeyRsa", rsaPub)
+                                    put("keyWrapAlgorithm", "rsa-oaep-2048+x25519")
+                                }
                                 put("fingerprint", devId.fingerprint)
                                 put("hardwareSecurityLevel", com.cloudora.client.crypto.KeystoreManager.hardwareSecurityLevel())
                             })
@@ -1189,6 +1194,7 @@ object CloudApiClient {
                     if (resolvedTotalSize == 0L || readTotal <= 0) break
                 }
             } ?: throw IllegalStateException("Cannot read selected file")
+            val cipherBytesAll = baos.toByteArray()
             stageEncryptedBytesForOfflineDelivery(
                 serverUrl = base,
                 cookie = cookie,
@@ -1204,13 +1210,20 @@ object CloudApiClient {
                 plainSize = resolvedTotalSize,
                 plainSha256 = fileSha256,
                 mimeCategory = mimeCat,
-                cipherBytes = baos.toByteArray(),
+                cipherBytes = cipherBytesAll,
                 idempotencyKey = "$deviceId:$cleanVolume:$relPath:$resolvedTotalSize",
                 vaultId = effectiveVaultId,
                 keyWrapNonce = keyWrapNonce,
                 frameSize = stagePlainChunk,
                 integrityHash = fileSha256,
             ).getOrThrow()
+
+            // Mirror Web stageOffline(): populate Filebase LRU cache for files <= 50 MiB
+            if (cipherBytesAll.size <= 50 * 1024 * 1024) {
+                runCatching {
+                    uploadToFilebaseLruCache(base, cookie, deviceId, cleanVolume, fileId, cipherBytesAll)
+                }
+            }
 
             if (mimeCat == "image" || mimeCat == "video") {
                 runCatching {
@@ -1280,6 +1293,7 @@ object CloudApiClient {
                 }
             }
             onProgress(resolvedTotalSize, resolvedTotalSize)
+            listEtagCache.clear()
             return UploadOutcome(resumedFromBytes = 0L, sha256 = fileSha256)
         }
 
@@ -1740,6 +1754,7 @@ object CloudApiClient {
         }
         val finalTotal = maxOf(resolvedTotalSize, uploadedBytes)
         onProgress(finalTotal, finalTotal)
+        listEtagCache.clear()
         UploadOutcome(resumedFromBytes = serverOffset, sha256 = fileSha256)
     }
 
@@ -1886,14 +1901,35 @@ object CloudApiClient {
             }
             throw IllegalStateException(waitingReason.ifBlank { "Staging storage unavailable; queued waiting for storage" })
         }
+        val putBody = cipherBytes.toRequestBody(null)
         val putReq = Request.Builder()
             .url(uploadUrl)
             .header("Connection", "close")
-            .put(cipherBytes.toRequestBody("text/plain".toMediaType()))
+            .header("Content-Type", "text/plain")
+            .put(putBody)
             .build()
-        withNetworkRetry(maxAttempts = 3) {
-            streamHttp.newCall(putReq).execute().use { resp ->
-                if (!resp.isSuccessful) throw IllegalStateException("Staging upload failed (${resp.code})")
+        val directOk = runCatching {
+            withNetworkRetry(maxAttempts = 2) {
+                streamHttp.newCall(putReq).execute().use { resp ->
+                    if (!resp.isSuccessful) throw IllegalStateException("Direct PUT failed (${resp.code})")
+                }
+            }
+        }.isSuccess
+        if (!directOk) {
+            val proxyReq = Request.Builder()
+                .url("$base/api/delivery/jobs/$jobId/proxy-upload")
+                .header("Cookie", cookie)
+                .header("Connection", "close")
+                .header("Content-Type", "text/plain")
+                .put(cipherBytes.toRequestBody(null))
+                .build()
+            withNetworkRetry(maxAttempts = 2) {
+                streamHttp.newCall(proxyReq).execute().use { resp ->
+                    if (!resp.isSuccessful) {
+                        val errTxt = runCatching { resp.body?.string() }.getOrNull().orEmpty()
+                        throw IllegalStateException("Staging upload failed (${resp.code}): $errTxt")
+                    }
+                }
             }
         }
         val stagedReq = Request.Builder()
@@ -1905,6 +1941,62 @@ object CloudApiClient {
             if (!resp.isSuccessful) throw IllegalStateException("Mark staged failed (${resp.code})")
         }
         jobId
+    }
+
+    private fun uploadToFilebaseLruCache(
+        base: String,
+        cookie: String,
+        deviceId: String,
+        volumeKey: String,
+        fileId: String,
+        cipherBytes: ByteArray,
+    ) {
+        val initBody = JSONObject().apply {
+            put("deviceId", deviceId)
+            put("volumeKey", volumeKey)
+            put("fileId", fileId)
+            put("encryptedSize", cipherBytes.size.toLong())
+        }.toString().toRequestBody("application/json".toMediaType())
+        val initReq = Request.Builder().url("$base/api/delivery/filebase/cache-init").header("Cookie", cookie).post(initBody).build()
+        val (objKey, uploadUrl) = http.newCall(initReq).execute().use { resp ->
+            val j = JSONObject(resp.body?.string() ?: "{}")
+            if (!resp.isSuccessful) throw IllegalStateException(j.optString("error", "Filebase init failed (${resp.code})"))
+            j.getString("objectKey") to j.getString("uploadUrl")
+        }
+        val putReq = Request.Builder()
+            .url(uploadUrl)
+            .header("Connection", "close")
+            .header("Content-Type", "text/plain")
+            .put(cipherBytes.toRequestBody(null))
+            .build()
+        val directOk = runCatching {
+            streamHttp.newCall(putReq).execute().use { resp ->
+                if (!resp.isSuccessful) throw IllegalStateException("Direct Filebase PUT failed (${resp.code})")
+            }
+        }.isSuccess
+        if (!directOk) {
+            val proxyReq = Request.Builder()
+                .url("$base/api/delivery/filebase/proxy-upload?objectKey=${enc(objKey)}")
+                .header("Cookie", cookie)
+                .header("Connection", "close")
+                .header("Content-Type", "text/plain")
+                .put(cipherBytes.toRequestBody(null))
+                .build()
+            streamHttp.newCall(proxyReq).execute().use { resp ->
+                if (!resp.isSuccessful) throw IllegalStateException("Filebase proxy upload failed (${resp.code})")
+            }
+        }
+        val compBody = JSONObject().apply {
+            put("deviceId", deviceId)
+            put("volumeKey", volumeKey)
+            put("fileId", fileId)
+            put("objectKey", objKey)
+            put("encryptedSize", cipherBytes.size.toLong())
+        }.toString().toRequestBody("application/json".toMediaType())
+        val compReq = Request.Builder().url("$base/api/delivery/filebase/cache-complete").header("Cookie", cookie).post(compBody).build()
+        http.newCall(compReq).execute().use { resp ->
+            if (!resp.isSuccessful) throw IllegalStateException("Filebase complete failed (${resp.code})")
+        }
     }
 
     data class CloudProviderUsage(
@@ -2103,34 +2195,7 @@ object CloudApiClient {
             if (!resp.isSuccessful) return@runCatching false
             resp.body?.bytes() ?: return@runCatching false
         }
-        val initBody = JSONObject().apply {
-            put("deviceId", item.deviceId)
-            put("volumeKey", item.volumeKey)
-            put("fileId", item.fileId)
-            put("encryptedSize", cipherBytes.size.toLong())
-        }.toString().toRequestBody("application/json".toMediaType())
-        val initReq = Request.Builder().url("$base/api/delivery/filebase/cache-init").header("Cookie", cookie).post(initBody).build()
-        val (objKey, uploadUrl) = http.newCall(initReq).execute().use { resp ->
-            val j = JSONObject(resp.body?.string() ?: "{}")
-            if (!resp.isSuccessful) throw IllegalStateException(j.optString("error", "Filebase init failed (${resp.code})"))
-            j.getString("objectKey") to j.getString("uploadUrl")
-        }
-        val putReq = Request.Builder().url(uploadUrl).header("Connection", "close")
-            .put(cipherBytes.toRequestBody("text/plain".toMediaType())).build()
-        streamHttp.newCall(putReq).execute().use { resp ->
-            if (!resp.isSuccessful) throw IllegalStateException("Filebase upload failed (${resp.code})")
-        }
-        val compBody = JSONObject().apply {
-            put("deviceId", item.deviceId)
-            put("volumeKey", item.volumeKey)
-            put("fileId", item.fileId)
-            put("objectKey", objKey)
-            put("encryptedSize", cipherBytes.size.toLong())
-        }.toString().toRequestBody("application/json".toMediaType())
-        val compReq = Request.Builder().url("$base/api/delivery/filebase/cache-complete").header("Cookie", cookie).post(compBody).build()
-        http.newCall(compReq).execute().use { resp ->
-            if (!resp.isSuccessful) throw IllegalStateException("Filebase complete failed (${resp.code})")
-        }
+        uploadToFilebaseLruCache(base, cookie, item.deviceId, item.volumeKey, item.fileId, cipherBytes)
         true
     }
 
@@ -2327,13 +2392,18 @@ object CloudApiClient {
                     }
                 }
             }
-            if (enrolledObj == null) {
+            val rsaPub = runCatching { com.cloudora.client.crypto.KeystoreManager.getRsaPublicKeySpkiB64() }.getOrNull()
+            if (enrolledObj == null || (!rsaPub.isNullOrBlank() && enrolledObj.optString("rsaPublicKey", "").isBlank())) {
                 val enrollBody = JSONObject().apply {
                     put("deviceId", devId.deviceId)
                     put("deviceName", "${android.os.Build.MANUFACTURER} ${android.os.Build.MODEL}".trim().ifBlank { "Android Client" })
                     put("platform", "android")
                     put("publicKeyBox", devId.boxPublicKey)
                     put("publicKeySign", devId.signPublicKey)
+                    if (!rsaPub.isNullOrBlank()) {
+                        put("publicKeyRsa", rsaPub)
+                        put("keyWrapAlgorithm", "rsa-oaep-2048+x25519")
+                    }
                     put("fingerprint", devId.fingerprint)
                     put("hardwareSecurityLevel", com.cloudora.client.crypto.KeystoreManager.hardwareSecurityLevel())
                     put("arkVersion", arkVersion)
@@ -2345,7 +2415,7 @@ object CloudApiClient {
                     .post(enrollBody.toString().toRequestBody("application/json".toMediaType()))
                     .build()
                 http.newCall(req).execute().close()
-                return@runCatching "PENDING_APPROVAL"
+                if (enrolledObj == null) return@runCatching "PENDING_APPROVAL"
             }
 
             if (enrolledObj.optString("enrollmentStatus") == "revoked") {
@@ -2359,13 +2429,30 @@ object CloudApiClient {
                 return@runCatching if (com.cloudora.client.crypto.E2eeCrypto.activeVaultKeys.isNotEmpty()) "SYNCED" else "PENDING_APPROVAL"
             }
 
-            val myBoxPubBytes = com.cloudora.client.crypto.E2eeCrypto.fromB64Url(devId.boxPublicKey)
-            val syncJson = com.cloudora.client.crypto.E2eeCrypto.decryptDeviceSyncPayload(
-                envelopeJson = envStr,
-                myBoxPriv = devId.boxSecretKey,
-                myBoxPub = myBoxPubBytes,
-                myDeviceId = devId.deviceId,
-            )
+            val envJson = JSONObject(envStr)
+            var syncJson: JSONObject? = null
+            val rsaEnv = envJson.optJSONObject("rsaEnvelope")
+            if (rsaEnv != null) {
+                syncJson = runCatching {
+                    val plainBytes = com.cloudora.client.crypto.KeystoreManager.rsaUnwrapHybrid(
+                        rsaWrappedKeyB64 = rsaEnv.getString("rsaWrappedKeyB64"),
+                        payloadIvB64 = rsaEnv.getString("payloadIvB64"),
+                        payloadCipherB64 = rsaEnv.getString("payloadCipherB64"),
+                    )
+                    val parsed = JSONObject(String(plainBytes, Charsets.UTF_8))
+                    plainBytes.fill(0)
+                    parsed
+                }.getOrNull()
+            }
+            if (syncJson == null) {
+                val myBoxPubBytes = com.cloudora.client.crypto.E2eeCrypto.fromB64Url(devId.boxPublicKey)
+                syncJson = com.cloudora.client.crypto.E2eeCrypto.decryptDeviceSyncPayload(
+                    envelopeJson = envStr,
+                    myBoxPriv = devId.boxSecretKey,
+                    myBoxPub = myBoxPubBytes,
+                    myDeviceId = devId.deviceId,
+                )
+            }
             val vrkB64 = syncJson.optString("vrkB64", "")
             val vrkVer = syncJson.optInt("vrkVersion", 1)
             if (vrkB64.isNotBlank()) {
@@ -2463,14 +2550,33 @@ object CloudApiClient {
         }
 
         val totalFiles = collected.size
+        val totalAllBytes = collected.sumOf { it.first.length().coerceAtLeast(0L) }
+        val trackerEntries = collected.map { (doc, remoteDir, name) ->
+            UploadFileEntry(
+                id = doc.uri.toString(),
+                name = name,
+                relativePath = "$remoteDir/$name",
+                totalBytes = doc.length().coerceAtLeast(0L),
+                status = UploadFileStatus.PENDING,
+            )
+        }
+        UploadProgressTracker.startSession(
+            mode = "Folder Upload",
+            totalFiles = totalFiles,
+            totalBytes = totalAllBytes,
+            files = trackerEntries,
+        )
         val dirExistingCache = mutableMapOf<String, Map<String, Long>>()
         var uploaded = 0
         var skipped = 0
         var failed = 0
+        var completedBytes = 0L
 
         for ((idx, entry) in collected.withIndex()) {
             val (doc, remoteDir, name) = entry
+            val docId = doc.uri.toString()
             val size = doc.length().coerceAtLeast(0L)
+            val bytesBefore = completedBytes
             val existing = dirExistingCache[remoteDir] ?: (
                 listAllEntriesInDir(serverUrl, cookie, deviceId, volumeKey, remoteDir)
                     .getOrNull()
@@ -2481,6 +2587,9 @@ object CloudApiClient {
 
             if (existing[name] == size) {
                 skipped++
+                completedBytes += size
+                UploadProgressTracker.updateFileProgress(docId, name, idx + 1, size, size, bytesBefore)
+                UploadProgressTracker.recordFileOutcome(fileId = docId, fileName = name, skipped = true)
                 onProgress(idx + 1, totalFiles, name, size, size)
                 continue
             }
@@ -2496,9 +2605,20 @@ object CloudApiClient {
                 totalSize = size,
                 sourceUri = doc.uri,
                 prefs = prefs,
-                onProgress = { done, tot -> onProgress(idx, totalFiles, name, done, tot) },
+                onProgress = { done, tot ->
+                    UploadProgressTracker.updateFileProgress(docId, name, idx + 1, done, tot, bytesBefore)
+                    onProgress(idx, totalFiles, name, done, tot)
+                },
             )
-            if (res.isSuccess) uploaded++ else failed++
+            completedBytes += size
+            if (res.isSuccess) {
+                uploaded++
+                val resumed = res.getOrNull()?.resumedFromBytes ?: 0L
+                UploadProgressTracker.recordFileOutcome(fileId = docId, fileName = name, uploaded = true, resumedFromBytes = resumed)
+            } else {
+                failed++
+                UploadProgressTracker.recordFileOutcome(fileId = docId, fileName = name, failed = true, error = res.exceptionOrNull()?.message)
+            }
         }
         listEtagCache.clear()
         return Triple(uploaded, skipped, failed)

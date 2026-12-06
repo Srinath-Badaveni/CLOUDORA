@@ -524,6 +524,8 @@ router.delete("/", requireAuth, async (req, res) => {
       await sharesCol.deleteMany({ device_id: deviceId, file_id: { $in: deleteEntryIds } });
       const transfersCol = await col("transfers");
       await transfersCol.deleteMany({ device_id: deviceId, file_id: { $in: deleteEntryIds } });
+      const jobsCol = await col("delivery_jobs");
+      await jobsCol.deleteMany({ dest_device_id: deviceId, file_id: { $in: deleteEntryIds } });
     }
 
     const devicesCol = await col("devices");

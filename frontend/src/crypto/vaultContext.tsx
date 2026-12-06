@@ -21,6 +21,7 @@ import {
   unlockArkWithRecoverySecret,
   unlockRecoveryEnvelope,
   unwrapFileKey,
+  unwrapV3SyncEnvelopeFromDevice,
   unwrapVaultKeyFromDevice,
   unwrapVaultKeyWithArk,
   wrapFekWithVaultKey,
@@ -34,7 +35,10 @@ import {
   initializeNewVault,
   loadHierarchyLocally,
   loadOrCreateDeviceIdentity,
+  loadOrCreateDeviceRsaKeypair,
   loadVaultKeyLocally,
+  rsaUnwrapHybridLocally,
+  rsaWrapHybridForDevice,
   saveHierarchyLocally,
   saveVaultKeyLocally,
   StoredHierarchyState,
@@ -150,7 +154,8 @@ export const VaultProvider: React.FC<{ userId: string | null; children: React.Re
       setHierarchyState(next);
 
       const thisEnrolled = meta.devices.find((d) => d.deviceId === id.deviceId);
-      if (!thisEnrolled || thisEnrolled.enrollmentStatus === 'pending_approval') {
+      const rsaKp = await loadOrCreateDeviceRsaKeypair().catch(() => null);
+      if (!thisEnrolled || thisEnrolled.enrollmentStatus === 'pending_approval' || (rsaKp && !thisEnrolled.rsaPublicKey)) {
         await apiFetch('/api/encryption/device/enroll', {
           method: 'POST',
           body: JSON.stringify({
@@ -159,8 +164,9 @@ export const VaultProvider: React.FC<{ userId: string | null; children: React.Re
             platform: 'web',
             publicKeyBox: id.boxPublicKey,
             publicKeySign: id.signPublicKey,
+            ...(rsaKp ? { publicKeyRsa: rsaKp.publicKeySpkiB64, keyWrapAlgorithm: 'rsa-oaep-2048+x25519' } : {}),
             fingerprint: id.fingerprint,
-            hardwareSecurityLevel: 'webcrypto_non_extractable',
+            hardwareSecurityLevel: rsaKp ? 'webcrypto_rsa2048_non_extractable' : 'webcrypto_non_extractable',
             arkVersion: next.arkVersion,
             markEnrolled: true,
           }),
@@ -215,6 +221,65 @@ export const VaultProvider: React.FC<{ userId: string | null; children: React.Re
           const localArk = fromB64(localHierarchy.arkB64);
           await syncHierarchyFromServer(encMeta, localArk, id).catch(() => {});
           zeroizeBytes(localArk);
+        }
+      } else if (encMeta?.initialized) {
+        const rsaKp = await loadOrCreateDeviceRsaKeypair().catch(() => null);
+        if (thisHierarchyDev?.encryptedKeyEnvelope) {
+          // Device has been approved by another trusted device — unwrap RSA-OAEP-2048 or X25519 envelope
+          try {
+            const envObj = JSON.parse(thisHierarchyDev.encryptedKeyEnvelope) as {
+              rsaEnvelope?: { rsaWrappedKeyB64: string; payloadIvB64: string; payloadCipherB64: string };
+              ciphertext?: string;
+            };
+            let plainBytes: Uint8Array | null = null;
+            if (envObj.rsaEnvelope && rsaKp) {
+              plainBytes = await rsaUnwrapHybridLocally(envObj.rsaEnvelope).catch(() => null);
+            }
+            if (!plainBytes && envObj.ciphertext) {
+              plainBytes = await unwrapV3SyncEnvelopeFromDevice(thisHierarchyDev.encryptedKeyEnvelope, id).catch(() => null);
+            }
+            if (plainBytes) {
+              const decoded = JSON.parse(new TextDecoder().decode(plainBytes)) as {
+                arkB64?: string;
+                arkVersion?: number;
+                vrkB64?: string;
+                vrkVersion?: number;
+              };
+              zeroizeBytes(plainBytes);
+              if (decoded.vrkB64) {
+                const decodedVrk = fromB64(decoded.vrkB64);
+                await saveVaultKeyLocally(decodedVrk, decoded.vrkVersion || 1);
+                setVrk(decodedVrk);
+                setKeyVersion(decoded.vrkVersion || 1);
+              }
+              if (decoded.arkB64) {
+                const decodedArk = fromB64(decoded.arkB64);
+                await syncHierarchyFromServer(encMeta, decodedArk, id);
+                zeroizeBytes(decodedArk);
+              }
+            }
+          } catch {
+            // Fall through cleanly if envelope requires recovery
+          }
+        } else if (!thisHierarchyDev) {
+          // Enroll new Web device as pending approval so an already-unlocked browser can approve & sync keys to it
+          await apiFetch('/api/encryption/device/enroll', {
+            method: 'POST',
+            body: JSON.stringify({
+              deviceId: id.deviceId,
+              deviceName: `${navigator.platform || 'Web'} Browser`,
+              platform: 'web',
+              publicKeyBox: id.boxPublicKey,
+              publicKeySign: id.signPublicKey,
+              ...(rsaKp ? { publicKeyRsa: rsaKp.publicKeySpkiB64, keyWrapAlgorithm: 'rsa-oaep-2048+x25519' } : {}),
+              fingerprint: id.fingerprint,
+              hardwareSecurityLevel: rsaKp ? 'webcrypto_rsa2048_non_extractable' : 'webcrypto_non_extractable',
+              arkVersion: encMeta.arkVersion || 1,
+              markEnrolled: false,
+            }),
+          }).catch(() => {});
+          const refreshedMeta = await apiFetch<EncryptionMetadataResponse>('/api/encryption/metadata').catch(() => null);
+          if (refreshedMeta) setEncryptionMeta(refreshedMeta);
         }
       }
 
@@ -392,6 +457,14 @@ export const VaultProvider: React.FC<{ userId: string | null; children: React.Re
       const id = identity || (await loadOrCreateDeviceIdentity());
       setIdentity(id);
       const { secretDisplay, stored, apiBody } = await buildFreshHierarchyPayload(userId, 1, id, recoveryPassword);
+      const rsaKp = await loadOrCreateDeviceRsaKeypair().catch(() => null);
+      if (rsaKp && apiBody.device) {
+        Object.assign(apiBody.device, {
+          publicKeyRsa: rsaKp.publicKeySpkiB64,
+          keyWrapAlgorithm: 'rsa-oaep-2048+x25519',
+          hardwareSecurityLevel: 'webcrypto_rsa2048_non_extractable',
+        });
+      }
       await apiFetch('/api/encryption/initialize', {
         method: 'POST',
         body: JSON.stringify(apiBody),
@@ -637,39 +710,53 @@ export const VaultProvider: React.FC<{ userId: string | null; children: React.Re
 
   const approveEnrolledDevice = useCallback(
     async (target: EnrolledDeviceMetadataDto) => {
-      if (!identity || !hierarchyState) {
-        throw new Error('Account Root Key must be unlocked on this device to approve another device');
+      if (!identity || (!hierarchyState && !vrk)) {
+        throw new Error('Unlock your Web Vault or Account Root Key before approving another device');
       }
-      if (!target.boxPublicKey) {
-        throw new Error('Target device missing X25519 public key');
+      if (!target.boxPublicKey && !target.rsaPublicKey) {
+        throw new Error('Target device missing RSA-2048 and X25519 public keys');
       }
+      const targetArkVer = hierarchyState?.arkVersion || encryptionMeta?.arkVersion || 1;
       const syncPayload = new TextEncoder().encode(
         JSON.stringify({
-          arkB64: hierarchyState.arkB64,
-          arkVersion: hierarchyState.arkVersion,
+          arkB64: hierarchyState?.arkB64 || '',
+          arkVersion: targetArkVer,
           vrkB64: vrk ? toB64(vrk) : '',
           vrkVersion: keyVersion,
         })
       );
       try {
-        const encryptedKeyEnvelope = await wrapV3SyncEnvelopeForDevice(
-          syncPayload,
-          target.boxPublicKey,
-          identity,
-          target.deviceId,
-          hierarchyState.arkVersion
-        );
+        const rsaEnvelope = target.rsaPublicKey
+          ? await rsaWrapHybridForDevice(target.rsaPublicKey, syncPayload).catch(() => null)
+          : null;
+        let x25519Obj: Record<string, unknown> = {};
+        if (target.boxPublicKey) {
+          const xRaw = await wrapV3SyncEnvelopeForDevice(
+            syncPayload,
+            target.boxPublicKey,
+            identity,
+            target.deviceId,
+            targetArkVer
+          );
+          x25519Obj = JSON.parse(xRaw) as Record<string, unknown>;
+        }
+        const encryptedKeyEnvelope = JSON.stringify({
+          format: rsaEnvelope ? 'rsa-oaep-2048+x25519' : 'x25519',
+          ...(rsaEnvelope ? { rsaEnvelope } : {}),
+          ...x25519Obj,
+        });
         await apiFetch('/api/encryption/device/enroll', {
           method: 'POST',
           body: JSON.stringify({
             deviceId: target.deviceId,
             deviceName: target.deviceName,
             platform: target.platform,
-            publicKeyBox: target.boxPublicKey,
-            publicKeySign: target.signPublicKey,
+            publicKeyBox: target.boxPublicKey || '',
+            publicKeySign: target.signPublicKey || '',
+            ...(target.rsaPublicKey ? { publicKeyRsa: target.rsaPublicKey, keyWrapAlgorithm: 'rsa-oaep-2048+x25519' } : {}),
             fingerprint: target.fingerprint,
             hardwareSecurityLevel: target.hardwareSecurityLevel,
-            arkVersion: hierarchyState.arkVersion,
+            arkVersion: targetArkVer,
             markEnrolled: true,
             encryptedKeyEnvelope,
           }),
@@ -679,7 +766,7 @@ export const VaultProvider: React.FC<{ userId: string | null; children: React.Re
         zeroizeBytes(syncPayload);
       }
     },
-    [identity, hierarchyState, vrk, keyVersion, refreshVault]
+    [identity, hierarchyState, encryptionMeta?.arkVersion, vrk, keyVersion, refreshVault]
   );
 
   const revokeEnrolledDevice = useCallback(

@@ -264,6 +264,27 @@ export const SecurityDashboard: React.FC = () => {
                   <StatusPill tone={d.enrollmentStatus === 'enrolled' ? 'ok' : d.enrollmentStatus === 'revoked' ? 'danger' : 'warn'}>
                     {d.enrollmentStatus}
                   </StatusPill>
+                  {d.enrollmentStatus !== 'revoked' && (d.enrollmentStatus === 'pending_approval' || !d.hasEnvelope) && d.deviceId !== vault.identity?.deviceId && (
+                    <Button
+                      variant="secondary"
+                      size="sm"
+                      disabled={busy || !vault.hierarchyInitialized}
+                      onClick={async () => {
+                        setBusy(true);
+                        setErr('');
+                        try {
+                          await vault.approveEnrolledDevice(d);
+                          showToast(`Synced E2EE keys to ${d.deviceName}`, 'ok');
+                        } catch (e) {
+                          setErr(e instanceof Error ? e.message : 'Approve & Sync failed');
+                        } finally {
+                          setBusy(false);
+                        }
+                      }}
+                    >
+                      Approve &amp; Sync Keys
+                    </Button>
+                  )}
                   {d.enrollmentStatus !== 'revoked' && (
                     <Button
                       variant="danger"

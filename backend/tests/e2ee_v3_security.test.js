@@ -847,6 +847,84 @@ async function runV3SecurityTests() {
     assert.equal(jobCreated.job.vault_id, 'vault_documents');
     assert.equal(jobCreated.job.key_wrap_nonce, enc2.keyWrapNonce);
 
+    // TEST 9: Cross-device Web-to-Mobile X25519 + Blake2b + XChaCha20-Poly1305 key sync round-trip
+    const mobileBox = sodium.crypto_box_keypair();
+    const mobileSign = sodium.crypto_sign_keypair();
+    const mobileDeviceId = 'android-client-sync-test';
+    const webSenderBox = sodium.crypto_box_keypair();
+    const webSenderId = clientDeviceId;
+
+    // Step 1: Mobile enrolls its public key
+    const mobEnrollRes = await fetch(`${baseUrl}/api/encryption/device/enroll`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', Cookie: cookie },
+      body: JSON.stringify({
+        deviceId: mobileDeviceId,
+        deviceName: 'Pixel Client',
+        platform: 'android',
+        publicKeyBox: toB64(mobileBox.publicKey),
+        publicKeySign: toB64(mobileSign.publicKey),
+        fingerprint: 'MOB-FP-01',
+        hardwareSecurityLevel: 'tee_keystore_aes256',
+        arkVersion: 2,
+        markEnrolled: false,
+      }),
+    });
+    assert.equal(mobEnrollRes.status, 201);
+
+    // Step 2: Web approves & wraps ARK + VRK using deriveTransitKey layout
+    const sharedSender = sodium.crypto_box_beforenm(mobileBox.publicKey, webSenderBox.privateKey);
+    const ctxSender = Buffer.concat([Buffer.from(sharedSender), Buffer.from(mobileBox.publicKey), Buffer.from(webSenderBox.publicKey)]);
+    const syncKeySender = sodium.crypto_generichash(32, ctxSender, sodium.from_string('CLDR_TX1'));
+    const aadSync = `v3-dev-env:${mobileDeviceId}:${webSenderId}:2:${toB64(mobileBox.publicKey)}:${toB64(webSenderBox.publicKey)}`;
+    const packedSyncCipher = aeadWrapWithNonce(
+      syncKeySender,
+      sodium.from_string(JSON.stringify({ arkB64: toB64(newArk), arkVersion: 2, vrkB64: toB64(vrk), vrkVersion: 1 })),
+      aadSync
+    );
+    // Pack as nonce + ct (matching JS aeadEncrypt / Kotlin aeadDecrypt)
+    const syncCombinedB64 = toB64(Buffer.concat([Buffer.from(fromB64(packedSyncCipher.nonceB64)), Buffer.from(fromB64(packedSyncCipher.wrappedKeyB64))]));
+    const webApproveRes = await fetch(`${baseUrl}/api/encryption/device/enroll`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', Cookie: cookie },
+      body: JSON.stringify({
+        deviceId: mobileDeviceId,
+        deviceName: 'Pixel Client',
+        platform: 'android',
+        publicKeyBox: toB64(mobileBox.publicKey),
+        publicKeySign: toB64(mobileSign.publicKey),
+        arkVersion: 2,
+        markEnrolled: true,
+        encryptedKeyEnvelope: JSON.stringify({
+          senderDeviceId: webSenderId,
+          senderBoxPublicKey: toB64(webSenderBox.publicKey),
+          targetDeviceId: mobileDeviceId,
+          arkVersion: 2,
+          ciphertext: syncCombinedB64,
+        }),
+      }),
+    });
+    assert.equal(webApproveRes.status, 201);
+
+    // Step 3: Mobile reads metadata & unwraps ARK + VRK identically to Android decryptDeviceSyncPayload
+    const mobMeta = await (await fetch(`${baseUrl}/api/encryption/metadata`, { headers: { Cookie: cookie } })).json();
+    const mobDev = mobMeta.devices.find((d) => d.deviceId === mobileDeviceId);
+    assert.ok(mobDev?.encryptedKeyEnvelope);
+    const parsedEnv = JSON.parse(mobDev.encryptedKeyEnvelope);
+    const sharedRecip = sodium.crypto_box_beforenm(fromB64(parsedEnv.senderBoxPublicKey), mobileBox.privateKey);
+    const ctxRecip = Buffer.concat([Buffer.from(sharedRecip), Buffer.from(mobileBox.publicKey), Buffer.from(fromB64(parsedEnv.senderBoxPublicKey))]);
+    const syncKeyRecip = sodium.crypto_generichash(32, ctxRecip, sodium.from_string('CLDR_TX1'));
+    const rawPacked = fromB64(parsedEnv.ciphertext);
+    const npub = sodium.crypto_aead_xchacha20poly1305_ietf_NPUBBYTES;
+    const aadCheck = `v3-dev-env:${mobileDeviceId}:${parsedEnv.senderDeviceId}:${parsedEnv.arkVersion}:${toB64(mobileBox.publicKey)}:${parsedEnv.senderBoxPublicKey}`;
+    const decryptedSync = JSON.parse(
+      Buffer.from(
+        sodium.crypto_aead_xchacha20poly1305_ietf_decrypt(null, rawPacked.subarray(npub), sodium.from_string(aadCheck), rawPacked.subarray(0, npub), syncKeyRecip)
+      ).toString('utf8')
+    );
+    assert.equal(decryptedSync.arkB64, toB64(newArk));
+    assert.equal(decryptedSync.vrkB64, toB64(vrk));
+
     assert.equal(seenBackendErrors.length, 0, `Unexpected Agent errors: ${seenBackendErrors.join('; ')}`);
     console.log('ALL E2EE-V3 SECURITY & KEY ISOLATION TESTS PASSED');
   } finally {

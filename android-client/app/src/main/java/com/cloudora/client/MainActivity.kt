@@ -424,6 +424,70 @@ class MainActivity : ComponentActivity() {
         }
     }
 
+    private val cloudFolderUploadPicker = registerForActivityResult(
+        ActivityResultContracts.OpenDocumentTree()
+    ) { treeUri: Uri? ->
+        val target = pendingUploadTarget ?: return@registerForActivityResult
+        val cookie = prefs.getCookie() ?: return@registerForActivityResult
+        if (treeUri == null) return@registerForActivityResult
+        lifecycleScope.launch(Dispatchers.IO) {
+            val serverUrl = prefs.getServerUrl()
+            var resolvedDeviceId = target.first
+            var resolvedVolumeKey = target.second.ifBlank { "internal" }
+            if (resolvedDeviceId.isBlank()) {
+                val devs = CloudApiClient.getDevices(serverUrl, cookie).getOrNull().orEmpty()
+                val dev = devs.firstOrNull { it.id == prefs.getTargetDevice() }
+                    ?: devs.firstOrNull { it.status == "online" }
+                    ?: devs.firstOrNull()
+                if (dev != null) {
+                    resolvedDeviceId = dev.id
+                    val vol = dev.volumes.firstOrNull { it.volumeKey == resolvedVolumeKey && it.status == "writable" }
+                        ?: dev.volumes.firstOrNull { it.status == "writable" }
+                    if (vol != null) resolvedVolumeKey = vol.volumeKey
+                }
+            }
+            if (resolvedDeviceId.isBlank()) {
+                withContext(Dispatchers.Main) {
+                    uploadBannerState = "No connected storage device found. Connect Redmi Agent first."
+                }
+                return@launch
+            }
+            UploadProgressTracker.startSession("Folder Upload", 0, 0L)
+            withContext(Dispatchers.Main) { uploadBannerState = "Scanning folder..." }
+            val result = runCatching {
+                CloudApiClient.uploadTreeUriRecursive(
+                    context = this@MainActivity,
+                    serverUrl = serverUrl,
+                    cookie = cookie,
+                    deviceId = resolvedDeviceId,
+                    volumeKey = resolvedVolumeKey,
+                    targetParentDir = target.third,
+                    treeUri = treeUri,
+                    prefs = prefs,
+                    onProgress = { doneFiles, totalFiles, name, doneBytes, totBytes ->
+                        val pct = if (totBytes > 0L) ((doneBytes * 100L) / totBytes).toInt().coerceIn(0, 100) else 0
+                        launch(Dispatchers.Main) {
+                            uploadBannerState = "Folder (${doneFiles + 1}/$totalFiles): $name ($pct%)"
+                        }
+                    },
+                )
+            }
+            withContext(Dispatchers.Main) {
+                val banner = result.fold(
+                    onSuccess = { (up, skip, fail) ->
+                        onUploadCompleteCallback?.invoke()
+                        "Folder upload done: $up uploaded, $skip skipped, $fail failed"
+                    },
+                    onFailure = { err -> "Folder upload failed: ${err.message}" }
+                )
+                uploadBannerState = banner
+                UploadProgressTracker.finishSession(banner, result.exceptionOrNull()?.message)
+                delay(3500L)
+                if (uploadBannerState == banner) uploadBannerState = null
+            }
+        }
+    }
+
     private val backupFolderPicker = registerForActivityResult(
         ActivityResultContracts.OpenDocumentTree()
     ) { uri: Uri? ->
@@ -529,6 +593,15 @@ class MainActivity : ComponentActivity() {
                 var previewLoading by remember { mutableStateOf(false) }
                 var previewError by remember { mutableStateOf<String?>(null) }
                 var downloadPrompt by remember { mutableStateOf<RemoteEntryDto?>(null) }
+
+                LaunchedEffect(cookie, serverUrl) {
+                    val ck = cookie
+                    if (!ck.isNullOrBlank() && serverUrl.isNotBlank()) {
+                        withContext(Dispatchers.IO) {
+                            CloudApiClient.enrollAndSyncWithWebApproval(prefs, serverUrl, ck)
+                        }
+                    }
+                }
 
                 fun openFileWithSystemApp(file: File, fileName: String) {
                     runCatching {
@@ -703,6 +776,11 @@ class MainActivity : ComponentActivity() {
                                         onUploadCompleteCallback = { cloudViewModel.reloadCloud(serverUrl, cookie, prefs) }
                                         nativeUploadPicker.launch(arrayOf("*/*"))
                                     },
+                                    onUploadFolderClick = {
+                                        pendingUploadTarget = Triple(cloudState.activeDeviceId, cloudState.activeVolume, cloudState.currentPath)
+                                        onUploadCompleteCallback = { cloudViewModel.reloadCloud(serverUrl, cookie, prefs) }
+                                        cloudFolderUploadPicker.launch(null)
+                                    },
                                     onOpenBackup = { selectedTab = 2 },
                                     onOpenProfile = { selectedTab = 3 },
                                     onOpenProgress = { selectedTab = 4 },
@@ -732,6 +810,11 @@ class MainActivity : ComponentActivity() {
                                         pendingUploadTarget = Triple(cloudState.activeDeviceId, cloudState.activeVolume, cloudState.currentPath)
                                         onUploadCompleteCallback = { cloudViewModel.reloadCloud(serverUrl, cookie, prefs) }
                                         nativeUploadPicker.launch(arrayOf("*/*"))
+                                    },
+                                    onUploadFolderClick = {
+                                        pendingUploadTarget = Triple(cloudState.activeDeviceId, cloudState.activeVolume, cloudState.currentPath)
+                                        onUploadCompleteCallback = { cloudViewModel.reloadCloud(serverUrl, cookie, prefs) }
+                                        cloudFolderUploadPicker.launch(null)
                                     },
                                     onOpenProgress = { selectedTab = 4 },
                                     onCreateFolder = { name ->
@@ -1087,23 +1170,41 @@ class MainActivity : ComponentActivity() {
 
             item {
                 var vaultUnlocked by remember { mutableStateOf(prefs.getVaultKey() != null) }
+                var v3Unlocked by remember { mutableStateOf(com.cloudora.client.crypto.E2eeCrypto.activeVaultKeys.isNotEmpty()) }
+                var v3ServerInitialized by remember { mutableStateOf(false) }
                 var vaultInitialized by remember { mutableStateOf<Boolean?>(null) }
                 var recoveryInput by remember { mutableStateOf("") }
+                var v3RecoveryInput by remember { mutableStateOf("") }
                 var vaultBusy by remember { mutableStateOf(false) }
                 var vaultErr by remember { mutableStateOf("") }
+                var v3StatusMsg by remember { mutableStateOf("") }
                 var pairDeviceName by remember { mutableStateOf("Redmi Storage Agent") }
                 var generatedCode by remember { mutableStateOf("") }
                 var pairBusy by remember { mutableStateOf(false) }
                 var pairErr by remember { mutableStateOf("") }
                 val scope = rememberCoroutineScope()
 
-                LaunchedEffect(vaultUnlocked) {
-                    if (!vaultUnlocked) {
-                        val ck = prefs.getCookie().orEmpty()
-                        val srv = prefs.getServerUrl()
-                        if (ck.isNotBlank() && srv.isNotBlank()) {
+                LaunchedEffect(vaultUnlocked, v3Unlocked) {
+                    val ck = prefs.getCookie().orEmpty()
+                    val srv = prefs.getServerUrl()
+                    if (ck.isNotBlank() && srv.isNotBlank()) {
+                        if (!vaultUnlocked) {
                             val res = withContext(Dispatchers.IO) { CloudApiClient.getVaultInitialized(srv, ck) }
                             vaultInitialized = res.getOrNull()
+                        }
+                        val meta = withContext(Dispatchers.IO) { CloudApiClient.fetchEncryptionMetadata(srv, ck).getOrNull() }
+                        if (meta != null) {
+                            v3ServerInitialized = meta.optBoolean("initialized", false)
+                        }
+                        if (!v3Unlocked || !vaultUnlocked) {
+                            val syncRes = withContext(Dispatchers.IO) {
+                                CloudApiClient.enrollAndSyncWithWebApproval(prefs, srv, ck).getOrNull()
+                            }
+                            if (syncRes == "SYNCED") {
+                                vaultUnlocked = prefs.getVaultKey() != null
+                                v3Unlocked = com.cloudora.client.crypto.E2eeCrypto.activeVaultKeys.isNotEmpty()
+                                v3StatusMsg = "Keys synced from Web approval"
+                            }
                         }
                     }
                 }
@@ -1115,15 +1216,19 @@ class MainActivity : ComponentActivity() {
                         verticalAlignment = Alignment.CenterVertically,
                     ) {
                         Text(
-                            if (vaultUnlocked) "E2EE Vault Unlocked"
+                            if (vaultUnlocked && v3Unlocked) "E2EE + V3 Keys Active"
+                            else if (vaultUnlocked) "VRK Active (V3 Check)"
                             else if (vaultInitialized == false) "Create E2EE Vault"
                             else "E2EE Vault Locked",
                             style = MaterialTheme.typography.titleSmall,
                             color = palette.text,
                         )
                         StatusPill(
-                            text = if (vaultUnlocked) "E2EE Active" else if (vaultInitialized == false) "Not Setup" else "Locked",
-                            tone = if (vaultUnlocked) StatusTone.Ok else StatusTone.Warn,
+                            text = if (vaultUnlocked && v3Unlocked) "Full Access"
+                            else if (vaultUnlocked) "VRK Only"
+                            else if (vaultInitialized == false) "Not Setup"
+                            else "Locked",
+                            tone = if (vaultUnlocked && (!v3ServerInitialized || v3Unlocked)) StatusTone.Ok else StatusTone.Warn,
                             showDot = true,
                         )
                     }
@@ -1131,8 +1236,8 @@ class MainActivity : ComponentActivity() {
                         Spacer(Modifier.height(6.dp))
                         val isNewVault = vaultInitialized == false
                         Text(
-                            if (isNewVault) "Create a Recovery Passphrase (min 6 characters) to initialize your E2EE Vault & keys."
-                            else "Paste your E2EE Recovery Passphrase to unlock encrypted uploads & playback.",
+                            if (isNewVault) "Create a Recovery Passphrase (min 6 characters) to initialize your E2EE Vault & V3 keys."
+                            else "Enter your E2EE Recovery Passphrase or approve this device from Web Settings → Security.",
                             style = MaterialTheme.typography.bodySmall,
                             color = palette.muted,
                         )
@@ -1176,6 +1281,7 @@ class MainActivity : ComponentActivity() {
                                         vaultBusy = false
                                         if (res.isSuccess) {
                                             vaultUnlocked = true
+                                            v3Unlocked = com.cloudora.client.crypto.E2eeCrypto.activeVaultKeys.isNotEmpty()
                                             vaultInitialized = true
                                             recoveryInput = ""
                                         } else {
@@ -1190,7 +1296,119 @@ class MainActivity : ComponentActivity() {
                                 else (if (isNewVault) "Create E2EE Vault & Keys" else "Unlock E2EE Vault")
                             )
                         }
-                    } else {
+                    }
+                    if (!v3Unlocked && v3ServerInitialized) {
+                        Spacer(Modifier.height(10.dp))
+                        Text(
+                            "Web V3 Compartments Locked: paste V3 Password or 256-bit Recovery Secret from Web Security Dashboard, OR approve this phone on Web.",
+                            style = MaterialTheme.typography.bodySmall,
+                            color = palette.warn,
+                        )
+                        Spacer(Modifier.height(6.dp))
+                        OutlinedTextField(
+                            value = v3RecoveryInput,
+                            onValueChange = { v3RecoveryInput = it },
+                            label = { Text("V3 Password or Recovery Secret") },
+                            singleLine = true,
+                            modifier = Modifier.fillMaxWidth(),
+                        )
+                        if (v3StatusMsg.isNotBlank()) {
+                            Spacer(Modifier.height(4.dp))
+                            Text(v3StatusMsg, style = MaterialTheme.typography.bodySmall, color = palette.muted)
+                        }
+                        Spacer(Modifier.height(6.dp))
+                        Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                            Button(
+                                enabled = !vaultBusy && v3RecoveryInput.trim().isNotEmpty(),
+                                onClick = {
+                                    val ck = prefs.getCookie().orEmpty()
+                                    val srv = prefs.getServerUrl()
+                                    if (ck.isBlank() || srv.isBlank()) return@Button
+                                    vaultBusy = true
+                                    v3StatusMsg = ""
+                                    scope.launch(Dispatchers.IO) {
+                                        val input = v3RecoveryInput.trim()
+                                        val byPw = CloudApiClient.recoverArkHierarchy(prefs, srv, ck, password = input)
+                                        val finalRes = if (byPw.isSuccess) byPw else CloudApiClient.recoverArkHierarchy(prefs, srv, ck, recoverySecretB64 = input)
+                                        withContext(Dispatchers.Main) {
+                                            vaultBusy = false
+                                            if (finalRes.isSuccess) {
+                                                v3Unlocked = true
+                                                v3RecoveryInput = ""
+                                                v3StatusMsg = "V3 Compartments unlocked (${finalRes.getOrNull()})"
+                                            } else {
+                                                v3StatusMsg = finalRes.exceptionOrNull()?.message ?: "Invalid V3 secret/password"
+                                            }
+                                        }
+                                    }
+                                },
+                            ) {
+                                Text("Unlock V3")
+                            }
+                            OutlinedButton(
+                                enabled = !vaultBusy,
+                                onClick = {
+                                    val ck = prefs.getCookie().orEmpty()
+                                    val srv = prefs.getServerUrl()
+                                    if (ck.isBlank() || srv.isBlank()) return@Button
+                                    vaultBusy = true
+                                    scope.launch(Dispatchers.IO) {
+                                        val sRes = CloudApiClient.enrollAndSyncWithWebApproval(prefs, srv, ck)
+                                        withContext(Dispatchers.Main) {
+                                            vaultBusy = false
+                                            when (sRes.getOrNull()) {
+                                                "SYNCED" -> {
+                                                    vaultUnlocked = prefs.getVaultKey() != null
+                                                    v3Unlocked = com.cloudora.client.crypto.E2eeCrypto.activeVaultKeys.isNotEmpty()
+                                                    v3StatusMsg = "Keys synced from Web approval!"
+                                                }
+                                                "PENDING_APPROVAL" -> {
+                                                    v3StatusMsg = "Device enrolled. Open Web Settings → Security and click 'Approve & Sync Keys'."
+                                                }
+                                                else -> {
+                                                    v3StatusMsg = sRes.exceptionOrNull()?.message ?: "V3 sync unavailable"
+                                                }
+                                            }
+                                        }
+                                    }
+                                },
+                            ) {
+                                Text("Sync from Web")
+                            }
+                        }
+                    } else if (!vaultUnlocked) {
+                        Spacer(Modifier.height(6.dp))
+                        OutlinedButton(
+                            enabled = !vaultBusy,
+                            onClick = {
+                                val ck = prefs.getCookie().orEmpty()
+                                val srv = prefs.getServerUrl()
+                                if (ck.isBlank() || srv.isBlank()) return@OutlinedButton
+                                vaultBusy = true
+                                scope.launch(Dispatchers.IO) {
+                                    val sRes = CloudApiClient.enrollAndSyncWithWebApproval(prefs, srv, ck)
+                                    withContext(Dispatchers.Main) {
+                                        vaultBusy = false
+                                        when (sRes.getOrNull()) {
+                                            "SYNCED" -> {
+                                                vaultUnlocked = prefs.getVaultKey() != null
+                                                v3Unlocked = com.cloudora.client.crypto.E2eeCrypto.activeVaultKeys.isNotEmpty()
+                                            }
+                                            "PENDING_APPROVAL" -> {
+                                                vaultErr = "Enrolled! Click 'Approve & Sync Keys' in Web Settings → Security, then tap this button again."
+                                            }
+                                            else -> {
+                                                vaultErr = sRes.exceptionOrNull()?.message ?: "Web sync status: ${sRes.getOrNull()}"
+                                            }
+                                        }
+                                    }
+                                }
+                            },
+                        ) {
+                            Text("Sync Keys from Approved Web")
+                        }
+                    }
+                    if (vaultUnlocked || v3Unlocked) {
                         Spacer(Modifier.height(6.dp))
                         var b2Info by remember { mutableStateOf<Triple<Boolean, Long, Long>?>(null) }
                         LaunchedEffect(vaultUnlocked) {
@@ -1205,7 +1423,7 @@ class MainActivity : ComponentActivity() {
                                 val usedMb = used / (1024.0 * 1024.0)
                                 val quotaGb = quota / (1024.0 * 1024.0 * 1024.0)
                                 Text(
-                                    "Cloud Vault (B2): ${"%.1f".format(usedMb)} MB / ${"%.1f".format(quotaGb)} GB",
+                                    "Cloud Vault (B2): ${"%.1f".format(usedMb)} MB / ${"%.1f".format(quotaGb)} GB · Compartments: ${com.cloudora.client.crypto.E2eeCrypto.activeVaultKeys.size}",
                                     style = MaterialTheme.typography.bodySmall,
                                     color = palette.muted,
                                 )
@@ -1215,8 +1433,9 @@ class MainActivity : ComponentActivity() {
                         OutlinedButton(
                             onClick = {
                                 prefs.clearVaultKey()
-                                com.cloudora.client.crypto.E2eeCrypto.activeVrk = null
+                                prefs.clearV3Hierarchy()
                                 vaultUnlocked = false
+                                v3Unlocked = false
                             },
                         ) {
                             Text("Lock E2EE Vault")

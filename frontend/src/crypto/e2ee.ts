@@ -723,6 +723,39 @@ export async function createArkPasswordBackup(params: {
   }
 }
 
+export async function wrapV3SyncEnvelopeForDevice(
+  payloadBytes: Uint8Array,
+  recipientBoxPubB64: string,
+  senderIdentity: DeviceIdentity,
+  targetDeviceId: string,
+  arkVersion: number
+): Promise<string> {
+  const s = await getSodium();
+  const recipientPub = fromB64(recipientBoxPubB64);
+  const senderPub = fromB64(senderIdentity.boxPublicKey);
+  const shared = s.crypto_box_beforenm(recipientPub, fromB64(senderIdentity.boxSecretKey));
+  const ctx = new Uint8Array(shared.length + recipientPub.length + senderPub.length);
+  ctx.set(shared, 0);
+  ctx.set(recipientPub, shared.length);
+  ctx.set(senderPub, shared.length + recipientPub.length);
+  zeroizeBytes(shared);
+  const syncKey = s.crypto_generichash(32, ctx, s.from_string('CLDR_TX1'));
+  zeroizeBytes(ctx);
+  try {
+    const aad = `v3-dev-env:${targetDeviceId}:${senderIdentity.deviceId}:${arkVersion}:${recipientBoxPubB64}:${senderIdentity.boxPublicKey}`;
+    const cipherB64 = await aeadEncrypt(syncKey, payloadBytes, aad);
+    return JSON.stringify({
+      senderDeviceId: senderIdentity.deviceId,
+      senderBoxPublicKey: senderIdentity.boxPublicKey,
+      targetDeviceId,
+      arkVersion,
+      ciphertext: cipherB64,
+    });
+  } finally {
+    zeroizeBytes(syncKey);
+  }
+}
+
 export async function unlockArkWithPassword(params: {
   password: string;
   encryptedArkBackup: string;

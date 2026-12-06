@@ -174,6 +174,67 @@ object CloudApiClient {
                 body.optInt("currentKeyVersion", 1)
             }
             prefs.saveVaultKey(com.cloudora.client.crypto.E2eeCrypto.toB64Url(vrk), keyVersion)
+
+            // Also initialize e2ee-v3 hierarchy (ARK + 4 compartment Vault Keys + Argon2id password backup)
+            // if the account does not already have one on the server.
+            runCatching {
+                val meta = fetchEncryptionMetadata(base, cookie).getOrNull()
+                if (meta != null && !meta.optBoolean("initialized", false)) {
+                    val userId = meta.optString("userId", "")
+                    if (userId.isNotBlank()) {
+                        val ark = com.cloudora.client.crypto.E2eeCrypto.randomBytes(32)
+                        val recoverySecret = com.cloudora.client.crypto.E2eeCrypto.randomBytes(32)
+                        val devId = prefs.getOrCreateClientV3DeviceIdentity()
+                        val vaultsPayload = JSONArray()
+                        val vaultKeysMap = mutableMapOf<String, Pair<ByteArray, Int>>()
+                        for (vt in listOf("photos", "videos", "documents", "other")) {
+                            val vId = com.cloudora.client.crypto.E2eeCrypto.defaultVaultIdForType(vt)
+                            val vk = com.cloudora.client.crypto.E2eeCrypto.randomBytes(32)
+                            val (wrappedVk, nonceVk) = com.cloudora.client.crypto.E2eeCrypto.wrapVaultKeyWithArk(ark, vk, userId, vId, 1)
+                            vaultKeysMap[vId] = vk to 1
+                            vaultsPayload.put(JSONObject().apply {
+                                put("vaultId", vId)
+                                put("vaultType", vt)
+                                put("keyVersion", 1)
+                                put("wrappedVaultKey", wrappedVk)
+                                put("wrappingNonce", nonceVk)
+                            })
+                        }
+                        val backupsArr = JSONArray().apply {
+                            put(com.cloudora.client.crypto.E2eeCrypto.createArkRecoverySecretBackup(ark, recoverySecret, userId, 1))
+                            put(com.cloudora.client.crypto.E2eeCrypto.createArkPasswordBackup(ark, recoveryPhrase, userId, 1))
+                        }
+                        val v3InitBody = JSONObject().apply {
+                            put("arkVersion", 1)
+                            put("vaults", vaultsPayload)
+                            put("recoveryBackups", backupsArr)
+                            put("device", JSONObject().apply {
+                                put("deviceId", devId.deviceId)
+                                put("deviceName", deviceName.trim().ifBlank { "Android Client" })
+                                put("platform", "android")
+                                put("publicKeyBox", devId.boxPublicKey)
+                                put("publicKeySign", devId.signPublicKey)
+                                put("fingerprint", devId.fingerprint)
+                                put("hardwareSecurityLevel", com.cloudora.client.crypto.KeystoreManager.hardwareSecurityLevel())
+                            })
+                        }
+                        val v3Req = Request.Builder()
+                            .url("$base/api/encryption/initialize")
+                            .header("Cookie", cookie)
+                            .post(v3InitBody.toString().toRequestBody("application/json".toMediaType()))
+                            .build()
+                        http.newCall(v3Req).execute().use { r ->
+                            if (r.isSuccessful) {
+                                prefs.saveV3Hierarchy(userId, ark, 1, vaultKeysMap)
+                            }
+                        }
+                        ark.fill(0)
+                        recoverySecret.fill(0)
+                        vaultKeysMap.values.forEach { it.first.fill(0) }
+                        devId.boxSecretKey.fill(0)
+                    }
+                }
+            }
             keyVersion
         }
     }
@@ -233,6 +294,10 @@ object CloudApiClient {
             }
             val vrk = com.cloudora.client.crypto.E2eeCrypto.unlockWithRecovery(recoveryPhrase, saltB64, wrappedVrk)
             prefs.saveVaultKey(com.cloudora.client.crypto.E2eeCrypto.toB64Url(vrk), keyVersion)
+            // Also attempt e2ee-v3 unlock with the same input if configured as password or secret
+            if (recoverArkHierarchy(prefs, base, cookie, password = recoveryPhrase).isFailure) {
+                recoverArkHierarchy(prefs, base, cookie, recoverySecretB64 = recoveryPhrase)
+            }
             keyVersion
         }
     }
@@ -326,7 +391,7 @@ object CloudApiClient {
                             val encVer = e.optString("encryptionVersion", "legacy")
                             val entryId = e.optString("entryId", "")
                             val encMeta = e.optString("encryptedMeta", "")
-                            if ((encVer == "e2ee-v1" || encVer == "e2ee-v2") && encMeta.isNotBlank() && entryId.isNotBlank() && vrk != null) {
+                            if ((encVer == "e2ee-v1" || encVer == "e2ee-v2" || encVer == "e2ee-v3") && encMeta.isNotBlank() && entryId.isNotBlank() && vrk != null) {
                                 val meta = runCatching {
                                     com.cloudora.client.crypto.E2eeCrypto.decryptMetadata(vrk, encMeta, entryId)
                                 }.getOrNull() ?: continue
@@ -549,7 +614,7 @@ object CloudApiClient {
         return runCatching {
             val resolvedEntryId = when {
                 entryId.isNotBlank() -> entryId
-                encryptionVersion !in setOf("e2ee-v1", "e2ee-v2") -> path.trim('/')
+                encryptionVersion !in setOf("e2ee-v1", "e2ee-v2", "e2ee-v3") -> path.trim('/')
                 else -> {
                     val vrk = com.cloudora.client.crypto.E2eeCrypto.activeVrk
                         ?: throw IllegalStateException("E2EE Vault locked")
@@ -1042,7 +1107,6 @@ object CloudApiClient {
             com.cloudora.client.crypto.E2eeCrypto.randomBytes(16)
         )
         val fek = com.cloudora.client.crypto.E2eeCrypto.generateFileKey()
-        val encStream = com.cloudora.client.crypto.E2eeCrypto.EncryptStream(fek, fileId, keyVersion)
         val parentId = if (cleanTargetDir.isBlank()) "root" else com.cloudora.client.crypto.E2eeCrypto.computeBlindIndex(vrk, cleanTargetDir)
         val relPath = if (cleanTargetDir.isBlank()) safeName else "$cleanTargetDir/$safeName"
         val mimeCat = inferCategory(safeName)
@@ -1056,13 +1120,41 @@ object CloudApiClient {
             modifiedAtIso = java.time.Instant.now().toString(),
             entryId = fileId,
         )
-        val wrappedFek = com.cloudora.client.crypto.E2eeCrypto.wrapFileKey(vrk, fek, fileId, keyVersion)
+        val legacyWrappedFek = com.cloudora.client.crypto.E2eeCrypto.wrapFileKey(vrk, fek, fileId, keyVersion)
+
+        val vType = com.cloudora.client.crypto.E2eeCrypto.categoryToVaultType(mimeCat)
+        val vIdCandidate = com.cloudora.client.crypto.E2eeCrypto.defaultVaultIdForType(vType)
+        val vKeyEntry = com.cloudora.client.crypto.E2eeCrypto.activeVaultKeys[vIdCandidate]
+        val vUid = com.cloudora.client.crypto.E2eeCrypto.activeUserId
+        val hasV3Vault = vUid.isNotBlank() && vKeyEntry != null
+
+        val useV3 = hasV3Vault && mimeCat != "video"
+        val vaultKeyVerForFile = if (hasV3Vault) vKeyEntry!!.second else keyVersion
+        val effectiveEncVer = if (useV3) com.cloudora.client.crypto.E2eeCrypto.E2EE_VERSION_V3 else com.cloudora.client.crypto.E2eeCrypto.E2EE_VERSION_V2
+        val effectiveKeyVersion = if (useV3) vaultKeyVerForFile else keyVersion
+        val encStream = com.cloudora.client.crypto.E2eeCrypto.EncryptStream(fek, fileId, effectiveKeyVersion)
+
+        val (wrappedFek, keyWrapNonce) = if (hasV3Vault) {
+            com.cloudora.client.crypto.E2eeCrypto.wrapFekWithVaultKey(
+                vaultKey = vKeyEntry!!.first,
+                fek = fek,
+                userId = vUid,
+                vaultId = vIdCandidate,
+                fileId = fileId,
+                keyVersion = vaultKeyVerForFile,
+                encryptionVersion = effectiveEncVer,
+            )
+        } else {
+            legacyWrappedFek to ""
+        }
+        val effectiveVaultId = if (hasV3Vault) vIdCandidate else ""
 
         fun stageUriOffline(): UploadOutcome {
             val baos = java.io.ByteArrayOutputStream()
-            val plainBuf = ByteArray(com.cloudora.client.crypto.E2eeCrypto.V2_PLAIN_CHUNK_SIZE)
             val headChunks = mutableListOf<Pair<Int, ByteArray>>()
             var tailChunk: Pair<Int, ByteArray>? = null
+            val stagePlainChunk = if (useV3) com.cloudora.client.crypto.E2eeCrypto.PLAIN_CHUNK_SIZE else com.cloudora.client.crypto.E2eeCrypto.V2_PLAIN_CHUNK_SIZE
+            val plainBuf = ByteArray(stagePlainChunk)
             context.contentResolver.openInputStream(sourceUri)?.use { input ->
                 var plainOff = 0L
                 var cIdx = 0
@@ -1074,14 +1166,19 @@ object CloudApiClient {
                         readTotal += n
                     }
                     if (readTotal <= 0 && cIdx > 0) break
-                    val ct = com.cloudora.client.crypto.E2eeCrypto.encryptV2Chunk(
-                        fek = fek,
-                        fileId = fileId,
-                        keyVersion = keyVersion,
-                        chunkIndex = cIdx,
-                        plain = plainBuf,
-                        plainLen = readTotal,
-                    )
+                    val isFinal = resolvedTotalSize == 0L || (plainOff + readTotal >= resolvedTotalSize)
+                    val ct = if (useV3) {
+                        encStream.encryptChunk(plainBuf, readTotal, cIdx, isFinal)
+                    } else {
+                        com.cloudora.client.crypto.E2eeCrypto.encryptV2Chunk(
+                            fek = fek,
+                            fileId = fileId,
+                            keyVersion = keyVersion,
+                            chunkIndex = cIdx,
+                            plain = plainBuf,
+                            plainLen = readTotal,
+                        )
+                    }
                     if (mimeCat == "video") {
                         if (cIdx < 4) headChunks.add(cIdx to ct) else tailChunk = cIdx to ct
                     }
@@ -1099,16 +1196,20 @@ object CloudApiClient {
                 volumeKey = cleanVolume,
                 fileId = fileId,
                 parentId = parentId,
-                encryptionVersion = com.cloudora.client.crypto.E2eeCrypto.E2EE_VERSION_V2,
-                keyVersion = keyVersion,
+                encryptionVersion = effectiveEncVer,
+                keyVersion = effectiveKeyVersion,
                 wrappedFek = wrappedFek,
-                streamHeader = "",
+                streamHeader = if (useV3) encStream.headerB64 else "",
                 encryptedMeta = encryptedMeta,
                 plainSize = resolvedTotalSize,
                 plainSha256 = fileSha256,
                 mimeCategory = mimeCat,
                 cipherBytes = baos.toByteArray(),
                 idempotencyKey = "$deviceId:$cleanVolume:$relPath:$resolvedTotalSize",
+                vaultId = effectiveVaultId,
+                keyWrapNonce = keyWrapNonce,
+                frameSize = stagePlainChunk,
+                integrityHash = fileSha256,
             ).getOrThrow()
 
             if (mimeCat == "image" || mimeCat == "video") {
@@ -1199,6 +1300,12 @@ object CloudApiClient {
                 put("streamHeader", "")
                 put("encryptedMeta", encryptedMeta)
                 put("keyVersion", keyVersion)
+                if (effectiveVaultId.isNotBlank()) {
+                    put("vaultId", effectiveVaultId)
+                    put("vaultKeyVersion", vaultKeyVerForFile)
+                    put("keyWrapNonce", keyWrapNonce)
+                }
+                put("frameSize", v2ChunkPlain)
                 put("totalSize", v2CipherSize)
                 put("plainSize", resolvedTotalSize)
                 put("chunkSize", v2ChunkPlain)
@@ -1439,29 +1546,6 @@ object CloudApiClient {
         val numChunks = if (resolvedTotalSize == 0L) 1L else (resolvedTotalSize + com.cloudora.client.crypto.E2eeCrypto.V2_PLAIN_CHUNK_SIZE - 1) / com.cloudora.client.crypto.E2eeCrypto.V2_PLAIN_CHUNK_SIZE
         val expectedCipherSize = resolvedTotalSize + numChunks * com.cloudora.client.crypto.E2eeCrypto.V2_OVERHEAD_BYTES
 
-        // Non-video uploads use hierarchical e2ee-v3 (4 MiB secretstream + compartment vault key)
-        // when the user's v3 hierarchy is unlocked on this Android device.
-        val vType = com.cloudora.client.crypto.E2eeCrypto.categoryToVaultType(mimeCat)
-        val vIdCandidate = com.cloudora.client.crypto.E2eeCrypto.defaultVaultIdForType(vType)
-        val vKeyEntry = com.cloudora.client.crypto.E2eeCrypto.activeVaultKeys[vIdCandidate]
-        val vUid = com.cloudora.client.crypto.E2eeCrypto.activeUserId
-        val useV3 = vUid.isNotBlank() && vKeyEntry != null
-
-        val nonVideoEncVer = if (useV3) com.cloudora.client.crypto.E2eeCrypto.E2EE_VERSION_V3 else com.cloudora.client.crypto.E2eeCrypto.E2EE_VERSION_V2
-        val nonVideoKeyVer = if (useV3) vKeyEntry!!.second else keyVersion
-        val nonVideoWrappedPair = if (useV3) {
-            com.cloudora.client.crypto.E2eeCrypto.wrapFekWithVaultKey(
-                vaultKey = vKeyEntry!!.first,
-                fek = fek,
-                userId = vUid,
-                vaultId = vIdCandidate,
-                fileId = fileId,
-                keyVersion = nonVideoKeyVer,
-                encryptionVersion = com.cloudora.client.crypto.E2eeCrypto.E2EE_VERSION_V3,
-            )
-        } else {
-            wrappedFek to ""
-        }
         val nonVideoPlainChunk = if (useV3) com.cloudora.client.crypto.E2eeCrypto.PLAIN_CHUNK_SIZE else com.cloudora.client.crypto.E2eeCrypto.V2_PLAIN_CHUNK_SIZE
         val nonVideoNumChunks = if (resolvedTotalSize == 0L) 1L else (resolvedTotalSize + nonVideoPlainChunk - 1) / nonVideoPlainChunk
         val nonVideoCipherSize = if (useV3) {
@@ -1491,14 +1575,15 @@ object CloudApiClient {
                 put("volumeKey", cleanVolume)
                 put("fileId", fileId)
                 put("parentId", parentId)
-                put("encryptionVersion", nonVideoEncVer)
-                put("wrappedFek", nonVideoWrappedPair.first)
+                put("encryptionVersion", effectiveEncVer)
+                put("wrappedFek", wrappedFek)
                 put("streamHeader", if (useV3) encStream.headerB64 else "")
                 put("encryptedMeta", encryptedMeta)
-                put("keyVersion", nonVideoKeyVer)
-                if (useV3) {
-                    put("vaultId", vIdCandidate)
-                    put("keyWrapNonce", nonVideoWrappedPair.second)
+                put("keyVersion", effectiveKeyVersion)
+                if (effectiveVaultId.isNotBlank()) {
+                    put("vaultId", effectiveVaultId)
+                    put("vaultKeyVersion", vaultKeyVerForFile)
+                    put("keyWrapNonce", keyWrapNonce)
                     put("frameSize", nonVideoPlainChunk)
                     put("integrityHash", fileSha256)
                 }
@@ -2210,5 +2295,212 @@ object CloudApiClient {
         resolvedArk.fill(0)
         vaultKeys.values.forEach { it.first.fill(0) }
         com.cloudora.client.crypto.KeystoreManager.hardwareSecurityLevel()
+    }
+
+    /**
+     * Enrolls this Android client device's X25519/Ed25519 identity in `/api/encryption/device/enroll`
+     * and automatically unwraps any approved key sync envelope (`encryptedKeyEnvelope`) sent by Web.
+     * Returns "SYNCED", "PENDING_APPROVAL", or "NOT_INITIALIZED".
+     */
+    fun enrollAndSyncWithWebApproval(
+        prefs: ClientPrefs,
+        serverUrl: String,
+        cookie: String,
+    ): Result<String> = runCatching {
+        val base = serverUrl.trim().trimEnd('/')
+        val devId = prefs.getOrCreateClientV3DeviceIdentity()
+        try {
+            val meta = fetchEncryptionMetadata(base, cookie).getOrThrow()
+            if (!meta.optBoolean("initialized", false)) {
+                return@runCatching "NOT_INITIALIZED"
+            }
+            val userId = meta.optString("userId", "")
+            val arkVersion = meta.optInt("arkVersion", 1)
+            val devices = meta.optJSONArray("devices")
+            var enrolledObj: JSONObject? = null
+            if (devices != null) {
+                for (i in 0 until devices.length()) {
+                    val d = devices.optJSONObject(i) ?: continue
+                    if (d.optString("deviceId") == devId.deviceId) {
+                        enrolledObj = d
+                        break
+                    }
+                }
+            }
+            if (enrolledObj == null) {
+                val enrollBody = JSONObject().apply {
+                    put("deviceId", devId.deviceId)
+                    put("deviceName", "${android.os.Build.MANUFACTURER} ${android.os.Build.MODEL}".trim().ifBlank { "Android Client" })
+                    put("platform", "android")
+                    put("publicKeyBox", devId.boxPublicKey)
+                    put("publicKeySign", devId.signPublicKey)
+                    put("fingerprint", devId.fingerprint)
+                    put("hardwareSecurityLevel", com.cloudora.client.crypto.KeystoreManager.hardwareSecurityLevel())
+                    put("arkVersion", arkVersion)
+                    put("markEnrolled", false)
+                }
+                val req = Request.Builder()
+                    .url("$base/api/encryption/device/enroll")
+                    .header("Cookie", cookie)
+                    .post(enrollBody.toString().toRequestBody("application/json".toMediaType()))
+                    .build()
+                http.newCall(req).execute().close()
+                return@runCatching "PENDING_APPROVAL"
+            }
+
+            if (enrolledObj.optString("enrollmentStatus") == "revoked") {
+                prefs.clearVaultKey()
+                prefs.clearV3Hierarchy()
+                throw IllegalStateException("This Android device was revoked")
+            }
+
+            val envStr = enrolledObj.optString("encryptedKeyEnvelope", "")
+            if (envStr.isBlank() || envStr == "null") {
+                return@runCatching if (com.cloudora.client.crypto.E2eeCrypto.activeVaultKeys.isNotEmpty()) "SYNCED" else "PENDING_APPROVAL"
+            }
+
+            val myBoxPubBytes = com.cloudora.client.crypto.E2eeCrypto.fromB64Url(devId.boxPublicKey)
+            val syncJson = com.cloudora.client.crypto.E2eeCrypto.decryptDeviceSyncPayload(
+                envelopeJson = envStr,
+                myBoxPriv = devId.boxSecretKey,
+                myBoxPub = myBoxPubBytes,
+                myDeviceId = devId.deviceId,
+            )
+            val vrkB64 = syncJson.optString("vrkB64", "")
+            val vrkVer = syncJson.optInt("vrkVersion", 1)
+            if (vrkB64.isNotBlank()) {
+                prefs.saveVaultKey(vrkB64, vrkVer)
+            }
+            val arkB64 = syncJson.optString("arkB64", "")
+            val syncedArkVer = syncJson.optInt("arkVersion", arkVersion)
+            if (arkB64.isNotBlank() && userId.isNotBlank()) {
+                val resolvedArk = com.cloudora.client.crypto.E2eeCrypto.fromB64Url(arkB64)
+                val vaultKeys = mutableMapOf<String, Pair<ByteArray, Int>>()
+                val vaults = meta.optJSONArray("vaults")
+                if (vaults != null) {
+                    for (i in 0 until vaults.length()) {
+                        val v = vaults.optJSONObject(i) ?: continue
+                        val status = v.optString("status", "active")
+                        if (status != "active" && status != "rotated") continue
+                        val vId = v.optString("vaultId", "")
+                        val vVer = v.optInt("keyVersion", 1)
+                        val wrapped = v.optString("wrappedVaultKey", "")
+                        val nonce = v.optString("wrappingNonce", "")
+                        if (vId.isNotBlank() && wrapped.isNotBlank() && nonce.isNotBlank()) {
+                            runCatching {
+                                com.cloudora.client.crypto.E2eeCrypto.unwrapVaultKeyWithArk(
+                                    ark = resolvedArk,
+                                    wrappedVaultKey = wrapped,
+                                    wrappingNonce = nonce,
+                                    userId = userId,
+                                    vaultId = vId,
+                                    keyVersion = vVer,
+                                )
+                            }.onSuccess { unwrapped ->
+                                val existing = vaultKeys[vId]
+                                if (existing == null || vVer > existing.second) {
+                                    existing?.first?.fill(0)
+                                    vaultKeys[vId] = unwrapped to vVer
+                                } else {
+                                    unwrapped.fill(0)
+                                }
+                            }
+                        }
+                    }
+                }
+                prefs.saveV3Hierarchy(userId, resolvedArk, syncedArkVer, vaultKeys)
+                resolvedArk.fill(0)
+                vaultKeys.values.forEach { it.first.fill(0) }
+            }
+            "SYNCED"
+        } finally {
+            devId.boxSecretKey.fill(0)
+        }
+    }
+
+    /**
+     * Recursively uploads a user-selected SAF directory tree directly into [targetParentDir],
+     * creating all nested subfolders and uploading every file inside without truncation.
+     */
+    fun uploadTreeUriRecursive(
+        context: Context,
+        serverUrl: String,
+        cookie: String,
+        deviceId: String,
+        volumeKey: String,
+        targetParentDir: String,
+        treeUri: Uri,
+        prefs: ClientPrefs,
+        onProgress: (doneFiles: Int, totalFiles: Int, currentName: String, uploadedBytes: Long, totalBytes: Long) -> Unit = { _, _, _, _, _ -> },
+    ): Triple<Int, Int, Int> {
+        val rootDoc = androidx.documentfile.provider.DocumentFile.fromTreeUri(context, treeUri)
+            ?: throw IllegalStateException("Cannot open selected folder")
+        val cleanParent = targetParentDir.trim('/')
+        val rootName = rootDoc.name?.takeIf { it.isNotBlank() } ?: "UploadedFolder"
+        ensureFolderExists(serverUrl, cookie, deviceId, volumeKey, cleanParent, rootName).getOrThrow()
+        val rootRemotePath = if (cleanParent.isBlank()) rootName else "$cleanParent/$rootName"
+
+        val collected = mutableListOf<Triple<androidx.documentfile.provider.DocumentFile, String, String>>()
+        val dirsToEnsure = mutableListOf<Pair<String, String>>()
+
+        fun walk(dir: androidx.documentfile.provider.DocumentFile, remoteDir: String) {
+            for (child in dir.listFiles()) {
+                val cName = child.name ?: continue
+                if (cName.startsWith(".")) continue
+                if (child.isDirectory) {
+                    val subRemote = "$remoteDir/$cName"
+                    dirsToEnsure.add(remoteDir to cName)
+                    walk(child, subRemote)
+                } else if (child.isFile) {
+                    collected.add(Triple(child, remoteDir, cName))
+                }
+            }
+        }
+        walk(rootDoc, rootRemotePath)
+
+        for ((pDir, fName) in dirsToEnsure) {
+            ensureFolderExists(serverUrl, cookie, deviceId, volumeKey, pDir, fName)
+        }
+
+        val totalFiles = collected.size
+        val dirExistingCache = mutableMapOf<String, Map<String, Long>>()
+        var uploaded = 0
+        var skipped = 0
+        var failed = 0
+
+        for ((idx, entry) in collected.withIndex()) {
+            val (doc, remoteDir, name) = entry
+            val size = doc.length().coerceAtLeast(0L)
+            val existing = dirExistingCache[remoteDir] ?: (
+                listAllEntriesInDir(serverUrl, cookie, deviceId, volumeKey, remoteDir)
+                    .getOrNull()
+                    ?.filter { !it.isDir }
+                    ?.associate { it.name to it.size }
+                    ?: emptyMap()
+                ).also { dirExistingCache[remoteDir] = it }
+
+            if (existing[name] == size) {
+                skipped++
+                onProgress(idx + 1, totalFiles, name, size, size)
+                continue
+            }
+            onProgress(idx, totalFiles, name, 0L, size)
+            val res = uploadUriInChunks(
+                context = context,
+                serverUrl = serverUrl,
+                cookie = cookie,
+                deviceId = deviceId,
+                volumeKey = volumeKey,
+                targetDir = remoteDir,
+                fileName = name,
+                totalSize = size,
+                sourceUri = doc.uri,
+                prefs = prefs,
+                onProgress = { done, tot -> onProgress(idx, totalFiles, name, done, tot) },
+            )
+            if (res.isSuccess) uploaded++ else failed++
+        }
+        listEtagCache.clear()
+        return Triple(uploaded, skipped, failed)
     }
 }

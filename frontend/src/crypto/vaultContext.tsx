@@ -1,6 +1,6 @@
 import React, { createContext, useCallback, useContext, useEffect, useState } from 'react';
 import { apiFetch } from '../api/client';
-import { DeviceKeyPublic, EncryptionMetadataResponse, FileEntry } from '../types';
+import { DeviceKeyPublic, EncryptionMetadataResponse, EnrolledDeviceMetadataDto, FileEntry } from '../types';
 import {
   categoryToVaultType,
   createArkPasswordBackup,
@@ -24,6 +24,7 @@ import {
   unwrapVaultKeyFromDevice,
   unwrapVaultKeyWithArk,
   wrapFekWithVaultKey,
+  wrapV3SyncEnvelopeForDevice,
   wrapVaultKeyForDevice,
   wrapVaultKeyWithArk,
   zeroizeBytes,
@@ -80,6 +81,7 @@ interface VaultContextValue {
   unlockHierarchyWithSecret: (secretB64: string) => Promise<void>;
   unlockHierarchyWithPassword: (password: string) => Promise<void>;
   approveDevice: (target: DeviceKeyPublic) => Promise<void>;
+  approveEnrolledDevice: (target: EnrolledDeviceMetadataDto) => Promise<void>;
   revokeAndRotate: (targetDeviceId: string) => Promise<void>;
   revokeEnrolledDevice: (deviceId: string) => Promise<void>;
   rotateVault: (vaultId: string, rekeyFiles?: FileEntry[]) => Promise<{ newKeyVersion: number; rewrappedCount: number }>;
@@ -633,6 +635,53 @@ export const VaultProvider: React.FC<{ userId: string | null; children: React.Re
     [vrk, identity, keyVersion, keyDevices, refreshVault]
   );
 
+  const approveEnrolledDevice = useCallback(
+    async (target: EnrolledDeviceMetadataDto) => {
+      if (!identity || !hierarchyState) {
+        throw new Error('Account Root Key must be unlocked on this device to approve another device');
+      }
+      if (!target.boxPublicKey) {
+        throw new Error('Target device missing X25519 public key');
+      }
+      const syncPayload = new TextEncoder().encode(
+        JSON.stringify({
+          arkB64: hierarchyState.arkB64,
+          arkVersion: hierarchyState.arkVersion,
+          vrkB64: vrk ? toB64(vrk) : '',
+          vrkVersion: keyVersion,
+        })
+      );
+      try {
+        const encryptedKeyEnvelope = await wrapV3SyncEnvelopeForDevice(
+          syncPayload,
+          target.boxPublicKey,
+          identity,
+          target.deviceId,
+          hierarchyState.arkVersion
+        );
+        await apiFetch('/api/encryption/device/enroll', {
+          method: 'POST',
+          body: JSON.stringify({
+            deviceId: target.deviceId,
+            deviceName: target.deviceName,
+            platform: target.platform,
+            publicKeyBox: target.boxPublicKey,
+            publicKeySign: target.signPublicKey,
+            fingerprint: target.fingerprint,
+            hardwareSecurityLevel: target.hardwareSecurityLevel,
+            arkVersion: hierarchyState.arkVersion,
+            markEnrolled: true,
+            encryptedKeyEnvelope,
+          }),
+        });
+        await refreshVault();
+      } finally {
+        zeroizeBytes(syncPayload);
+      }
+    },
+    [identity, hierarchyState, vrk, keyVersion, refreshVault]
+  );
+
   const revokeEnrolledDevice = useCallback(
     async (deviceId: string) => {
       await apiFetch('/api/encryption/device/revoke', {
@@ -958,6 +1007,7 @@ export const VaultProvider: React.FC<{ userId: string | null; children: React.Re
         unlockHierarchyWithSecret,
         unlockHierarchyWithPassword,
         approveDevice,
+        approveEnrolledDevice,
         revokeAndRotate,
         revokeEnrolledDevice,
         rotateVault,

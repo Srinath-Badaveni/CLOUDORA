@@ -750,4 +750,93 @@ object E2eeCrypto {
             ?: throw IllegalStateException("E2EE Vault locked: unlock your vault to access legacy files")
         return unwrapFekBytes(vrk, wrappedFekB64, fileId, keyVersion)
     }
+
+    /**
+     * Unwraps an X25519 + Blake2b + XChaCha20-Poly1305 device sync envelope sent by an
+     * already-enrolled device (e.g. Web Browser "Approve & Sync Keys").
+     */
+    fun decryptDeviceSyncPayload(
+        envelopeJson: String,
+        myBoxPriv: ByteArray,
+        myBoxPub: ByteArray,
+        myDeviceId: String,
+    ): JSONObject {
+        val env = JSONObject(envelopeJson)
+        val senderDeviceId = env.getString("senderDeviceId")
+        val senderBoxPub = env.getString("senderBoxPublicKey")
+        val arkVersion = env.optInt("arkVersion", 1)
+        val cipherB64 = env.getString("ciphertext")
+        val myBoxPubB64 = toB64Url(myBoxPub)
+        val aad = "v3-dev-env:$myDeviceId:$senderDeviceId:$arkVersion:$myBoxPubB64:$senderBoxPub"
+        val syncKey = deriveTransitKey(myBoxPriv, myBoxPub, senderBoxPub)
+        return try {
+            val pt = aeadDecrypt(syncKey, cipherB64, aad)
+            val json = JSONObject(String(pt, Charsets.UTF_8))
+            pt.fill(0)
+            json
+        } finally {
+            syncKey.fill(0)
+        }
+    }
+
+    /**
+     * Creates Argon2id password-wrapped ARK backup parameters matching frontend e2ee.ts.
+     */
+    fun createArkPasswordBackup(
+        ark: ByteArray,
+        password: String,
+        userId: String,
+        arkVersion: Int,
+    ): JSONObject {
+        val opsLimit = PwHash.OPSLIMIT_INTERACTIVE
+        val memLimit = PwHash.MEMLIMIT_INTERACTIVE
+        val salt = randomBytes(PwHash.SALTBYTES)
+        val saltB64 = toB64Url(salt)
+        val kdfKey = ByteArray(32)
+        val passBytes = password.toByteArray(Charsets.UTF_8)
+        val ok = sodium.cryptoPwHash(
+            kdfKey,
+            kdfKey.size,
+            passBytes,
+            passBytes.size,
+            salt,
+            opsLimit,
+            memLimit,
+            PwHash.Alg.PWHASH_ALG_ARGON2ID13,
+        )
+        check(ok) { "Argon2id key derivation failed" }
+        return try {
+            val aad = buildKeyWrapAad("ark-recovery-password", userId, "salt:$saltB64", "ark", arkVersion, E2EE_VERSION_V3)
+            val (wrappedB64, nonceB64) = aeadWrapWithNonce(kdfKey, ark, aad)
+            JSONObject().apply {
+                put("method", "password")
+                put("encryptedArkBackup", wrappedB64)
+                put("recoveryNonce", nonceB64)
+                put("recoverySalt", saltB64)
+                put("kdfParameters", JSONObject().apply {
+                    put("alg", "argon2id13")
+                    put("opsLimit", opsLimit.toLong())
+                    put("memLimit", memLimit.toLong())
+                    put("saltBytes", PwHash.SALTBYTES)
+                })
+            }
+        } finally {
+            kdfKey.fill(0)
+        }
+    }
+
+    fun createArkRecoverySecretBackup(
+        ark: ByteArray,
+        secretBytes: ByteArray,
+        userId: String,
+        arkVersion: Int,
+    ): JSONObject {
+        val aad = buildKeyWrapAad("ark-recovery-secret", userId, "account-root", "ark", arkVersion, E2EE_VERSION_V3)
+        val (wrappedB64, nonceB64) = aeadWrapWithNonce(secretBytes, ark, aad)
+        return JSONObject().apply {
+            put("method", "recovery_secret")
+            put("encryptedArkBackup", wrappedB64)
+            put("recoveryNonce", nonceB64)
+        }
+    }
 }

@@ -14,6 +14,14 @@ data class PendingUploadRecord(
     val sha256: String,
 )
 
+data class AndroidV3DeviceIdentity(
+    val deviceId: String,
+    val boxPublicKey: String,
+    val boxSecretKey: ByteArray,
+    val signPublicKey: String,
+    val fingerprint: String,
+)
+
 class ClientPrefs(context: Context) {
     private val prefs: SharedPreferences
 
@@ -254,5 +262,50 @@ class ClientPrefs(context: Context) {
     fun clearV3Hierarchy() {
         com.cloudora.client.crypto.E2eeCrypto.clearHierarchyMemory()
         prefs.edit().remove("e2ee_v3_hierarchy_sealed").apply()
+    }
+
+    fun getOrCreateClientV3DeviceIdentity(): AndroidV3DeviceIdentity {
+        val existing = prefs.getString("e2ee_v3_device_identity_sealed", null)
+        if (!existing.isNullOrBlank()) {
+            val loaded = runCatching {
+                val raw = com.cloudora.client.crypto.KeystoreManager.unsealBytes(existing)
+                val obj = JSONObject(String(raw, Charsets.UTF_8))
+                raw.fill(0)
+                AndroidV3DeviceIdentity(
+                    deviceId = obj.getString("deviceId"),
+                    boxPublicKey = obj.getString("boxPublicKey"),
+                    boxSecretKey = com.cloudora.client.crypto.E2eeCrypto.fromB64Url(obj.getString("boxSecretB64")),
+                    signPublicKey = obj.getString("signPublicKey"),
+                    fingerprint = obj.getString("fingerprint"),
+                )
+            }.getOrNull()
+            if (loaded != null) return loaded
+        }
+
+        val boxKp = com.cloudora.client.crypto.E2eeCrypto.generateBoxKeyPair()
+        val signPub = com.cloudora.client.crypto.E2eeCrypto.generateSignPublicKeyB64()
+        val fpBytes = MessageDigest.getInstance("SHA-256")
+            .digest("${boxKp.publicKeyB64}|$signPub".toByteArray(Charsets.UTF_8))
+        val fp = fpBytes.joinToString("") { "%02x".format(it) }.take(32)
+        val devId = "android-client-${fp.take(12)}"
+
+        val payload = JSONObject().apply {
+            put("deviceId", devId)
+            put("boxPublicKey", boxKp.publicKeyB64)
+            put("boxSecretB64", com.cloudora.client.crypto.E2eeCrypto.toB64Url(boxKp.secretKey))
+            put("signPublicKey", signPub)
+            put("fingerprint", fp)
+        }.toString().toByteArray(Charsets.UTF_8)
+        val sealed = com.cloudora.client.crypto.KeystoreManager.sealBytes(payload)
+        payload.fill(0)
+        prefs.edit().putString("e2ee_v3_device_identity_sealed", sealed).apply()
+
+        return AndroidV3DeviceIdentity(
+            deviceId = devId,
+            boxPublicKey = boxKp.publicKeyB64,
+            boxSecretKey = boxKp.secretKey,
+            signPublicKey = signPub,
+            fingerprint = fp,
+        )
     }
 }

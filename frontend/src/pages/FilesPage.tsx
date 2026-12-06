@@ -425,7 +425,10 @@ export const FilesPage: React.FC<Props> = ({
       const useV3Stream = Boolean(activeVault && userId && mimeCat !== 'video');
       const targetUploadFormat = useV3Stream ? E2EE_VERSION_V3 : E2EE_VERSION_V2;
       const stream = await createEncryptStream(fek, fileId, effectiveKeyVersion);
-      const wkRel = (job.file as File & { webkitRelativePath?: string }).webkitRelativePath || '';
+      const wkRel =
+        (job.file as File & { relativePath?: string; webkitRelativePath?: string }).webkitRelativePath ||
+        (job.file as File & { relativePath?: string }).relativePath ||
+        '';
       const subFolder = wkRel.includes('/') ? wkRel.split('/').slice(0, -1).join('/') : '';
       const effectiveParentPath = currentPath
         ? (subFolder ? `${currentPath}/${subFolder}` : currentPath)
@@ -614,6 +617,7 @@ export const FilesPage: React.FC<Props> = ({
               parentId,
               encryptionVersion: targetUploadFormat,
               keyVersion: effectiveKeyVersion,
+              vaultKeyVersion: activeVault ? activeVault.keyVersion : effectiveKeyVersion,
               wrappedFek,
               ...(keyWrapNonce ? { keyWrapNonce } : {}),
               ...(vaultId ? { vaultId } : {}),
@@ -755,6 +759,7 @@ export const FilesPage: React.FC<Props> = ({
                 streamHeader: '',
                 encryptedMeta,
                 keyVersion: effectiveKeyVersion,
+                vaultKeyVersion: activeVault ? activeVault.keyVersion : effectiveKeyVersion,
                 totalSize: v2CipherSize,
                 plainSize: job.file.size,
                 chunkSize: V2_PLAIN_CHUNK_SIZE,
@@ -873,6 +878,7 @@ export const FilesPage: React.FC<Props> = ({
                 streamHeader: useV3Stream ? stream.headerB64 : '',
                 encryptedMeta,
                 keyVersion: effectiveKeyVersion,
+                vaultKeyVersion: activeVault ? activeVault.keyVersion : effectiveKeyVersion,
                 totalSize: expectedCipherSize,
                 plainSize: job.file.size,
                 chunkSize: activePlainChunkSize,
@@ -974,39 +980,47 @@ export const FilesPage: React.FC<Props> = ({
     }
   };
 
-  const handleUpload = async (files: FileList | null, skipExisting = true) => {
-    if (!files || files.length === 0 || !deviceId) return;
+  const handleUpload = async (files: FileList | File[] | null, skipExisting = true) => {
+    const fileList = files ? Array.from(files) : [];
+    if (fileList.length === 0 || !deviceId) return;
+    const getRelPath = (f: File) =>
+      (f as File & { relativePath?: string; webkitRelativePath?: string }).webkitRelativePath ||
+      (f as File & { relativePath?: string }).relativePath ||
+      '';
     setError('');
     const existingMap = new Map(entries.filter((e) => !e.isDir).map((e) => [e.name, e.size]));
     const existingRelMap = new Map<string, number>();
-    const hasFolderUpload = Array.from(files).some(
-      (f) => ((f as File & { webkitRelativePath?: string }).webkitRelativePath || '').includes('/')
-    );
+    const hasFolderUpload = fileList.some((f) => getRelPath(f).includes('/'));
     if (hasFolderUpload && vrk) {
       try {
-        const recQs = new URLSearchParams({
-          deviceId,
-          volumeKey,
-          recursive: 'true',
-          pageSize: '500',
-        });
-        const recData = await apiFetch<{ entries: Array<{ entryId: string; isDir: boolean; size: number; plainSize?: number; encryptionVersion?: string; encryptedMeta?: string; relativePath?: string }> }>(
-          `/api/files/list?${recQs.toString()}`
-        );
-        for (const raw of recData.entries || []) {
-          if (raw.isDir) continue;
-          if ((raw.encryptionVersion === 'e2ee-v1' || raw.encryptionVersion === 'e2ee-v2') && raw.encryptedMeta && raw.entryId) {
-            try {
-              const meta = await decryptMetadata(vrk, raw.encryptedMeta, raw.entryId);
-              if (meta.relativePath) {
-                existingRelMap.set(meta.relativePath, meta.size ?? raw.plainSize ?? raw.size);
+        for (let pg = 1; pg <= 10; pg += 1) {
+          const recQs = new URLSearchParams({
+            deviceId,
+            volumeKey,
+            recursive: 'true',
+            page: String(pg),
+            pageSize: '500',
+          });
+          const recData = await apiFetch<{ entries: Array<{ entryId: string; isDir: boolean; size: number; plainSize?: number; encryptionVersion?: string; encryptedMeta?: string; relativePath?: string }> }>(
+            `/api/files/list?${recQs.toString()}`
+          );
+          const batch = recData.entries || [];
+          for (const raw of batch) {
+            if (raw.isDir) continue;
+            if ((raw.encryptionVersion === 'e2ee-v1' || raw.encryptionVersion === 'e2ee-v2' || raw.encryptionVersion === 'e2ee-v3') && raw.encryptedMeta && raw.entryId) {
+              try {
+                const meta = await decryptMetadata(vrk, raw.encryptedMeta, raw.entryId);
+                if (meta.relativePath) {
+                  existingRelMap.set(meta.relativePath, meta.size ?? raw.plainSize ?? raw.size);
+                }
+              } catch {
+                // ignore unreadable metadata
               }
-            } catch {
-              // ignore unreadable metadata
+            } else if (raw.relativePath) {
+              existingRelMap.set(raw.relativePath, raw.plainSize ?? raw.size);
             }
-          } else if (raw.relativePath) {
-            existingRelMap.set(raw.relativePath, raw.plainSize ?? raw.size);
           }
+          if (batch.length < 500) break;
         }
       } catch {
         // fallback to current-directory existingMap
@@ -1014,8 +1028,8 @@ export const FilesPage: React.FC<Props> = ({
     }
     const seenBatch = new Set<string>();
     let skippedCount = 0;
-    const filtered = Array.from(files).filter((f) => {
-      const wkRel = (f as File & { webkitRelativePath?: string }).webkitRelativePath || '';
+    const filtered = fileList.filter((f) => {
+      const wkRel = getRelPath(f);
       const subFolder = wkRel.includes('/') ? wkRel.split('/').slice(0, -1).join('/') : '';
       const effParent = currentPath ? (subFolder ? `${currentPath}/${subFolder}` : currentPath) : subFolder;
       const effRel = effParent ? `${effParent}/${f.name}` : f.name;
@@ -1058,14 +1072,18 @@ export const FilesPage: React.FC<Props> = ({
       status: 'uploading',
       speedBps: 0,
     }));
-    setUploadJobs((prev) => [...newJobs, ...prev].slice(0, 20));
+    setUploadJobs((prev) => {
+      const activePrev = prev.filter((j) => j.status === 'uploading' || j.status === 'paused');
+      const donePrev = prev.filter((j) => j.status !== 'uploading' && j.status !== 'paused').slice(0, 15);
+      return [...newJobs, ...activePrev, ...donePrev];
+    });
     if (fileInputRef.current) fileInputRef.current.value = '';
     if (folderInputRef.current) folderInputRef.current.value = '';
 
     if (vrk) {
       const createdDirs = new Set<string>();
       for (const job of newJobs) {
-        const wkRel = (job.file as File & { webkitRelativePath?: string }).webkitRelativePath || '';
+        const wkRel = getRelPath(job.file);
         if (!wkRel.includes('/')) continue;
         const parts = wkRel.split('/').slice(0, -1).filter(Boolean);
         let acc = currentPath;
@@ -2231,9 +2249,57 @@ export const FilesPage: React.FC<Props> = ({
           setIsDragging(true);
         }}
         onDragLeave={() => setIsDragging(false)}
-        onDrop={(e) => {
+        onDrop={async (e) => {
           e.preventDefault();
           setIsDragging(false);
+          const dtItems = e.dataTransfer.items;
+          if (dtItems && dtItems.length > 0 && typeof dtItems[0].webkitGetAsEntry === 'function') {
+            const collected: File[] = [];
+            const walkEntry = async (entry: FileSystemEntry, prefix: string): Promise<void> => {
+              if (entry.isFile) {
+                await new Promise<void>((resolve) => {
+                  (entry as FileSystemFileEntry).file(
+                    (f) => {
+                      const rel = prefix ? `${prefix}/${f.name}` : f.name;
+                      try {
+                        Object.defineProperty(f, 'relativePath', { value: rel, configurable: true });
+                      } catch {
+                        // ignore read-only error
+                      }
+                      collected.push(f);
+                      resolve();
+                    },
+                    () => resolve()
+                  );
+                });
+              } else if (entry.isDirectory) {
+                const dirReader = (entry as FileSystemDirectoryEntry).createReader();
+                const nextPrefix = prefix ? `${prefix}/${entry.name}` : entry.name;
+                // readEntries() returns at most ~100 entries per call in Chromium; drain until empty
+                while (true) {
+                  const batch = await new Promise<FileSystemEntry[]>((resolve) => {
+                    dirReader.readEntries((ents) => resolve(ents), () => resolve([]));
+                  });
+                  if (batch.length === 0) break;
+                  for (const child of batch) {
+                    await walkEntry(child, nextPrefix);
+                  }
+                }
+              }
+            };
+            const roots: FileSystemEntry[] = [];
+            for (let i = 0; i < dtItems.length; i += 1) {
+              const ent = dtItems[i].webkitGetAsEntry();
+              if (ent) roots.push(ent);
+            }
+            for (const r of roots) {
+              await walkEntry(r, '');
+            }
+            if (collected.length > 0) {
+              handleUpload(collected);
+              return;
+            }
+          }
           if (e.dataTransfer.files?.length) {
             handleUpload(e.dataTransfer.files);
           }

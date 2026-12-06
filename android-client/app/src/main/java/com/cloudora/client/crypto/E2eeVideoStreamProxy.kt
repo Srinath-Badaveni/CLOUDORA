@@ -138,13 +138,24 @@ class E2eeVideoStreamProxy(
                     }.getOrNull()
                 } else null
                 if (planOrNull != null) {
-                    val vrk = E2eeCrypto.activeVrk ?: throw IllegalStateException("Vault is locked")
                     val plan = planOrNull
                     b2KeyVersion = plan.optInt("keyVersion", 1)
+                    val b2VaultId = plan.optString("vaultId", "")
+                    val b2VaultKeyVer = plan.optInt("vaultKeyVersion", b2KeyVersion)
+                    val b2WrapNonce = plan.optString("keyWrapNonce", "")
+                    val b2EncVer = plan.optString("encryptionVersion", E2eeCrypto.E2EE_VERSION_V2)
                     val isPreview = plan.optBoolean("isPreview", false)
                     partialPreview.set(isPreview && plan.optBoolean("isPartialPreview", false))
                     val htFileId = if (isPreview) "prev_$entryId" else entryId
-                    b2Fek = E2eeCrypto.unwrapFekBytes(vrk, plan.getString("wrappedFek"), entryId, b2KeyVersion)
+                    b2Fek = E2eeCrypto.resolveEntryFek(
+                        wrappedFekB64 = plan.getString("wrappedFek"),
+                        fileId = entryId,
+                        keyVersion = b2KeyVersion,
+                        encryptionVersion = b2EncVer,
+                        vaultId = b2VaultId,
+                        keyWrapNonce = b2WrapNonce,
+                        vaultKeyVersion = b2VaultKeyVer,
+                    )
                     b2CipherSize = plan.optLong("cipherSize", 0L)
                     val pSize = if (isPreview) -1L else plan.optLong("plainSize", plainSize)
                     if (pSize > 0L) {
@@ -287,8 +298,7 @@ class E2eeVideoStreamProxy(
                     transitKey = tk
                     clientEphPubB64 = clientEph.publicKeyB64
                     if (metaEncVer == "e2ee-v1" && metaWrappedFek.isNotBlank()) {
-                        val vrk = E2eeCrypto.activeVrk ?: throw IllegalStateException("Vault is locked")
-                        val fek = E2eeCrypto.unwrapFekBytes(vrk, metaWrappedFek, resolvedFileId, metaKeyVer)
+                        val fek = E2eeCrypto.resolveEntryFek(metaWrappedFek, resolvedFileId, metaKeyVer, metaEncVer)
                         try {
                             sealedKeyB64 = E2eeCrypto.sealKeyPayloadForAgent(
                                 transitKey = tk,
@@ -549,16 +559,26 @@ class E2eeVideoStreamProxy(
                     }
                     val e2eeHeader = resp.header("X-Cloudora-E2EE").orEmpty().ifBlank { encryptionVersion }
                     val isV2 = e2eeHeader == E2eeCrypto.E2EE_VERSION_V2
-                    val isE2ee = e2eeHeader == "e2ee-v1" || isV2
+                    val isE2ee = e2eeHeader == "e2ee-v1" || e2eeHeader == E2eeCrypto.E2EE_VERSION_V3 || isV2
                     val fId = resp.header("X-Cloudora-File-Id").orEmpty().ifBlank { entryId }
                     val wrappedFek = resp.header("X-Cloudora-Wrapped-Fek").orEmpty()
                     val streamHeaderB64 = resp.header("X-Cloudora-Stream-Header").orEmpty()
                     val keyVersion = resp.header("X-Cloudora-Key-Version")?.toIntOrNull() ?: 1
+                    val vaultKeyVersion = resp.header("X-Cloudora-Vault-Key-Version")?.toIntOrNull() ?: keyVersion
+                    val vaultId = resp.header("X-Cloudora-Vault-Id").orEmpty()
+                    val keyWrapNonce = resp.header("X-Cloudora-Key-Wrap-Nonce").orEmpty()
 
                     FileOutputStream(file).use { fos ->
                         if (isV2 && wrappedFek.isNotBlank()) {
-                            val vrk = E2eeCrypto.activeVrk ?: throw IllegalStateException("Vault is locked")
-                            val fek = E2eeCrypto.unwrapFekBytes(vrk, wrappedFek, fId, keyVersion)
+                            val fek = E2eeCrypto.resolveEntryFek(
+                                wrappedFekB64 = wrappedFek,
+                                fileId = fId,
+                                keyVersion = keyVersion,
+                                encryptionVersion = e2eeHeader,
+                                vaultId = vaultId,
+                                keyWrapNonce = keyWrapNonce,
+                                vaultKeyVersion = vaultKeyVersion,
+                            )
                             try {
                                 val buf = ByteArray(E2eeCrypto.V2_PLAIN_CHUNK_SIZE + E2eeCrypto.V2_OVERHEAD_BYTES)
                                 var chunkIdx = 0
@@ -583,27 +603,39 @@ class E2eeVideoStreamProxy(
                                 fek.fill(0)
                             }
                         } else if (isE2ee && wrappedFek.isNotBlank() && streamHeaderB64.isNotBlank()) {
-                            val vrk = E2eeCrypto.activeVrk ?: throw IllegalStateException("Vault is locked")
-                            val decStream = E2eeCrypto.DecryptStream(vrk, wrappedFek, streamHeaderB64, fId, keyVersion)
-                            val buf = ByteArray(E2eeCrypto.PLAIN_CHUNK_SIZE + 17)
-                            var chunkIdx = 0
-                            body.byteStream().use { input ->
-                                while (!stopped.get()) {
-                                    var readTotal = 0
-                                    while (readTotal < buf.size && !stopped.get()) {
-                                        val n = input.read(buf, readTotal, buf.size - readTotal)
-                                        if (n < 0) break
-                                        readTotal += n
+                            val fek = E2eeCrypto.resolveEntryFek(
+                                wrappedFekB64 = wrappedFek,
+                                fileId = fId,
+                                keyVersion = keyVersion,
+                                encryptionVersion = e2eeHeader,
+                                vaultId = vaultId,
+                                keyWrapNonce = keyWrapNonce,
+                                vaultKeyVersion = vaultKeyVersion,
+                            )
+                            try {
+                                val decStream = E2eeCrypto.DecryptStream.fromFek(fek, streamHeaderB64, fId, keyVersion)
+                                val buf = ByteArray(E2eeCrypto.PLAIN_CHUNK_SIZE + 17)
+                                var chunkIdx = 0
+                                body.byteStream().use { input ->
+                                    while (!stopped.get()) {
+                                        var readTotal = 0
+                                        while (readTotal < buf.size && !stopped.get()) {
+                                            val n = input.read(buf, readTotal, buf.size - readTotal)
+                                            if (n < 0) break
+                                            readTotal += n
+                                        }
+                                        if (readTotal <= 0 || stopped.get()) break
+                                        if (readTotal <= 17) throw IllegalStateException("INVALID_FRAME_LENGTH: $readTotal")
+                                        val plain = decStream.decryptChunk(buf, readTotal, chunkIdx)
+                                        fos.write(plain)
+                                        fos.flush()
+                                        writtenBytes.addAndGet(plain.size.toLong())
+                                        synchronized(dataLock) { dataLock.notifyAll() }
+                                        chunkIdx++
                                     }
-                                    if (readTotal <= 0 || stopped.get()) break
-                                    if (readTotal <= 17) throw IllegalStateException("INVALID_FRAME_LENGTH: $readTotal")
-                                    val plain = decStream.decryptChunk(buf, readTotal, chunkIdx)
-                                    fos.write(plain)
-                                    fos.flush()
-                                    writtenBytes.addAndGet(plain.size.toLong())
-                                    synchronized(dataLock) { dataLock.notifyAll() }
-                                    chunkIdx++
                                 }
+                            } finally {
+                                fek.fill(0)
                             }
                             if (!stopped.get() && !decStream.finalized) {
                                 throw IllegalStateException("ENCRYPTED_STREAM_TRUNCATED")

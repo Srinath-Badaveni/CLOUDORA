@@ -612,6 +612,7 @@ fun NativeCloudBrowserScreen(
     uploadStatus: String?,
     onRefresh: () -> Unit,
     onUploadClick: () -> Unit,
+    onUploadFolderClick: (() -> Unit)? = null,
     onOpenProgress: (() -> Unit)? = null,
     onCreateFolder: (String) -> Unit,
     onPreview: (RemoteEntryDto) -> Unit,
@@ -632,6 +633,7 @@ fun NativeCloudBrowserScreen(
     var showDatePicker by remember { mutableStateOf(false) }
     var isGrid by remember { mutableStateOf(true) }
     var showNewFolder by remember { mutableStateOf(false) }
+    var showUploadChoice by remember { mutableStateOf(false) }
     var newFolderName by remember { mutableStateOf("") }
     var renameTarget by remember { mutableStateOf<RemoteEntryDto?>(null) }
     var renameText by remember { mutableStateOf("") }
@@ -774,7 +776,9 @@ fun NativeCloudBrowserScreen(
         floatingActionButton = {
             if (isOnline && !selectionMode) {
                 ExtendedFloatingActionButton(
-                    onClick = onUploadClick,
+                    onClick = {
+                        if (onUploadFolderClick != null) showUploadChoice = true else onUploadClick()
+                    },
                     expanded = !isScrolled,
                     icon = { Icon(Icons.Rounded.CloudUpload, contentDescription = "Upload") },
                     text = { Text("Upload") },
@@ -1022,11 +1026,21 @@ fun NativeCloudBrowserScreen(
                     description = if (search.isNotBlank()) "Try clearing your search filter." else "Upload photos, videos, or documents to store them on your Redmi.",
                     action = if (isOnline) {
                         {
-                            CloudoraButton(
-                                text = "Upload Files",
-                                onClick = onUploadClick,
-                                leadingIcon = Icons.Rounded.CloudUpload,
-                            )
+                            Row(horizontalArrangement = Arrangement.spacedBy(CloudoraSpacing.xs)) {
+                                CloudoraButton(
+                                    text = "Upload Files",
+                                    onClick = onUploadClick,
+                                    leadingIcon = Icons.Rounded.CloudUpload,
+                                )
+                                if (onUploadFolderClick != null) {
+                                    CloudoraButton(
+                                        text = "Upload Folder",
+                                        variant = ButtonVariant.Secondary,
+                                        onClick = onUploadFolderClick,
+                                        leadingIcon = Icons.Rounded.FolderOpen,
+                                    )
+                                }
+                            }
                         }
                     } else null,
                 )
@@ -1063,12 +1077,12 @@ fun NativeCloudBrowserScreen(
                                 val encPath = remember(item.relativePath) { Uri.encode(item.relativePath) }
                                 val encDev = remember(activeDevice?.id) { Uri.encode(activeDevice?.id ?: "") }
                                 val encVol = remember(volumeKey) { Uri.encode(volumeKey) }
-                                val thumbUrl = if (item.encryptionVersion in setOf("e2ee-v1", "e2ee-v2") && item.entryId.isNotBlank()) {
+                                val thumbUrl = if (item.encryptionVersion in setOf("e2ee-v1", "e2ee-v2", "e2ee-v3") && item.entryId.isNotBlank()) {
                                     "$baseUrl/api/files/thumbnail?deviceId=$encDev&volumeKey=$encVol&entryId=${Uri.encode(item.entryId)}"
                                 } else {
                                     "$baseUrl/api/files/thumbnail?deviceId=$encDev&volumeKey=$encVol&path=$encPath"
                                 }
-                                val previewUrl = if (item.encryptionVersion in setOf("e2ee-v1", "e2ee-v2") && item.entryId.isNotBlank()) {
+                                val previewUrl = if (item.encryptionVersion in setOf("e2ee-v1", "e2ee-v2", "e2ee-v3") && item.entryId.isNotBlank()) {
                                     "$baseUrl/api/transfers/download?deviceId=$encDev&volumeKey=$encVol&fileId=${Uri.encode(item.entryId)}"
                                 } else {
                                     "$baseUrl/api/transfers/download?deviceId=$encDev&volumeKey=$encVol&path=$encPath&preview=1"
@@ -1095,12 +1109,12 @@ fun NativeCloudBrowserScreen(
                             val encPath = remember(item.relativePath) { Uri.encode(item.relativePath) }
                             val encDev = remember(activeDevice?.id) { Uri.encode(activeDevice?.id ?: "") }
                             val encVol = remember(volumeKey) { Uri.encode(volumeKey) }
-                            val thumbUrl = if (item.encryptionVersion in setOf("e2ee-v1", "e2ee-v2") && item.entryId.isNotBlank()) {
+                            val thumbUrl = if (item.encryptionVersion in setOf("e2ee-v1", "e2ee-v2", "e2ee-v3") && item.entryId.isNotBlank()) {
                                 "$baseUrl/api/files/thumbnail?deviceId=$encDev&volumeKey=$encVol&entryId=${Uri.encode(item.entryId)}"
                             } else {
                                 "$baseUrl/api/files/thumbnail?deviceId=$encDev&volumeKey=$encVol&path=$encPath"
                             }
-                            val previewUrl = if (item.encryptionVersion in setOf("e2ee-v1", "e2ee-v2") && item.entryId.isNotBlank()) {
+                            val previewUrl = if (item.encryptionVersion in setOf("e2ee-v1", "e2ee-v2", "e2ee-v3") && item.entryId.isNotBlank()) {
                                 "$baseUrl/api/transfers/download?deviceId=$encDev&volumeKey=$encVol&fileId=${Uri.encode(item.entryId)}"
                             } else {
                                 "$baseUrl/api/transfers/download?deviceId=$encDev&volumeKey=$encVol&path=$encPath&preview=1"
@@ -1171,6 +1185,24 @@ fun NativeCloudBrowserScreen(
                             )
                         }
                     }
+                }
+            }
+        }
+    }
+
+    if (showUploadChoice) {
+        CloudoraBottomSheet(
+            onDismiss = { showUploadChoice = false },
+            title = "Upload to Cloudora",
+        ) {
+            SheetActionRow(icon = Icons.Rounded.CloudUpload, label = "Upload Files (Multiple)") {
+                showUploadChoice = false
+                onUploadClick()
+            }
+            if (onUploadFolderClick != null) {
+                SheetActionRow(icon = Icons.Rounded.FolderOpen, label = "Upload Entire Folder (with Subfolders)") {
+                    showUploadChoice = false
+                    onUploadFolderClick()
                 }
             }
         }

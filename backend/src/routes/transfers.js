@@ -576,6 +576,7 @@ router.get('/download', requireAuth, async (req, res) => {
             res.setHeader('X-Cloudora-Wrapped-Fek', stagedJob.wrapped_fek || '');
             res.setHeader('X-Cloudora-Stream-Header', stagedJob.stream_header || '');
             res.setHeader('X-Cloudora-Key-Version', String(stagedJob.key_version || 1));
+            if (stagedJob.vault_key_version) res.setHeader('X-Cloudora-Vault-Key-Version', String(stagedJob.vault_key_version));
             if (stagedJob.vault_id) res.setHeader('X-Cloudora-Vault-Id', stagedJob.vault_id);
             if (stagedJob.key_wrap_nonce) res.setHeader('X-Cloudora-Key-Wrap-Nonce', stagedJob.key_wrap_nonce);
             if (stagedJob.frame_size) res.setHeader('X-Cloudora-Frame-Size', String(stagedJob.frame_size));
@@ -897,6 +898,7 @@ router.post('/upload/init', requireAuth, async (req, res) => {
       streamHeader = '',
       encryptedMeta,
       keyVersion = 1,
+      vaultKeyVersion = null,
       totalSize = 0,
       plainSize = 0,
       chunkSize = 0,
@@ -957,6 +959,7 @@ router.post('/upload/init', requireAuth, async (req, res) => {
         parent_id: String(parentId),
         encryption_version: isV3 ? 'e2ee-v3' : isV2 ? 'e2ee-v2' : 'e2ee-v1',
         key_version: Number(keyVersion),
+        vault_key_version: Number(vaultKeyVersion || keyVersion),
         wrapped_fek: String(wrappedFek),
         ...(keyWrapNonce ? { key_wrap_nonce: String(keyWrapNonce) } : {}),
         ...(vaultId ? { vault_id: String(vaultId) } : {}),
@@ -983,7 +986,7 @@ router.post('/upload/init', requireAuth, async (req, res) => {
       targetDir: '.cloudora-vault',
       fileName: opaqueStorageName,
       fileId: String(fileId),
-      encryptionVersion: isV2 ? 'e2ee-v2' : 'e2ee-v1',
+      encryptionVersion: isV3 ? 'e2ee-v3' : isV2 ? 'e2ee-v2' : 'e2ee-v1',
       keyVersion: Number(keyVersion),
       wrappedFek: String(wrappedFek),
       streamHeader: String(streamHeader || ''),
@@ -1114,6 +1117,7 @@ router.post('/upload/finish', requireAuth, async (req, res) => {
               ? tr.encryption_version || 'e2ee-v1'
               : 'e2ee-v2',
           key_version: tr.key_version || 1,
+          vault_key_version: Number(tr.vault_key_version || tr.key_version || 1),
           wrapped_fek: tr.wrapped_fek,
           ...(tr.key_wrap_nonce ? { key_wrap_nonce: tr.key_wrap_nonce } : {}),
           ...(tr.vault_id ? { vault_id: tr.vault_id } : {}),
@@ -1311,6 +1315,7 @@ router.post('/b2/upload-complete', requireAuth, async (req, res) => {
       wrappedFek,
       encryptedMeta,
       keyVersion = 1,
+      vaultKeyVersion = null,
       totalSize = 0,
       plainSize = 0,
       chunkSize = 1048576,
@@ -1647,6 +1652,9 @@ router.get('/b2/stream-plan', requireAuth, async (req, res) => {
       encryptionVersion: cached.encryption_version || 'e2ee-v2',
       wrappedFek: cached.wrapped_fek,
       keyVersion: cached.key_version || 1,
+      vaultId: cached.vault_id || '',
+      vaultKeyVersion: cached.vault_key_version || cached.key_version || 1,
+      keyWrapNonce: cached.key_wrap_nonce || '',
       plainSize,
       cipherSize: Number(cached.size || 0),
       chunkPlainSize: chunkPlain,

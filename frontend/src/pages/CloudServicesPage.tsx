@@ -171,11 +171,22 @@ export const CloudServicesPage: React.FC<Props> = ({ devices, onReload }) => {
     return () => window.clearInterval(timer);
   }, [livePolling, loadCloudState]);
 
-  const handleCleanup = async () => {
+  const handleCleanup = async (purgeFailed = false) => {
     setCleaning(true);
     try {
-      const res = await apiFetch<{ cleaned: number }>('/api/delivery/cleanup', { method: 'POST' });
-      showToast(`Cleaned ${res.cleaned} expired staging object(s)`, 'ok');
+      const res = await apiFetch<{ cleanedDelivered?: number; cleanedExpired?: number; purgedFailed?: number }>(
+        '/api/delivery/cleanup',
+        {
+          method: 'POST',
+          body: JSON.stringify({ purgeFailed }),
+        }
+      );
+      if (purgeFailed) {
+        showToast(`Cleared ${res.purgedFailed || 0} failed/stuck job(s)`, 'ok');
+      } else {
+        const total = (res.cleanedDelivered || 0) + (res.cleanedExpired || 0);
+        showToast(`Cleaned ${total} expired/delivered staging object(s)`, 'ok');
+      }
       await loadCloudState(true);
       onReload?.();
     } catch (err: any) {
@@ -321,11 +332,20 @@ export const CloudServicesPage: React.FC<Props> = ({ devices, onReload }) => {
             <Button
               variant="secondary"
               size="sm"
-              onClick={handleCleanup}
+              onClick={() => handleCleanup(false)}
               disabled={cleaning}
             >
               <Trash2 size={14} />
               <span>{cleaning ? 'Cleaning...' : 'Run Staging Cleanup'}</span>
+            </Button>
+            <Button
+              variant="secondary"
+              size="sm"
+              onClick={() => handleCleanup(true)}
+              disabled={cleaning}
+            >
+              <Trash2 size={14} />
+              <span>Clear Failed Jobs</span>
             </Button>
           </div>
         </div>

@@ -668,8 +668,11 @@ router.post('/jobs/:id/fail', requireAuth, async (req, res) => {
     const job = await jobsCol.findOne({ id: req.params.id, user_id: req.session.userId });
     if (!job) return res.status(404).json({ error: 'Delivery job not found' });
 
+    const errStr = String(error || '');
+    const isCryptoMismatch =
+      /Authentication failed|Corrupt v2 chunk|INVALID_FRAME_LENGTH/i.test(errStr);
     const retries = (job.retry_count || 0) + 1;
-    const nextStatus = permanent || retries >= 8 ? 'FAILED_PERMANENT' : 'FAILED_RETRYABLE';
+    const nextStatus = permanent || isCryptoMismatch || retries >= 8 ? 'FAILED_PERMANENT' : 'FAILED_RETRYABLE';
     await jobsCol.updateOne(
       { id: job.id },
       {
@@ -961,10 +964,33 @@ router.delete('/filebase/cached/:deviceId/:volumeKey/:fileId', requireAuth, asyn
 });
 
 // Manual cleanup trigger (also invoked on periodic interval)
-router.post('/cleanup', requireAuth, async (_req, res) => {
+router.post('/cleanup', requireAuth, async (req, res) => {
   try {
     const result = await runDeliveryCleanup();
-    return res.json({ ok: true, ...result });
+    let purgedFailed = 0;
+    if (req.body?.purgeFailed) {
+      const jobsCol = await col('delivery_jobs');
+      const cacheCol = await col('file_metadata_cache');
+      const staleStatuses = ['FAILED_PERMANENT', 'FAILED_RETRYABLE', 'WAITING_FOR_STORAGE', 'UPLOADING_TO_STAGING', 'EXPIRED'];
+      const staleJobs = await jobsCol
+        .find({ user_id: req.session.userId, status: { $in: staleStatuses } })
+        .toArray();
+      for (const job of staleJobs) {
+        const provider = getProvider(job.provider);
+        if (provider && job.object_key) {
+          await provider.deleteObject(job.object_key).catch(() => {});
+        }
+        if (job.file_id) {
+          await cacheCol.deleteOne({
+            id: `${job.dest_device_id}:${job.volume_key}:${job.file_id}`,
+            storage_backend: 'staged',
+          });
+        }
+        await jobsCol.deleteOne({ id: job.id });
+        purgedFailed += 1;
+      }
+    }
+    return res.json({ ok: true, ...result, purgedFailed });
   } catch (err) {
     return res.status(500).json({ error: err.message || 'Cleanup failed' });
   }

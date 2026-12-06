@@ -1982,4 +1982,55 @@ object CloudApiClient {
         }
         true
     }
+
+    fun pinAndSyncFilesToFilebase(
+        serverUrl: String,
+        cookie: String,
+        deviceId: String,
+        volumeKey: String,
+        items: List<RemoteEntryDto>,
+    ): Result<Pair<Int, Int>> = runCatching {
+        val base = serverUrl.trim().trimEnd('/')
+        val files = items.filter { !it.isDir }
+        if (files.isEmpty()) return@runCatching 0 to 0
+        val arr = JSONArray()
+        for (f in files) {
+            arr.put(JSONObject().apply {
+                put("deviceId", deviceId)
+                put("volumeKey", f.volumeKey.ifBlank { volumeKey })
+                put("fileId", f.entryId.ifBlank { f.relativePath })
+                put("name", f.name)
+                put("size", f.size)
+            })
+        }
+        val pinBody = JSONObject().apply {
+            put("items", arr)
+            put("pinned", true)
+        }.toString().toRequestBody("application/json".toMediaType())
+        val pinReq = Request.Builder().url("$base/api/delivery/filebase/pin").header("Cookie", cookie).post(pinBody).build()
+        http.newCall(pinReq).execute().use { resp ->
+            if (!resp.isSuccessful) {
+                val j = JSONObject(resp.body?.string() ?: "{}")
+                throw IllegalStateException(j.optString("error", "Pin failed (${resp.code})"))
+            }
+        }
+        var synced = 0
+        for (f in files) {
+            val pinItem = FilebasePinItem(
+                id = "$deviceId:${f.volumeKey.ifBlank { volumeKey }}:${f.entryId.ifBlank { f.relativePath }}",
+                deviceId = deviceId,
+                volumeKey = f.volumeKey.ifBlank { volumeKey },
+                fileId = f.entryId.ifBlank { f.relativePath },
+                name = f.name,
+                size = f.size,
+                objectKey = "",
+                lastAccessedAt = "",
+                pinRequested = true,
+            )
+            if (syncFilebasePinItem(serverUrl, cookie, pinItem).getOrDefault(false)) {
+                synced++
+            }
+        }
+        synced to files.size
+    }
 }

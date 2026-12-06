@@ -137,7 +137,7 @@ fun FileGridCard(
                     .background(palette.surface2),
                 contentAlignment = Alignment.Center,
             ) {
-                if (isMedia && isOnline && activeUrl != null) {
+                if (isMedia && activeUrl != null) {
                     SubcomposeAsyncImage(
                         model = ImageRequest.Builder(LocalContext.current)
                             .data(activeUrl)

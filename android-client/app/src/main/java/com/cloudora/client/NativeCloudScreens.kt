@@ -638,6 +638,8 @@ fun NativeCloudBrowserScreen(
     var sheetTarget by remember { mutableStateOf<RemoteEntryDto?>(null) }
     var deleteConfirmTarget by remember { mutableStateOf<RemoteEntryDto?>(null) }
     var selectedPaths by remember { mutableStateOf<Set<String>>(emptySet()) }
+    var filebasePinMsg by remember { mutableStateOf<String?>(null) }
+    val pinScope = rememberCoroutineScope()
 
     val listState = rememberLazyListState()
     val gridState = rememberLazyGridState()
@@ -825,6 +827,36 @@ fun NativeCloudBrowserScreen(
                                     Icon(Icons.Rounded.Share, contentDescription = "Share", tint = palette.accent2)
                                 }
                             }
+                            val selectedFiles = filtered.filter { it.relativePath in selectedPaths && !it.isDir }
+                            if (selectedFiles.isNotEmpty() && cookie.isNotBlank() && activeDevice != null) {
+                                IconButton(onClick = {
+                                    selectedPaths = emptySet()
+                                    filebasePinMsg = "Moving ${selectedFiles.size} file(s) to Filebase..."
+                                    pinScope.launch(Dispatchers.IO) {
+                                        val res = CloudApiClient.pinAndSyncFilesToFilebase(
+                                            serverUrl = serverUrl,
+                                            cookie = cookie,
+                                            deviceId = activeDevice.id,
+                                            volumeKey = volumeKey,
+                                            items = selectedFiles,
+                                        )
+                                        withContext(Dispatchers.Main) {
+                                            filebasePinMsg = res.fold(
+                                                onSuccess = { (synced, total) ->
+                                                    when {
+                                                        synced == total -> "Stored $synced file(s) in Filebase LRU"
+                                                        synced > 0 -> "Stored $synced in Filebase; ${total - synced} queued for Agent"
+                                                        else -> "Pinned $total file(s) for Filebase (Pending Agent Sync)"
+                                                    }
+                                                },
+                                                onFailure = { err -> err.message ?: "Filebase move failed" },
+                                            )
+                                        }
+                                    }
+                                }) {
+                                    Icon(Icons.Rounded.Cloud, contentDescription = "Store in Filebase", tint = palette.accent)
+                                }
+                            }
                             IconButton(
                                 enabled = isOnline,
                                 onClick = {
@@ -867,6 +899,20 @@ fun NativeCloudBrowserScreen(
                         contentDescription = "Refresh files",
                         onClick = onRefresh,
                     )
+                }
+
+                filebasePinMsg?.let { msg ->
+                    Spacer(Modifier.height(4.dp))
+                    CloudoraCard(contentPadding = PaddingValues(horizontal = CloudoraSpacing.sm, vertical = 6.dp)) {
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            horizontalArrangement = Arrangement.SpaceBetween,
+                            verticalAlignment = Alignment.CenterVertically,
+                        ) {
+                            Text(msg, style = MaterialTheme.typography.bodySmall, color = palette.accent, modifier = Modifier.weight(1f))
+                            TextButton(onClick = { filebasePinMsg = null }) { Text("OK") }
+                        }
+                    }
                 }
 
                 // Sticky Volume, Category & Sort Chips

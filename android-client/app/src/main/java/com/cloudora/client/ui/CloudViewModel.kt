@@ -157,7 +157,7 @@ fun buildCloudoraImageLoader(context: Context, cookieProvider: () -> String?): I
                 val cType = resp.header("Content-Type").orEmpty()
                 val entryId = req.url.queryParameter("entryId")
                 if (cType.contains("application/json", ignoreCase = true) && !entryId.isNullOrBlank()) {
-                    val raw = resp.body?.string().orEmpty()
+                    val raw = resp.peekBody(2L * 1024L * 1024L).string()
                     val encThumb = runCatching {
                         org.json.JSONObject(raw).optString("encryptedThumb", "")
                     }.getOrNull().orEmpty()

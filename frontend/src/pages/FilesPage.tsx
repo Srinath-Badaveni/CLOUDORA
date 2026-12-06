@@ -14,6 +14,7 @@ import {
   decryptV2Chunk,
   E2EE_VERSION,
   E2EE_VERSION_V2,
+  E2EE_VERSION_V3,
   encryptMetadata,
   encryptThumbnail,
   encryptV2Chunk,
@@ -22,11 +23,14 @@ import {
   PLAIN_CHUNK_SIZE,
   SECRETSTREAM_ABYTES,
   toB64,
+  unwrapFekWithVaultKey,
   unwrapFileKey,
   V2_CIPHER_CHUNK_SIZE,
   V2_OVERHEAD_BYTES,
   V2_PLAIN_CHUNK_SIZE,
+  wrapFekWithVaultKey,
   wrapFileKey,
+  zeroizeBytes,
 } from '../crypto/e2ee';
 import {
   decodeHeadTailBundle,
@@ -135,7 +139,53 @@ export const FilesPage: React.FC<Props> = ({
   const [previewSeekSec, setPreviewSeekSec] = useState(0);
   const [previewText, setPreviewText] = useState<string>('');
   const [downloadQualityTarget, setDownloadQualityTarget] = useState<FileEntry | null>(null);
-  const { status: vaultStatus, vrk, keyVersion } = useVault();
+  const {
+    userId,
+    status: vaultStatus,
+    vrk,
+    keyVersion,
+    hierarchyInitialized,
+    getActiveVaultForCategory,
+    getVaultKeyById,
+  } = useVault();
+
+  const unwrapEntryFek = useCallback(
+    async (
+      entry: FileEntry,
+      overrideWrappedFek?: string,
+      overrideKeyVer?: number
+    ): Promise<Uint8Array> => {
+      const wFek = overrideWrappedFek || entry.wrappedFek;
+      const kVer = overrideKeyVer || entry.keyVersion || 1;
+      if (!entry.entryId || !wFek) {
+        throw new Error('Missing wrapped FEK envelope');
+      }
+      if (entry.vaultId && entry.keyWrapNonce && userId) {
+        const vkVer = entry.vaultKeyVersion || kVer;
+        const vk = getVaultKeyById(entry.vaultId, vkVer);
+        if (!vk) {
+          throw new Error(`Vault key missing for compartment ${entry.vaultId} v${vkVer}`);
+        }
+        try {
+          return await unwrapFekWithVaultKey({
+            vaultKey: vk,
+            wrappedFileKey: wFek,
+            keyWrapNonce: entry.keyWrapNonce,
+            userId,
+            vaultId: entry.vaultId,
+            fileId: entry.entryId,
+            keyVersion: vkVer,
+            encryptionVersion: entry.encryptionVersion || E2EE_VERSION_V3,
+          });
+        } finally {
+          zeroizeBytes(vk);
+        }
+      }
+      if (!vrk) throw new Error('Vault locked or missing legacy VRK');
+      return unwrapFileKey(vrk, wFek, entry.entryId, kVer);
+    },
+    [userId, vrk, getVaultKeyById]
+  );
   const [previewSheets, setPreviewSheets] = useState<{ name: string; rows: string[][] }[]>([]);
   const [activeSheetIdx, setActiveSheetIdx] = useState(0);
   const [sheetLoading, setSheetLoading] = useState(false);
@@ -239,7 +289,7 @@ export const FilesPage: React.FC<Props> = ({
       }
       const decrypted: FileEntry[] = [];
       for (const raw of data.entries || []) {
-        if ((raw.encryptionVersion === 'e2ee-v1' || raw.encryptionVersion === 'e2ee-v2') && raw.encryptedMeta && raw.entryId) {
+        if ((raw.encryptionVersion === 'e2ee-v1' || raw.encryptionVersion === 'e2ee-v2' || raw.encryptionVersion === 'e2ee-v3') && raw.encryptedMeta && raw.entryId) {
           try {
             const meta = await decryptMetadata(vrk, raw.encryptedMeta, raw.entryId);
             decrypted.push({
@@ -369,8 +419,12 @@ export const FilesPage: React.FC<Props> = ({
       const s = await getSodium();
       const fileId = toB64(s.randombytes_buf(16));
       const fek = await generateFileKey();
-      const stream = await createEncryptStream(fek, fileId, keyVersion);
       const mimeCat = inferCategory(job.file.name);
+      const activeVault = hierarchyInitialized ? getActiveVaultForCategory(mimeCat) : null;
+      const effectiveKeyVersion = activeVault ? activeVault.keyVersion : keyVersion;
+      const useV3Stream = Boolean(activeVault && userId && mimeCat !== 'video');
+      const targetUploadFormat = useV3Stream ? E2EE_VERSION_V3 : E2EE_VERSION_V2;
+      const stream = await createEncryptStream(fek, fileId, effectiveKeyVersion);
       const wkRel = (job.file as File & { webkitRelativePath?: string }).webkitRelativePath || '';
       const subFolder = wkRel.includes('/') ? wkRel.split('/').slice(0, -1).join('/') : '';
       const effectiveParentPath = currentPath
@@ -390,7 +444,29 @@ export const FilesPage: React.FC<Props> = ({
         },
         fileId
       );
-      const wrappedFek = await wrapFileKey(vrk, fek, fileId, keyVersion);
+      let wrappedFek: string;
+      let keyWrapNonce = '';
+      let vaultId = '';
+      if (activeVault && userId) {
+        try {
+          const wrapped = await wrapFekWithVaultKey({
+            vaultKey: activeVault.vaultKey,
+            fek,
+            userId,
+            vaultId: activeVault.vaultId,
+            fileId,
+            keyVersion: activeVault.keyVersion,
+            encryptionVersion: targetUploadFormat,
+          });
+          wrappedFek = wrapped.wrappedFileKey;
+          keyWrapNonce = wrapped.keyWrapNonce;
+          vaultId = activeVault.vaultId;
+        } finally {
+          zeroizeBytes(activeVault.vaultKey);
+        }
+      } else {
+        wrappedFek = await wrapFileKey(vrk, fek, fileId, keyVersion);
+      }
 
       const uploadVideoB2PreviewAndThumb = async (
         file: File,
@@ -487,20 +563,35 @@ export const FilesPage: React.FC<Props> = ({
         const headChunks: Array<{ index: number; bytes: Uint8Array }> = [];
         let tailChunk: { index: number; bytes: Uint8Array } | null = null;
         let totalCipherLen = 0;
-        let off = 0;
-        let idx = 0;
-        while (off < plainBufAll.length || (plainBufAll.length === 0 && idx === 0)) {
-          const end = Math.min(plainBufAll.length, off + V2_PLAIN_CHUNK_SIZE);
-          const ct = await encryptV2Chunk(fek, fileId, keyVersion, idx, plainBufAll.subarray(off, end));
-          if (mimeCat === 'video') {
-            if (idx < 4) headChunks.push({ index: idx, bytes: ct });
-            else tailChunk = { index: idx, bytes: ct };
+        if (useV3Stream) {
+          let off = 0;
+          let idx = 0;
+          while (off < plainBufAll.length || (plainBufAll.length === 0 && idx === 0)) {
+            const end = Math.min(plainBufAll.length, off + PLAIN_CHUNK_SIZE);
+            const isFinal = end >= plainBufAll.length;
+            const ct = stream.encryptChunk(plainBufAll.subarray(off, end), idx, isFinal);
+            cipherParts.push(ct);
+            totalCipherLen += ct.length;
+            off = end;
+            idx += 1;
+            if (plainBufAll.length === 0) break;
           }
-          cipherParts.push(ct);
-          totalCipherLen += ct.length;
-          off = end;
-          idx += 1;
-          if (plainBufAll.length === 0) break;
+        } else {
+          let off = 0;
+          let idx = 0;
+          while (off < plainBufAll.length || (plainBufAll.length === 0 && idx === 0)) {
+            const end = Math.min(plainBufAll.length, off + V2_PLAIN_CHUNK_SIZE);
+            const ct = await encryptV2Chunk(fek, fileId, effectiveKeyVersion, idx, plainBufAll.subarray(off, end));
+            if (mimeCat === 'video') {
+              if (idx < 4) headChunks.push({ index: idx, bytes: ct });
+              else tailChunk = { index: idx, bytes: ct };
+            }
+            cipherParts.push(ct);
+            totalCipherLen += ct.length;
+            off = end;
+            idx += 1;
+            if (plainBufAll.length === 0) break;
+          }
         }
         const cipherBlob = new Blob(cipherParts as BlobPart[], { type: 'text/plain' });
 
@@ -521,10 +612,14 @@ export const FilesPage: React.FC<Props> = ({
               volumeKey,
               fileId,
               parentId,
-              encryptionVersion: E2EE_VERSION_V2,
-              keyVersion,
+              encryptionVersion: targetUploadFormat,
+              keyVersion: effectiveKeyVersion,
               wrappedFek,
-              streamHeader: '',
+              ...(keyWrapNonce ? { keyWrapNonce } : {}),
+              ...(vaultId ? { vaultId } : {}),
+              frameSize: useV3Stream ? PLAIN_CHUNK_SIZE : V2_PLAIN_CHUNK_SIZE,
+              integrityHash: plainSha256,
+              streamHeader: useV3Stream ? stream.headerB64 : '',
               encryptedMeta,
               plainSize: job.file.size,
               encryptedSize: totalCipherLen,
@@ -654,9 +749,12 @@ export const FilesPage: React.FC<Props> = ({
                 parentId,
                 encryptionVersion: E2EE_VERSION_V2,
                 wrappedFek,
+                ...(keyWrapNonce ? { keyWrapNonce } : {}),
+                ...(vaultId ? { vaultId } : {}),
+                frameSize: V2_PLAIN_CHUNK_SIZE,
                 streamHeader: '',
                 encryptedMeta,
-                keyVersion,
+                keyVersion: effectiveKeyVersion,
                 totalSize: v2CipherSize,
                 plainSize: job.file.size,
                 chunkSize: V2_PLAIN_CHUNK_SIZE,
@@ -718,7 +816,7 @@ export const FilesPage: React.FC<Props> = ({
           const end = Math.min(job.file.size, plainOffset + V2_PLAIN_CHUNK_SIZE);
           const plainBuf = new Uint8Array(await job.file.slice(plainOffset, end).arrayBuffer());
           const t0 = performance.now();
-          const ct = await encryptV2Chunk(fek, fileId, keyVersion, chunkIndex, plainBuf);
+          const ct = await encryptV2Chunk(fek, fileId, effectiveKeyVersion, chunkIndex, plainBuf);
           if (chunkIndex < 4) {
             headChunks.push({ index: chunkIndex, bytes: ct });
           } else {
@@ -750,8 +848,10 @@ export const FilesPage: React.FC<Props> = ({
         return;
       }
 
-      const numChunks = job.file.size === 0 ? 1 : Math.ceil(job.file.size / V2_PLAIN_CHUNK_SIZE);
-      const expectedCipherSize = job.file.size + numChunks * V2_OVERHEAD_BYTES;
+      const activePlainChunkSize = useV3Stream ? PLAIN_CHUNK_SIZE : V2_PLAIN_CHUNK_SIZE;
+      const chunkOverhead = useV3Stream ? SECRETSTREAM_ABYTES : V2_OVERHEAD_BYTES;
+      const numChunks = job.file.size === 0 ? 1 : Math.ceil(job.file.size / activePlainChunkSize);
+      const expectedCipherSize = job.file.size + numChunks * chunkOverhead;
 
       if (!transferId) {
         let initRes: { transferId: string; offset: number; chunkSize: number };
@@ -765,14 +865,17 @@ export const FilesPage: React.FC<Props> = ({
                 volumeKey,
                 fileId,
                 parentId,
-                encryptionVersion: E2EE_VERSION_V2,
+                encryptionVersion: targetUploadFormat,
                 wrappedFek,
-                streamHeader: '',
+                ...(keyWrapNonce ? { keyWrapNonce } : {}),
+                ...(vaultId ? { vaultId } : {}),
+                frameSize: activePlainChunkSize,
+                streamHeader: useV3Stream ? stream.headerB64 : '',
                 encryptedMeta,
-                keyVersion,
+                keyVersion: effectiveKeyVersion,
                 totalSize: expectedCipherSize,
                 plainSize: job.file.size,
-                chunkSize: V2_PLAIN_CHUNK_SIZE,
+                chunkSize: activePlainChunkSize,
               }),
             }
           );
@@ -787,7 +890,7 @@ export const FilesPage: React.FC<Props> = ({
         transferId = initRes.transferId;
         plainOffset = 0;
         chunkIndex = 0;
-        updateJob(job.id, { transferId, offset: 0, chunkSize: V2_PLAIN_CHUNK_SIZE });
+        updateJob(job.id, { transferId, offset: 0, chunkSize: activePlainChunkSize });
       }
 
       let cipherOffset = 0;
@@ -797,9 +900,12 @@ export const FilesPage: React.FC<Props> = ({
           return;
         }
 
-        const end = Math.min(job.file.size, plainOffset + V2_PLAIN_CHUNK_SIZE);
+        const end = Math.min(job.file.size, plainOffset + activePlainChunkSize);
         const plainBuf = new Uint8Array(await job.file.slice(plainOffset, end).arrayBuffer());
-        const cipherBytes = await encryptV2Chunk(fek, fileId, keyVersion, chunkIndex, plainBuf);
+        const isFinal = end >= job.file.size;
+        const cipherBytes = useV3Stream
+          ? stream.encryptChunk(plainBuf, chunkIndex, isFinal)
+          : await encryptV2Chunk(fek, fileId, effectiveKeyVersion, chunkIndex, plainBuf);
         const t0 = performance.now();
 
         let attempts = 0;
@@ -1121,7 +1227,7 @@ export const FilesPage: React.FC<Props> = ({
     for (const f of targets) {
       if (!f.entryId || !f.wrappedFek || !f.streamHeader) continue;
       const keyVer = f.keyVersion || 1;
-      const fek = await unwrapFileKey(vrk, f.wrappedFek, f.entryId, keyVer);
+      const fek = await unwrapEntryFek(f);
       const zk = await createZeroKnowledgeShare(
         fek,
         { name: f.name, mimeCategory: f.mimeCategory, size: f.size },
@@ -1130,6 +1236,7 @@ export const FilesPage: React.FC<Props> = ({
         keyVer,
         customPass || undefined
       );
+      zeroizeBytes(fek);
       const res = await apiFetch<{ token: string }>('/api/files/share', {
         method: 'POST',
         body: JSON.stringify({
@@ -1197,18 +1304,22 @@ export const FilesPage: React.FC<Props> = ({
           }
           const cipherBytes = new Uint8Array(await dlResp.arrayBuffer());
           const keyVer = entry.keyVersion || 1;
-          const fek = await unwrapFileKey(vrk, entry.wrappedFek, entry.entryId, keyVer);
+          const fek = await unwrapEntryFek(entry);
           const parts: BlobPart[] = [];
-          let off = 0;
-          let idx = 0;
-          while (off < cipherBytes.length) {
-            const end = Math.min(cipherBytes.length, off + V2_CIPHER_CHUNK_SIZE);
-            const pt = await decryptV2Chunk(fek, entry.entryId, keyVer, idx, cipherBytes.subarray(off, end));
-            parts.push(new Uint8Array(pt));
-            off = end;
-            idx += 1;
+          try {
+            let off = 0;
+            let idx = 0;
+            while (off < cipherBytes.length) {
+              const end = Math.min(cipherBytes.length, off + V2_CIPHER_CHUNK_SIZE);
+              const pt = await decryptV2Chunk(fek, entry.entryId, keyVer, idx, cipherBytes.subarray(off, end));
+              parts.push(new Uint8Array(pt));
+              off = end;
+              idx += 1;
+            }
+            return { blob: new Blob(parts, { type: mime }), isPartialPreview: false };
+          } finally {
+            zeroizeBytes(fek);
           }
-          return { blob: new Blob(parts, { type: mime }), isPartialPreview: false };
         }
         throw new Error(errJson.error || `Stream plan failed (${planResp.status})`);
       }
@@ -1227,7 +1338,7 @@ export const FilesPage: React.FC<Props> = ({
       };
 
       const keyVer = plan.keyVersion || entry.keyVersion || 1;
-      const fek = await unwrapFileKey(vrk, plan.wrappedFek, entry.entryId, keyVer);
+      const fek = await unwrapEntryFek(entry, plan.wrappedFek, keyVer);
       const isPreview = Boolean(plan.isPreview);
       const isPartialPreview = Boolean(isPreview && plan.isPartialPreview);
       const htFileId = isPreview ? `prev_${entry.entryId}` : entry.entryId;
@@ -1332,7 +1443,7 @@ export const FilesPage: React.FC<Props> = ({
       mode: '' | 'continue' = ''
     ): Promise<{ blob: Blob; isPartialPreview: boolean }> => {
       // Explicit read-only support for pre-E2EE legacy files on disk
-      if (entry.encryptionVersion !== 'e2ee-v1' && entry.encryptionVersion !== 'e2ee-v2') {
+      if (entry.encryptionVersion !== 'e2ee-v1' && entry.encryptionVersion !== 'e2ee-v2' && entry.encryptionVersion !== 'e2ee-v3') {
         const qs = new URLSearchParams({
           deviceId,
           volumeKey,
@@ -1348,7 +1459,7 @@ export const FilesPage: React.FC<Props> = ({
       if (entry.encryptionVersion === 'e2ee-v2' && isVideoPreview(entry)) {
         return fetchAndDecryptV2Entry(entry, quality, mode);
       }
-      if (!vrk || !entry.entryId || !entry.wrappedFek || (entry.encryptionVersion === 'e2ee-v1' && !entry.streamHeader)) {
+      if (!entry.entryId || !entry.wrappedFek || ((entry.encryptionVersion === 'e2ee-v1' || entry.encryptionVersion === 'e2ee-v3') && !entry.streamHeader)) {
         throw new Error('Vault locked or missing E2EE key envelope');
       }
       const qs = new URLSearchParams({
@@ -1363,49 +1474,65 @@ export const FilesPage: React.FC<Props> = ({
       }
       const cipherBytes = new Uint8Array(await resp.arrayBuffer());
       const keyVer = entry.keyVersion || 1;
-      const fek = await unwrapFileKey(vrk, entry.wrappedFek, entry.entryId, keyVer);
+      const fek = await unwrapEntryFek(entry);
       const serverE2ee = resp.headers.get('X-Cloudora-E2EE');
       const plainParts: BlobPart[] = [];
 
-      if (serverE2ee === 'e2ee-v2' || entry.encryptionVersion === 'e2ee-v2') {
-        const v2ChunkMax = V2_PLAIN_CHUNK_SIZE + V2_OVERHEAD_BYTES;
-        let offset = 0;
-        let chunkIndex = 0;
-        while (offset < cipherBytes.length) {
-          const end = Math.min(cipherBytes.length, offset + v2ChunkMax);
-          const pt = await decryptV2Chunk(fek, entry.entryId, keyVer, chunkIndex, cipherBytes.subarray(offset, end));
-          plainParts.push(new Uint8Array(pt));
-          offset = end;
-          chunkIndex += 1;
+      try {
+        if (serverE2ee === 'e2ee-v2' || (entry.encryptionVersion === 'e2ee-v2' && serverE2ee !== 'e2ee-v3')) {
+          const v2ChunkMax = V2_PLAIN_CHUNK_SIZE + V2_OVERHEAD_BYTES;
+          let offset = 0;
+          let chunkIndex = 0;
+          while (offset < cipherBytes.length) {
+            const end = Math.min(cipherBytes.length, offset + v2ChunkMax);
+            const pt = await decryptV2Chunk(fek, entry.entryId, keyVer, chunkIndex, cipherBytes.subarray(offset, end));
+            plainParts.push(new Uint8Array(pt));
+            offset = end;
+            chunkIndex += 1;
+          }
+        } else {
+          const framePlainSize = entry.frameSize || Number(resp.headers.get('X-Cloudora-Frame-Size') || 0) || PLAIN_CHUNK_SIZE;
+          const stream = await createDecryptStream(fek, entry.streamHeader || resp.headers.get('X-Cloudora-Stream-Header') || '', entry.entryId, keyVer);
+          const cipherChunkMax = framePlainSize + SECRETSTREAM_ABYTES;
+          let offset = 0;
+          let chunkIndex = 0;
+          while (offset < cipherBytes.length) {
+            const end = Math.min(cipherBytes.length, offset + cipherChunkMax);
+            const slice = cipherBytes.subarray(offset, end);
+            const { plaintext } = stream.decryptChunk(slice, chunkIndex);
+            plainParts.push(new Uint8Array(plaintext));
+            offset = end;
+            chunkIndex += 1;
+          }
+          if (!stream.isFinalized()) {
+            throw new Error('Ciphertext truncated: missing authenticated TAG_FINAL');
+          }
         }
-      } else {
-        const stream = await createDecryptStream(fek, entry.streamHeader || '', entry.entryId, keyVer);
-        const cipherChunkMax = PLAIN_CHUNK_SIZE + SECRETSTREAM_ABYTES;
-        let offset = 0;
-        let chunkIndex = 0;
-        while (offset < cipherBytes.length) {
-          const end = Math.min(cipherBytes.length, offset + cipherChunkMax);
-          const slice = cipherBytes.subarray(offset, end);
-          const { plaintext } = stream.decryptChunk(slice, chunkIndex);
-          plainParts.push(new Uint8Array(plaintext));
-          offset = end;
-          chunkIndex += 1;
+        const mime =
+          entry.mimeCategory === 'image'
+            ? 'image/*'
+            : entry.mimeCategory === 'video'
+            ? inferVideoMime(entry.name)
+            : entry.mimeCategory === 'pdf'
+            ? 'application/pdf'
+            : 'application/octet-stream';
+        const outBlob = new Blob(plainParts, { type: mime });
+        const expectedHash = entry.integrityHash || resp.headers.get('X-Cloudora-Integrity-Hash') || '';
+        if (expectedHash) {
+          const hashBuf = await crypto.subtle.digest('SHA-256', await outBlob.arrayBuffer());
+          const actualHash = Array.from(new Uint8Array(hashBuf))
+            .map((b) => b.toString(16).padStart(2, '0'))
+            .join('');
+          if (actualHash !== expectedHash.toLowerCase()) {
+            throw new Error('Plaintext SHA-256 integrity verification failed');
+          }
         }
-        if (!stream.isFinalized()) {
-          throw new Error('Ciphertext truncated: missing authenticated TAG_FINAL');
-        }
+        return { blob: outBlob, isPartialPreview: false };
+      } finally {
+        zeroizeBytes(fek);
       }
-      const mime =
-        entry.mimeCategory === 'image'
-          ? 'image/*'
-          : entry.mimeCategory === 'video'
-          ? inferVideoMime(entry.name)
-          : entry.mimeCategory === 'pdf'
-          ? 'application/pdf'
-          : 'application/octet-stream';
-      return { blob: new Blob(plainParts, { type: mime }), isPartialPreview: false };
     },
-    [deviceId, fetchAndDecryptV2Entry, volumeKey, vrk]
+    [deviceId, fetchAndDecryptV2Entry, unwrapEntryFek, volumeKey]
   );
 
   const performDownloadEntry = useCallback(

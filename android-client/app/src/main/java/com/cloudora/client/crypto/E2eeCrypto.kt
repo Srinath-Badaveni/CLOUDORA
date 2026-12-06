@@ -11,6 +11,7 @@ import com.goterl.lazysodium.interfaces.SecretStream
 import com.goterl.lazysodium.interfaces.Sign
 import org.json.JSONObject
 import java.security.SecureRandom
+import java.util.concurrent.ConcurrentHashMap
 
 object E2eeCrypto {
     private val sodium = LazySodiumAndroid(SodiumAndroid())
@@ -19,8 +20,21 @@ object E2eeCrypto {
     @Volatile
     var activeVrk: ByteArray? = null
 
+    @Volatile
+    var activeArk: ByteArray? = null
+
+    @Volatile
+    var activeArkVersion: Int = 1
+
+    @Volatile
+    var activeUserId: String = ""
+
+    // Maps vaultId -> Pair(vaultKeyBytes, vaultVersion)
+    val activeVaultKeys = ConcurrentHashMap<String, Pair<ByteArray, Int>>()
+
     const val E2EE_VERSION = "e2ee-v1"
     const val E2EE_VERSION_V2 = "e2ee-v2"
+    const val E2EE_VERSION_V3 = "e2ee-v3"
     const val PLAIN_CHUNK_SIZE = 4 * 1024 * 1024
     const val V2_PLAIN_CHUNK_SIZE = 1024 * 1024
     const val V2_OVERHEAD_BYTES = AEAD.XCHACHA20POLY1305_IETF_NPUBBYTES + AEAD.XCHACHA20POLY1305_IETF_ABYTES
@@ -189,23 +203,42 @@ object E2eeCrypto {
         return aeadDecrypt(thumbKey, packedB64, "thumb:$entryId")
     }
 
-    class DecryptStream(
-        vrk: ByteArray,
-        wrappedFekB64: String,
-        streamHeaderB64: String,
+    class DecryptStream private constructor(
         private val fileId: String,
         private val keyVersion: Int,
+        streamHeaderB64: String,
+        fek: ByteArray,
     ) {
         private val state = SecretStream.State()
         var finalized: Boolean = false
             private set
 
         init {
-            val wrapKey = deriveSubkey(vrk, 4L, "CLDRFEKW")
-            val fek = aeadDecrypt(wrapKey, wrappedFekB64, "fek:$fileId:v$keyVersion")
             val header = fromB64Url(streamHeaderB64)
             require(header.size == SecretStream.HEADERBYTES) { "Invalid secretstream header" }
             check(sodium.cryptoSecretStreamInitPull(state, header, fek)) { "Init pull failed" }
+        }
+
+        constructor(
+            vrk: ByteArray,
+            wrappedFekB64: String,
+            streamHeaderB64: String,
+            fileId: String,
+            keyVersion: Int,
+        ) : this(
+            fileId = fileId,
+            keyVersion = keyVersion,
+            streamHeaderB64 = streamHeaderB64,
+            fek = unwrapFekBytes(vrk, wrappedFekB64, fileId, keyVersion),
+        )
+
+        companion object {
+            fun fromFek(
+                fek: ByteArray,
+                streamHeaderB64: String,
+                fileId: String,
+                keyVersion: Int,
+            ): DecryptStream = DecryptStream(fileId, keyVersion, streamHeaderB64, fek)
         }
 
         fun decryptChunk(cipherChunk: ByteArray, len: Int, chunkIndex: Int): ByteArray {
@@ -227,6 +260,50 @@ object E2eeCrypto {
             if (tag[0] == SecretStream.TAG_FINAL) finalized = true
             return plain.copyOf(plainLen[0].toInt())
         }
+    }
+
+    fun decryptFileBytesWithFek(
+        fek: ByteArray,
+        streamHeaderB64: String,
+        fileId: String,
+        keyVersion: Int,
+        cipherBytes: ByteArray,
+    ): ByteArray {
+        val header = fromB64Url(streamHeaderB64)
+        require(header.size == SecretStream.HEADERBYTES) { "Invalid secretstream header" }
+        val state = SecretStream.State()
+        check(sodium.cryptoSecretStreamInitPull(state, header, fek)) { "Init pull failed" }
+
+        val maxCipherChunk = PLAIN_CHUNK_SIZE + SecretStream.ABYTES
+        val out = java.io.ByteArrayOutputStream()
+        var offset = 0
+        var chunkIdx = 0
+        var finalized = false
+        while (offset < cipherBytes.size) {
+            val end = minOf(cipherBytes.size, offset + maxCipherChunk)
+            val slice = cipherBytes.copyOfRange(offset, end)
+            val plain = ByteArray(slice.size - SecretStream.ABYTES)
+            val plainLen = longArrayOf(0L)
+            val tag = ByteArray(1)
+            val ad = "chunk:$fileId:v$keyVersion:$chunkIdx".toByteArray(Charsets.UTF_8)
+            val ok = sodium.cryptoSecretStreamPull(
+                state,
+                plain,
+                plainLen,
+                tag,
+                slice,
+                slice.size.toLong(),
+                ad,
+                ad.size.toLong(),
+            )
+            check(ok) { "Chunk $chunkIdx authentication failed" }
+            out.write(plain, 0, plainLen[0].toInt())
+            if (tag[0] == SecretStream.TAG_FINAL) finalized = true
+            offset = end
+            chunkIdx++
+        }
+        check(finalized) { "Truncated ciphertext: missing TAG_FINAL" }
+        return out.toByteArray()
     }
 
     fun decryptFileBytes(
@@ -451,5 +528,226 @@ object E2eeCrypto {
         )
         check(ok) { "Authentication failed on v2 chunk $chunkIndex" }
         return plain.copyOf(plainLen[0].toInt())
+    }
+
+    // -----------------------------------------------------------------------
+    // V3 Hierarchical Envelope Encryption (ARK -> Category Vault Keys -> FEK)
+    // -----------------------------------------------------------------------
+
+    fun categoryToVaultType(mimeCategory: String): String {
+        return when (mimeCategory.lowercase()) {
+            "image", "photo", "photos" -> "photos"
+            "video", "videos" -> "videos"
+            "pdf", "text", "document", "documents" -> "documents"
+            else -> "other"
+        }
+    }
+
+    fun defaultVaultIdForType(vaultType: String): String = "vault_$vaultType"
+
+    fun buildKeyWrapAad(
+        purpose: String,
+        userId: String,
+        vaultId: String,
+        fileId: String,
+        keyVersion: Int,
+        encryptionVersion: String = E2EE_VERSION_V3,
+    ): String = listOf(
+        "v3",
+        purpose,
+        "u:$userId",
+        "v:$vaultId",
+        "f:$fileId",
+        "kv:$keyVersion",
+        "fmt:$encryptionVersion",
+    ).joinToString("|")
+
+    fun aeadWrapWithNonce(wrappingKey: ByteArray, plaintextKey: ByteArray, aad: String): Pair<String, String> {
+        val nonce = randomBytes(AEAD.XCHACHA20POLY1305_IETF_NPUBBYTES)
+        val ct = ByteArray(plaintextKey.size + AEAD.XCHACHA20POLY1305_IETF_ABYTES)
+        val ctLen = longArrayOf(0L)
+        val adBytes = aad.toByteArray(Charsets.UTF_8)
+        val ok = sodium.cryptoAeadXChaCha20Poly1305IetfEncrypt(
+            ct,
+            ctLen,
+            plaintextKey,
+            plaintextKey.size.toLong(),
+            adBytes,
+            adBytes.size.toLong(),
+            null,
+            nonce,
+            wrappingKey,
+        )
+        check(ok) { "Key wrap AEAD encryption failed" }
+        return toB64Url(ct.copyOf(ctLen[0].toInt())) to toB64Url(nonce)
+    }
+
+    fun aeadUnwrapWithNonce(
+        wrappingKey: ByteArray,
+        wrappedKeyB64: String,
+        nonceB64: String,
+        aad: String,
+    ): ByteArray {
+        val nonce = fromB64Url(nonceB64)
+        require(nonce.size == AEAD.XCHACHA20POLY1305_IETF_NPUBBYTES) { "Invalid key-wrap nonce length" }
+        val ct = fromB64Url(wrappedKeyB64)
+        require(ct.size > AEAD.XCHACHA20POLY1305_IETF_ABYTES) { "Wrapped key ciphertext too short" }
+        val pt = ByteArray(ct.size - AEAD.XCHACHA20POLY1305_IETF_ABYTES)
+        val ptLen = longArrayOf(0L)
+        val adBytes = aad.toByteArray(Charsets.UTF_8)
+        val ok = sodium.cryptoAeadXChaCha20Poly1305IetfDecrypt(
+            pt,
+            ptLen,
+            null,
+            ct,
+            ct.size.toLong(),
+            adBytes,
+            adBytes.size.toLong(),
+            nonce,
+            wrappingKey,
+        )
+        check(ok) { "Key unwrap AEAD authentication failed" }
+        return pt.copyOf(ptLen[0].toInt())
+    }
+
+    fun wrapVaultKeyWithArk(
+        ark: ByteArray,
+        vaultKey: ByteArray,
+        userId: String,
+        vaultId: String,
+        keyVersion: Int,
+    ): Pair<String, String> {
+        val aad = buildKeyWrapAad("vault-wrap", userId, vaultId, vaultId, keyVersion, E2EE_VERSION_V3)
+        return aeadWrapWithNonce(ark, vaultKey, aad)
+    }
+
+    fun unwrapVaultKeyWithArk(
+        ark: ByteArray,
+        wrappedVaultKey: String,
+        wrappingNonce: String,
+        userId: String,
+        vaultId: String,
+        keyVersion: Int,
+    ): ByteArray {
+        val aad = buildKeyWrapAad("vault-wrap", userId, vaultId, vaultId, keyVersion, E2EE_VERSION_V3)
+        return aeadUnwrapWithNonce(ark, wrappedVaultKey, wrappingNonce, aad)
+    }
+
+    fun wrapFekWithVaultKey(
+        vaultKey: ByteArray,
+        fek: ByteArray,
+        userId: String,
+        vaultId: String,
+        fileId: String,
+        keyVersion: Int,
+        encryptionVersion: String = E2EE_VERSION_V3,
+    ): Pair<String, String> {
+        val aad = buildKeyWrapAad("fek-wrap", userId, vaultId, fileId, keyVersion, encryptionVersion)
+        return aeadWrapWithNonce(vaultKey, fek, aad)
+    }
+
+    fun unwrapFekWithVaultKey(
+        vaultKey: ByteArray,
+        wrappedFileKey: String,
+        keyWrapNonce: String,
+        userId: String,
+        vaultId: String,
+        fileId: String,
+        keyVersion: Int,
+        encryptionVersion: String = E2EE_VERSION_V3,
+    ): ByteArray {
+        val aad = buildKeyWrapAad("fek-wrap", userId, vaultId, fileId, keyVersion, encryptionVersion)
+        return aeadUnwrapWithNonce(vaultKey, wrappedFileKey, keyWrapNonce, aad)
+    }
+
+    fun unlockArkWithRecoverySecret(
+        secretB64: String,
+        encryptedArkBackup: String,
+        recoveryNonce: String,
+        userId: String,
+        arkVersion: Int,
+    ): ByteArray {
+        val key = fromB64Url(secretB64.trim())
+        require(key.size == 32) { "Recovery secret must decode to 32 bytes (256-bit)" }
+        val aad = buildKeyWrapAad("ark-recovery-secret", userId, "account-root", "ark", arkVersion, E2EE_VERSION_V3)
+        return try {
+            aeadUnwrapWithNonce(key, encryptedArkBackup, recoveryNonce, aad)
+        } finally {
+            key.fill(0)
+        }
+    }
+
+    fun unlockArkWithPassword(
+        password: String,
+        encryptedArkBackup: String,
+        recoveryNonce: String,
+        recoverySalt: String,
+        opsLimit: Long = PwHash.OPSLIMIT_INTERACTIVE.toLong(),
+        memLimit: Long = PwHash.MEMLIMIT_INTERACTIVE.toLong(),
+        userId: String,
+        arkVersion: Int,
+    ): ByteArray {
+        val salt = fromB64Url(recoverySalt)
+        val kdfKey = ByteArray(32)
+        val passBytes = password.toByteArray(Charsets.UTF_8)
+        val ok = sodium.cryptoPwHash(
+            kdfKey,
+            kdfKey.size,
+            passBytes,
+            passBytes.size,
+            salt,
+            opsLimit,
+            memLimit,
+            PwHash.Alg.PWHASH_ALG_ARGON2ID13,
+        )
+        check(ok) { "Argon2id key derivation failed" }
+        val aad = buildKeyWrapAad("ark-recovery-password", userId, "salt:$recoverySalt", "ark", arkVersion, E2EE_VERSION_V3)
+        return try {
+            aeadUnwrapWithNonce(kdfKey, encryptedArkBackup, recoveryNonce, aad)
+        } finally {
+            kdfKey.fill(0)
+        }
+    }
+
+    fun clearHierarchyMemory() {
+        activeArk?.fill(0)
+        activeArk = null
+        activeVaultKeys.values.forEach { it.first.fill(0) }
+        activeVaultKeys.clear()
+        activeUserId = ""
+    }
+
+    /**
+     * Resolves an entry FEK seamlessly across e2ee-v3 (compartment vault key + keyWrapNonce),
+     * hierarchical v2 (vault key + keyWrapNonce), and legacy v1/v2 (VRK subkey wrap).
+     */
+    fun resolveEntryFek(
+        wrappedFekB64: String,
+        fileId: String,
+        keyVersion: Int,
+        encryptionVersion: String,
+        vaultId: String = "",
+        keyWrapNonce: String = "",
+        vaultKeyVersion: Int = keyVersion,
+    ): ByteArray {
+        if (vaultId.isNotBlank() && keyWrapNonce.isNotBlank()) {
+            val vEntry = activeVaultKeys[vaultId]
+                ?: throw IllegalStateException("Vault compartment '$vaultId' is locked; unlock your security hierarchy")
+            val uid = activeUserId
+            if (uid.isBlank()) throw IllegalStateException("Active user ID missing for v3 key unwrap")
+            return unwrapFekWithVaultKey(
+                vaultKey = vEntry.first,
+                wrappedFileKey = wrappedFekB64,
+                keyWrapNonce = keyWrapNonce,
+                userId = uid,
+                vaultId = vaultId,
+                fileId = fileId,
+                keyVersion = vaultKeyVersion,
+                encryptionVersion = encryptionVersion.ifBlank { E2EE_VERSION_V3 },
+            )
+        }
+        val vrk = activeVrk
+            ?: throw IllegalStateException("E2EE Vault locked: unlock your vault to access legacy files")
+        return unwrapFekBytes(vrk, wrappedFekB64, fileId, keyVersion)
     }
 }

@@ -700,7 +700,7 @@ object CloudApiClient {
         encryptionVersion: String = "legacy",
     ): Result<ByteArray> {
         val base = serverUrl.trim().trimEnd('/')
-        val url = if (encryptionVersion in setOf("e2ee-v1", "e2ee-v2") && entryId.isNotBlank()) {
+        val url = if (encryptionVersion in setOf("e2ee-v1", "e2ee-v2", "e2ee-v3") && entryId.isNotBlank()) {
             "$base/api/transfers/download?deviceId=${enc(deviceId)}&volumeKey=${enc(volumeKey)}&fileId=${enc(entryId)}"
         } else {
             "$base/api/transfers/download?deviceId=${enc(deviceId)}&volumeKey=${enc(volumeKey)}&path=${enc(path)}&preview=1"
@@ -712,12 +712,13 @@ object CloudApiClient {
                 val rawBytes = resp.body?.bytes() ?: ByteArray(0)
                 val e2eeHdr = resp.header("X-Cloudora-E2EE").orEmpty()
                 if (e2eeHdr == "e2ee-v2") {
-                    val vrk = com.cloudora.client.crypto.E2eeCrypto.activeVrk
-                        ?: throw IllegalStateException("E2EE Vault locked: unlock your vault to preview")
                     val fId = resp.header("X-Cloudora-File-Id").orEmpty().ifBlank { entryId }
                     val wFek = resp.header("X-Cloudora-Wrapped-Fek").orEmpty()
                     val kVer = resp.header("X-Cloudora-Key-Version")?.toIntOrNull() ?: 1
-                    val fek = com.cloudora.client.crypto.E2eeCrypto.unwrapFekBytes(vrk, wFek, fId, kVer)
+                    val vkVer = resp.header("X-Cloudora-Vault-Key-Version")?.toIntOrNull() ?: kVer
+                    val vId = resp.header("X-Cloudora-Vault-Id").orEmpty()
+                    val wrapNonce = resp.header("X-Cloudora-Key-Wrap-Nonce").orEmpty()
+                    val fek = com.cloudora.client.crypto.E2eeCrypto.resolveEntryFek(wFek, fId, kVer, e2eeHdr, vId, wrapNonce, vkVer)
                     try {
                         val out = java.io.ByteArrayOutputStream()
                         val maxChunk = com.cloudora.client.crypto.E2eeCrypto.V2_CIPHER_CHUNK_SIZE
@@ -736,21 +737,26 @@ object CloudApiClient {
                     } finally {
                         fek.fill(0)
                     }
-                } else if (e2eeHdr == "e2ee-v1") {
-                    val vrk = com.cloudora.client.crypto.E2eeCrypto.activeVrk
-                        ?: throw IllegalStateException("E2EE Vault locked: unlock your vault to preview")
+                } else if (e2eeHdr == "e2ee-v1" || e2eeHdr == "e2ee-v3") {
                     val fId = resp.header("X-Cloudora-File-Id").orEmpty().ifBlank { entryId }
                     val wFek = resp.header("X-Cloudora-Wrapped-Fek").orEmpty()
                     val sHdr = resp.header("X-Cloudora-Stream-Header").orEmpty()
                     val kVer = resp.header("X-Cloudora-Key-Version")?.toIntOrNull() ?: 1
-                    com.cloudora.client.crypto.E2eeCrypto.decryptFileBytes(
-                        vrk = vrk,
-                        wrappedFekB64 = wFek,
-                        streamHeaderB64 = sHdr,
-                        fileId = fId,
-                        keyVersion = kVer,
-                        cipherBytes = rawBytes,
-                    )
+                    val vkVer = resp.header("X-Cloudora-Vault-Key-Version")?.toIntOrNull() ?: kVer
+                    val vId = resp.header("X-Cloudora-Vault-Id").orEmpty()
+                    val wrapNonce = resp.header("X-Cloudora-Key-Wrap-Nonce").orEmpty()
+                    val fek = com.cloudora.client.crypto.E2eeCrypto.resolveEntryFek(wFek, fId, kVer, e2eeHdr, vId, wrapNonce, vkVer)
+                    try {
+                        com.cloudora.client.crypto.E2eeCrypto.decryptFileBytesWithFek(
+                            fek = fek,
+                            streamHeaderB64 = sHdr,
+                            fileId = fId,
+                            keyVersion = kVer,
+                            cipherBytes = rawBytes,
+                        )
+                    } finally {
+                        fek.fill(0)
+                    }
                 } else {
                     rawBytes
                 }
@@ -871,7 +877,7 @@ object CloudApiClient {
             }
         }
         val base = serverUrl.trim().trimEnd('/')
-        val url = if (encryptionVersion in setOf("e2ee-v1", "e2ee-v2") && entryId.isNotBlank()) {
+        val url = if (encryptionVersion in setOf("e2ee-v1", "e2ee-v2", "e2ee-v3") && entryId.isNotBlank()) {
             "$base/api/transfers/download?deviceId=${enc(deviceId)}&volumeKey=${enc(volumeKey)}&fileId=${enc(entryId)}"
         } else {
             "$base/api/transfers/download?deviceId=${enc(deviceId)}&volumeKey=${enc(volumeKey)}&path=${enc(path)}"
@@ -883,12 +889,13 @@ object CloudApiClient {
                 val body = resp.body ?: throw IllegalStateException("Empty body")
                 val e2eeHdr = resp.header("X-Cloudora-E2EE").orEmpty()
                 if (e2eeHdr == "e2ee-v2") {
-                    val vrk = com.cloudora.client.crypto.E2eeCrypto.activeVrk
-                        ?: throw IllegalStateException("E2EE Vault locked: unlock your vault to download")
                     val fId = resp.header("X-Cloudora-File-Id").orEmpty().ifBlank { entryId }
                     val wFek = resp.header("X-Cloudora-Wrapped-Fek").orEmpty()
                     val kVer = resp.header("X-Cloudora-Key-Version")?.toIntOrNull() ?: 1
-                    val fek = com.cloudora.client.crypto.E2eeCrypto.unwrapFekBytes(vrk, wFek, fId, kVer)
+                    val vkVer = resp.header("X-Cloudora-Vault-Key-Version")?.toIntOrNull() ?: kVer
+                    val vId = resp.header("X-Cloudora-Vault-Id").orEmpty()
+                    val wrapNonce = resp.header("X-Cloudora-Key-Wrap-Nonce").orEmpty()
+                    val fek = com.cloudora.client.crypto.E2eeCrypto.resolveEntryFek(wFek, fId, kVer, e2eeHdr, vId, wrapNonce, vkVer)
                     try {
                         val buf = ByteArray(com.cloudora.client.crypto.E2eeCrypto.V2_CIPHER_CHUNK_SIZE)
                         var chunkIdx = 0
@@ -915,42 +922,48 @@ object CloudApiClient {
                         fek.fill(0)
                     }
                 }
-                if (e2eeHdr == "e2ee-v1") {
-                    val vrk = com.cloudora.client.crypto.E2eeCrypto.activeVrk
-                        ?: throw IllegalStateException("E2EE Vault locked: unlock your vault to download")
+                if (e2eeHdr == "e2ee-v1" || e2eeHdr == "e2ee-v3") {
                     val fId = resp.header("X-Cloudora-File-Id").orEmpty().ifBlank { entryId }
                     val wFek = resp.header("X-Cloudora-Wrapped-Fek").orEmpty()
                     val sHdr = resp.header("X-Cloudora-Stream-Header").orEmpty()
                     val kVer = resp.header("X-Cloudora-Key-Version")?.toIntOrNull() ?: 1
-                    val decStream = com.cloudora.client.crypto.E2eeCrypto.DecryptStream(
-                        vrk = vrk,
-                        wrappedFekB64 = wFek,
-                        streamHeaderB64 = sHdr,
-                        fileId = fId,
-                        keyVersion = kVer,
-                    )
-                    val encChunkSize = com.cloudora.client.crypto.E2eeCrypto.PLAIN_CHUNK_SIZE + 17
-                    val buf = ByteArray(encChunkSize)
-                    var chunkIdx = 0
-                    var totalPlain = 0L
-                    context.contentResolver.openOutputStream(destUri)?.use { out ->
-                        body.byteStream().use { input ->
-                            while (true) {
-                                var readTotal = 0
-                                while (readTotal < buf.size) {
-                                    val n = input.read(buf, readTotal, buf.size - readTotal)
-                                    if (n < 0) break
-                                    readTotal += n
+                    val vkVer = resp.header("X-Cloudora-Vault-Key-Version")?.toIntOrNull() ?: kVer
+                    val vId = resp.header("X-Cloudora-Vault-Id").orEmpty()
+                    val wrapNonce = resp.header("X-Cloudora-Key-Wrap-Nonce").orEmpty()
+                    val fek = com.cloudora.client.crypto.E2eeCrypto.resolveEntryFek(wFek, fId, kVer, e2eeHdr, vId, wrapNonce, vkVer)
+                    try {
+                        val decStream = com.cloudora.client.crypto.E2eeCrypto.DecryptStream.fromFek(
+                            fek = fek,
+                            streamHeaderB64 = sHdr,
+                            fileId = fId,
+                            keyVersion = kVer,
+                        )
+                        val encChunkSize = com.cloudora.client.crypto.E2eeCrypto.PLAIN_CHUNK_SIZE + com.cloudora.client.crypto.E2eeCrypto.SECRETSTREAM_ABYTES
+                        val buf = ByteArray(encChunkSize)
+                        var chunkIdx = 0
+                        var totalPlain = 0L
+                        context.contentResolver.openOutputStream(destUri)?.use { out ->
+                            body.byteStream().use { input ->
+                                while (true) {
+                                    var readTotal = 0
+                                    while (readTotal < buf.size) {
+                                        val n = input.read(buf, readTotal, buf.size - readTotal)
+                                        if (n < 0) break
+                                        readTotal += n
+                                    }
+                                    if (readTotal <= 0) break
+                                    val plain = decStream.decryptChunk(buf, readTotal, chunkIdx)
+                                    out.write(plain)
+                                    totalPlain += plain.size
+                                    chunkIdx++
                                 }
-                                if (readTotal <= 0) break
-                                val plain = decStream.decryptChunk(buf, readTotal, chunkIdx)
-                                out.write(plain)
-                                totalPlain += plain.size
-                                chunkIdx++
                             }
-                        }
-                    } ?: throw IllegalStateException("Cannot write destination file")
-                    return@use totalPlain
+                        } ?: throw IllegalStateException("Cannot write destination file")
+                        check(decStream.finalized) { "Truncated $e2eeHdr stream: missing TAG_FINAL" }
+                        return@use totalPlain
+                    } finally {
+                        fek.fill(0)
+                    }
                 }
                 var total = 0L
                 context.contentResolver.openOutputStream(destUri)?.use { out ->
@@ -1426,6 +1439,37 @@ object CloudApiClient {
         val numChunks = if (resolvedTotalSize == 0L) 1L else (resolvedTotalSize + com.cloudora.client.crypto.E2eeCrypto.V2_PLAIN_CHUNK_SIZE - 1) / com.cloudora.client.crypto.E2eeCrypto.V2_PLAIN_CHUNK_SIZE
         val expectedCipherSize = resolvedTotalSize + numChunks * com.cloudora.client.crypto.E2eeCrypto.V2_OVERHEAD_BYTES
 
+        // Non-video uploads use hierarchical e2ee-v3 (4 MiB secretstream + compartment vault key)
+        // when the user's v3 hierarchy is unlocked on this Android device.
+        val vType = com.cloudora.client.crypto.E2eeCrypto.categoryToVaultType(mimeCat)
+        val vIdCandidate = com.cloudora.client.crypto.E2eeCrypto.defaultVaultIdForType(vType)
+        val vKeyEntry = com.cloudora.client.crypto.E2eeCrypto.activeVaultKeys[vIdCandidate]
+        val vUid = com.cloudora.client.crypto.E2eeCrypto.activeUserId
+        val useV3 = vUid.isNotBlank() && vKeyEntry != null
+
+        val nonVideoEncVer = if (useV3) com.cloudora.client.crypto.E2eeCrypto.E2EE_VERSION_V3 else com.cloudora.client.crypto.E2eeCrypto.E2EE_VERSION_V2
+        val nonVideoKeyVer = if (useV3) vKeyEntry!!.second else keyVersion
+        val nonVideoWrappedPair = if (useV3) {
+            com.cloudora.client.crypto.E2eeCrypto.wrapFekWithVaultKey(
+                vaultKey = vKeyEntry!!.first,
+                fek = fek,
+                userId = vUid,
+                vaultId = vIdCandidate,
+                fileId = fileId,
+                keyVersion = nonVideoKeyVer,
+                encryptionVersion = com.cloudora.client.crypto.E2eeCrypto.E2EE_VERSION_V3,
+            )
+        } else {
+            wrappedFek to ""
+        }
+        val nonVideoPlainChunk = if (useV3) com.cloudora.client.crypto.E2eeCrypto.PLAIN_CHUNK_SIZE else com.cloudora.client.crypto.E2eeCrypto.V2_PLAIN_CHUNK_SIZE
+        val nonVideoNumChunks = if (resolvedTotalSize == 0L) 1L else (resolvedTotalSize + nonVideoPlainChunk - 1) / nonVideoPlainChunk
+        val nonVideoCipherSize = if (useV3) {
+            resolvedTotalSize + nonVideoNumChunks * com.cloudora.client.crypto.E2eeCrypto.SECRETSTREAM_ABYTES
+        } else {
+            expectedCipherSize
+        }
+
         val transferKey = prefs?.buildTransferKey(
             deviceId = deviceId,
             volumeKey = cleanVolume,
@@ -1447,14 +1491,20 @@ object CloudApiClient {
                 put("volumeKey", cleanVolume)
                 put("fileId", fileId)
                 put("parentId", parentId)
-                put("encryptionVersion", com.cloudora.client.crypto.E2eeCrypto.E2EE_VERSION_V2)
-                put("wrappedFek", wrappedFek)
-                put("streamHeader", "")
+                put("encryptionVersion", nonVideoEncVer)
+                put("wrappedFek", nonVideoWrappedPair.first)
+                put("streamHeader", if (useV3) encStream.headerB64 else "")
                 put("encryptedMeta", encryptedMeta)
-                put("keyVersion", keyVersion)
-                put("totalSize", expectedCipherSize)
+                put("keyVersion", nonVideoKeyVer)
+                if (useV3) {
+                    put("vaultId", vIdCandidate)
+                    put("keyWrapNonce", nonVideoWrappedPair.second)
+                    put("frameSize", nonVideoPlainChunk)
+                    put("integrityHash", fileSha256)
+                }
+                put("totalSize", nonVideoCipherSize)
                 put("plainSize", resolvedTotalSize)
-                put("chunkSize", com.cloudora.client.crypto.E2eeCrypto.V2_PLAIN_CHUNK_SIZE)
+                put("chunkSize", nonVideoPlainChunk)
                 if (usePending != null) {
                     put("transferId", usePending.transferId)
                     put("resume", true)
@@ -1497,7 +1547,7 @@ object CloudApiClient {
 
         onProgress(0L, resolvedTotalSize)
 
-        val buffer = ByteArray(com.cloudora.client.crypto.E2eeCrypto.V2_PLAIN_CHUNK_SIZE)
+        val buffer = ByteArray(nonVideoPlainChunk)
         var uploadedBytes = 0L
         context.contentResolver.openInputStream(sourceUri)?.use { input ->
             var plainOffset = 0L
@@ -1511,14 +1561,19 @@ object CloudApiClient {
                     readTotal += n
                 }
                 if (readTotal <= 0 && chunkIdx > 0) break
-                val cipherBytes = com.cloudora.client.crypto.E2eeCrypto.encryptV2Chunk(
-                    fek = fek,
-                    fileId = fileId,
-                    keyVersion = keyVersion,
-                    chunkIndex = chunkIdx,
-                    plain = buffer,
-                    plainLen = readTotal,
-                )
+                val isFinal = resolvedTotalSize == 0L || (plainOffset + readTotal >= resolvedTotalSize)
+                val cipherBytes = if (useV3) {
+                    encStream.encryptChunk(buffer, readTotal, chunkIdx, isFinal)
+                } else {
+                    com.cloudora.client.crypto.E2eeCrypto.encryptV2Chunk(
+                        fek = fek,
+                        fileId = fileId,
+                        keyVersion = keyVersion,
+                        chunkIndex = chunkIdx,
+                        plain = buffer,
+                        plainLen = readTotal,
+                    )
+                }
 
                 val chunkUrl = "$base/api/transfers/upload/chunk?transferId=${enc(transferId)}&offset=$offset&chunkIndex=$chunkIdx"
                 val chunkReq = Request.Builder()
@@ -1593,6 +1648,7 @@ object CloudApiClient {
                 uploadEncryptedMediaThumbnail(context, base, cookie, deviceId, cleanVolume, fileId, sourceUri, vrk, isVideo = false)
             }
         }
+        fek.fill(0)
         if (transferKey != null && prefs != null) {
             prefs.clearPendingUpload(transferKey)
             prefs.markFileCommitted(transferKey)
@@ -1696,6 +1752,10 @@ object CloudApiClient {
         mimeCategory: String,
         cipherBytes: ByteArray,
         idempotencyKey: String = "",
+        vaultId: String = "",
+        keyWrapNonce: String = "",
+        frameSize: Int = 0,
+        integrityHash: String = "",
     ): Result<String> = runCatching {
         val base = serverUrl.trim().trimEnd('/')
         val createJson = JSONObject().apply {
@@ -1710,6 +1770,10 @@ object CloudApiClient {
             put("wrappedFek", wrappedFek)
             put("streamHeader", streamHeader)
             put("encryptedMeta", encryptedMeta)
+            if (vaultId.isNotBlank()) put("vaultId", vaultId)
+            if (keyWrapNonce.isNotBlank()) put("keyWrapNonce", keyWrapNonce)
+            if (frameSize > 0) put("frameSize", frameSize)
+            if (integrityHash.isNotBlank()) put("integrityHash", integrityHash)
             put("plainSize", plainSize)
             put("encryptedSize", cipherBytes.size.toLong())
             put("plainSha256", plainSha256)
@@ -2034,5 +2098,117 @@ object CloudApiClient {
             }
         }
         synced to files.size
+    }
+
+    fun fetchEncryptionMetadata(serverUrl: String, cookie: String): Result<JSONObject> = runCatching {
+        val base = serverUrl.trim().trimEnd('/')
+        val req = Request.Builder()
+            .url("$base/api/encryption/metadata")
+            .header("Cookie", cookie)
+            .get()
+            .build()
+        http.newCall(req).execute().use { resp ->
+            val j = JSONObject(resp.body?.string() ?: "{}")
+            if (!resp.isSuccessful) throw IllegalStateException(j.optString("error", "Metadata fetch failed (${resp.code})"))
+            j
+        }
+    }
+
+    /**
+     * Recovers and unlocks the user's v3 ARK and category Vault Keys on Android Client
+     * using either a 256-bit Recovery Secret or the recovery Password (Argon2id),
+     * then persists them sealed by AndroidKeyStore AES-256-GCM.
+     */
+    fun recoverArkHierarchy(
+        prefs: ClientPrefs,
+        serverUrl: String,
+        cookie: String,
+        recoverySecretB64: String? = null,
+        password: String? = null,
+    ): Result<String> = runCatching {
+        val meta = fetchEncryptionMetadata(serverUrl, cookie).getOrThrow()
+        if (!meta.optBoolean("initialized", false)) {
+            throw IllegalStateException("V3 security hierarchy is not initialized on this account")
+        }
+        val userId = meta.optString("userId", "")
+        if (userId.isBlank()) throw IllegalStateException("Missing userId in encryption metadata")
+        val arkVersion = meta.optInt("arkVersion", 1)
+        val backups = meta.optJSONArray("recoveryBackups")
+            ?: throw IllegalStateException("No recovery backups found")
+
+        var ark: ByteArray? = null
+        if (!recoverySecretB64.isNullOrBlank()) {
+            for (i in 0 until backups.length()) {
+                val b = backups.optJSONObject(i) ?: continue
+                if (b.optString("method") == "recovery_secret") {
+                    ark = com.cloudora.client.crypto.E2eeCrypto.unlockArkWithRecoverySecret(
+                        secretB64 = recoverySecretB64,
+                        encryptedArkBackup = b.getString("encryptedArkBackup"),
+                        recoveryNonce = b.getString("recoveryNonce"),
+                        userId = userId,
+                        arkVersion = b.optInt("arkVersion", arkVersion),
+                    )
+                    break
+                }
+            }
+        } else if (!password.isNullOrBlank()) {
+            for (i in 0 until backups.length()) {
+                val b = backups.optJSONObject(i) ?: continue
+                if (b.optString("method") == "password") {
+                    val kdf = b.optJSONObject("kdfParameters")
+                    val ops = kdf?.optLong("opsLimit", 2L) ?: 2L
+                    val mem = kdf?.optLong("memLimit", 67108864L) ?: 67108864L
+                    ark = com.cloudora.client.crypto.E2eeCrypto.unlockArkWithPassword(
+                        password = password,
+                        encryptedArkBackup = b.getString("encryptedArkBackup"),
+                        recoveryNonce = b.getString("recoveryNonce"),
+                        recoverySalt = b.getString("recoverySalt"),
+                        opsLimit = ops,
+                        memLimit = mem,
+                        userId = userId,
+                        arkVersion = b.optInt("arkVersion", arkVersion),
+                    )
+                    break
+                }
+            }
+        } else {
+            throw IllegalArgumentException("Provide recoverySecretB64 or password")
+        }
+
+        val resolvedArk = ark ?: throw IllegalStateException("Matching active recovery backup not found")
+        val vaultKeys = mutableMapOf<String, Pair<ByteArray, Int>>()
+        val vaults = meta.optJSONArray("vaults")
+        if (vaults != null) {
+            for (i in 0 until vaults.length()) {
+                val v = vaults.optJSONObject(i) ?: continue
+                val status = v.optString("status", "active")
+                if (status != "active" && status != "rotated") continue
+                val vId = v.optString("vaultId", "")
+                val vVer = v.optInt("keyVersion", 1)
+                val wrapped = v.optString("wrappedVaultKey", "")
+                val nonce = v.optString("wrappingNonce", "")
+                if (vId.isNotBlank() && wrapped.isNotBlank() && nonce.isNotBlank()) {
+                    val unwrapped = com.cloudora.client.crypto.E2eeCrypto.unwrapVaultKeyWithArk(
+                        ark = resolvedArk,
+                        wrappedVaultKey = wrapped,
+                        wrappingNonce = nonce,
+                        userId = userId,
+                        vaultId = vId,
+                        keyVersion = vVer,
+                    )
+                    val existing = vaultKeys[vId]
+                    if (existing == null || vVer > existing.second) {
+                        existing?.first?.fill(0)
+                        vaultKeys[vId] = unwrapped to vVer
+                    } else {
+                        unwrapped.fill(0)
+                    }
+                }
+            }
+        }
+        prefs.saveV3Hierarchy(userId, resolvedArk, arkVersion, vaultKeys)
+        resolvedArk.fill(0)
+        vaultKeys.values.forEach { it.first.fill(0) }
+        com.cloudora.client.crypto.KeystoreManager.hardwareSecurityLevel()
     }
 }

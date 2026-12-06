@@ -58,11 +58,87 @@ export interface FileEntry {
   modifiedAt: string;
   mimeCategory: string;
   available: boolean;
-  encryptionVersion?: 'e2ee-v1' | 'e2ee-v2' | 'legacy';
+  encryptionVersion?: 'e2ee-v1' | 'e2ee-v2' | 'e2ee-v3' | 'legacy';
   keyVersion?: number;
+  vaultKeyVersion?: number;
   wrappedFek?: string | null;
+  keyWrapNonce?: string | null;
+  vaultId?: string | null;
+  frameSize?: number | null;
+  integrityHash?: string | null;
   streamHeader?: string | null;
   encryptedMeta?: string | null;
+}
+
+export interface KdfParameters {
+  alg: 'argon2id13';
+  opsLimit: number;
+  memLimit: number;
+  saltBytes: number;
+}
+
+export interface VaultKeyMetadataDto {
+  vaultId: string;
+  vaultType: string;
+  keyVersion: number;
+  arkVersion: number;
+  wrappedVaultKey: string;
+  wrappingNonce: string;
+  status: 'active' | 'rotating' | 'revoked';
+  createdAt: string;
+  revokedAt?: string | null;
+}
+
+export interface RecoveryBackupMetadataDto {
+  method: 'recovery_secret' | 'password';
+  arkVersion: number;
+  encryptedArkBackup: string;
+  recoveryNonce: string;
+  recoverySalt?: string | null;
+  kdfParameters?: KdfParameters | null;
+  updatedAt?: string;
+}
+
+export interface EnrolledDeviceMetadataDto {
+  deviceId: string;
+  deviceName: string;
+  platform: string;
+  boxPublicKey?: string;
+  signPublicKey?: string;
+  fingerprint: string;
+  hardwareSecurityLevel: string;
+  enrollmentStatus: 'enrolled' | 'pending_approval' | 'revoked';
+  arkVersion: number;
+  hasEnvelope?: boolean;
+  encryptedKeyEnvelope?: string | null;
+  lastAuthorizedAt?: string;
+  createdAt?: string;
+  revokedAt?: string | null;
+}
+
+export interface SecurityEventDto {
+  id: string;
+  eventType: string;
+  deviceId?: string | null;
+  details: Record<string, unknown>;
+  createdAt: string;
+}
+
+export interface EncryptionMetadataResponse {
+  initialized: boolean;
+  arkVersion: number;
+  encryptionFormat: string;
+  recoveryBackups: RecoveryBackupMetadataDto[];
+  hasLegacyRecovery: boolean;
+  vaults: VaultKeyMetadataDto[];
+  devices: EnrolledDeviceMetadataDto[];
+  stats: {
+    totalFiles: number;
+    v3EncryptedFiles: number;
+    legacyFiles: number;
+    activeVaults: number;
+  };
+  securityEvents: SecurityEventDto[];
 }
 
 export interface TransferRecord {

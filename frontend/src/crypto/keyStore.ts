@@ -124,6 +124,43 @@ export async function loadVaultKeyLocally(): Promise<{ vrk: Uint8Array; keyVersi
 export async function clearVaultKeyLocally(): Promise<void> {
   const db = await openDb();
   await idbDelete(db, 'vault');
+  await idbDelete(db, 'hierarchy');
+}
+
+export interface StoredVaultKeyEntry {
+  vaultId: string;
+  vaultType: string;
+  activeVersion: number;
+  versions: Record<number, string>; // keyVersion -> base64url(32-byte key)
+}
+
+export interface StoredHierarchyState {
+  arkB64: string;
+  arkVersion: number;
+  vaults: Record<string, StoredVaultKeyEntry>; // vaultId -> entry
+}
+
+interface StoredHierarchyRecord {
+  id: 'hierarchy';
+  iv: Uint8Array;
+  ciphertext: Uint8Array;
+}
+
+export async function saveHierarchyLocally(state: StoredHierarchyState): Promise<void> {
+  const db = await openDb();
+  const wrappingKey = await getOrCreateWrappingKey(db);
+  const bytes = new TextEncoder().encode(JSON.stringify(state));
+  const sealed = await sealBytes(wrappingKey, bytes);
+  await idbPut(db, { id: 'hierarchy', ...sealed } satisfies StoredHierarchyRecord);
+}
+
+export async function loadHierarchyLocally(): Promise<StoredHierarchyState | null> {
+  const db = await openDb();
+  const wrappingKey = await getOrCreateWrappingKey(db);
+  const rec = await idbGet<StoredHierarchyRecord>(db, 'hierarchy');
+  if (!rec) return null;
+  const pt = await unsealBytes(wrappingKey, rec.iv, rec.ciphertext);
+  return JSON.parse(new TextDecoder().decode(pt)) as StoredHierarchyState;
 }
 
 export async function initializeNewVault(): Promise<{ vrk: Uint8Array; keyVersion: number; vrkB64: string }> {

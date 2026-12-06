@@ -27,6 +27,9 @@ function createInMemoryDb() {
       if (v && typeof v === 'object' && !(v instanceof Date) && '$ne' in v) {
         return doc[k] !== v.$ne;
       }
+      if (v && typeof v === 'object' && !(v instanceof Date) && '$exists' in v) {
+        return v.$exists ? doc[k] !== undefined : doc[k] === undefined;
+      }
       if (v && typeof v === 'object' && !(v instanceof Date) && '$in' in v) {
         return Array.isArray(v.$in) && v.$in.includes(doc[k]);
       }
@@ -98,6 +101,11 @@ function createInMemoryDb() {
             return { matchedCount: 0, modifiedCount: 0 };
           }
           if (update.$set) Object.assign(arr[idx], structuredClone(update.$set));
+          if (update.$inc) {
+            for (const [k, delta] of Object.entries(update.$inc)) {
+              arr[idx][k] = Number(arr[idx][k] || 0) + Number(delta || 0);
+            }
+          }
           if (update.$unset) {
             for (const k of Object.keys(update.$unset)) delete arr[idx][k];
           }
@@ -108,6 +116,11 @@ function createInMemoryDb() {
           for (const d of arr) {
             if (matchComplex(d, filter)) {
               if (update.$set) Object.assign(d, structuredClone(update.$set));
+              if (update.$inc) {
+                for (const [k, delta] of Object.entries(update.$inc)) {
+                  d[k] = Number(d[k] || 0) + Number(delta || 0);
+                }
+              }
               if (update.$unset) {
                 for (const k of Object.keys(update.$unset)) delete d[k];
               }
@@ -211,6 +224,19 @@ export async function initSchema() {
   await db.collection('delivery_jobs').createIndex({ provider: 1, status: 1, expires_at: 1 });
 
   await db.collection('storage_provider_usage').createIndex({ id: 1 }, { unique: true });
+
+  await db.collection('account_key_metadata').createIndex({ user_id: 1 }, { unique: true });
+  await db.collection('vault_key_metadata').createIndex(
+    { user_id: 1, vault_id: 1, key_version: 1 },
+    { unique: true }
+  );
+  await db.collection('vault_key_metadata').createIndex({ user_id: 1, vault_type: 1, status: 1 });
+  await db.collection('device_key_metadata').createIndex(
+    { user_id: 1, device_id: 1 },
+    { unique: true }
+  );
+  await db.collection('device_key_metadata').createIndex({ user_id: 1, enrollment_status: 1 });
+  await db.collection('security_events').createIndex({ user_id: 1, created_at: -1 });
 
   // Reset any stale online devices to offline on server boot
   await db.collection('devices').updateMany({ status: 'online' }, { $set: { status: 'offline' } });

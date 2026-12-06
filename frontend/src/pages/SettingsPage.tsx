@@ -5,6 +5,7 @@ import { BottomSheet } from '../components/BottomSheet';
 import { Button } from '../components/Button';
 import { Card, StatusPill } from '../components/Card';
 import { SegmentedControl } from '../components/Chip';
+import { SecurityDashboard } from '../components/SecurityDashboard';
 import { useToast } from '../components/Toast';
 import { useVault } from '../crypto/vaultContext';
 import { applyThemeMode, getInitialThemeMode, ThemeMode } from '../tokens';
@@ -329,6 +330,8 @@ export const SettingsPage: React.FC<Props> = ({ user, onLogout, themeMode, onCha
           </form>
         )}
       </Card>
+
+      <SecurityDashboard />
 
       <Card style={{ padding: logs.length === 0 ? 20 : 0, overflowX: 'auto' }}>
         <div style={{ padding: logs.length === 0 ? 0 : '18px 20px 12px' }}>

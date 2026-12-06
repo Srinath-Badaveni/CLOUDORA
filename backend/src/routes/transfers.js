@@ -379,6 +379,11 @@ export async function streamFileFromDevice({
             res.setHeader('X-Cloudora-Wrapped-Fek', e2eeMeta.wrappedFek || '');
             res.setHeader('X-Cloudora-Stream-Header', e2eeMeta.streamHeader || '');
             res.setHeader('X-Cloudora-Key-Version', String(e2eeMeta.keyVersion || 1));
+            if (e2eeMeta.vaultKeyVersion) res.setHeader('X-Cloudora-Vault-Key-Version', String(e2eeMeta.vaultKeyVersion));
+            if (e2eeMeta.vaultId) res.setHeader('X-Cloudora-Vault-Id', e2eeMeta.vaultId);
+            if (e2eeMeta.keyWrapNonce) res.setHeader('X-Cloudora-Key-Wrap-Nonce', e2eeMeta.keyWrapNonce);
+            if (e2eeMeta.frameSize) res.setHeader('X-Cloudora-Frame-Size', String(e2eeMeta.frameSize));
+            if (e2eeMeta.integrityHash) res.setHeader('X-Cloudora-Integrity-Hash', e2eeMeta.integrityHash);
           }
           res.flushHeaders?.();
         }
@@ -520,11 +525,17 @@ router.get('/download', requireAuth, async (req, res) => {
     const cached = await cacheCol.findOne({ id: `${deviceId}:${volumeKey}:${fileId}` });
     if (cached) {
       storagePath = cached.relative_path || `.cloudora-vault/${fileId}.clde`;
-      if (cached.encryption_version === 'e2ee-v1' || cached.encryption_version === 'e2ee-v2') {
+      if (['e2ee-v1', 'e2ee-v2', 'e2ee-v3'].includes(cached.encryption_version)) {
         e2eeMeta = {
           encryptionVersion: cached.encryption_version,
           fileId: cached.entry_id,
           wrappedFek: cached.wrapped_fek,
+          vaultKeyNonce: undefined,
+          keyWrapNonce: cached.key_wrap_nonce || '',
+          vaultId: cached.vault_id || '',
+          vaultKeyVersion: cached.vault_key_version || cached.key_version || 1,
+          frameSize: cached.frame_size || 0,
+          integrityHash: cached.integrity_hash || '',
           streamHeader: cached.stream_header || '',
           keyVersion: cached.key_version || 1,
         };
@@ -565,6 +576,10 @@ router.get('/download', requireAuth, async (req, res) => {
             res.setHeader('X-Cloudora-Wrapped-Fek', stagedJob.wrapped_fek || '');
             res.setHeader('X-Cloudora-Stream-Header', stagedJob.stream_header || '');
             res.setHeader('X-Cloudora-Key-Version', String(stagedJob.key_version || 1));
+            if (stagedJob.vault_id) res.setHeader('X-Cloudora-Vault-Id', stagedJob.vault_id);
+            if (stagedJob.key_wrap_nonce) res.setHeader('X-Cloudora-Key-Wrap-Nonce', stagedJob.key_wrap_nonce);
+            if (stagedJob.frame_size) res.setHeader('X-Cloudora-Frame-Size', String(stagedJob.frame_size));
+            if (stagedJob.integrity_hash) res.setHeader('X-Cloudora-Integrity-Hash', stagedJob.integrity_hash);
             const reader = stResp.body.getReader();
             while (true) {
               const { done, value } = await reader.read();
@@ -605,6 +620,10 @@ router.get('/download', requireAuth, async (req, res) => {
             res.setHeader('X-Cloudora-Wrapped-Fek', fbDoc.wrapped_fek || '');
             res.setHeader('X-Cloudora-Stream-Header', fbDoc.stream_header || '');
             res.setHeader('X-Cloudora-Key-Version', String(fbDoc.key_version || 1));
+            if (fbDoc.vault_key_version) res.setHeader('X-Cloudora-Vault-Key-Version', String(fbDoc.vault_key_version));
+            if (fbDoc.vault_id) res.setHeader('X-Cloudora-Vault-Id', fbDoc.vault_id);
+            if (fbDoc.key_wrap_nonce) res.setHeader('X-Cloudora-Key-Wrap-Nonce', fbDoc.key_wrap_nonce);
+            if (fbDoc.integrity_hash) res.setHeader('X-Cloudora-Integrity-Hash', fbDoc.integrity_hash);
             const reader = fbResp.body.getReader();
             while (true) {
               const { done, value } = await reader.read();
@@ -871,6 +890,10 @@ router.post('/upload/init', requireAuth, async (req, res) => {
       parentId = 'root',
       encryptionVersion,
       wrappedFek,
+      keyWrapNonce = '',
+      vaultId = '',
+      frameSize = 0,
+      integrityHash = '',
       streamHeader = '',
       encryptedMeta,
       keyVersion = 1,
@@ -886,7 +909,8 @@ router.post('/upload/init', requireAuth, async (req, res) => {
       return res.status(400).json({ error: 'Valid deviceId and volumeKey are required' });
     }
     const isV2 = encryptionVersion === 'e2ee-v2';
-    if (!['e2ee-v1', 'e2ee-v2'].includes(encryptionVersion) || !fileId || !wrappedFek || (!isV2 && !streamHeader) || !encryptedMeta) {
+    const isV3 = encryptionVersion === 'e2ee-v3';
+    if (!['e2ee-v1', 'e2ee-v2', 'e2ee-v3'].includes(encryptionVersion) || !fileId || !wrappedFek || (!isV2 && !streamHeader) || !encryptedMeta) {
       return res.status(400).json({ error: 'E2EE envelope required: plaintext uploads are forbidden' });
     }
     if (!/^[a-zA-Z0-9_-]{8,128}$/.test(String(fileId))) {
@@ -919,7 +943,7 @@ router.post('/upload/init', requireAuth, async (req, res) => {
       }
     }
 
-    const opaqueStorageName = isV2 ? `${fileId}.clde2` : `${fileId}.clde`;
+    const opaqueStorageName = isV3 ? `${fileId}.clde3` : isV2 ? `${fileId}.clde2` : `${fileId}.clde`;
 
     if (!transferId) {
       transferId = crypto.randomUUID();
@@ -931,9 +955,13 @@ router.post('/upload/init', requireAuth, async (req, res) => {
         direction: 'upload',
         file_id: String(fileId),
         parent_id: String(parentId),
-        encryption_version: isV2 ? 'e2ee-v2' : 'e2ee-v1',
+        encryption_version: isV3 ? 'e2ee-v3' : isV2 ? 'e2ee-v2' : 'e2ee-v1',
         key_version: Number(keyVersion),
         wrapped_fek: String(wrappedFek),
+        ...(keyWrapNonce ? { key_wrap_nonce: String(keyWrapNonce) } : {}),
+        ...(vaultId ? { vault_id: String(vaultId) } : {}),
+        ...(frameSize ? { frame_size: Number(frameSize) } : {}),
+        ...(integrityHash ? { integrity_hash: String(integrityHash) } : {}),
         stream_header: String(streamHeader || ''),
         encrypted_meta: String(encryptedMeta),
         total_size: Number(totalSize || 0),
@@ -1079,14 +1107,22 @@ router.post('/upload/finish', requireAuth, async (req, res) => {
           plain_size: Number(tr.plain_size || completeAck.size || tr.total_size),
           chunk_size: Number(tr.chunk_size || 0),
           modified_at: now,
-          encryption_version: String(completeAck.relativePath || '').startsWith('.cloudora-vault/')
-            ? (tr.encryption_version || 'e2ee-v1')
-            : 'e2ee-v2',
+          encryption_version:
+            tr.encryption_version === 'e2ee-v3'
+              ? 'e2ee-v3'
+              : String(completeAck.relativePath || '').startsWith('.cloudora-vault/')
+              ? tr.encryption_version || 'e2ee-v1'
+              : 'e2ee-v2',
           key_version: tr.key_version || 1,
           wrapped_fek: tr.wrapped_fek,
-          stream_header: String(completeAck.relativePath || '').startsWith('.cloudora-vault/')
-            ? (tr.stream_header || '')
-            : '',
+          ...(tr.key_wrap_nonce ? { key_wrap_nonce: tr.key_wrap_nonce } : {}),
+          ...(tr.vault_id ? { vault_id: tr.vault_id } : {}),
+          ...(tr.frame_size ? { frame_size: tr.frame_size } : {}),
+          ...(tr.integrity_hash ? { integrity_hash: tr.integrity_hash } : {}),
+          stream_header:
+            tr.encryption_version === 'e2ee-v3' || String(completeAck.relativePath || '').startsWith('.cloudora-vault/')
+              ? tr.stream_header || ''
+              : '',
           encrypted_meta: tr.encrypted_meta,
           cached_at: now,
         },

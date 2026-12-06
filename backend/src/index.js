@@ -17,6 +17,7 @@ import { apiLimiter, authLimiter } from './middleware/rateLimit.js';
 import authRoutes from './routes/auth.js';
 import deliveryRoutes from './routes/delivery.js';
 import deviceRoutes from './routes/devices.js';
+import encryptionRoutes from './routes/encryption.js';
 import { runDeliveryCleanup } from './services/deliveryCleanup.js';
 import fileRoutes from './routes/files.js';
 import healthRoutes from './routes/health.js';
@@ -114,6 +115,7 @@ export async function createAppServer() {
   app.use('/api/auth', authRoutes);
   app.use('/api/devices', deviceRoutes);
   app.use('/api/delivery', deliveryRoutes);
+  app.use('/api/encryption', encryptionRoutes);
   app.use('/api/keys', keyRoutes);
   app.use('/api/files', fileRoutes);
   app.use('/api/transfers', transferRoutes);

@@ -11,6 +11,7 @@ export async function getSodium(): Promise<typeof sodium> {
 
 export const E2EE_VERSION = 'e2ee-v1';
 export const E2EE_VERSION_V2 = 'e2ee-v2';
+export const E2EE_VERSION_V3 = 'e2ee-v3';
 export const PLAIN_CHUNK_SIZE = 4 * 1024 * 1024; // 4 MiB plaintext chunks
 export const SECRETSTREAM_ABYTES = 17; // crypto_secretstream_xchacha20poly1305_ABYTES
 export const SECRETSTREAM_HEADERBYTES = 24; // crypto_secretstream_xchacha20poly1305_HEADERBYTES
@@ -444,4 +445,309 @@ export async function decryptV2Chunk(
   const ct = cipherChunk.subarray(npub);
   const aad = s.from_string(`v2:${fileId}:v${keyVersion}:${chunkIndex}`);
   return s.crypto_aead_xchacha20poly1305_ietf_decrypt(null, ct, aad, nonce, fek);
+}
+
+// ---------------------------------------------------------------------------
+// Cloudora V3 Hierarchical Key Architecture (ARK -> Category Vault Keys -> FEK)
+// ---------------------------------------------------------------------------
+
+export type DefaultVaultCategory = 'photos' | 'videos' | 'documents' | 'other';
+
+export const DEFAULT_VAULT_CATEGORIES: DefaultVaultCategory[] = [
+  'photos',
+  'videos',
+  'documents',
+  'other',
+];
+
+export function categoryToVaultType(mimeCategory: string): DefaultVaultCategory {
+  const c = String(mimeCategory || '').toLowerCase();
+  if (c === 'image' || c === 'photo' || c === 'photos') return 'photos';
+  if (c === 'video' || c === 'videos') return 'videos';
+  if (c === 'pdf' || c === 'text' || c === 'document' || c === 'documents') return 'documents';
+  return 'other';
+}
+
+export function defaultVaultIdForType(vaultType: string): string {
+  return `vault_${vaultType}`;
+}
+
+/**
+ * Generates an independent cryptographically random 256-bit (32-byte) key via libsodium CSPRNG.
+ */
+export async function generateRandomKey256(): Promise<Uint8Array> {
+  const s = await getSodium();
+  return s.randombytes_buf(32);
+}
+
+/**
+ * Best-effort clearing of sensitive key buffers in JS typed arrays.
+ * Limitation: JavaScript engines with generational/copying GCs cannot guarantee all prior
+ * heap copies (e.g. Base64 intermediates or JIT copies) are scrubbed before GC collection.
+ */
+export function zeroizeBytes(buf: Uint8Array | null | undefined): void {
+  if (buf && buf.length > 0) {
+    buf.fill(0);
+  }
+}
+
+export interface KeyWrapAadParams {
+  userId: string;
+  vaultId: string;
+  fileId: string;
+  keyVersion: number;
+  encryptionVersion: string;
+  purpose: 'vault-wrap' | 'fek-wrap' | 'device-ark-wrap' | 'ark-recovery-secret' | 'ark-recovery-password';
+}
+
+export function buildKeyWrapAad(params: KeyWrapAadParams): string {
+  return [
+    'v3',
+    params.purpose,
+    `u:${params.userId}`,
+    `v:${params.vaultId}`,
+    `f:${params.fileId}`,
+    `kv:${params.keyVersion}`,
+    `fmt:${params.encryptionVersion}`,
+  ].join('|');
+}
+
+export async function aeadWrapWithNonce(
+  wrappingKey: Uint8Array,
+  plaintextKey: Uint8Array,
+  aad: string
+): Promise<{ wrappedKeyB64: string; nonceB64: string }> {
+  const s = await getSodium();
+  const nonce = s.randombytes_buf(s.crypto_aead_xchacha20poly1305_ietf_NPUBBYTES);
+  const ct = s.crypto_aead_xchacha20poly1305_ietf_encrypt(
+    plaintextKey,
+    s.from_string(aad),
+    null,
+    nonce,
+    wrappingKey
+  );
+  return {
+    wrappedKeyB64: toB64(ct),
+    nonceB64: toB64(nonce),
+  };
+}
+
+export async function aeadUnwrapWithNonce(
+  wrappingKey: Uint8Array,
+  wrappedKeyB64: string,
+  nonceB64: string,
+  aad: string
+): Promise<Uint8Array> {
+  const s = await getSodium();
+  const nonce = fromB64(nonceB64);
+  const ct = fromB64(wrappedKeyB64);
+  if (nonce.length !== s.crypto_aead_xchacha20poly1305_ietf_NPUBBYTES) {
+    throw new Error('Invalid key-wrap nonce length');
+  }
+  return s.crypto_aead_xchacha20poly1305_ietf_decrypt(
+    null,
+    ct,
+    s.from_string(aad),
+    nonce,
+    wrappingKey
+  );
+}
+
+export async function wrapVaultKeyWithArk(params: {
+  ark: Uint8Array;
+  vaultKey: Uint8Array;
+  userId: string;
+  vaultId: string;
+  keyVersion: number;
+}): Promise<{ wrappedVaultKey: string; wrappingNonce: string }> {
+  const aad = buildKeyWrapAad({
+    userId: params.userId,
+    vaultId: params.vaultId,
+    fileId: params.vaultId,
+    keyVersion: params.keyVersion,
+    encryptionVersion: E2EE_VERSION_V3,
+    purpose: 'vault-wrap',
+  });
+  const { wrappedKeyB64, nonceB64 } = await aeadWrapWithNonce(params.ark, params.vaultKey, aad);
+  return { wrappedVaultKey: wrappedKeyB64, wrappingNonce: nonceB64 };
+}
+
+export async function unwrapVaultKeyWithArk(params: {
+  ark: Uint8Array;
+  wrappedVaultKey: string;
+  wrappingNonce: string;
+  userId: string;
+  vaultId: string;
+  keyVersion: number;
+}): Promise<Uint8Array> {
+  const aad = buildKeyWrapAad({
+    userId: params.userId,
+    vaultId: params.vaultId,
+    fileId: params.vaultId,
+    keyVersion: params.keyVersion,
+    encryptionVersion: E2EE_VERSION_V3,
+    purpose: 'vault-wrap',
+  });
+  return aeadUnwrapWithNonce(params.ark, params.wrappedVaultKey, params.wrappingNonce, aad);
+}
+
+export async function wrapFekWithVaultKey(params: {
+  vaultKey: Uint8Array;
+  fek: Uint8Array;
+  userId: string;
+  vaultId: string;
+  fileId: string;
+  keyVersion: number;
+  encryptionVersion?: string;
+}): Promise<{ wrappedFileKey: string; keyWrapNonce: string }> {
+  const fmt = params.encryptionVersion || E2EE_VERSION_V3;
+  const aad = buildKeyWrapAad({
+    userId: params.userId,
+    vaultId: params.vaultId,
+    fileId: params.fileId,
+    keyVersion: params.keyVersion,
+    encryptionVersion: fmt,
+    purpose: 'fek-wrap',
+  });
+  const { wrappedKeyB64, nonceB64 } = await aeadWrapWithNonce(params.vaultKey, params.fek, aad);
+  return { wrappedFileKey: wrappedKeyB64, keyWrapNonce: nonceB64 };
+}
+
+export async function unwrapFekWithVaultKey(params: {
+  vaultKey: Uint8Array;
+  wrappedFileKey: string;
+  keyWrapNonce: string;
+  userId: string;
+  vaultId: string;
+  fileId: string;
+  keyVersion: number;
+  encryptionVersion?: string;
+}): Promise<Uint8Array> {
+  const fmt = params.encryptionVersion || E2EE_VERSION_V3;
+  const aad = buildKeyWrapAad({
+    userId: params.userId,
+    vaultId: params.vaultId,
+    fileId: params.fileId,
+    keyVersion: params.keyVersion,
+    encryptionVersion: fmt,
+    purpose: 'fek-wrap',
+  });
+  return aeadUnwrapWithNonce(params.vaultKey, params.wrappedFileKey, params.keyWrapNonce, aad);
+}
+
+export async function generateRecoverySecret256(): Promise<{ secretBytes: Uint8Array; secretDisplay: string }> {
+  const s = await getSodium();
+  const secretBytes = s.randombytes_buf(32);
+  const b64 = toB64(secretBytes);
+  return { secretBytes, secretDisplay: b64 };
+}
+
+export async function createArkRecoverySecretBackup(params: {
+  ark: Uint8Array;
+  secretBytes: Uint8Array;
+  userId: string;
+  arkVersion: number;
+}): Promise<{ encryptedArkBackup: string; recoveryNonce: string }> {
+  const aad = buildKeyWrapAad({
+    userId: params.userId,
+    vaultId: 'account-root',
+    fileId: 'ark',
+    keyVersion: params.arkVersion,
+    encryptionVersion: E2EE_VERSION_V3,
+    purpose: 'ark-recovery-secret',
+  });
+  const { wrappedKeyB64, nonceB64 } = await aeadWrapWithNonce(params.secretBytes, params.ark, aad);
+  return { encryptedArkBackup: wrappedKeyB64, recoveryNonce: nonceB64 };
+}
+
+export async function unlockArkWithRecoverySecret(params: {
+  secretDisplayOrBytes: string | Uint8Array;
+  encryptedArkBackup: string;
+  recoveryNonce: string;
+  userId: string;
+  arkVersion: number;
+}): Promise<Uint8Array> {
+  const key =
+    typeof params.secretDisplayOrBytes === 'string'
+      ? fromB64(params.secretDisplayOrBytes.trim())
+      : params.secretDisplayOrBytes;
+  if (key.length !== 32) {
+    throw new Error('Recovery secret must decode to 32 bytes (256-bit)');
+  }
+  const aad = buildKeyWrapAad({
+    userId: params.userId,
+    vaultId: 'account-root',
+    fileId: 'ark',
+    keyVersion: params.arkVersion,
+    encryptionVersion: E2EE_VERSION_V3,
+    purpose: 'ark-recovery-secret',
+  });
+  return aeadUnwrapWithNonce(key, params.encryptedArkBackup, params.recoveryNonce, aad);
+}
+
+export async function createArkPasswordBackup(params: {
+  ark: Uint8Array;
+  password: string;
+  userId: string;
+  arkVersion: number;
+}): Promise<{
+  encryptedArkBackup: string;
+  recoveryNonce: string;
+  recoverySalt: string;
+  kdfParameters: { alg: 'argon2id13'; opsLimit: number; memLimit: number; saltBytes: number };
+}> {
+  const s = await getSodium();
+  const opsLimit = s.crypto_pwhash_OPSLIMIT_INTERACTIVE;
+  const memLimit = s.crypto_pwhash_MEMLIMIT_INTERACTIVE;
+  const saltBytes = s.crypto_pwhash_SALTBYTES;
+  const salt = s.randombytes_buf(saltBytes);
+  const kdfKey = s.crypto_pwhash(32, params.password, salt, opsLimit, memLimit, s.crypto_pwhash_ALG_ARGON2ID13);
+  try {
+    const aad = buildKeyWrapAad({
+      userId: params.userId,
+      vaultId: `salt:${toB64(salt)}`,
+      fileId: 'ark',
+      keyVersion: params.arkVersion,
+      encryptionVersion: E2EE_VERSION_V3,
+      purpose: 'ark-recovery-password',
+    });
+    const { wrappedKeyB64, nonceB64 } = await aeadWrapWithNonce(kdfKey, params.ark, aad);
+    return {
+      encryptedArkBackup: wrappedKeyB64,
+      recoveryNonce: nonceB64,
+      recoverySalt: toB64(salt),
+      kdfParameters: { alg: 'argon2id13', opsLimit, memLimit, saltBytes },
+    };
+  } finally {
+    zeroizeBytes(kdfKey);
+  }
+}
+
+export async function unlockArkWithPassword(params: {
+  password: string;
+  encryptedArkBackup: string;
+  recoveryNonce: string;
+  recoverySalt: string;
+  kdfParameters?: { opsLimit?: number; memLimit?: number } | null;
+  userId: string;
+  arkVersion: number;
+}): Promise<Uint8Array> {
+  const s = await getSodium();
+  const salt = fromB64(params.recoverySalt);
+  const opsLimit = params.kdfParameters?.opsLimit || s.crypto_pwhash_OPSLIMIT_INTERACTIVE;
+  const memLimit = params.kdfParameters?.memLimit || s.crypto_pwhash_MEMLIMIT_INTERACTIVE;
+  const kdfKey = s.crypto_pwhash(32, params.password, salt, opsLimit, memLimit, s.crypto_pwhash_ALG_ARGON2ID13);
+  try {
+    const aad = buildKeyWrapAad({
+      userId: params.userId,
+      vaultId: `salt:${params.recoverySalt}`,
+      fileId: 'ark',
+      keyVersion: params.arkVersion,
+      encryptionVersion: E2EE_VERSION_V3,
+      purpose: 'ark-recovery-password',
+    });
+    return aeadUnwrapWithNonce(kdfKey, params.encryptedArkBackup, params.recoveryNonce, aad);
+  } finally {
+    zeroizeBytes(kdfKey);
+  }
 }

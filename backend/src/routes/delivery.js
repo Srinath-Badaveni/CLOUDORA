@@ -174,6 +174,10 @@ router.post('/jobs', requireAuth, async (req, res) => {
       encryptionVersion = 'e2ee-v1',
       keyVersion = 1,
       wrappedFek,
+      keyWrapNonce = '',
+      vaultId = '',
+      frameSize = 0,
+      integrityHash = '',
       streamHeader = '',
       encryptedMeta,
       plainSize = 0,
@@ -345,6 +349,10 @@ router.post('/jobs', requireAuth, async (req, res) => {
       encryption_version: String(encryptionVersion),
       key_version: Number(keyVersion || 1),
       wrapped_fek: String(wrappedFek),
+      ...(keyWrapNonce ? { key_wrap_nonce: String(keyWrapNonce) } : {}),
+      ...(vaultId ? { vault_id: String(vaultId) } : {}),
+      ...(frameSize ? { frame_size: Number(frameSize) } : {}),
+      ...(integrityHash ? { integrity_hash: String(integrityHash) } : {}),
       stream_header: String(streamHeader || ''),
       encrypted_meta: String(encryptedMeta),
       plain_size: Number(plainSize || 0),
@@ -473,6 +481,10 @@ router.post('/jobs/:id/staged', requireAuth, async (req, res) => {
             encryption_version: job.encryption_version || 'e2ee-v2',
             key_version: Number(job.key_version || 1),
             wrapped_fek: job.wrapped_fek || '',
+            ...(job.key_wrap_nonce ? { key_wrap_nonce: job.key_wrap_nonce } : {}),
+            ...(job.vault_id ? { vault_id: job.vault_id } : {}),
+            ...(job.frame_size ? { frame_size: job.frame_size } : {}),
+            ...(job.integrity_hash ? { integrity_hash: job.integrity_hash } : {}),
             stream_header: job.stream_header || '',
             encrypted_meta: job.encrypted_meta,
             cached_at: now,
@@ -545,6 +557,10 @@ router.post('/jobs/:id/download-url', requireAuthOrAgentDevice, async (req, res)
       encryptionVersion: job.encryption_version,
       keyVersion: job.key_version,
       wrappedFek: job.wrapped_fek,
+      keyWrapNonce: job.key_wrap_nonce || '',
+      vaultId: job.vault_id || '',
+      frameSize: job.frame_size || 0,
+      integrityHash: job.integrity_hash || '',
       streamHeader: job.stream_header,
       encryptedMeta: job.encrypted_meta,
       plainSize: job.plain_size,
@@ -630,14 +646,22 @@ router.post('/jobs/:id/ack', requireAuthOrAgentDevice, async (req, res) => {
             size: Number(job.encrypted_size || job.plain_size || 0),
             plain_size: Number(job.plain_size || 0),
             modified_at: now,
-            encryption_version: String(localPath || '').startsWith('.cloudora-vault/')
-              ? (job.encryption_version || 'e2ee-v2')
-              : 'e2ee-v2',
+            encryption_version:
+              job.encryption_version === 'e2ee-v3'
+                ? 'e2ee-v3'
+                : String(localPath || '').startsWith('.cloudora-vault/')
+                ? (job.encryption_version || 'e2ee-v2')
+                : 'e2ee-v2',
             key_version: Number(job.key_version || 1),
             wrapped_fek: job.wrapped_fek || '',
-            stream_header: String(localPath || '').startsWith('.cloudora-vault/')
-              ? (job.stream_header || '')
-              : '',
+            ...(job.key_wrap_nonce ? { key_wrap_nonce: job.key_wrap_nonce } : {}),
+            ...(job.vault_id ? { vault_id: job.vault_id } : {}),
+            ...(job.frame_size ? { frame_size: job.frame_size } : {}),
+            ...(job.integrity_hash ? { integrity_hash: job.integrity_hash } : {}),
+            stream_header:
+              job.encryption_version === 'e2ee-v3' || String(localPath || '').startsWith('.cloudora-vault/')
+                ? (job.stream_header || '')
+                : '',
             encrypted_meta: job.encrypted_meta,
             cached_at: now,
           },

@@ -30,6 +30,7 @@ class ClientPrefs(context: Context) {
             EncryptedSharedPreferences.PrefValueEncryptionScheme.AES256_GCM,
         )
         getVaultKey()?.let { com.cloudora.client.crypto.E2eeCrypto.activeVrk = it.first }
+        loadV3Hierarchy()
     }
 
     fun setServerUrl(url: String) {
@@ -187,5 +188,71 @@ class ClientPrefs(context: Context) {
     fun clearVaultKey() {
         com.cloudora.client.crypto.E2eeCrypto.activeVrk = null
         prefs.edit().remove("e2ee_vrk_b64").remove("e2ee_key_version").apply()
+    }
+
+    /**
+     * Persists the v3 ARK + compartment Vault Keys sealed under AndroidKeyStore AES-256-GCM
+     * inside EncryptedSharedPreferences (hardware/TEE/StrongBox backed when supported).
+     */
+    fun saveV3Hierarchy(
+        userId: String,
+        ark: ByteArray,
+        arkVersion: Int,
+        vaultKeys: Map<String, Pair<ByteArray, Int>>,
+    ) {
+        val vaultsJson = JSONObject()
+        vaultKeys.forEach { (vaultId, pair) ->
+            vaultsJson.put(vaultId, JSONObject().apply {
+                put("keyB64", com.cloudora.client.crypto.E2eeCrypto.toB64Url(pair.first))
+                put("keyVersion", pair.second)
+            })
+        }
+        val payload = JSONObject().apply {
+            put("userId", userId)
+            put("arkB64", com.cloudora.client.crypto.E2eeCrypto.toB64Url(ark))
+            put("arkVersion", arkVersion)
+            put("vaults", vaultsJson)
+        }.toString().toByteArray(Charsets.UTF_8)
+
+        val sealed = com.cloudora.client.crypto.KeystoreManager.sealBytes(payload)
+        payload.fill(0)
+        prefs.edit().putString("e2ee_v3_hierarchy_sealed", sealed).apply()
+
+        com.cloudora.client.crypto.E2eeCrypto.activeUserId = userId
+        com.cloudora.client.crypto.E2eeCrypto.activeArk = ark.copyOf()
+        com.cloudora.client.crypto.E2eeCrypto.activeArkVersion = arkVersion
+        com.cloudora.client.crypto.E2eeCrypto.activeVaultKeys.clear()
+        vaultKeys.forEach { (k, v) ->
+            com.cloudora.client.crypto.E2eeCrypto.activeVaultKeys[k] = v.first.copyOf() to v.second
+        }
+    }
+
+    fun loadV3Hierarchy(): Boolean {
+        val sealed = prefs.getString("e2ee_v3_hierarchy_sealed", null) ?: return false
+        return runCatching {
+            val raw = com.cloudora.client.crypto.KeystoreManager.unsealBytes(sealed)
+            val obj = JSONObject(String(raw, Charsets.UTF_8))
+            raw.fill(0)
+            val userId = obj.optString("userId", "")
+            val ark = com.cloudora.client.crypto.E2eeCrypto.fromB64Url(obj.getString("arkB64"))
+            val arkVer = obj.optInt("arkVersion", 1)
+            val vaultsObj = obj.optJSONObject("vaults") ?: JSONObject()
+            com.cloudora.client.crypto.E2eeCrypto.activeUserId = userId
+            com.cloudora.client.crypto.E2eeCrypto.activeArk = ark
+            com.cloudora.client.crypto.E2eeCrypto.activeArkVersion = arkVer
+            com.cloudora.client.crypto.E2eeCrypto.activeVaultKeys.clear()
+            vaultsObj.keys().forEach { vId ->
+                val item = vaultsObj.optJSONObject(vId) ?: return@forEach
+                val vKey = com.cloudora.client.crypto.E2eeCrypto.fromB64Url(item.getString("keyB64"))
+                val vVer = item.optInt("keyVersion", 1)
+                com.cloudora.client.crypto.E2eeCrypto.activeVaultKeys[vId] = vKey to vVer
+            }
+            true
+        }.getOrDefault(false)
+    }
+
+    fun clearV3Hierarchy() {
+        com.cloudora.client.crypto.E2eeCrypto.clearHierarchyMemory()
+        prefs.edit().remove("e2ee_v3_hierarchy_sealed").apply()
     }
 }

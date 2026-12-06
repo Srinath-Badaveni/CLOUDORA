@@ -153,10 +153,11 @@ fun buildCloudoraImageLoader(context: Context, cookieProvider: () -> String?): I
             }
             val resp = chain.proceed(req)
             val vrk = com.cloudora.client.crypto.E2eeCrypto.activeVrk
-            if (resp.isSuccessful && vrk != null) {
+            val hasV3 = com.cloudora.client.crypto.E2eeCrypto.activeVaultKeys.isNotEmpty()
+            if (resp.isSuccessful && (vrk != null || hasV3)) {
                 val cType = resp.header("Content-Type").orEmpty()
                 val entryId = req.url.queryParameter("entryId")
-                if (cType.contains("application/json", ignoreCase = true) && !entryId.isNullOrBlank()) {
+                if (cType.contains("application/json", ignoreCase = true) && !entryId.isNullOrBlank() && vrk != null) {
                     val raw = resp.peekBody(2L * 1024L * 1024L).string()
                     val encThumb = runCatching {
                         org.json.JSONObject(raw).optString("encryptedThumb", "")
@@ -176,10 +177,13 @@ fun buildCloudoraImageLoader(context: Context, cookieProvider: () -> String?): I
                     val fId = resp.header("X-Cloudora-File-Id").orEmpty()
                     val wFek = resp.header("X-Cloudora-Wrapped-Fek").orEmpty()
                     val kVer = resp.header("X-Cloudora-Key-Version")?.toIntOrNull() ?: 1
+                    val vkVer = resp.header("X-Cloudora-Vault-Key-Version")?.toIntOrNull() ?: kVer
+                    val vId = resp.header("X-Cloudora-Vault-Id").orEmpty()
+                    val wrapNonce = resp.header("X-Cloudora-Key-Wrap-Nonce").orEmpty()
                     val cipherBytes = resp.body?.bytes()
                     if (cipherBytes != null && fId.isNotBlank() && wFek.isNotBlank()) {
                         val plainBytes = runCatching {
-                            val fek = com.cloudora.client.crypto.E2eeCrypto.unwrapFekBytes(vrk, wFek, fId, kVer)
+                            val fek = com.cloudora.client.crypto.E2eeCrypto.resolveEntryFek(wFek, fId, kVer, "e2ee-v2", vId, wrapNonce, vkVer)
                             try {
                                 val out = java.io.ByteArrayOutputStream()
                                 val maxChunk = com.cloudora.client.crypto.E2eeCrypto.V2_PLAIN_CHUNK_SIZE + com.cloudora.client.crypto.E2eeCrypto.V2_OVERHEAD_BYTES
@@ -206,22 +210,30 @@ fun buildCloudoraImageLoader(context: Context, cookieProvider: () -> String?): I
                                 .build()
                         }
                     }
-                } else if (resp.header("X-Cloudora-E2EE") == "e2ee-v1") {
+                } else if (resp.header("X-Cloudora-E2EE") in setOf("e2ee-v1", "e2ee-v3")) {
+                    val e2eeHdr = resp.header("X-Cloudora-E2EE").orEmpty()
                     val fId = resp.header("X-Cloudora-File-Id").orEmpty()
                     val wFek = resp.header("X-Cloudora-Wrapped-Fek").orEmpty()
                     val sHdr = resp.header("X-Cloudora-Stream-Header").orEmpty()
                     val kVer = resp.header("X-Cloudora-Key-Version")?.toIntOrNull() ?: 1
+                    val vkVer = resp.header("X-Cloudora-Vault-Key-Version")?.toIntOrNull() ?: kVer
+                    val vId = resp.header("X-Cloudora-Vault-Id").orEmpty()
+                    val wrapNonce = resp.header("X-Cloudora-Key-Wrap-Nonce").orEmpty()
                     val cipherBytes = resp.body?.bytes()
                     if (cipherBytes != null && fId.isNotBlank() && wFek.isNotBlank() && sHdr.isNotBlank()) {
                         val plainBytes = runCatching {
-                            com.cloudora.client.crypto.E2eeCrypto.decryptFileBytes(
-                                vrk = vrk,
-                                wrappedFekB64 = wFek,
-                                streamHeaderB64 = sHdr,
-                                fileId = fId,
-                                keyVersion = kVer,
-                                cipherBytes = cipherBytes,
-                            )
+                            val fek = com.cloudora.client.crypto.E2eeCrypto.resolveEntryFek(wFek, fId, kVer, e2eeHdr, vId, wrapNonce, vkVer)
+                            try {
+                                com.cloudora.client.crypto.E2eeCrypto.decryptFileBytesWithFek(
+                                    fek = fek,
+                                    streamHeaderB64 = sHdr,
+                                    fileId = fId,
+                                    keyVersion = kVer,
+                                    cipherBytes = cipherBytes,
+                                )
+                            } finally {
+                                fek.fill(0)
+                            }
                         }.getOrNull()
                         if (plainBytes != null) {
                             return@addInterceptor resp.newBuilder()

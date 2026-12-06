@@ -51,6 +51,11 @@ function mapCacheRowToDto(r, online) {
     plainSize: Number(r.plain_size || r.size || 0),
     keyVersion: Number(r.key_version || 1),
     wrappedFek: r.wrapped_fek || null,
+    keyWrapNonce: r.key_wrap_nonce || null,
+    vaultId: r.vault_id || null,
+    vaultKeyVersion: r.vault_key_version ? Number(r.vault_key_version) : Number(r.key_version || 1),
+    frameSize: r.frame_size ? Number(r.frame_size) : null,
+    integrityHash: r.integrity_hash || null,
     streamHeader: r.stream_header || null,
     encryptedMeta: r.encrypted_meta || null,
     // Legacy read-only fallback fields (never populated for e2ee-v1 entries)

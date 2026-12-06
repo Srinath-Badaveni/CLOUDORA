@@ -245,7 +245,7 @@ class TransferEngine(
         val finalName: String
         val finalRel: String
 
-        if (vrk != null && state.fileId.isNotBlank() && state.wrappedFek.isNotBlank() && state.encryptedMeta.isNotBlank()) {
+        if (vrk != null && state.encryptionVersion != "e2ee-v3" && state.fileId.isNotBlank() && state.wrappedFek.isNotBlank() && state.encryptedMeta.isNotBlank()) {
             val meta = LocalVaultCrypto.decryptMetadata(vrk, state.encryptedMeta, state.fileId)
             val originalName = PathSanitizer.sanitizeName(meta.optString("name", state.desiredName), state.desiredName)
             val targetFolder = resolveTargetFolderFromMeta(meta)
@@ -897,7 +897,7 @@ class TransferEngine(
             )
         }
 
-        val direct = if (relPath.startsWith(".cloudora-vault/") || relPath.endsWith(".clde") || relPath.endsWith(".clde2") || fileId.isBlank()) {
+        val direct = if (relPath.startsWith(".cloudora-vault/") || relPath.endsWith(".clde") || relPath.endsWith(".clde2") || relPath.endsWith(".clde3") || fileId.isBlank()) {
             runCatching { adapter.openFileInputStream(relPath) }.getOrNull()
         } else {
             null
@@ -1055,7 +1055,7 @@ class TransferEngine(
             if (!downloaded) throw lastIoErr ?: java.io.IOException("Staging download failed")
 
             val vrk = resolveVrk()
-            if (vrk != null && wrappedFek.isNotBlank() && encryptedMeta.isNotBlank()) {
+            if (vrk != null && encryptionVersion != "e2ee-v3" && wrappedFek.isNotBlank() && encryptedMeta.isNotBlank()) {
                 val meta = LocalVaultCrypto.decryptMetadata(vrk, encryptedMeta, fileId)
                 val originalName = PathSanitizer.sanitizeName(meta.optString("name", fileId), fileId)
                 val targetFolder = resolveTargetFolderFromMeta(meta)
@@ -1117,7 +1117,11 @@ class TransferEngine(
                     throw t
                 }
             } else {
-                val ext = if (encryptionVersion == "e2ee-v2") "clde2" else "clde"
+                val ext = when (encryptionVersion) {
+                    "e2ee-v3" -> "clde3"
+                    "e2ee-v2" -> "clde2"
+                    else -> "clde"
+                }
                 val vaultName = "${PathSanitizer.sanitizeName(fileId)}.$ext"
                 val vaultDir = adapter.resolveDirectory(".cloudora-vault")
                 vaultDir.findFile(vaultName)?.delete()

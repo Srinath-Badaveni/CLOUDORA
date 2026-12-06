@@ -1,23 +1,43 @@
 import React, { createContext, useCallback, useContext, useEffect, useState } from 'react';
 import { apiFetch } from '../api/client';
-import { DeviceKeyPublic } from '../types';
+import { DeviceKeyPublic, EncryptionMetadataResponse, FileEntry } from '../types';
 import {
+  categoryToVaultType,
+  createArkPasswordBackup,
+  createArkRecoverySecretBackup,
   createRecoveryEnvelope,
+  DEFAULT_VAULT_CATEGORIES,
+  defaultVaultIdForType,
   DeviceIdentity,
+  E2EE_VERSION_V3,
   EncryptedDeviceEnvelope,
+  fromB64,
+  generateRandomKey256,
   generateRecoveryPhrase,
+  generateRecoverySecret256,
   generateVaultRootKey,
   toB64,
+  unlockArkWithPassword,
+  unlockArkWithRecoverySecret,
   unlockRecoveryEnvelope,
+  unwrapFileKey,
   unwrapVaultKeyFromDevice,
+  unwrapVaultKeyWithArk,
+  wrapFekWithVaultKey,
   wrapVaultKeyForDevice,
+  wrapVaultKeyWithArk,
+  zeroizeBytes,
 } from './e2ee';
 import {
   clearVaultKeyLocally,
   initializeNewVault,
+  loadHierarchyLocally,
   loadOrCreateDeviceIdentity,
   loadVaultKeyLocally,
+  saveHierarchyLocally,
   saveVaultKeyLocally,
+  StoredHierarchyState,
+  StoredVaultKeyEntry,
 } from './keyStore';
 
 export type VaultStatus =
@@ -28,7 +48,15 @@ export type VaultStatus =
   | 'unlocked'
   | 'revoked';
 
+export interface ActiveCategoryVault {
+  vaultId: string;
+  vaultType: string;
+  keyVersion: number;
+  vaultKey: Uint8Array;
+}
+
 interface VaultContextValue {
+  userId: string | null;
   status: VaultStatus;
   vrk: Uint8Array | null;
   keyVersion: number;
@@ -36,11 +64,28 @@ interface VaultContextValue {
   keyDevices: DeviceKeyPublic[];
   hasRecovery: boolean;
   lastRecoveryPhrase: string | null;
+  // Hierarchical ARK + Vault Keys (e2ee-v3)
+  hierarchyInitialized: boolean;
+  arkVersion: number;
+  encryptionMeta: EncryptionMetadataResponse | null;
+  lastRecoverySecret: string | null;
+  getActiveVaultForCategory: (mimeCategory: string) => ActiveCategoryVault | null;
+  getVaultKeyById: (vaultId: string, version?: number) => Uint8Array | null;
   refreshVault: () => Promise<void>;
   initializeVault: () => Promise<string>;
+  initializeHierarchy: (recoveryPassword?: string) => Promise<string>;
+  setupPasswordRecovery: (password: string) => Promise<void>;
+  regenerateRecoverySecret: () => Promise<string>;
   unlockWithRecovery: (phrase: string) => Promise<void>;
+  unlockHierarchyWithSecret: (secretB64: string) => Promise<void>;
+  unlockHierarchyWithPassword: (password: string) => Promise<void>;
   approveDevice: (target: DeviceKeyPublic) => Promise<void>;
   revokeAndRotate: (targetDeviceId: string) => Promise<void>;
+  revokeEnrolledDevice: (deviceId: string) => Promise<void>;
+  rotateVault: (vaultId: string, rekeyFiles?: FileEntry[]) => Promise<{ newKeyVersion: number; rewrappedCount: number }>;
+  retireVaultVersion: (vaultId: string, keyVersion: number) => Promise<void>;
+  rotateAccountRoot: (recoveryPassword?: string) => Promise<{ newArkVersion: number; newRecoverySecret: string }>;
+  migrateLegacyFilesBatch: (entries: FileEntry[]) => Promise<{ migrated: number; failedFile: string | null }>;
   lockVault: () => Promise<void>;
 }
 
@@ -58,10 +103,77 @@ export const VaultProvider: React.FC<{ userId: string | null; children: React.Re
   const [hasRecovery, setHasRecovery] = useState(false);
   const [lastRecoveryPhrase, setLastRecoveryPhrase] = useState<string | null>(null);
 
+  const [hierarchyState, setHierarchyState] = useState<StoredHierarchyState | null>(null);
+  const [encryptionMeta, setEncryptionMeta] = useState<EncryptionMetadataResponse | null>(null);
+  const [lastRecoverySecret, setLastRecoverySecret] = useState<string | null>(null);
+
+  const syncHierarchyFromServer = useCallback(
+    async (meta: EncryptionMetadataResponse, currentArk: Uint8Array | null, id: DeviceIdentity) => {
+      if (!userId || !meta.initialized || !currentArk) return;
+      const local = await loadHierarchyLocally();
+      const vaultsMap: Record<string, StoredVaultKeyEntry> = local?.vaults ? { ...local.vaults } : {};
+      for (const v of meta.vaults) {
+        if (v.status === 'revoked') continue;
+        try {
+          const vk = await unwrapVaultKeyWithArk({
+            ark: currentArk,
+            wrappedVaultKey: v.wrappedVaultKey,
+            wrappingNonce: v.wrappingNonce,
+            userId,
+            vaultId: v.vaultId,
+            keyVersion: v.keyVersion,
+          });
+          const existing = vaultsMap[v.vaultId] || {
+            vaultId: v.vaultId,
+            vaultType: v.vaultType,
+            activeVersion: v.keyVersion,
+            versions: {},
+          };
+          existing.versions[v.keyVersion] = toB64(vk);
+          if (v.status === 'active' && v.keyVersion >= existing.activeVersion) {
+            existing.activeVersion = v.keyVersion;
+          }
+          vaultsMap[v.vaultId] = existing;
+          zeroizeBytes(vk);
+        } catch {
+          // Version may belong to a prior ARK version retained locally
+        }
+      }
+      const next: StoredHierarchyState = {
+        arkB64: toB64(currentArk),
+        arkVersion: meta.arkVersion || local?.arkVersion || 1,
+        vaults: vaultsMap,
+      };
+      await saveHierarchyLocally(next);
+      setHierarchyState(next);
+
+      const thisEnrolled = meta.devices.find((d) => d.deviceId === id.deviceId);
+      if (!thisEnrolled || thisEnrolled.enrollmentStatus === 'pending_approval') {
+        await apiFetch('/api/encryption/device/enroll', {
+          method: 'POST',
+          body: JSON.stringify({
+            deviceId: id.deviceId,
+            deviceName: `${navigator.platform || 'Web'} Browser`,
+            platform: 'web',
+            publicKeyBox: id.boxPublicKey,
+            publicKeySign: id.signPublicKey,
+            fingerprint: id.fingerprint,
+            hardwareSecurityLevel: 'webcrypto_non_extractable',
+            arkVersion: next.arkVersion,
+            markEnrolled: true,
+          }),
+        }).catch(() => {});
+      }
+    },
+    [userId]
+  );
+
   const refreshVault = useCallback(async () => {
     if (!userId) {
       setStatus('locked');
       setVrk(null);
+      setHierarchyState(null);
+      setEncryptionMeta(null);
       return;
     }
 
@@ -69,23 +181,39 @@ export const VaultProvider: React.FC<{ userId: string | null; children: React.Re
       const id = await loadOrCreateDeviceIdentity();
       setIdentity(id);
 
-      const keyStatus = await apiFetch<{
-        vaultInitialized: boolean;
-        currentKeyVersion: number;
-        hasRecoveryEnvelope: boolean;
-        devices: DeviceKeyPublic[];
-      }>('/api/keys/status');
+      const [keyStatus, encMeta] = await Promise.all([
+        apiFetch<{
+          vaultInitialized: boolean;
+          currentKeyVersion: number;
+          hasRecoveryEnvelope: boolean;
+          devices: DeviceKeyPublic[];
+        }>('/api/keys/status'),
+        apiFetch<EncryptionMetadataResponse>('/api/encryption/metadata').catch(() => null),
+      ]);
 
       setKeyDevices(keyStatus.devices);
       setHasRecovery(keyStatus.hasRecoveryEnvelope);
       setKeyVersion(keyStatus.currentKeyVersion || 1);
+      if (encMeta) setEncryptionMeta(encMeta);
 
       const thisDev = keyStatus.devices.find((d) => d.deviceId === id.deviceId);
-      if (thisDev?.status === 'revoked') {
+      const thisHierarchyDev = encMeta?.devices.find((d) => d.deviceId === id.deviceId);
+      if (thisDev?.status === 'revoked' || thisHierarchyDev?.enrollmentStatus === 'revoked') {
         await clearVaultKeyLocally();
         setVrk(null);
+        setHierarchyState(null);
         setStatus('revoked');
         return;
+      }
+
+      const localHierarchy = await loadHierarchyLocally();
+      if (localHierarchy) {
+        setHierarchyState(localHierarchy);
+        if (encMeta?.initialized) {
+          const localArk = fromB64(localHierarchy.arkB64);
+          await syncHierarchyFromServer(encMeta, localArk, id).catch(() => {});
+          zeroizeBytes(localArk);
+        }
       }
 
       if (!keyStatus.vaultInitialized) {
@@ -93,8 +221,6 @@ export const VaultProvider: React.FC<{ userId: string | null; children: React.Re
         return;
       }
 
-      // Check local IndexedDB keystore first so unlocking with Recovery Key persists across refreshes
-      // even if this browser is still marked pending_approval on the server.
       const local = await loadVaultKeyLocally();
       if (local && local.keyVersion >= (keyStatus.currentKeyVersion || 1)) {
         setVrk(local.vrk);
@@ -103,7 +229,6 @@ export const VaultProvider: React.FC<{ userId: string | null; children: React.Re
         return;
       }
 
-      // Register this browser device as pending_approval if not yet registered
       if (!thisDev) {
         const regRes = await apiFetch<{
           device: DeviceKeyPublic;
@@ -131,7 +256,6 @@ export const VaultProvider: React.FC<{ userId: string | null; children: React.Re
         return;
       }
 
-      // Fetch encrypted envelope from server (wrapped for this device by an approving trusted device)
       try {
         const envRes = await apiFetch<{
           envelope: EncryptedDeviceEnvelope;
@@ -156,11 +280,128 @@ export const VaultProvider: React.FC<{ userId: string | null; children: React.Re
     } catch {
       setStatus('locked');
     }
-  }, [userId]);
+  }, [userId, syncHierarchyFromServer]);
 
   useEffect(() => {
     refreshVault();
   }, [refreshVault]);
+
+  const buildFreshHierarchyPayload = useCallback(
+    async (uid: string, arkVer: number, id: DeviceIdentity, recoveryPassword?: string) => {
+      const ark = await generateRandomKey256();
+      const { secretBytes, secretDisplay } = await generateRecoverySecret256();
+
+      const vaultsPayload: Array<{
+        vaultId: string;
+        vaultType: string;
+        keyVersion: number;
+        wrappedVaultKey: string;
+        wrappingNonce: string;
+      }> = [];
+      const localVaults: Record<string, StoredVaultKeyEntry> = {};
+
+      for (const cat of DEFAULT_VAULT_CATEGORIES) {
+        const vaultId = defaultVaultIdForType(cat);
+        const vk = await generateRandomKey256();
+        const { wrappedVaultKey, wrappingNonce } = await wrapVaultKeyWithArk({
+          ark,
+          vaultKey: vk,
+          userId: uid,
+          vaultId,
+          keyVersion: 1,
+        });
+        vaultsPayload.push({
+          vaultId,
+          vaultType: cat,
+          keyVersion: 1,
+          wrappedVaultKey,
+          wrappingNonce,
+        });
+        localVaults[vaultId] = {
+          vaultId,
+          vaultType: cat,
+          activeVersion: 1,
+          versions: { 1: toB64(vk) },
+        };
+        zeroizeBytes(vk);
+      }
+
+      const secretBackup = await createArkRecoverySecretBackup({
+        ark,
+        secretBytes,
+        userId: uid,
+        arkVersion: arkVer,
+      });
+      zeroizeBytes(secretBytes);
+
+      const recoveryBackups: Array<Record<string, unknown>> = [
+        {
+          method: 'recovery_secret',
+          encryptedArkBackup: secretBackup.encryptedArkBackup,
+          recoveryNonce: secretBackup.recoveryNonce,
+        },
+      ];
+
+      if (recoveryPassword && recoveryPassword.trim().length > 0) {
+        const pwBackup = await createArkPasswordBackup({
+          ark,
+          password: recoveryPassword,
+          userId: uid,
+          arkVersion: arkVer,
+        });
+        recoveryBackups.push({
+          method: 'password',
+          ...pwBackup,
+        });
+      }
+
+      const stored: StoredHierarchyState = {
+        arkB64: toB64(ark),
+        arkVersion: arkVer,
+        vaults: localVaults,
+      };
+      zeroizeBytes(ark);
+
+      return {
+        secretDisplay,
+        stored,
+        apiBody: {
+          arkVersion: arkVer,
+          vaults: vaultsPayload,
+          recoveryBackups,
+          device: {
+            deviceId: id.deviceId,
+            deviceName: `${navigator.platform || 'Web'} Browser`,
+            platform: 'web',
+            publicKeyBox: id.boxPublicKey,
+            publicKeySign: id.signPublicKey,
+            fingerprint: id.fingerprint,
+            hardwareSecurityLevel: 'webcrypto_non_extractable',
+          },
+        },
+      };
+    },
+    []
+  );
+
+  const initializeHierarchy = useCallback(
+    async (recoveryPassword?: string) => {
+      if (!userId) throw new Error('Must be signed in');
+      const id = identity || (await loadOrCreateDeviceIdentity());
+      setIdentity(id);
+      const { secretDisplay, stored, apiBody } = await buildFreshHierarchyPayload(userId, 1, id, recoveryPassword);
+      await apiFetch('/api/encryption/initialize', {
+        method: 'POST',
+        body: JSON.stringify(apiBody),
+      });
+      await saveHierarchyLocally(stored);
+      setHierarchyState(stored);
+      setLastRecoverySecret(secretDisplay);
+      await refreshVault();
+      return secretDisplay;
+    },
+    [userId, identity, buildFreshHierarchyPayload, refreshVault]
+  );
 
   const initializeVault = useCallback(async () => {
     const id = identity || (await loadOrCreateDeviceIdentity());
@@ -191,9 +432,71 @@ export const VaultProvider: React.FC<{ userId: string | null; children: React.Re
     setHasRecovery(true);
     setLastRecoveryPhrase(phrase);
     setStatus('unlocked');
-    await refreshVault();
+
+    if (userId && !encryptionMeta?.initialized) {
+      await initializeHierarchy().catch(() => {});
+    } else {
+      await refreshVault();
+    }
     return phrase;
-  }, [identity, refreshVault]);
+  }, [identity, userId, encryptionMeta?.initialized, initializeHierarchy, refreshVault]);
+
+  const setupPasswordRecovery = useCallback(
+    async (password: string) => {
+      if (!userId || !hierarchyState) throw new Error('Account Root Key must be unlocked first');
+      if (password.trim().length < 8) throw new Error('Recovery password must be at least 8 characters');
+      const ark = fromB64(hierarchyState.arkB64);
+      try {
+        const pwBackup = await createArkPasswordBackup({
+          ark,
+          password,
+          userId,
+          arkVersion: hierarchyState.arkVersion,
+        });
+        await apiFetch('/api/encryption/recovery/backup', {
+          method: 'POST',
+          body: JSON.stringify({
+            method: 'password',
+            arkVersion: hierarchyState.arkVersion,
+            ...pwBackup,
+          }),
+        });
+        await refreshVault();
+      } finally {
+        zeroizeBytes(ark);
+      }
+    },
+    [userId, hierarchyState, refreshVault]
+  );
+
+  const regenerateRecoverySecret = useCallback(async () => {
+    if (!userId || !hierarchyState) throw new Error('Account Root Key must be unlocked first');
+    const ark = fromB64(hierarchyState.arkB64);
+    const { secretBytes, secretDisplay } = await generateRecoverySecret256();
+    try {
+      const backup = await createArkRecoverySecretBackup({
+        ark,
+        secretBytes,
+        userId,
+        arkVersion: hierarchyState.arkVersion,
+      });
+      await apiFetch('/api/encryption/recovery/backup', {
+        method: 'POST',
+        body: JSON.stringify({
+          method: 'recovery_secret',
+          arkVersion: hierarchyState.arkVersion,
+          encryptedArkBackup: backup.encryptedArkBackup,
+          recoveryNonce: backup.recoveryNonce,
+        }),
+      });
+      setLastRecoverySecret(secretDisplay);
+      await refreshVault();
+      return secretDisplay;
+    } finally {
+      zeroizeBytes(ark);
+      zeroizeBytes(secretBytes);
+    }
+  }, [userId, hierarchyState, refreshVault]);
 
   const unlockWithRecovery = useCallback(
     async (phrase: string) => {
@@ -205,6 +508,70 @@ export const VaultProvider: React.FC<{ userId: string | null; children: React.Re
       setStatus('unlocked');
     },
     []
+  );
+
+  const unlockHierarchyWithSecret = useCallback(
+    async (secretB64: string) => {
+      if (!userId) throw new Error('Must be signed in');
+      const id = identity || (await loadOrCreateDeviceIdentity());
+      setIdentity(id);
+      const meta = await apiFetch<EncryptionMetadataResponse>('/api/encryption/metadata');
+      const backup = meta.recoveryBackups.find((b) => b.method === 'recovery_secret');
+      if (!backup) throw new Error('No recovery-secret backup configured on server');
+
+      const ark = await unlockArkWithRecoverySecret({
+        secretDisplayOrBytes: secretB64,
+        encryptedArkBackup: backup.encryptedArkBackup,
+        recoveryNonce: backup.recoveryNonce,
+        userId,
+        arkVersion: backup.arkVersion || meta.arkVersion,
+      });
+      try {
+        await syncHierarchyFromServer(meta, ark, id);
+        await apiFetch('/api/encryption/events', {
+          method: 'POST',
+          body: JSON.stringify({ eventType: 'ARK_RECOVERED_BY_SECRET', deviceId: id.deviceId }),
+        }).catch(() => {});
+        await refreshVault();
+      } finally {
+        zeroizeBytes(ark);
+      }
+    },
+    [userId, identity, syncHierarchyFromServer, refreshVault]
+  );
+
+  const unlockHierarchyWithPassword = useCallback(
+    async (password: string) => {
+      if (!userId) throw new Error('Must be signed in');
+      const id = identity || (await loadOrCreateDeviceIdentity());
+      setIdentity(id);
+      const meta = await apiFetch<EncryptionMetadataResponse>('/api/encryption/metadata');
+      const backup = meta.recoveryBackups.find((b) => b.method === 'password');
+      if (!backup || !backup.recoverySalt) {
+        throw new Error('No password-protected ARK backup configured on server');
+      }
+
+      const ark = await unlockArkWithPassword({
+        password,
+        encryptedArkBackup: backup.encryptedArkBackup,
+        recoveryNonce: backup.recoveryNonce,
+        recoverySalt: backup.recoverySalt,
+        kdfParameters: backup.kdfParameters,
+        userId,
+        arkVersion: backup.arkVersion || meta.arkVersion,
+      });
+      try {
+        await syncHierarchyFromServer(meta, ark, id);
+        await apiFetch('/api/encryption/events', {
+          method: 'POST',
+          body: JSON.stringify({ eventType: 'ARK_RECOVERED_BY_PASSWORD', deviceId: id.deviceId }),
+        }).catch(() => {});
+        await refreshVault();
+      } finally {
+        zeroizeBytes(ark);
+      }
+    },
+    [userId, identity, syncHierarchyFromServer, refreshVault]
   );
 
   const approveDevice = useCallback(
@@ -266,15 +633,309 @@ export const VaultProvider: React.FC<{ userId: string | null; children: React.Re
     [vrk, identity, keyVersion, keyDevices, refreshVault]
   );
 
+  const revokeEnrolledDevice = useCallback(
+    async (deviceId: string) => {
+      await apiFetch('/api/encryption/device/revoke', {
+        method: 'POST',
+        body: JSON.stringify({ deviceId }),
+      });
+      await refreshVault();
+    },
+    [refreshVault]
+  );
+
+  const getActiveVaultForCategory = useCallback(
+    (mimeCategory: string): ActiveCategoryVault | null => {
+      if (!hierarchyState) return null;
+      const vaultType = categoryToVaultType(mimeCategory);
+      const vaultId = defaultVaultIdForType(vaultType);
+      const entry = hierarchyState.vaults[vaultId];
+      if (!entry) return null;
+      const keyB64 = entry.versions[entry.activeVersion];
+      if (!keyB64) return null;
+      return {
+        vaultId: entry.vaultId,
+        vaultType: entry.vaultType,
+        keyVersion: entry.activeVersion,
+        vaultKey: fromB64(keyB64),
+      };
+    },
+    [hierarchyState]
+  );
+
+  const getVaultKeyById = useCallback(
+    (vaultId: string, version?: number): Uint8Array | null => {
+      if (!hierarchyState) return null;
+      const entry = hierarchyState.vaults[vaultId];
+      if (!entry) return null;
+      const v = version || entry.activeVersion;
+      const b64 = entry.versions[v];
+      return b64 ? fromB64(b64) : null;
+    },
+    [hierarchyState]
+  );
+
+  const rotateVault = useCallback(
+    async (vaultId: string, rekeyFiles: FileEntry[] = []) => {
+      if (!userId || !hierarchyState) throw new Error('Account Root Key must be unlocked');
+      const entry = hierarchyState.vaults[vaultId];
+      if (!entry) throw new Error(`Unknown vault ${vaultId}`);
+
+      const newVer = entry.activeVersion + 1;
+      const ark = fromB64(hierarchyState.arkB64);
+      const newVk = await generateRandomKey256();
+      try {
+        const { wrappedVaultKey, wrappingNonce } = await wrapVaultKeyWithArk({
+          ark,
+          vaultKey: newVk,
+          userId,
+          vaultId,
+          keyVersion: newVer,
+        });
+
+        const rekeyPayload: Array<Record<string, unknown>> = [];
+        for (const f of rekeyFiles) {
+          if (!f.entryId || !f.wrappedFek) continue;
+          let plainFek: Uint8Array | null = null;
+          if (f.vaultId && f.keyWrapNonce) {
+            const vkVer = f.vaultKeyVersion || f.keyVersion || entry.activeVersion;
+            const oldVk = getVaultKeyById(f.vaultId, vkVer);
+            if (!oldVk) continue;
+            try {
+              plainFek = await unwrapFileKeyByMetaCompat({
+                vaultKey: oldVk,
+                wrappedFek: f.wrappedFek,
+                keyWrapNonce: f.keyWrapNonce,
+                userId,
+                vaultId: f.vaultId,
+                fileId: f.entryId,
+                keyVersion: vkVer,
+                encryptionVersion: f.encryptionVersion || E2EE_VERSION_V3,
+              });
+            } finally {
+              zeroizeBytes(oldVk);
+            }
+          } else if (vrk) {
+            plainFek = await unwrapFileKey(vrk, f.wrappedFek, f.entryId, f.keyVersion || 1);
+          }
+          if (!plainFek) continue;
+          try {
+            const { wrappedFileKey, keyWrapNonce } = await wrapFekWithVaultKey({
+              vaultKey: newVk,
+              fek: plainFek,
+              userId,
+              vaultId,
+              fileId: f.entryId,
+              keyVersion: newVer,
+              encryptionVersion: f.encryptionVersion || E2EE_VERSION_V3,
+            });
+            const devId = (f as FileEntry & { deviceId?: string }).deviceId || '';
+            rekeyPayload.push({
+              id: `${devId}:${f.volumeKey}:${f.entryId}`,
+              deviceId: devId,
+              vaultKeyVersion: newVer,
+              wrappedFileKey,
+              keyWrapNonce,
+              encryptionVersion: f.encryptionVersion,
+            });
+          } finally {
+            zeroizeBytes(plainFek);
+          }
+        }
+
+        await apiFetch('/api/encryption/vault/rotate', {
+          method: 'POST',
+          body: JSON.stringify({
+            vaultId,
+            vaultType: entry.vaultType,
+            arkVersion: hierarchyState.arkVersion,
+            newKeyVersion: newVer,
+            wrappedVaultKey,
+            wrappingNonce,
+            rekeyFiles: rekeyPayload,
+          }),
+        });
+
+        const updatedEntry: StoredVaultKeyEntry = {
+          ...entry,
+          activeVersion: newVer,
+          versions: { ...entry.versions, [newVer]: toB64(newVk) },
+        };
+        const nextState: StoredHierarchyState = {
+          ...hierarchyState,
+          vaults: { ...hierarchyState.vaults, [vaultId]: updatedEntry },
+        };
+        await saveHierarchyLocally(nextState);
+        setHierarchyState(nextState);
+        await refreshVault();
+        return { newKeyVersion: newVer, rewrappedCount: rekeyPayload.length };
+      } finally {
+        zeroizeBytes(ark);
+        zeroizeBytes(newVk);
+      }
+    },
+    [userId, hierarchyState, vrk, getVaultKeyById, refreshVault]
+  );
+
+  const retireVaultVersion = useCallback(
+    async (vaultId: string, ver: number) => {
+      await apiFetch('/api/encryption/vault/retire', {
+        method: 'POST',
+        body: JSON.stringify({ vaultId, keyVersion: ver }),
+      });
+      await refreshVault();
+    },
+    [refreshVault]
+  );
+
+  const rotateAccountRoot = useCallback(
+    async (recoveryPassword?: string) => {
+      if (!userId || !hierarchyState) throw new Error('Account Root Key must be unlocked');
+      const newArkVer = hierarchyState.arkVersion + 1;
+      const newArk = await generateRandomKey256();
+      const { secretBytes, secretDisplay } = await generateRecoverySecret256();
+
+      const vaultsPayload: Array<Record<string, unknown>> = [];
+      const nextVaults: Record<string, StoredVaultKeyEntry> = {};
+
+      try {
+        for (const [vaultId, entry] of Object.entries(hierarchyState.vaults)) {
+          const newVk = await generateRandomKey256();
+          const newVkVer = entry.activeVersion + 1;
+          const { wrappedVaultKey, wrappingNonce } = await wrapVaultKeyWithArk({
+            ark: newArk,
+            vaultKey: newVk,
+            userId,
+            vaultId,
+            keyVersion: newVkVer,
+          });
+          vaultsPayload.push({
+            vaultId,
+            vaultType: entry.vaultType,
+            keyVersion: newVkVer,
+            wrappedVaultKey,
+            wrappingNonce,
+          });
+          nextVaults[vaultId] = {
+            ...entry,
+            activeVersion: newVkVer,
+            versions: { ...entry.versions, [newVkVer]: toB64(newVk) },
+          };
+          zeroizeBytes(newVk);
+        }
+
+        const secretBackup = await createArkRecoverySecretBackup({
+          ark: newArk,
+          secretBytes,
+          userId,
+          arkVersion: newArkVer,
+        });
+        const recoveryBackups: Array<Record<string, unknown>> = [
+          {
+            method: 'recovery_secret',
+            encryptedArkBackup: secretBackup.encryptedArkBackup,
+            recoveryNonce: secretBackup.recoveryNonce,
+          },
+        ];
+        if (recoveryPassword && recoveryPassword.trim().length > 0) {
+          const pwBackup = await createArkPasswordBackup({
+            ark: newArk,
+            password: recoveryPassword,
+            userId,
+            arkVersion: newArkVer,
+          });
+          recoveryBackups.push({ method: 'password', ...pwBackup });
+        }
+
+        await apiFetch('/api/encryption/keys/rotate', {
+          method: 'POST',
+          body: JSON.stringify({
+            newArkVersion: newArkVer,
+            vaults: vaultsPayload,
+            recoveryBackups,
+          }),
+        });
+
+        const nextState: StoredHierarchyState = {
+          arkB64: toB64(newArk),
+          arkVersion: newArkVer,
+          vaults: nextVaults,
+        };
+        await saveHierarchyLocally(nextState);
+        setHierarchyState(nextState);
+        setLastRecoverySecret(secretDisplay);
+        await refreshVault();
+        return { newArkVersion: newArkVer, newRecoverySecret: secretDisplay };
+      } finally {
+        zeroizeBytes(newArk);
+        zeroizeBytes(secretBytes);
+      }
+    },
+    [userId, hierarchyState, refreshVault]
+  );
+
+  const migrateLegacyFilesBatch = useCallback(
+    async (entries: FileEntry[]) => {
+      if (!userId || !vrk || !hierarchyState) {
+        return { migrated: 0, failedFile: 'Vault and hierarchy must both be unlocked' };
+      }
+      const updates: Array<Record<string, unknown>> = [];
+      for (const f of entries) {
+        if (f.isDir || !f.entryId || !f.wrappedFek || f.vaultId) continue;
+        const activeVault = getActiveVaultForCategory(f.mimeCategory || 'file');
+        if (!activeVault) continue;
+        let plainFek: Uint8Array | null = null;
+        try {
+          plainFek = await unwrapFileKey(vrk, f.wrappedFek, f.entryId, f.keyVersion || 1);
+          const { wrappedFileKey, keyWrapNonce } = await wrapFekWithVaultKey({
+            vaultKey: activeVault.vaultKey,
+            fek: plainFek,
+            userId,
+            vaultId: activeVault.vaultId,
+            fileId: f.entryId,
+            keyVersion: activeVault.keyVersion,
+            encryptionVersion: f.encryptionVersion || 'e2ee-v2',
+          });
+          const devId = (f as FileEntry & { deviceId?: string }).deviceId;
+          if (!devId) continue;
+          updates.push({
+            deviceId: devId,
+            volumeKey: f.volumeKey,
+            entryId: f.entryId,
+            vaultId: activeVault.vaultId,
+            vaultKeyVersion: activeVault.keyVersion,
+            wrappedFileKey,
+            keyWrapNonce,
+          });
+        } catch {
+          return { migrated: 0, failedFile: f.name || f.entryId };
+        } finally {
+          zeroizeBytes(plainFek);
+          zeroizeBytes(activeVault.vaultKey);
+        }
+      }
+      if (updates.length === 0) return { migrated: 0, failedFile: null };
+      const res = await apiFetch<{ updated: number }>('/api/encryption/file/rewrap', {
+        method: 'POST',
+        body: JSON.stringify({ updates }),
+      });
+      await refreshVault();
+      return { migrated: res.updated || 0, failedFile: null };
+    },
+    [userId, vrk, hierarchyState, getActiveVaultForCategory, refreshVault]
+  );
+
   const lockVault = useCallback(async () => {
     await clearVaultKeyLocally();
     setVrk(null);
+    setHierarchyState(null);
     setStatus('locked');
   }, []);
 
   return (
     <VaultContext.Provider
       value={{
+        userId,
         status,
         vrk,
         keyVersion,
@@ -282,11 +943,27 @@ export const VaultProvider: React.FC<{ userId: string | null; children: React.Re
         keyDevices,
         hasRecovery,
         lastRecoveryPhrase,
+        hierarchyInitialized: Boolean(encryptionMeta?.initialized || hierarchyState),
+        arkVersion: hierarchyState?.arkVersion || encryptionMeta?.arkVersion || 0,
+        encryptionMeta,
+        lastRecoverySecret,
+        getActiveVaultForCategory,
+        getVaultKeyById,
         refreshVault,
         initializeVault,
+        initializeHierarchy,
+        setupPasswordRecovery,
+        regenerateRecoverySecret,
         unlockWithRecovery,
+        unlockHierarchyWithSecret,
+        unlockHierarchyWithPassword,
         approveDevice,
         revokeAndRotate,
+        revokeEnrolledDevice,
+        rotateVault,
+        retireVaultVersion,
+        rotateAccountRoot,
+        migrateLegacyFilesBatch,
         lockVault,
       }}
     >
@@ -294,6 +971,29 @@ export const VaultProvider: React.FC<{ userId: string | null; children: React.Re
     </VaultContext.Provider>
   );
 };
+
+async function unwrapFileKeyByMetaCompat(params: {
+  vaultKey: Uint8Array;
+  wrappedFek: string;
+  keyWrapNonce: string;
+  userId: string;
+  vaultId: string;
+  fileId: string;
+  keyVersion: number;
+  encryptionVersion: string;
+}): Promise<Uint8Array> {
+  const { unwrapFekWithVaultKey } = await import('./e2ee');
+  return unwrapFekWithVaultKey({
+    vaultKey: params.vaultKey,
+    wrappedFileKey: params.wrappedFek,
+    keyWrapNonce: params.keyWrapNonce,
+    userId: params.userId,
+    vaultId: params.vaultId,
+    fileId: params.fileId,
+    keyVersion: params.keyVersion,
+    encryptionVersion: params.encryptionVersion,
+  });
+}
 
 export function useVault(): VaultContextValue {
   const ctx = useContext(VaultContext);

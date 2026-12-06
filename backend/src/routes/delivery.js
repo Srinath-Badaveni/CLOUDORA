@@ -362,6 +362,44 @@ router.post('/jobs', requireAuth, async (req, res) => {
   }
 });
 
+// Streaming encrypted proxy upload fallback when browser CORS blocks direct PUT (e.g. Filebase OPTIONS 403)
+router.put('/jobs/:id/proxy-upload', requireAuth, async (req, res) => {
+  try {
+    const jobsCol = await col('delivery_jobs');
+    const job = await jobsCol.findOne({ id: req.params.id, user_id: req.session.userId });
+    if (!job) return res.status(404).json({ error: 'Delivery job not found' });
+    if (!job.provider || !job.object_key) {
+      return res.status(400).json({ error: 'Delivery job has no staging target' });
+    }
+    const provider = getProvider(job.provider);
+    if (!provider || !provider.isConfigured()) {
+      return res.status(503).json({ error: 'Staging provider is not configured' });
+    }
+    const uploadUrl = await provider.presignUpload({
+      objectKey: job.object_key,
+      expiresSec: 900,
+      contentLength: Number(job.encrypted_size || 0),
+    });
+    const headers = { 'Content-Type': 'text/plain' };
+    if (req.headers['content-length']) {
+      headers['Content-Length'] = String(req.headers['content-length']);
+    }
+    const upRes = await fetch(uploadUrl, {
+      method: 'PUT',
+      headers,
+      body: req,
+      duplex: 'half',
+    });
+    if (!upRes.ok) {
+      const txt = await upRes.text().catch(() => '');
+      return res.status(upRes.status).json({ error: txt || `Upstream staging upload failed (${upRes.status})` });
+    }
+    return res.json({ ok: true, provider: job.provider });
+  } catch (err) {
+    return res.status(err.status || 500).json({ error: err.message || 'Proxy staging upload failed' });
+  }
+});
+
 // Complete Tigris multipart upload before marking job STAGED
 router.post('/jobs/:id/multipart-complete', requireAuth, async (req, res) => {
   try {
@@ -645,6 +683,39 @@ router.post('/filebase/cache-init', requireAuth, async (req, res) => {
     return res.status(201).json({ objectKey, uploadUrl, fileId: cleanFileId, volumeKey });
   } catch (err) {
     return res.status(err.status || 500).json({ error: err.message || 'Filebase cache init failed' });
+  }
+});
+
+// Streaming encrypted proxy upload fallback for Filebase LRU cache when browser CORS blocks OPTIONS
+router.put('/filebase/proxy-upload', requireAuth, async (req, res) => {
+  try {
+    const fb = new FilebaseStorageProvider();
+    if (!fb.isConfigured()) {
+      return res.status(503).json({ error: 'Filebase is not configured', code: 'FILEBASE_NOT_CONFIGURED' });
+    }
+    const objectKey = String(req.query.objectKey || '');
+    const expectedPrefix = `cache/${req.session.userId}/`;
+    if (!objectKey.startsWith(expectedPrefix) || objectKey.includes('..')) {
+      return res.status(400).json({ error: 'Invalid Filebase objectKey' });
+    }
+    const uploadUrl = await fb.presignUpload({ objectKey, expiresSec: 900 });
+    const headers = { 'Content-Type': 'text/plain' };
+    if (req.headers['content-length']) {
+      headers['Content-Length'] = String(req.headers['content-length']);
+    }
+    const upRes = await fetch(uploadUrl, {
+      method: 'PUT',
+      headers,
+      body: req,
+      duplex: 'half',
+    });
+    if (!upRes.ok) {
+      const txt = await upRes.text().catch(() => '');
+      return res.status(upRes.status).json({ error: txt || `Filebase proxy upload failed (${upRes.status})` });
+    }
+    return res.json({ ok: true, objectKey });
+  } catch (err) {
+    return res.status(err.status || 500).json({ error: err.message || 'Filebase proxy upload failed' });
   }
 });
 

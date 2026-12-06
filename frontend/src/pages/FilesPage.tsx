@@ -549,13 +549,30 @@ export const FilesPage: React.FC<Props> = ({
           throw new Error('Missing staging upload URL from server');
         }
 
-        const putResp = await fetch(jobResp.uploadUrl, {
-          method: 'PUT',
-          headers: { 'Content-Type': 'text/plain' },
-          body: cipherBlob,
-        });
-        if (!putResp.ok) {
-          throw new Error(`Staging upload failed (${putResp.status})`);
+        let putOk = false;
+        let putStatus = 0;
+        try {
+          const putResp = await fetch(jobResp.uploadUrl, {
+            method: 'PUT',
+            headers: { 'Content-Type': 'text/plain' },
+            body: cipherBlob,
+          });
+          putOk = putResp.ok;
+          putStatus = putResp.status;
+        } catch {
+          // CORS preflight block (e.g. Filebase OPTIONS 403): fall back to streaming encrypted proxy
+          putOk = false;
+        }
+        if (!putOk) {
+          const proxyResp = await fetch(`/api/delivery/jobs/${encodeURIComponent(jobResp.job.id)}/proxy-upload`, {
+            method: 'PUT',
+            credentials: 'include',
+            headers: { 'Content-Type': 'text/plain' },
+            body: cipherBlob,
+          });
+          if (!proxyResp.ok) {
+            throw new Error(`Staging upload failed (${putStatus || proxyResp.status})`);
+          }
         }
         await apiFetch(`/api/delivery/jobs/${encodeURIComponent(jobResp.job.id)}/staged`, {
           method: 'POST',
@@ -575,12 +592,30 @@ export const FilesPage: React.FC<Props> = ({
               body: JSON.stringify({ deviceId, volumeKey, fileId, encryptedSize: totalCipherLen }),
             });
             if (fbInit.uploadUrl) {
-              const fbPut = await fetch(fbInit.uploadUrl, {
-                method: 'PUT',
-                headers: { 'Content-Type': 'text/plain' },
-                body: cipherBlob,
-              });
-              if (fbPut.ok) {
+              let fbOk = false;
+              try {
+                const fbPut = await fetch(fbInit.uploadUrl, {
+                  method: 'PUT',
+                  headers: { 'Content-Type': 'text/plain' },
+                  body: cipherBlob,
+                });
+                fbOk = fbPut.ok;
+              } catch {
+                fbOk = false;
+              }
+              if (!fbOk) {
+                const fbProxy = await fetch(
+                  `/api/delivery/filebase/proxy-upload?objectKey=${encodeURIComponent(fbInit.objectKey)}`,
+                  {
+                    method: 'PUT',
+                    credentials: 'include',
+                    headers: { 'Content-Type': 'text/plain' },
+                    body: cipherBlob,
+                  }
+                );
+                fbOk = fbProxy.ok;
+              }
+              if (fbOk) {
                 await apiFetch('/api/delivery/filebase/cache-complete', {
                   method: 'POST',
                   body: JSON.stringify({ deviceId, volumeKey, fileId, objectKey: fbInit.objectKey, encryptedSize: totalCipherLen }),

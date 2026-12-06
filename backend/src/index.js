@@ -35,6 +35,26 @@ export async function createAppServer() {
   app.set('trust proxy', config.trustProxy);
   app.use(compression());
 
+  const storageOrigins = new Set([
+    'https://fly.storage.tigris.dev',
+    'https://s3.dbbyte.com',
+    'https://s3.filebase.io',
+    'https://*.backblazeb2.com',
+  ]);
+  for (const ep of [
+    config.b2?.endpoint,
+    config.tigris?.endpoint,
+    config.dbbyte?.endpoint,
+    config.filebase?.endpoint,
+  ]) {
+    if (!ep) continue;
+    try {
+      storageOrigins.add(new URL(ep.startsWith('http') ? ep : `https://${ep}`).origin);
+    } catch {
+      // ignore malformed endpoint
+    }
+  }
+
   app.use(
     helmet({
       contentSecurityPolicy: {
@@ -44,7 +64,7 @@ export async function createAppServer() {
           styleSrc: ["'self'", "'unsafe-inline'"],
           imgSrc: ["'self'", 'data:', 'blob:'],
           mediaSrc: ["'self'", 'blob:'],
-          connectSrc: ["'self'", 'ws:', 'wss:'],
+          connectSrc: ["'self'", 'ws:', 'wss:', ...storageOrigins],
           objectSrc: ["'self'"],
           frameSrc: ["'self'", 'blob:'],
           frameAncestors: ["'self'"],

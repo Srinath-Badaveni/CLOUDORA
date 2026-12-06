@@ -697,7 +697,7 @@ object E2eeCrypto {
             passBytes.size,
             salt,
             opsLimit,
-            memLimit,
+            com.sun.jna.NativeLong(memLimit),
             PwHash.Alg.PWHASH_ALG_ARGON2ID13,
         )
         check(ok) { "Argon2id key derivation failed" }

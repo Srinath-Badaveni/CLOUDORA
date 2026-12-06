@@ -1719,23 +1719,27 @@ object CloudApiClient {
             .header("Cookie", cookie)
             .post(createJson.toString().toRequestBody("application/json".toMediaType()))
             .build()
-        val (jobId, uploadUrl, waitingReason) = http.newCall(createReq).execute().use { resp ->
+        val (jobId, uploadUrl, waitingReason, jobStatus) = http.newCall(createReq).execute().use { resp ->
             val j = JSONObject(resp.body?.string() ?: "{}")
             if (!resp.isSuccessful) throw IllegalStateException(j.optString("error", "Delivery init failed (${resp.code})"))
             val jobObj = j.optJSONObject("job") ?: JSONObject()
-            Triple(
+            listOf(
                 jobObj.optString("id", ""),
                 j.optString("uploadUrl", ""),
                 j.optString("reason", ""),
+                jobObj.optString("status", ""),
             )
         }
         if (uploadUrl.isBlank()) {
+            if (jobId.isNotBlank() && jobStatus in setOf("STAGED", "WAITING_FOR_AGENT", "AGENT_CONNECTED", "DELIVERING", "VERIFYING", "DELIVERED")) {
+                return@runCatching jobId
+            }
             throw IllegalStateException(waitingReason.ifBlank { "Staging storage unavailable; queued waiting for storage" })
         }
         val putReq = Request.Builder()
             .url(uploadUrl)
             .header("Connection", "close")
-            .put(cipherBytes.toRequestBody("application/octet-stream".toMediaType()))
+            .put(cipherBytes.toRequestBody("text/plain".toMediaType()))
             .build()
         withNetworkRetry(maxAttempts = 3) {
             streamHttp.newCall(putReq).execute().use { resp ->

@@ -1,6 +1,6 @@
 import React, { Suspense, lazy, useCallback, useEffect, useState } from 'react';
 import {
-  ArrowUpDown, ChevronLeft, ChevronRight, Clock, Download, FolderOpen, Home,
+  ArrowUpDown, ChevronLeft, ChevronRight, Clock, Cloud, Download, FolderOpen, Home,
   LayoutDashboard, Lock, LogOut, Moon, RefreshCw, Search, Settings, Share2, ShieldCheck,
   Smartphone, Sun, Upload, User as UserIcon, Wifi, WifiOff,
 } from 'lucide-react';
@@ -20,6 +20,7 @@ import { Device, FileEntry, TransferRecord, User } from './types';
 const DashboardPage = lazy(() => import('./pages/DashboardPage').then((m) => ({ default: m.DashboardPage })));
 const FilesPage = lazy(() => import('./pages/FilesPage').then((m) => ({ default: m.FilesPage })));
 const TransfersPage = lazy(() => import('./pages/TransfersPage').then((m) => ({ default: m.TransfersPage })));
+const CloudServicesPage = lazy(() => import('./pages/CloudServicesPage').then((m) => ({ default: m.CloudServicesPage })));
 const SharesPage = lazy(() => import('./pages/SharesPage').then((m) => ({ default: m.SharesPage })));
 const DevicesPage = lazy(() => import('./pages/DevicesPage').then((m) => ({ default: m.DevicesPage })));
 const SettingsPage = lazy(() => import('./pages/SettingsPage').then((m) => ({ default: m.SettingsPage })));
@@ -34,6 +35,7 @@ type Tab =
   | 'documents'
   | 'recent'
   | 'transfers'
+  | 'cloud'
   | 'shares'
   | 'devices'
   | 'settings'
@@ -49,6 +51,7 @@ const TAB_TITLES: Record<Tab, string> = {
   documents: 'Documents',
   recent: 'Recent Files',
   transfers: 'Upload Manager',
+  cloud: 'Cloud Services',
   shares: 'Shared Files',
   devices: 'Device Management',
   settings: 'Settings',
@@ -313,6 +316,7 @@ const AppAuthed: React.FC<AppAuthedProps> = ({
     { id: 'files', label: 'My Files', icon: <FolderOpen size={18} strokeWidth={1.75} /> },
     { id: 'recent', label: 'Recent', icon: <Clock size={18} strokeWidth={1.75} /> },
     { id: 'transfers', label: 'Uploads', icon: <ArrowUpDown size={18} strokeWidth={1.75} /> },
+    { id: 'cloud', label: 'Cloud Services', icon: <Cloud size={18} strokeWidth={1.75} /> },
     { id: 'shares', label: 'Shared', icon: <Share2 size={18} strokeWidth={1.75} /> },
     { id: 'devices', label: 'Devices', icon: <Smartphone size={18} strokeWidth={1.75} /> },
     { id: 'settings', label: 'Settings', icon: <Settings size={18} strokeWidth={1.75} /> },
@@ -646,6 +650,7 @@ const AppAuthed: React.FC<AppAuthedProps> = ({
             )}
 
             {tab === 'transfers' && <TransfersPage transfers={transfers} onReload={loadData} />}
+            {tab === 'cloud' && <CloudServicesPage devices={devices} onReload={loadData} />}
             {tab === 'shares' && <SharesPage />}
             {tab === 'devices' && <DevicesPage devices={devices} onReload={loadData} />}
             {tab === 'settings' && (
@@ -669,6 +674,7 @@ const AppAuthed: React.FC<AppAuthedProps> = ({
           { id: 'dashboard' as Tab, label: 'Home', icon: <Home size={19} strokeWidth={1.75} /> },
           { id: 'files' as Tab, label: 'Files', icon: <FolderOpen size={19} strokeWidth={1.75} /> },
           { id: 'transfers' as Tab, label: 'Uploads', icon: <ArrowUpDown size={19} strokeWidth={1.75} /> },
+          { id: 'cloud' as Tab, label: 'Cloud', icon: <Cloud size={19} strokeWidth={1.75} /> },
           { id: 'shares' as Tab, label: 'Shared', icon: <Share2 size={19} strokeWidth={1.75} /> },
           { id: 'profile' as Tab, label: 'Profile', icon: <UserIcon size={19} strokeWidth={1.75} /> },
         ].map((item) => {

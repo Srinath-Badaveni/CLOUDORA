@@ -101,6 +101,17 @@ export async function getStagingUsageSummary() {
   const filebaseLruBytes = fbCachedDocs.reduce((sum, d) => sum + Number(d.filebase_size || d.size || 0), 0);
   const filebaseTotalBytes = filebaseStagingBytes + filebaseLruBytes;
 
+  const b2CachedDocs = await cacheCol
+    .find({ $or: [{ storage_backend: 'b2' }, { b2_head_key: { $exists: true, $ne: '' } }] })
+    .toArray();
+  const b2ActiveBytes = b2CachedDocs.reduce(
+    (sum, d) => sum + (d.storage_backend === 'b2' ? Number(d.size || 0) : 0) + Number(d.b2_head_size || 0),
+    0
+  );
+  const b2HeadTailCount = b2CachedDocs.filter((d) => Boolean(d.b2_head_key)).length;
+  const b2FullCount = b2CachedDocs.filter((d) => d.storage_backend === 'b2').length;
+  const totalIndexedFiles = await cacheCol.countDocuments({});
+
   const m = currentMonth();
   const tigrisReq = (await usageCol.findOne({ id: `tigris:${m}` })) || { class_a_requests: 0, class_b_requests: 0 };
   const dbbyteReq = (await usageCol.findOne({ id: `dbbyte:${m}` })) || { class_a_requests: 0, class_b_requests: 0 };
@@ -124,9 +135,26 @@ export async function getStagingUsageSummary() {
     warnings.push('Tigris Class B requests approaching monthly free limit');
   }
 
+  const tigrisConfigured = new TigrisStorageProvider().isConfigured();
+  const dbbyteConfigured = new DbbyteStorageProvider().isConfigured();
+  const filebaseConfigured = new FilebaseStorageProvider().isConfigured();
+  const b2Configured = new BackblazeB2EmergencyProvider().isConfigured();
+  const b2Budget = config.b2.maxQuotaBytes;
+
+  let nextOfflineProvider = null;
+  if (tigrisConfigured && tigrisActiveBytes < tigrisBudget) {
+    nextOfflineProvider = 'tigris';
+  } else if (dbbyteConfigured && dbbyteActiveBytes < dbbyteBudget) {
+    nextOfflineProvider = 'dbbyte';
+  } else if (filebaseConfigured) {
+    nextOfflineProvider = 'filebase';
+  } else if (config.staging.enableB2OfflineSharingFallback && b2Configured) {
+    nextOfflineProvider = 'b2_emergency';
+  }
+
   return {
     tigris: {
-      configured: new TigrisStorageProvider().isConfigured(),
+      configured: tigrisConfigured,
       activeBytes: tigrisActiveBytes,
       activeJobs: tigrisActiveCount,
       budgetBytes: tigrisBudget,
@@ -137,7 +165,7 @@ export async function getStagingUsageSummary() {
       classBLimit,
     },
     dbbyte: {
-      configured: new DbbyteStorageProvider().isConfigured(),
+      configured: dbbyteConfigured,
       activeBytes: dbbyteActiveBytes,
       activeJobs: dbbyteActiveCount,
       budgetBytes: dbbyteBudget,
@@ -148,7 +176,7 @@ export async function getStagingUsageSummary() {
       classBLimit: config.dbbyte.classBMonthlyLimit,
     },
     filebase: {
-      configured: new FilebaseStorageProvider().isConfigured(),
+      configured: filebaseConfigured,
       activeBytes: filebaseTotalBytes,
       cachedObjects: fbCachedDocs.length,
       activeJobs: filebaseStagingCount,
@@ -157,14 +185,27 @@ export async function getStagingUsageSummary() {
       classARequests: filebaseReq.class_a_requests || 0,
       classBRequests: filebaseReq.class_b_requests || 0,
     },
+    b2: {
+      configured: b2Configured,
+      activeBytes: b2ActiveBytes,
+      headTailCount: b2HeadTailCount,
+      fullObjectCount: b2FullCount,
+      budgetBytes: b2Budget,
+      remainingBytes: Math.max(0, b2Budget - b2ActiveBytes),
+    },
     b2EmergencyFallback: {
       enabled: config.staging.enableB2OfflineSharingFallback,
-      configured: new BackblazeB2EmergencyProvider().isConfigured(),
+      configured: b2Configured,
       activeBytes: b2EmergencyActiveBytes,
       activeJobs: b2EmergencyActiveCount,
       dailyEgressBudgetBytes: config.staging.b2EmergencyDailyEgressBudgetBytes,
       classARequests: b2Req.class_a_requests || 0,
       classBRequests: b2Req.class_b_requests || 0,
+    },
+    routing: {
+      nextOfflineProvider,
+      totalIndexedFiles,
+      month: m,
     },
     warnings,
   };

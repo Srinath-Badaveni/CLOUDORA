@@ -502,9 +502,16 @@ export const FilesPage: React.FC<Props> = ({
           idx += 1;
           if (plainBufAll.length === 0) break;
         }
-        const cipherBlob = new Blob(cipherParts as BlobPart[], { type: 'application/octet-stream' });
+        const cipherBlob = new Blob(cipherParts as BlobPart[], { type: 'text/plain' });
 
-        const jobResp = await apiFetch<{ job: { id: string }; provider: string; uploadUrl: string }>(
+        const jobResp = await apiFetch<{
+          job: { id: string; status?: string };
+          provider?: string;
+          uploadUrl?: string;
+          waiting?: boolean;
+          reason?: string;
+          deduplicated?: boolean;
+        }>(
           '/api/delivery/jobs',
           {
             method: 'POST',
@@ -529,9 +536,22 @@ export const FilesPage: React.FC<Props> = ({
         );
         updateJob(job.id, { offset: Math.floor(job.file.size * 0.5), transferId: jobResp.job.id });
 
+        if (jobResp.waiting) {
+          throw new Error(jobResp.reason || 'Staging storage unavailable (queued as WAITING_FOR_STORAGE)');
+        }
+        if (jobResp.deduplicated && !jobResp.uploadUrl) {
+          updateJob(job.id, { status: 'completed', offset: job.file.size, error: undefined });
+          showToast(`${job.file.name} already staged for delivery`, 'info');
+          loadFiles();
+          return;
+        }
+        if (!jobResp.uploadUrl) {
+          throw new Error('Missing staging upload URL from server');
+        }
+
         const putResp = await fetch(jobResp.uploadUrl, {
           method: 'PUT',
-          headers: { 'Content-Type': 'application/octet-stream' },
+          headers: { 'Content-Type': 'text/plain' },
           body: cipherBlob,
         });
         if (!putResp.ok) {
@@ -557,7 +577,7 @@ export const FilesPage: React.FC<Props> = ({
             if (fbInit.uploadUrl) {
               const fbPut = await fetch(fbInit.uploadUrl, {
                 method: 'PUT',
-                headers: { 'Content-Type': 'application/octet-stream' },
+                headers: { 'Content-Type': 'text/plain' },
                 body: cipherBlob,
               });
               if (fbPut.ok) {

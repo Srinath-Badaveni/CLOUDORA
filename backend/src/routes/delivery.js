@@ -195,10 +195,37 @@ router.post('/jobs', requireAuth, async (req, res) => {
     const idemKey = String(idempotencyKey || `${destDeviceId}:${volumeKey}:${fileId}`);
     const existing = await jobsCol.findOne({ user_id: req.session.userId, idempotency_key: idemKey });
     if (existing) {
-      return res.status(200).json({
-        deduplicated: true,
-        job: existing,
-      });
+      const retryableFailed = new Set([
+        'WAITING_FOR_STORAGE',
+        'FAILED_RETRYABLE',
+        'FAILED_PERMANENT',
+        'EXPIRED',
+      ]);
+      if (retryableFailed.has(existing.status)) {
+        // Clear stale failed/waiting job so re-upload re-evaluates live storage & issues a fresh uploadUrl
+        await jobsCol.deleteOne({ id: existing.id });
+      } else {
+        let retryUploadUrl = '';
+        if (
+          (existing.status === 'UPLOADING_TO_STAGING' || existing.status === 'WAITING_UPLOAD') &&
+          existing.provider &&
+          existing.object_key
+        ) {
+          const prov = getProvider(existing.provider);
+          if (prov && prov.isConfigured()) {
+            retryUploadUrl = await prov.presignUpload({
+              objectKey: existing.object_key,
+              expiresSec: 1800,
+              contentLength: Number(existing.encrypted_size || 0),
+            });
+          }
+        }
+        return res.status(200).json({
+          deduplicated: true,
+          job: existing,
+          ...(retryUploadUrl ? { uploadUrl: retryUploadUrl, provider: existing.provider } : {}),
+        });
+      }
     }
 
     const destOnline = isDeviceConnected(String(destDeviceId));

@@ -1853,17 +1853,19 @@ object CloudApiClient {
             val o = jobsArr.getJSONObject(idx)
             CloudJobItem(
                 id = o.optString("id", ""),
-                provider = o.optString("provider", ""),
+                provider = if (o.isNull("provider")) "" else o.optString("provider", ""),
                 status = o.optString("status", ""),
                 encryptedSize = o.optLong("encrypted_size", 0L),
                 destDeviceId = o.optString("dest_device_id", ""),
-                lastError = o.optString("last_error", ""),
+                lastError = if (o.isNull("last_error")) "" else o.optString("last_error", ""),
             )
         }
 
         val fbArr = fbJson.optJSONArray("items") ?: JSONArray()
         val fbItems = (0 until fbArr.length()).map { idx ->
             val o = fbArr.getJSONObject(idx)
+            val rawObjKey = if (o.isNull("objectKey")) "" else o.optString("objectKey", "")
+            val rawLastAcc = if (o.isNull("lastAccessedAt")) "" else o.optString("lastAccessedAt", "")
             FilebasePinItem(
                 id = o.optString("id", ""),
                 deviceId = o.optString("deviceId", ""),
@@ -1871,8 +1873,8 @@ object CloudApiClient {
                 fileId = o.optString("fileId", ""),
                 name = o.optString("name", o.optString("fileId", "")),
                 size = o.optLong("size", 0L),
-                objectKey = o.optString("objectKey", ""),
-                lastAccessedAt = o.optString("lastAccessedAt", ""),
+                objectKey = if (rawObjKey == "null") "" else rawObjKey,
+                lastAccessedAt = if (rawLastAcc == "null") "" else rawLastAcc,
                 pinRequested = o.optBoolean("pinRequested", false),
             )
         }

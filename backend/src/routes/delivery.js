@@ -800,10 +800,11 @@ router.get('/filebase/cached', requireAuthOrAgentDevice, async (req, res) => {
         fileId: d.entry_id || d.id,
         name: d.name || d.path || d.entry_id || d.id,
         size: Number(d.filebase_size || d.size || 0),
-        objectKey: d.filebase_object_key || null,
-        lastAccessedAt: d.filebase_last_accessed_at || null,
+        objectKey: d.filebase_object_key || '',
+        state: d.filebase_object_key ? 'cached' : 'pending',
+        lastAccessedAt: d.filebase_last_accessed_at || '',
         pinRequested: Boolean(d.filebase_pin_requested),
-        pinRequestedAt: d.filebase_pin_requested_at || null,
+        pinRequestedAt: d.filebase_pin_requested_at || '',
       })),
     });
   } catch (err) {

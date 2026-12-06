@@ -534,7 +534,7 @@ router.get('/download', requireAuth, async (req, res) => {
     }
   }
 
-  if (!isDeviceConnected(deviceId) && fileId) {
+  if (fileId) {
     const getStagedProvider = (name) => {
       if (name === 'tigris') return new TigrisStorageProvider();
       if (name === 'dbbyte') return new DbbyteStorageProvider();
@@ -575,46 +575,48 @@ router.get('/download', requireAuth, async (req, res) => {
             return;
           }
         } catch {
-          // Fall through to Filebase LRU cache / device offline handling
+          // Fall through to Filebase LRU cache / Agent stream
         }
       }
     }
 
-    // Long-term Filebase LRU cache fallback when Agent is offline
-    const cacheCol = await col('file_metadata_cache');
-    const fbDoc = await cacheCol.findOne({
-      device_id: deviceId,
-      volume_key: volumeKey,
-      entry_id: fileId,
-      filebase_object_key: { $exists: true, $ne: '' },
-    });
-    const fb = new FilebaseStorageProvider();
-    if (fbDoc?.filebase_object_key && fb.isConfigured()) {
-      try {
-        await cacheCol.updateOne({ id: fbDoc.id }, { $set: { filebase_last_accessed_at: new Date() } });
-        const fbUrl = await fb.presignDownload({ objectKey: fbDoc.filebase_object_key, expiresSec: 600 });
-        const fbResp = await fetch(fbUrl);
-        if (fbResp.ok && fbResp.body) {
-          res.setHeader('Content-Type', 'application/octet-stream');
-          res.setHeader('Cache-Control', 'no-store');
-          const cLen = fbResp.headers.get('content-length');
-          if (cLen) res.setHeader('Content-Length', cLen);
-          res.setHeader('X-Cloudora-E2EE', fbDoc.encryption_version || 'e2ee-v2');
-          res.setHeader('X-Cloudora-File-Id', fbDoc.entry_id || fileId);
-          res.setHeader('X-Cloudora-Wrapped-Fek', fbDoc.wrapped_fek || '');
-          res.setHeader('X-Cloudora-Stream-Header', fbDoc.stream_header || '');
-          res.setHeader('X-Cloudora-Key-Version', String(fbDoc.key_version || 1));
-          const reader = fbResp.body.getReader();
-          while (true) {
-            const { done, value } = await reader.read();
-            if (done) break;
-            if (value) res.write(Buffer.from(value));
+    if (!isDeviceConnected(deviceId)) {
+      // Long-term Filebase LRU cache fallback when Agent is offline
+      const cacheCol = await col('file_metadata_cache');
+      const fbDoc = await cacheCol.findOne({
+        device_id: deviceId,
+        volume_key: volumeKey,
+        entry_id: fileId,
+        filebase_object_key: { $exists: true, $ne: '' },
+      });
+      const fb = new FilebaseStorageProvider();
+      if (fbDoc?.filebase_object_key && fb.isConfigured()) {
+        try {
+          await cacheCol.updateOne({ id: fbDoc.id }, { $set: { filebase_last_accessed_at: new Date() } });
+          const fbUrl = await fb.presignDownload({ objectKey: fbDoc.filebase_object_key, expiresSec: 600 });
+          const fbResp = await fetch(fbUrl);
+          if (fbResp.ok && fbResp.body) {
+            res.setHeader('Content-Type', 'application/octet-stream');
+            res.setHeader('Cache-Control', 'no-store');
+            const cLen = fbResp.headers.get('content-length');
+            if (cLen) res.setHeader('Content-Length', cLen);
+            res.setHeader('X-Cloudora-E2EE', fbDoc.encryption_version || 'e2ee-v2');
+            res.setHeader('X-Cloudora-File-Id', fbDoc.entry_id || fileId);
+            res.setHeader('X-Cloudora-Wrapped-Fek', fbDoc.wrapped_fek || '');
+            res.setHeader('X-Cloudora-Stream-Header', fbDoc.stream_header || '');
+            res.setHeader('X-Cloudora-Key-Version', String(fbDoc.key_version || 1));
+            const reader = fbResp.body.getReader();
+            while (true) {
+              const { done, value } = await reader.read();
+              if (done) break;
+              if (value) res.write(Buffer.from(value));
+            }
+            res.end();
+            return;
           }
-          res.end();
-          return;
+        } catch {
+          // Fall through to standard device offline handling
         }
-      } catch {
-        // Fall through to standard device offline handling
       }
     }
   }

@@ -24,13 +24,16 @@ function currentMonth() {
 export async function getPrimaryStagingProvider() {
   const usageCol = await col('storage_provider_usage');
   const doc = await usageCol.findOne({ id: 'routing:config' });
-  return doc?.primary_staging_provider === 'dbbyte' ? 'dbbyte' : 'tigris';
+  const p = doc?.primary_staging_provider;
+  if (p === 'dbbyte' || p === 'filebase') return p;
+  return 'tigris';
 }
 
 export async function setPrimaryStagingProvider(provider) {
-  const normalized = provider === 'dbbyte' ? 'dbbyte' : provider === 'tigris' ? 'tigris' : null;
+  const normalized =
+    provider === 'dbbyte' || provider === 'filebase' || provider === 'tigris' ? provider : null;
   if (!normalized) {
-    throw new Error('primaryProvider must be "tigris" or "dbbyte"');
+    throw new Error('primaryProvider must be "tigris", "dbbyte", or "filebase"');
   }
   const usageCol = await col('storage_provider_usage');
   await usageCol.updateOne(
@@ -162,23 +165,22 @@ export async function getStagingUsageSummary() {
   const b2Budget = config.b2.maxQuotaBytes;
 
   const primaryProvider = await getPrimaryStagingProvider();
-  const firstTier = primaryProvider;
-  const secondTier = primaryProvider === 'tigris' ? 'dbbyte' : 'tigris';
+  const tierOrder =
+    primaryProvider === 'dbbyte'
+      ? ['dbbyte', 'tigris', 'filebase']
+      : primaryProvider === 'filebase'
+      ? ['filebase', 'tigris', 'dbbyte']
+      : ['tigris', 'dbbyte', 'filebase'];
 
   const hasCapacity = (name) => {
     if (name === 'tigris') return tigrisConfigured && tigrisActiveBytes < tigrisBudget;
     if (name === 'dbbyte') return dbbyteConfigured && dbbyteActiveBytes < dbbyteBudget;
+    if (name === 'filebase') return filebaseConfigured && filebaseTotalBytes < filebaseBudget;
     return false;
   };
 
-  let nextOfflineProvider = null;
-  if (hasCapacity(firstTier)) {
-    nextOfflineProvider = firstTier;
-  } else if (hasCapacity(secondTier)) {
-    nextOfflineProvider = secondTier;
-  } else if (filebaseConfigured) {
-    nextOfflineProvider = 'filebase';
-  } else if (config.staging.enableB2OfflineSharingFallback && b2Configured) {
+  let nextOfflineProvider = tierOrder.find((name) => hasCapacity(name)) || null;
+  if (!nextOfflineProvider && config.staging.enableB2OfflineSharingFallback && b2Configured) {
     nextOfflineProvider = 'b2_emergency';
   }
 
@@ -208,6 +210,8 @@ export async function getStagingUsageSummary() {
     filebase: {
       configured: filebaseConfigured,
       activeBytes: filebaseTotalBytes,
+      lruBytes: filebaseLruBytes,
+      stagingBytes: filebaseStagingBytes,
       cachedObjects: fbCachedDocs.length,
       activeJobs: filebaseStagingCount,
       budgetBytes: filebaseBudget,
@@ -261,7 +265,20 @@ export async function selectStagingProvider({
   const b2Emergency = new BackblazeB2EmergencyProvider();
   const summary = await getStagingUsageSummary();
 
-  const primary = summary.routing?.primaryProvider === 'dbbyte' ? 'dbbyte' : 'tigris';
+  const rawPrimary = summary.routing?.primaryProvider || 'tigris';
+
+  if (rawPrimary === 'filebase') {
+    if (filebase.isConfigured() && size <= summary.filebase.budgetBytes && size <= summary.filebase.remainingBytes) {
+      return {
+        ok: true,
+        providerName: 'filebase',
+        provider: filebase,
+        reason: 'Primary Filebase staging selected (saving Tigris/DBByte limits)',
+      };
+    }
+  }
+
+  const primary = rawPrimary === 'dbbyte' ? 'dbbyte' : 'tigris';
   const secondary = primary === 'tigris' ? 'dbbyte' : 'tigris';
   const providers = { tigris, dbbyte };
   const labels = { tigris: 'Tigris', dbbyte: 'DBByte' };

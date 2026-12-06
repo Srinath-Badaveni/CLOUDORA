@@ -105,12 +105,12 @@ router.get('/usage', requireAuth, async (_req, res) => {
   }
 });
 
-// Switch Primary Tier 1 staging provider between Tigris and DBByte anytime
+// Switch Primary Tier 1 staging provider between Tigris, DBByte, and Filebase anytime
 router.post('/routing/primary', requireAuth, async (req, res) => {
   try {
     const { primaryProvider } = req.body || {};
-    if (primaryProvider !== 'tigris' && primaryProvider !== 'dbbyte') {
-      return res.status(400).json({ error: 'primaryProvider must be "tigris" or "dbbyte"' });
+    if (primaryProvider !== 'tigris' && primaryProvider !== 'dbbyte' && primaryProvider !== 'filebase') {
+      return res.status(400).json({ error: 'primaryProvider must be "tigris", "dbbyte", or "filebase"' });
     }
     const active = await setPrimaryStagingProvider(primaryProvider);
     const summary = await getStagingUsageSummary();

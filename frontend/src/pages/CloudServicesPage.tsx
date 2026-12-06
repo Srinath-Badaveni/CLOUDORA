@@ -54,6 +54,8 @@ interface UsageSummary {
   filebase: {
     configured: boolean;
     activeBytes: number;
+    lruBytes?: number;
+    stagingBytes?: number;
     cachedObjects: number;
     activeJobs: number;
     budgetBytes: number;
@@ -79,7 +81,7 @@ interface UsageSummary {
     classBRequests: number;
   };
   routing?: {
-    primaryProvider?: 'tigris' | 'dbbyte';
+    primaryProvider?: 'tigris' | 'dbbyte' | 'filebase';
     nextOfflineProvider: string | null;
     totalIndexedFiles: number;
     month: string;
@@ -214,17 +216,20 @@ export const CloudServicesPage: React.FC<Props> = ({ devices, onReload }) => {
     }
   };
 
-  const handleSwitchPrimary = async (primaryProvider: 'tigris' | 'dbbyte') => {
+  const handleSwitchPrimary = async (primaryProvider: 'tigris' | 'dbbyte' | 'filebase') => {
     setSwitchingPrimary(true);
     try {
       await apiFetch('/api/delivery/routing/primary', {
         method: 'POST',
         body: JSON.stringify({ primaryProvider }),
       });
-      showToast(
-        `Switched Primary (Tier 1) staging to ${primaryProvider === 'dbbyte' ? 'DBByte' : 'Tigris'}`,
-        'ok'
-      );
+      const label =
+        primaryProvider === 'dbbyte'
+          ? 'DBByte'
+          : primaryProvider === 'filebase'
+            ? 'Filebase'
+            : 'Tigris';
+      showToast(`Switched Primary (Tier 1) staging to ${label}`, 'ok');
       await loadCloudState(true);
     } catch (err: any) {
       showToast(err?.message || 'Failed to switch primary provider', 'danger');
@@ -237,8 +242,18 @@ export const CloudServicesPage: React.FC<Props> = ({ devices, onReload }) => {
   const activeJobs = jobs.filter(
     (j) => !['COMPLETED', 'CLEANED_UP', 'FAILED_PERMANENT', 'EXPIRED'].includes(j.status)
   );
-  const primaryProvider = usage?.routing?.primaryProvider === 'dbbyte' ? 'dbbyte' : 'tigris';
-  const secondaryProvider = primaryProvider === 'tigris' ? 'dbbyte' : 'tigris';
+  const primaryProvider: 'tigris' | 'dbbyte' | 'filebase' =
+    usage?.routing?.primaryProvider === 'dbbyte'
+      ? 'dbbyte'
+      : usage?.routing?.primaryProvider === 'filebase'
+        ? 'filebase'
+        : 'tigris';
+  const tierOrder: ('tigris' | 'dbbyte' | 'filebase')[] =
+    primaryProvider === 'dbbyte'
+      ? ['dbbyte', 'tigris', 'filebase']
+      : primaryProvider === 'filebase'
+        ? ['filebase', 'tigris', 'dbbyte']
+        : ['tigris', 'dbbyte', 'filebase'];
   const nextProviderKey = usage?.routing?.nextOfflineProvider || null;
   const nextProviderLabel = nextProviderKey ? PROVIDER_LABELS[nextProviderKey] || nextProviderKey : 'None available';
 
@@ -386,7 +401,7 @@ export const CloudServicesPage: React.FC<Props> = ({ devices, onReload }) => {
               <Activity size={16} />
               <span>{nextProviderLabel}</span>
             </div>
-            <div style={{ display: 'flex', gap: 6, marginTop: 8 }}>
+            <div style={{ display: 'flex', flexWrap: 'wrap', gap: 6, marginTop: 8 }}>
               <Button
                 variant={primaryProvider === 'tigris' ? 'primary' : 'secondary'}
                 size="sm"
@@ -402,6 +417,14 @@ export const CloudServicesPage: React.FC<Props> = ({ devices, onReload }) => {
                 onClick={() => handleSwitchPrimary('dbbyte')}
               >
                 DBByte Primary
+              </Button>
+              <Button
+                variant={primaryProvider === 'filebase' ? 'primary' : 'secondary'}
+                size="sm"
+                disabled={switchingPrimary || !usage?.filebase.configured}
+                onClick={() => handleSwitchPrimary('filebase')}
+              >
+                Filebase Primary
               </Button>
             </div>
           </div>
@@ -440,44 +463,27 @@ export const CloudServicesPage: React.FC<Props> = ({ devices, onReload }) => {
           <StatusPill tone={onlineDevices.length > 0 ? 'ok' : 'accent'}>
             1. Online Agent Direct
           </StatusPill>
-          <ArrowRight size={14} style={{ color: 'var(--muted)' }} />
-          <StatusPill
-            tone={
-              nextProviderKey === primaryProvider
-                ? 'accent'
-                : usage?.[primaryProvider].configured
-                  ? 'ok'
-                  : 'warn'
-            }
-          >
-            2. {primaryProvider === 'tigris' ? 'Tigris' : 'DBByte'} Primary (
-            {formatBytes(usage?.[primaryProvider].remainingBytes || 0)} left)
-          </StatusPill>
-          <ArrowRight size={14} style={{ color: 'var(--muted)' }} />
-          <StatusPill
-            tone={
-              nextProviderKey === secondaryProvider
-                ? 'accent'
-                : usage?.[secondaryProvider].configured
-                  ? 'ok'
-                  : 'warn'
-            }
-          >
-            3. {secondaryProvider === 'tigris' ? 'Tigris' : 'DBByte'} Overflow (
-            {formatBytes(usage?.[secondaryProvider].remainingBytes || 0)} left)
-          </StatusPill>
-          <ArrowRight size={14} style={{ color: 'var(--muted)' }} />
-          <StatusPill
-            tone={
-              nextProviderKey === 'filebase'
-                ? 'accent'
-                : usage?.filebase.configured
-                  ? 'ok'
-                  : 'warn'
-            }
-          >
-            4. Filebase LRU ({formatBytes(usage?.filebase.remainingBytes || 0)} left)
-          </StatusPill>
+          {tierOrder.map((tier, idx) => {
+            const label = tier === 'tigris' ? 'Tigris' : tier === 'dbbyte' ? 'DBByte' : 'Filebase LRU';
+            const role = idx === 0 ? 'Primary' : idx === 1 ? 'Overflow' : 'Tier 3';
+            const tierCfg = usage?.[tier];
+            return (
+              <React.Fragment key={tier}>
+                <ArrowRight size={14} style={{ color: 'var(--muted)' }} />
+                <StatusPill
+                  tone={
+                    nextProviderKey === tier
+                      ? 'accent'
+                      : tierCfg?.configured
+                        ? 'ok'
+                        : 'warn'
+                  }
+                >
+                  {idx + 2}. {label} ({role}: {formatBytes(tierCfg?.remainingBytes || 0)} left)
+                </StatusPill>
+              </React.Fragment>
+            );
+          })}
           <ArrowRight size={14} style={{ color: 'var(--muted)' }} />
           <StatusPill
             tone={usage?.b2EmergencyFallback.enabled ? 'warn' : 'ok'}
@@ -648,7 +654,7 @@ export const CloudServicesPage: React.FC<Props> = ({ devices, onReload }) => {
           <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginBottom: 10 }}>
             <div style={{ display: 'flex', alignItems: 'center', gap: 8, fontWeight: 700 }}>
               <Layers size={18} />
-              <span>Filebase (Tier 3 LRU)</span>
+              <span>Filebase ({primaryProvider === 'filebase' ? 'Tier 1 Primary' : 'Tier 3 LRU'})</span>
             </div>
             <StatusPill
               tone={
@@ -700,6 +706,12 @@ export const CloudServicesPage: React.FC<Props> = ({ devices, onReload }) => {
               fontSize: 'var(--text-xs)',
             }}
           >
+            <div style={{ display: 'flex', justifyContent: 'space-between' }}>
+              <span style={{ color: 'var(--muted)' }}>LRU Cache / Staging</span>
+              <span>
+                {formatBytes(usage?.filebase.lruBytes || 0)} / {formatBytes(usage?.filebase.stagingBytes || 0)}
+              </span>
+            </div>
             <div style={{ display: 'flex', justifyContent: 'space-between' }}>
               <span style={{ color: 'var(--muted)' }}>Class A Requests</span>
               <span>{(usage?.filebase.classARequests || 0).toLocaleString()}</span>
@@ -857,10 +869,17 @@ export const CloudServicesPage: React.FC<Props> = ({ devices, onReload }) => {
               <tbody>
                 {fbItems.map((item) => (
                   <tr key={item.id} style={{ borderBottom: '1px solid var(--border)' }}>
-                    <td style={{ padding: '8px 10px', fontWeight: 600 }}>{item.name}</td>
+                    <td style={{ padding: '8px 10px', fontWeight: 600 }}>
+                      <div>{item.name}</div>
+                      {item.objectKey && (
+                        <div style={{ fontFamily: 'monospace', fontSize: 'var(--text-xs)', color: 'var(--muted)' }}>
+                          {item.objectKey}
+                        </div>
+                      )}
+                    </td>
                     <td style={{ padding: '8px 10px' }}>
                       <StatusPill tone={item.objectKey ? 'ok' : 'warn'}>
-                        {item.objectKey ? 'Cached in Filebase' : 'Pending Agent Sync'}
+                        {item.objectKey ? 'Verified in Filebase' : 'Pending Agent Sync'}
                       </StatusPill>
                     </td>
                     <td style={{ padding: '8px 10px' }}>{formatBytes(item.size || 0)}</td>

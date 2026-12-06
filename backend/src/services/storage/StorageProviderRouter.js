@@ -21,6 +21,26 @@ function currentMonth() {
   return `${d.getUTCFullYear()}-${String(d.getUTCMonth() + 1).padStart(2, '0')}`;
 }
 
+export async function getPrimaryStagingProvider() {
+  const usageCol = await col('storage_provider_usage');
+  const doc = await usageCol.findOne({ id: 'routing:config' });
+  return doc?.primary_staging_provider === 'dbbyte' ? 'dbbyte' : 'tigris';
+}
+
+export async function setPrimaryStagingProvider(provider) {
+  const normalized = provider === 'dbbyte' ? 'dbbyte' : provider === 'tigris' ? 'tigris' : null;
+  if (!normalized) {
+    throw new Error('primaryProvider must be "tigris" or "dbbyte"');
+  }
+  const usageCol = await col('storage_provider_usage');
+  await usageCol.updateOne(
+    { id: 'routing:config' },
+    { $set: { id: 'routing:config', primary_staging_provider: normalized, updated_at: new Date() } },
+    { upsert: true }
+  );
+  return normalized;
+}
+
 /**
  * Evicts the least-recently-used (LRU) long-term cached objects from Filebase
  * until `usedBytes + bytesNeeded <= config.filebase.maxQuotaBytes`.
@@ -141,11 +161,21 @@ export async function getStagingUsageSummary() {
   const b2Configured = new BackblazeB2EmergencyProvider().isConfigured();
   const b2Budget = config.b2.maxQuotaBytes;
 
+  const primaryProvider = await getPrimaryStagingProvider();
+  const firstTier = primaryProvider;
+  const secondTier = primaryProvider === 'tigris' ? 'dbbyte' : 'tigris';
+
+  const hasCapacity = (name) => {
+    if (name === 'tigris') return tigrisConfigured && tigrisActiveBytes < tigrisBudget;
+    if (name === 'dbbyte') return dbbyteConfigured && dbbyteActiveBytes < dbbyteBudget;
+    return false;
+  };
+
   let nextOfflineProvider = null;
-  if (tigrisConfigured && tigrisActiveBytes < tigrisBudget) {
-    nextOfflineProvider = 'tigris';
-  } else if (dbbyteConfigured && dbbyteActiveBytes < dbbyteBudget) {
-    nextOfflineProvider = 'dbbyte';
+  if (hasCapacity(firstTier)) {
+    nextOfflineProvider = firstTier;
+  } else if (hasCapacity(secondTier)) {
+    nextOfflineProvider = secondTier;
   } else if (filebaseConfigured) {
     nextOfflineProvider = 'filebase';
   } else if (config.staging.enableB2OfflineSharingFallback && b2Configured) {
@@ -203,6 +233,7 @@ export async function getStagingUsageSummary() {
       classBRequests: b2Req.class_b_requests || 0,
     },
     routing: {
+      primaryProvider,
       nextOfflineProvider,
       totalIndexedFiles,
       month: m,
@@ -230,46 +261,53 @@ export async function selectStagingProvider({
   const b2Emergency = new BackblazeB2EmergencyProvider();
   const summary = await getStagingUsageSummary();
 
-  // 1. Tigris primary temporary staging
-  const exceedsTotalTigrisBudget = size > summary.tigris.budgetBytes;
-  const fitsRemainingTigris = size <= summary.tigris.remainingBytes;
-  const withinTigrisRequests =
-    summary.tigris.classARequests < summary.tigris.classALimit &&
-    summary.tigris.classBRequests < summary.tigris.classBLimit;
+  const primary = summary.routing?.primaryProvider === 'dbbyte' ? 'dbbyte' : 'tigris';
+  const secondary = primary === 'tigris' ? 'dbbyte' : 'tigris';
+  const providers = { tigris, dbbyte };
+  const labels = { tigris: 'Tigris', dbbyte: 'DBByte' };
 
-  if (tigris.isConfigured() && !exceedsTotalTigrisBudget && fitsRemainingTigris && withinTigrisRequests) {
+  const evalCandidate = (name) => {
+    const inst = providers[name];
+    const stats = summary[name];
+    const exceedsBudget = size > stats.budgetBytes;
+    const fitsRemaining = size <= stats.remainingBytes;
+    const withinRequests = stats.classARequests < stats.classALimit && stats.classBRequests < stats.classBLimit;
+    const ok = inst.isConfigured() && !exceedsBudget && fitsRemaining && withinRequests;
+    const reason = !inst.isConfigured()
+      ? `${labels[name]} is not configured`
+      : exceedsBudget
+      ? `File exceeds ${labels[name]} free storage allowance`
+      : !fitsRemaining
+      ? `${labels[name]} free staging pool is currently full; waiting for pending deliveries to complete`
+      : `${labels[name]} monthly free request budget reached`;
+    return { ok, inst, exceedsBudget, reason };
+  };
+
+  // 1. User-selected Primary staging provider (Tigris or DBByte)
+  const first = evalCandidate(primary);
+  if (first.ok) {
     return {
       ok: true,
-      providerName: 'tigris',
-      provider: tigris,
-      reason: 'Primary Tigris temporary staging selected',
+      providerName: primary,
+      provider: first.inst,
+      reason: `Primary ${labels[primary]} temporary staging selected`,
     };
   }
 
-  const tigrisReason = !tigris.isConfigured()
-    ? 'Tigris is not configured'
-    : exceedsTotalTigrisBudget
-    ? 'File exceeds Tigris 5 GB free storage allowance'
-    : !fitsRemainingTigris
-    ? 'Tigris free staging pool is currently full; waiting for pending deliveries to complete'
-    : 'Tigris monthly free request budget reached';
-
-  // 2. DBByte secondary temporary staging overflow
-  const fitsDbbyte =
-    dbbyte.isConfigured() &&
-    size <= summary.dbbyte.budgetBytes &&
-    size <= summary.dbbyte.remainingBytes &&
-    summary.dbbyte.classARequests < summary.dbbyte.classALimit &&
-    summary.dbbyte.classBRequests < summary.dbbyte.classBLimit;
-  if (fitsDbbyte) {
+  // 2. Secondary staging overflow (the other of Tigris / DBByte)
+  const second = evalCandidate(secondary);
+  if (second.ok) {
     return {
       ok: true,
-      providerName: 'dbbyte',
-      provider: dbbyte,
-      reason: `DBByte overflow staging selected (${tigrisReason})`,
-      fallbackReason: tigrisReason,
+      providerName: secondary,
+      provider: second.inst,
+      reason: `${labels[secondary]} overflow staging selected (${first.reason})`,
+      fallbackReason: first.reason,
     };
   }
+
+  const primaryReason = first.reason;
+  const exceedsPrimaryBudget = first.exceedsBudget && second.exceedsBudget;
 
   // 3. Filebase tertiary staging overflow
   if (filebase.isConfigured() && size <= summary.filebase.budgetBytes && size <= summary.filebase.remainingBytes) {
@@ -277,8 +315,8 @@ export async function selectStagingProvider({
       ok: true,
       providerName: 'filebase',
       provider: filebase,
-      reason: `Filebase overflow staging selected (${tigrisReason})`,
-      fallbackReason: tigrisReason,
+      reason: `Filebase overflow staging selected (${primaryReason})`,
+      fallbackReason: primaryReason,
     };
   }
 
@@ -294,8 +332,8 @@ export async function selectStagingProvider({
       ok: true,
       providerName: 'b2_emergency',
       provider: b2Emergency,
-      reason: `Emergency B2 offline-sharing fallback triggered (${tigrisReason})`,
-      fallbackReason: tigrisReason,
+      reason: `Emergency B2 offline-sharing fallback triggered (${primaryReason})`,
+      fallbackReason: primaryReason,
     };
   }
 
@@ -304,7 +342,7 @@ export async function selectStagingProvider({
     providerName: null,
     provider: null,
     waitingStatus: 'WAITING_FOR_STORAGE',
-    reason: tigrisReason,
-    exceedsFreeAllowance: exceedsTotalTigrisBudget,
+    reason: primaryReason,
+    exceedsFreeAllowance: exceedsPrimaryBudget,
   };
 }

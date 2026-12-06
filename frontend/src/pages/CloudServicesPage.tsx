@@ -79,6 +79,7 @@ interface UsageSummary {
     classBRequests: number;
   };
   routing?: {
+    primaryProvider?: 'tigris' | 'dbbyte';
     nextOfflineProvider: string | null;
     totalIndexedFiles: number;
     month: string;
@@ -133,6 +134,7 @@ export const CloudServicesPage: React.FC<Props> = ({ devices, onReload }) => {
   const [fbItems, setFbItems] = useState<FilebaseCachedItem[]>([]);
   const [loading, setLoading] = useState(true);
   const [cleaning, setCleaning] = useState(false);
+  const [switchingPrimary, setSwitchingPrimary] = useState(false);
   const [livePolling, setLivePolling] = useState(true);
   const [lastUpdated, setLastUpdated] = useState<Date | null>(null);
 
@@ -212,10 +214,31 @@ export const CloudServicesPage: React.FC<Props> = ({ devices, onReload }) => {
     }
   };
 
+  const handleSwitchPrimary = async (primaryProvider: 'tigris' | 'dbbyte') => {
+    setSwitchingPrimary(true);
+    try {
+      await apiFetch('/api/delivery/routing/primary', {
+        method: 'POST',
+        body: JSON.stringify({ primaryProvider }),
+      });
+      showToast(
+        `Switched Primary (Tier 1) staging to ${primaryProvider === 'dbbyte' ? 'DBByte' : 'Tigris'}`,
+        'ok'
+      );
+      await loadCloudState(true);
+    } catch (err: any) {
+      showToast(err?.message || 'Failed to switch primary provider', 'danger');
+    } finally {
+      setSwitchingPrimary(false);
+    }
+  };
+
   const onlineDevices = devices.filter((d) => d.status === 'online');
   const activeJobs = jobs.filter(
     (j) => !['COMPLETED', 'CLEANED_UP', 'FAILED_PERMANENT', 'EXPIRED'].includes(j.status)
   );
+  const primaryProvider = usage?.routing?.primaryProvider === 'dbbyte' ? 'dbbyte' : 'tigris';
+  const secondaryProvider = primaryProvider === 'tigris' ? 'dbbyte' : 'tigris';
   const nextProviderKey = usage?.routing?.nextOfflineProvider || null;
   const nextProviderLabel = nextProviderKey ? PROVIDER_LABELS[nextProviderKey] || nextProviderKey : 'None available';
 
@@ -363,6 +386,24 @@ export const CloudServicesPage: React.FC<Props> = ({ devices, onReload }) => {
               <Activity size={16} />
               <span>{nextProviderLabel}</span>
             </div>
+            <div style={{ display: 'flex', gap: 6, marginTop: 8 }}>
+              <Button
+                variant={primaryProvider === 'tigris' ? 'primary' : 'secondary'}
+                size="sm"
+                disabled={switchingPrimary || !usage?.tigris.configured}
+                onClick={() => handleSwitchPrimary('tigris')}
+              >
+                Tigris Primary
+              </Button>
+              <Button
+                variant={primaryProvider === 'dbbyte' ? 'primary' : 'secondary'}
+                size="sm"
+                disabled={switchingPrimary || !usage?.dbbyte.configured}
+                onClick={() => handleSwitchPrimary('dbbyte')}
+              >
+                DBByte Primary
+              </Button>
+            </div>
           </div>
 
           <div
@@ -402,26 +443,28 @@ export const CloudServicesPage: React.FC<Props> = ({ devices, onReload }) => {
           <ArrowRight size={14} style={{ color: 'var(--muted)' }} />
           <StatusPill
             tone={
-              nextProviderKey === 'tigris'
+              nextProviderKey === primaryProvider
                 ? 'accent'
-                : usage?.tigris.configured
+                : usage?.[primaryProvider].configured
                   ? 'ok'
                   : 'warn'
             }
           >
-            2. Tigris ({formatBytes(usage?.tigris.remainingBytes || 0)} left)
+            2. {primaryProvider === 'tigris' ? 'Tigris' : 'DBByte'} Primary (
+            {formatBytes(usage?.[primaryProvider].remainingBytes || 0)} left)
           </StatusPill>
           <ArrowRight size={14} style={{ color: 'var(--muted)' }} />
           <StatusPill
             tone={
-              nextProviderKey === 'dbbyte'
+              nextProviderKey === secondaryProvider
                 ? 'accent'
-                : usage?.dbbyte.configured
+                : usage?.[secondaryProvider].configured
                   ? 'ok'
                   : 'warn'
             }
           >
-            3. DBByte ({formatBytes(usage?.dbbyte.remainingBytes || 0)} left)
+            3. {secondaryProvider === 'tigris' ? 'Tigris' : 'DBByte'} Overflow (
+            {formatBytes(usage?.[secondaryProvider].remainingBytes || 0)} left)
           </StatusPill>
           <ArrowRight size={14} style={{ color: 'var(--muted)' }} />
           <StatusPill
@@ -457,7 +500,7 @@ export const CloudServicesPage: React.FC<Props> = ({ devices, onReload }) => {
           <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginBottom: 10 }}>
             <div style={{ display: 'flex', alignItems: 'center', gap: 8, fontWeight: 700 }}>
               <Database size={18} />
-              <span>Tigris (Tier 1)</span>
+              <span>Tigris ({primaryProvider === 'tigris' ? 'Tier 1 Primary' : 'Tier 2 Overflow'})</span>
             </div>
             <StatusPill
               tone={
@@ -472,7 +515,9 @@ export const CloudServicesPage: React.FC<Props> = ({ devices, onReload }) => {
                 ? 'Not Configured'
                 : nextProviderKey === 'tigris'
                   ? 'Active Target'
-                  : 'Overflowed'}
+                  : primaryProvider === 'tigris'
+                    ? 'Overflowed'
+                    : 'Standby'}
             </StatusPill>
           </div>
 
@@ -529,7 +574,7 @@ export const CloudServicesPage: React.FC<Props> = ({ devices, onReload }) => {
           <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginBottom: 10 }}>
             <div style={{ display: 'flex', alignItems: 'center', gap: 8, fontWeight: 700 }}>
               <Server size={18} />
-              <span>DBByte (Tier 2)</span>
+              <span>DBByte ({primaryProvider === 'dbbyte' ? 'Tier 1 Primary' : 'Tier 2 Overflow'})</span>
             </div>
             <StatusPill
               tone={
@@ -544,7 +589,9 @@ export const CloudServicesPage: React.FC<Props> = ({ devices, onReload }) => {
                 ? 'Not Configured'
                 : nextProviderKey === 'dbbyte'
                   ? 'Active Target'
-                  : 'Standby'}
+                  : primaryProvider === 'dbbyte'
+                    ? 'Overflowed'
+                    : 'Standby'}
             </StatusPill>
           </div>
 

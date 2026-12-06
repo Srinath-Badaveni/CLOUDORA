@@ -9,7 +9,12 @@ import { redisCoordinator } from '../services/redisCoordinator.js';
 import { BackblazeB2EmergencyProvider } from '../services/storage/BackblazeB2EmergencyProvider.js';
 import { DbbyteStorageProvider } from '../services/storage/DbbyteStorageProvider.js';
 import { FilebaseStorageProvider } from '../services/storage/FilebaseStorageProvider.js';
-import { evictOldestFilebaseObjects, getStagingUsageSummary, selectStagingProvider } from '../services/storage/StorageProviderRouter.js';
+import {
+  evictOldestFilebaseObjects,
+  getStagingUsageSummary,
+  selectStagingProvider,
+  setPrimaryStagingProvider,
+} from '../services/storage/StorageProviderRouter.js';
 import { TigrisStorageProvider } from '../services/storage/TigrisStorageProvider.js';
 import { logAudit } from '../utils/audit.js';
 import { isDeviceConnected, sendDeviceRpc } from '../ws/agentHub.js';
@@ -97,6 +102,21 @@ router.get('/usage', requireAuth, async (_req, res) => {
     });
   } catch (err) {
     return res.status(500).json({ error: err.message || 'Failed to read provider usage' });
+  }
+});
+
+// Switch Primary Tier 1 staging provider between Tigris and DBByte anytime
+router.post('/routing/primary', requireAuth, async (req, res) => {
+  try {
+    const { primaryProvider } = req.body || {};
+    if (primaryProvider !== 'tigris' && primaryProvider !== 'dbbyte') {
+      return res.status(400).json({ error: 'primaryProvider must be "tigris" or "dbbyte"' });
+    }
+    const active = await setPrimaryStagingProvider(primaryProvider);
+    const summary = await getStagingUsageSummary();
+    return res.json({ ok: true, primaryProvider: active, routing: summary.routing });
+  } catch (err) {
+    return res.status(500).json({ error: err.message || 'Failed to switch primary provider' });
   }
 });
 

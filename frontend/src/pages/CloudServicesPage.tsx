@@ -136,6 +136,7 @@ export const CloudServicesPage: React.FC<Props> = ({ devices, onReload }) => {
   const [fbItems, setFbItems] = useState<FilebaseCachedItem[]>([]);
   const [loading, setLoading] = useState(true);
   const [cleaning, setCleaning] = useState(false);
+  const [syncingPinId, setSyncingPinId] = useState<string | null>(null);
   const [switchingPrimary, setSwitchingPrimary] = useState(false);
   const [livePolling, setLivePolling] = useState(true);
   const [lastUpdated, setLastUpdated] = useState<Date | null>(null);
@@ -224,6 +225,101 @@ export const CloudServicesPage: React.FC<Props> = ({ devices, onReload }) => {
       await loadCloudState(true);
     } catch (err: any) {
       showToast(err?.message || 'Failed to remove from Filebase', 'danger');
+    }
+  };
+
+  const syncSingleToFilebase = async (item: FilebaseCachedItem): Promise<boolean> => {
+    const dlResp = await fetch(
+      `/api/transfers/download?deviceId=${encodeURIComponent(item.deviceId)}&volumeKey=${encodeURIComponent(item.volumeKey)}&fileId=${encodeURIComponent(item.fileId)}`,
+      { credentials: 'include' }
+    );
+    if (!dlResp.ok) {
+      return false;
+    }
+    const cipherBuf = await dlResp.arrayBuffer();
+    const cipherBlob = new Blob([cipherBuf], { type: 'text/plain' });
+    const initRes = await apiFetch<{ objectKey: string; uploadUrl: string }>('/api/delivery/filebase/cache-init', {
+      method: 'POST',
+      body: JSON.stringify({
+        deviceId: item.deviceId,
+        volumeKey: item.volumeKey,
+        fileId: item.fileId,
+        encryptedSize: cipherBlob.size,
+      }),
+    });
+    let putOk = false;
+    try {
+      const up = await fetch(initRes.uploadUrl, {
+        method: 'PUT',
+        headers: { 'Content-Type': 'text/plain' },
+        body: cipherBlob,
+      });
+      putOk = up.ok;
+    } catch {
+      putOk = false;
+    }
+    if (!putOk) {
+      const proxyUp = await fetch(
+        `/api/delivery/filebase/proxy-upload?objectKey=${encodeURIComponent(initRes.objectKey)}`,
+        {
+          method: 'PUT',
+          credentials: 'include',
+          headers: { 'Content-Type': 'text/plain' },
+          body: cipherBlob,
+        }
+      );
+      putOk = proxyUp.ok;
+    }
+    if (!putOk) return false;
+    await apiFetch('/api/delivery/filebase/cache-complete', {
+      method: 'POST',
+      body: JSON.stringify({
+        deviceId: item.deviceId,
+        volumeKey: item.volumeKey,
+        fileId: item.fileId,
+        objectKey: initRes.objectKey,
+        encryptedSize: cipherBlob.size,
+      }),
+    });
+    return true;
+  };
+
+  const handleSyncPendingItem = async (item: FilebaseCachedItem) => {
+    setSyncingPinId(item.id);
+    try {
+      const ok = await syncSingleToFilebase(item);
+      if (ok) {
+        showToast(`Synced "${item.name}" to Filebase LRU cache`, 'ok');
+      } else {
+        showToast(`"${item.name}" cannot be fetched yet (Agent offline and not staged)`, 'danger');
+      }
+      await loadCloudState(true);
+    } catch (err: any) {
+      showToast(err?.message || 'Filebase sync failed', 'danger');
+    } finally {
+      setSyncingPinId(null);
+    }
+  };
+
+  const handleSyncAllPending = async () => {
+    const pending = fbItems.filter((i) => !i.objectKey);
+    if (!pending.length) return;
+    setSyncingPinId('ALL');
+    let synced = 0;
+    try {
+      for (const item of pending) {
+        const ok = await syncSingleToFilebase(item).catch(() => false);
+        if (ok) synced += 1;
+      }
+      showToast(
+        synced > 0
+          ? `Synced ${synced} of ${pending.length} pending file(s) to Filebase`
+          : 'No pending files available to sync right now (Agent offline)',
+        synced > 0 ? 'ok' : 'danger'
+      );
+      await loadCloudState(true);
+    } finally {
+      setSyncingPinId(null);
     }
   };
 
@@ -869,6 +965,19 @@ export const CloudServicesPage: React.FC<Props> = ({ devices, onReload }) => {
 
       {/* Filebase LRU Cache & Pinned Files */}
       <Card title={`Filebase LRU Cache & Pinned Files (${fbItems.length})`}>
+        {fbItems.some((i) => !i.objectKey) && (
+          <div style={{ display: 'flex', justifyContent: 'flex-end', marginBottom: 10 }}>
+            <Button
+              variant="secondary"
+              size="sm"
+              disabled={syncingPinId !== null}
+              onClick={handleSyncAllPending}
+            >
+              <RefreshCw size={13} />
+              <span>{syncingPinId === 'ALL' ? 'Syncing...' : 'Sync All Pending to Filebase'}</span>
+            </Button>
+          </div>
+        )}
         {fbItems.length === 0 ? (
           <div style={{ color: 'var(--muted)', fontSize: 'var(--text-sm)', padding: '6px 0' }}>
             No files pinned to Filebase yet. Select files in <strong>My Files</strong> and click{' '}
@@ -912,6 +1021,17 @@ export const CloudServicesPage: React.FC<Props> = ({ devices, onReload }) => {
                     </td>
                     <td style={{ padding: '8px 10px' }}>
                       <div style={{ display: 'flex', gap: 6 }}>
+                        {!item.objectKey && (
+                          <Button
+                            variant="secondary"
+                            size="sm"
+                            disabled={syncingPinId !== null}
+                            onClick={() => handleSyncPendingItem(item)}
+                          >
+                            <RefreshCw size={13} />
+                            <span>{syncingPinId === item.id ? 'Syncing...' : 'Sync Now'}</span>
+                          </Button>
+                        )}
                         {item.objectKey && (
                           <Button
                             variant="secondary"

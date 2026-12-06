@@ -1568,16 +1568,78 @@ export const FilesPage: React.FC<Props> = ({
         method: 'POST',
         body: JSON.stringify({ items, pinned: true }),
       });
-      showToast(
-        isOnline
-          ? `Pinned ${items.length} file(s) to Filebase LRU cache`
-          : `Marked ${items.length} file(s) for Filebase (will sync when Agent reconnects)`,
-        'ok'
-      );
+
+      let synced = 0;
+      for (const item of items) {
+        try {
+          const dlResp = await fetch(
+            `/api/transfers/download?deviceId=${encodeURIComponent(item.deviceId)}&volumeKey=${encodeURIComponent(item.volumeKey)}&fileId=${encodeURIComponent(item.fileId)}`,
+            { credentials: 'include' }
+          );
+          if (!dlResp.ok) continue;
+          const cipherBuf = await dlResp.arrayBuffer();
+          const cipherBlob = new Blob([cipherBuf], { type: 'text/plain' });
+          const initRes = await apiFetch<{ objectKey: string; uploadUrl: string }>('/api/delivery/filebase/cache-init', {
+            method: 'POST',
+            body: JSON.stringify({
+              deviceId: item.deviceId,
+              volumeKey: item.volumeKey,
+              fileId: item.fileId,
+              encryptedSize: cipherBlob.size,
+            }),
+          });
+          let putOk = false;
+          try {
+            const up = await fetch(initRes.uploadUrl, {
+              method: 'PUT',
+              headers: { 'Content-Type': 'text/plain' },
+              body: cipherBlob,
+            });
+            putOk = up.ok;
+          } catch {
+            putOk = false;
+          }
+          if (!putOk) {
+            const proxyUp = await fetch(
+              `/api/delivery/filebase/proxy-upload?objectKey=${encodeURIComponent(initRes.objectKey)}`,
+              {
+                method: 'PUT',
+                credentials: 'include',
+                headers: { 'Content-Type': 'text/plain' },
+                body: cipherBlob,
+              }
+            );
+            putOk = proxyUp.ok;
+          }
+          if (putOk) {
+            await apiFetch('/api/delivery/filebase/cache-complete', {
+              method: 'POST',
+              body: JSON.stringify({
+                deviceId: item.deviceId,
+                volumeKey: item.volumeKey,
+                fileId: item.fileId,
+                objectKey: initRes.objectKey,
+                encryptedSize: cipherBlob.size,
+              }),
+            });
+            synced += 1;
+          }
+        } catch {
+          // Leave as Pending Agent Sync if unreachable right now
+        }
+      }
+
+      if (synced === items.length) {
+        showToast(`Uploaded ${synced} file(s) to Filebase LRU cache`, 'ok');
+      } else if (synced > 0) {
+        showToast(`Uploaded ${synced} to Filebase; ${items.length - synced} queued for Agent reconnect`, 'ok');
+      } else {
+        showToast(`Marked ${items.length} file(s) for Filebase (will sync when Agent reconnects)`, 'ok');
+      }
     } catch (err: any) {
       showToast(err?.message || 'Failed to pin files to Filebase', 'danger');
     }
-  }, [deviceId, volumeKey, isOnline, showToast]);
+  }, [deviceId, volumeKey, showToast]);
 
   const handleRenameEntry = useCallback((entry: FileEntry) => {
     setRenameValue(entry.name);

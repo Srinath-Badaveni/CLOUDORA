@@ -37,6 +37,25 @@ interface UsageSummary {
     classBRequests: number;
     classBLimit: number;
   };
+  dbbyte?: {
+    configured: boolean;
+    activeBytes: number;
+    activeJobs: number;
+    budgetBytes: number;
+    remainingBytes: number;
+    classARequests: number;
+    classALimit: number;
+    classBRequests: number;
+    classBLimit: number;
+  };
+  filebase?: {
+    configured: boolean;
+    activeBytes: number;
+    cachedObjects: number;
+    activeJobs: number;
+    budgetBytes: number;
+    remainingBytes: number;
+  };
   b2EmergencyFallback: {
     enabled: boolean;
     configured: boolean;
@@ -145,6 +164,16 @@ export const TransfersPage: React.FC<Props> = ({ transfers, onReload }) => {
               <StatusPill tone={usage.tigris.configured ? 'ok' : 'warn'}>
                 {usage.tigris.configured ? 'Tigris Configured' : 'Tigris Not Configured'}
               </StatusPill>
+              {usage.dbbyte && (
+                <StatusPill tone={usage.dbbyte.configured ? 'ok' : 'accent'}>
+                  {usage.dbbyte.configured ? 'DBByte Overflow Ready' : 'DBByte Off'}
+                </StatusPill>
+              )}
+              {usage.filebase && (
+                <StatusPill tone={usage.filebase.configured ? 'ok' : 'accent'}>
+                  {usage.filebase.configured ? `Filebase LRU (${usage.filebase.cachedObjects} cached)` : 'Filebase Off'}
+                </StatusPill>
+              )}
               <StatusPill tone={usage.b2EmergencyFallback.enabled ? 'warn' : 'accent'}>
                 B2 Emergency Fallback: {usage.b2EmergencyFallback.enabled ? 'Enabled' : 'Disabled'}
               </StatusPill>

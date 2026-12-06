@@ -5,6 +5,8 @@ import { col } from '../db/mongo.js';
 import { requireAuth } from '../middleware/auth.js';
 import { deleteB2Object, isB2Configured, presignB2Url } from '../services/b2Storage.js';
 import { BackblazeB2EmergencyProvider } from '../services/storage/BackblazeB2EmergencyProvider.js';
+import { DbbyteStorageProvider } from '../services/storage/DbbyteStorageProvider.js';
+import { FilebaseStorageProvider } from '../services/storage/FilebaseStorageProvider.js';
 import { TigrisStorageProvider } from '../services/storage/TigrisStorageProvider.js';
 import { logAudit } from '../utils/audit.js';
 import {
@@ -533,6 +535,13 @@ router.get('/download', requireAuth, async (req, res) => {
   }
 
   if (!isDeviceConnected(deviceId) && fileId) {
+    const getStagedProvider = (name) => {
+      if (name === 'tigris') return new TigrisStorageProvider();
+      if (name === 'dbbyte') return new DbbyteStorageProvider();
+      if (name === 'filebase') return new FilebaseStorageProvider();
+      if (name === 'b2_emergency') return new BackblazeB2EmergencyProvider();
+      return null;
+    };
     const jobsCol = await col('delivery_jobs');
     const stagedJob = await jobsCol.findOne({
       user_id: req.session.userId,
@@ -541,12 +550,7 @@ router.get('/download', requireAuth, async (req, res) => {
       status: { $in: ['STAGED', 'WAITING_FOR_AGENT', 'AGENT_CONNECTED', 'DELIVERING', 'FAILED_RETRYABLE'] },
     });
     if (stagedJob?.object_key) {
-      const provider =
-        stagedJob.provider === 'tigris'
-          ? new TigrisStorageProvider()
-          : stagedJob.provider === 'b2_emergency'
-          ? new BackblazeB2EmergencyProvider()
-          : null;
+      const provider = getStagedProvider(stagedJob.provider);
       if (provider && provider.isConfigured()) {
         try {
           const dlUrl = await provider.presignDownload({ objectKey: stagedJob.object_key, expiresSec: 600 });
@@ -571,8 +575,46 @@ router.get('/download', requireAuth, async (req, res) => {
             return;
           }
         } catch {
-          // Fall through to standard device offline handling
+          // Fall through to Filebase LRU cache / device offline handling
         }
+      }
+    }
+
+    // Long-term Filebase LRU cache fallback when Agent is offline
+    const cacheCol = await col('file_metadata_cache');
+    const fbDoc = await cacheCol.findOne({
+      device_id: deviceId,
+      volume_key: volumeKey,
+      entry_id: fileId,
+      filebase_object_key: { $exists: true, $ne: '' },
+    });
+    const fb = new FilebaseStorageProvider();
+    if (fbDoc?.filebase_object_key && fb.isConfigured()) {
+      try {
+        await cacheCol.updateOne({ id: fbDoc.id }, { $set: { filebase_last_accessed_at: new Date() } });
+        const fbUrl = await fb.presignDownload({ objectKey: fbDoc.filebase_object_key, expiresSec: 600 });
+        const fbResp = await fetch(fbUrl);
+        if (fbResp.ok && fbResp.body) {
+          res.setHeader('Content-Type', 'application/octet-stream');
+          res.setHeader('Cache-Control', 'no-store');
+          const cLen = fbResp.headers.get('content-length');
+          if (cLen) res.setHeader('Content-Length', cLen);
+          res.setHeader('X-Cloudora-E2EE', fbDoc.encryption_version || 'e2ee-v2');
+          res.setHeader('X-Cloudora-File-Id', fbDoc.entry_id || fileId);
+          res.setHeader('X-Cloudora-Wrapped-Fek', fbDoc.wrapped_fek || '');
+          res.setHeader('X-Cloudora-Stream-Header', fbDoc.stream_header || '');
+          res.setHeader('X-Cloudora-Key-Version', String(fbDoc.key_version || 1));
+          const reader = fbResp.body.getReader();
+          while (true) {
+            const { done, value } = await reader.read();
+            if (done) break;
+            if (value) res.write(Buffer.from(value));
+          }
+          res.end();
+          return;
+        }
+      } catch {
+        // Fall through to standard device offline handling
       }
     }
   }
@@ -1514,6 +1556,10 @@ router.get('/b2/stream-plan', requireAuth, async (req, res) => {
         const stagedProvider =
           stagedJob?.provider === 'tigris'
             ? new TigrisStorageProvider()
+            : stagedJob?.provider === 'dbbyte'
+            ? new DbbyteStorageProvider()
+            : stagedJob?.provider === 'filebase'
+            ? new FilebaseStorageProvider()
             : stagedJob?.provider === 'b2_emergency'
             ? new BackblazeB2EmergencyProvider()
             : null;

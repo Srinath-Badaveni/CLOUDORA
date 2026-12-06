@@ -44,6 +44,30 @@ export const config = {
     classAMonthlyLimit: parseInt(process.env.TIGRIS_CLASS_A_MONTHLY_LIMIT || '9000', 10),
     classBMonthlyLimit: parseInt(process.env.TIGRIS_CLASS_B_MONTHLY_LIMIT || '90000', 10),
   },
+  dbbyte: {
+    endpoint: process.env.DBBYTE_ENDPOINT || 'https://s3.dbbyte.com',
+    region: process.env.DBBYTE_REGION || 'us-west-1',
+    bucket: process.env.DBBYTE_BUCKET || '',
+    accessKeyId: process.env.DBBYTE_ACCESS_KEY_ID || '',
+    secretAccessKey: process.env.DBBYTE_SECRET_ACCESS_KEY || '',
+    freeStorageBudgetBytes: parseInt(
+      process.env.DBBYTE_FREE_STORAGE_BUDGET_BYTES || String(Math.floor(4.5 * 1024 * 1024 * 1024)),
+      10
+    ),
+    classAMonthlyLimit: parseInt(process.env.DBBYTE_CLASS_A_MONTHLY_LIMIT || '9000', 10),
+    classBMonthlyLimit: parseInt(process.env.DBBYTE_CLASS_B_MONTHLY_LIMIT || '90000', 10),
+  },
+  filebase: {
+    endpoint: process.env.FILEBASE_ENDPOINT || 'https://s3.filebase.io',
+    region: process.env.FILEBASE_REGION || 'us-east-1',
+    bucket: process.env.FILEBASE_BUCKET || '',
+    accessKeyId: process.env.FILEBASE_ACCESS_KEY_ID || '',
+    secretAccessKey: process.env.FILEBASE_SECRET_ACCESS_KEY || '',
+    maxQuotaBytes: parseInt(
+      process.env.FILEBASE_MAX_QUOTA_BYTES || String(Math.floor(4.5 * 1024 * 1024 * 1024)),
+      10
+    ),
+  },
   staging: {
     retentionDays: parseInt(process.env.STAGING_RETENTION_DAYS || '7', 10),
     maxConcurrentUploads: parseInt(process.env.STAGING_MAX_CONCURRENT_UPLOADS || '4', 10),

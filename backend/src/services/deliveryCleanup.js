@@ -1,5 +1,7 @@
 import { col } from '../db/mongo.js';
 import { BackblazeB2EmergencyProvider } from './storage/BackblazeB2EmergencyProvider.js';
+import { DbbyteStorageProvider } from './storage/DbbyteStorageProvider.js';
+import { FilebaseStorageProvider } from './storage/FilebaseStorageProvider.js';
 import { TigrisStorageProvider } from './storage/TigrisStorageProvider.js';
 
 const SAFETY_AFTER_ACK_MS = 60 * 1000; // 1 minute safety window after verified ACK before deleting staging object
@@ -7,6 +9,8 @@ const INCOMPLETE_UPLOAD_TTL_MS = 24 * 60 * 60 * 1000; // 24h recovery window for
 
 function getProviderInstance(providerName) {
   if (providerName === 'tigris') return new TigrisStorageProvider();
+  if (providerName === 'dbbyte') return new DbbyteStorageProvider();
+  if (providerName === 'filebase') return new FilebaseStorageProvider();
   if (providerName === 'b2_emergency') return new BackblazeB2EmergencyProvider();
   return null;
 }

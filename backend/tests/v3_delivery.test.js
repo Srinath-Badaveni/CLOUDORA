@@ -21,7 +21,7 @@ const origFetch = globalThis.fetch;
 globalThis.fetch = async (url, opts) => {
   const s = String(url);
   if (
-    (s.includes('fly.storage.tigris.dev') || s.includes('backblazeb2.com')) &&
+    (s.includes('fly.storage.tigris.dev') || s.includes('backblazeb2.com') || s.includes('filebase.io') || s.includes('dbbyte.com')) &&
     opts?.method === 'DELETE'
   ) {
     return new Response(null, { status: 204 });
@@ -35,6 +35,10 @@ const { col } = await import('../src/db/mongo.js');
 const { runDeliveryCleanup } = await import('../src/services/deliveryCleanup.js');
 const { MSG } = await import('../src/ws/protocol.js');
 const { default: WebSocket } = await import('ws');
+
+// Isolate Tests 1-8 from local .env DBByte/Filebase credentials
+config.dbbyte.bucket = '';
+config.filebase.bucket = '';
 
 async function runTests() {
   const { server, shutdown } = await createAppServer();
@@ -227,8 +231,76 @@ async function runTests() {
     assert.equal(cleanRes.cleanedExpired, 1);
     assert.equal((await jobsCol.findOne({ id: reuseJson.job.id })).status, 'UPLOADING_TO_STAGING');
 
+    // 9. DBByte overflow & Filebase long-term LRU eviction
+    config.dbbyte.endpoint = 'https://s3.dbbyte.com';
+    config.dbbyte.bucket = 'test-dbbyte';
+    config.dbbyte.accessKeyId = 'dbs_test';
+    config.dbbyte.secretAccessKey = 'dbk_test';
+    config.dbbyte.freeStorageBudgetBytes = 5 * 1024 * 1024;
+    config.tigris.freeStorageBudgetBytes = 1024; // force Tigris overflow
+    const dbRes = await fetch(`${baseUrl}/api/delivery/jobs`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', Cookie: cookie },
+      body: JSON.stringify({
+        destDeviceId: paired.deviceId,
+        volumeKey: 'internal',
+        fileId: 'file_db_009',
+        idempotencyKey: 'idem_009',
+        wrappedFek: 'wfek_9',
+        encryptedMeta: 'emeta_9',
+        encryptedSize: 1024 * 1024,
+      }),
+    });
+    assert.equal(dbRes.status, 201);
+    const dbJson = await dbRes.json();
+    assert.equal(dbJson.provider, 'dbbyte');
+
+    // Filebase LRU eviction test
+    config.filebase.endpoint = 'https://s3.filebase.io';
+    config.filebase.bucket = 'test-filebase';
+    config.filebase.accessKeyId = 'fb_test';
+    config.filebase.secretAccessKey = 'fb_secret';
+    config.filebase.maxQuotaBytes = 2 * 1024 * 1024;
+    const cacheCol = await col('file_metadata_cache');
+    const testUser = await (await col('users')).findOne({ email: 'v3@cloudora.test' });
+    await cacheCol.insertOne({
+      id: `${paired.deviceId}:internal:lru_old`,
+      user_id: testUser.id,
+      device_id: paired.deviceId,
+      volume_key: 'internal',
+      entry_id: 'lru_old',
+      filebase_object_key: 'cache/u/d/lru_old.clde2',
+      filebase_size: 1500 * 1024,
+      filebase_last_accessed_at: new Date(Date.now() - 60_000),
+    });
+    await cacheCol.insertOne({
+      id: `${paired.deviceId}:internal:lru_new`,
+      user_id: testUser.id,
+      device_id: paired.deviceId,
+      volume_key: 'internal',
+      entry_id: 'lru_new',
+      filebase_object_key: 'cache/u/d/lru_new.clde2',
+      filebase_size: 1000 * 1024,
+      filebase_last_accessed_at: new Date(),
+    });
+    const fbInitRes = await fetch(`${baseUrl}/api/delivery/filebase/cache-init`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', Cookie: cookie },
+      body: JSON.stringify({
+        deviceId: paired.deviceId,
+        volumeKey: 'internal',
+        fileId: 'lru_incoming',
+        encryptedSize: 900 * 1024,
+      }),
+    });
+    assert.equal(fbInitRes.status, 201);
+    const oldDoc = await cacheCol.findOne({ id: `${paired.deviceId}:internal:lru_old` });
+    const newDoc = await cacheCol.findOne({ id: `${paired.deviceId}:internal:lru_new` });
+    assert.equal(oldDoc.filebase_object_key, undefined);
+    assert.equal(newDoc.filebase_object_key, 'cache/u/d/lru_new.clde2');
+
     ws.terminate();
-    console.log('✅ All 8 Cloudora V3 Tigris Staging, B2 Emergency Fallback & Delivery Engine Tests PASSED!');
+    console.log('✅ All 9 Cloudora V3 Tigris, DBByte Overflow, Filebase LRU & Delivery Engine Tests PASSED!');
   } finally {
     await shutdown();
   }

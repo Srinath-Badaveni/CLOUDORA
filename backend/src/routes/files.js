@@ -3,6 +3,7 @@ import { Router } from "express";
 import { col } from "../db/mongo.js";
 import { requireAuth } from "../middleware/auth.js";
 import { deleteB2Object } from "../services/b2Storage.js";
+import { FilebaseStorageProvider } from "../services/storage/FilebaseStorageProvider.js";
 import { logAudit } from "../utils/audit.js";
 import { isDeviceConnected, sendDeviceRpc } from "../ws/agentHub.js";
 import { MSG } from "../ws/protocol.js";
@@ -452,10 +453,13 @@ router.delete("/", requireAuth, async (req, res) => {
       deleteIds.push(doc.id);
       if (doc.entry_id) deleteEntryIds.push(doc.entry_id);
 
-      // 1. Delete from Backblaze B2 (full object, preview/headtail, staged object)
+      // 1. Delete from Backblaze B2 and Filebase LRU cache
       if (doc.b2_object_key) await deleteB2Object(doc.b2_object_key);
       if (doc.b2_head_key) await deleteB2Object(doc.b2_head_key);
       if (doc.b2_stage_key) await deleteB2Object(doc.b2_stage_key);
+      if (doc.filebase_object_key) {
+        await new FilebaseStorageProvider().deleteObject(doc.filebase_object_key).catch(() => {});
+      }
 
       // 2. Delete from Redmi Agent (or queue for deletion when Agent reconnects)
       const fallbackVaultPath =

@@ -7,7 +7,9 @@ import { requireAuth } from '../middleware/auth.js';
 import { runDeliveryCleanup } from '../services/deliveryCleanup.js';
 import { redisCoordinator } from '../services/redisCoordinator.js';
 import { BackblazeB2EmergencyProvider } from '../services/storage/BackblazeB2EmergencyProvider.js';
-import { getStagingUsageSummary, selectStagingProvider } from '../services/storage/StorageProviderRouter.js';
+import { DbbyteStorageProvider } from '../services/storage/DbbyteStorageProvider.js';
+import { FilebaseStorageProvider } from '../services/storage/FilebaseStorageProvider.js';
+import { evictOldestFilebaseObjects, getStagingUsageSummary, selectStagingProvider } from '../services/storage/StorageProviderRouter.js';
 import { TigrisStorageProvider } from '../services/storage/TigrisStorageProvider.js';
 import { logAudit } from '../utils/audit.js';
 import { isDeviceConnected, sendDeviceRpc } from '../ws/agentHub.js';
@@ -33,6 +35,8 @@ const VALID_TRANSITIONS = {
 
 function getProvider(providerName) {
   if (providerName === 'tigris') return new TigrisStorageProvider();
+  if (providerName === 'dbbyte') return new DbbyteStorageProvider();
+  if (providerName === 'filebase') return new FilebaseStorageProvider();
   if (providerName === 'b2_emergency') return new BackblazeB2EmergencyProvider();
   return null;
 }
@@ -183,6 +187,9 @@ router.post('/jobs', requireAuth, async (req, res) => {
       destOnline,
       allowEmergencyFallback: Boolean(allowEmergencyFallback),
     });
+    if (selection.ok && selection.providerName === 'filebase') {
+      await evictOldestFilebaseObjects(req.session.userId, Number(encryptedSize || 0));
+    }
 
     const jobId = crypto.randomUUID();
     const now = new Date();
@@ -565,6 +572,57 @@ router.post('/jobs/:id/fail', requireAuth, async (req, res) => {
     return res.json({ ok: true, status: nextStatus, retryCount: retries });
   } catch (err) {
     return res.status(500).json({ error: err.message || 'Failed to record failure' });
+  }
+});
+
+// Long-term Filebase LRU cache endpoints (optional & zero-knowledge)
+router.post('/filebase/cache-init', requireAuth, async (req, res) => {
+  try {
+    const fb = new FilebaseStorageProvider();
+    if (!fb.isConfigured()) {
+      return res.status(503).json({ error: 'Filebase is not configured', code: 'FILEBASE_NOT_CONFIGURED' });
+    }
+    const { deviceId, volumeKey = 'internal', fileId, encryptedSize = 0 } = req.body || {};
+    if (!deviceId || !fileId) {
+      return res.status(400).json({ error: 'deviceId and fileId are required' });
+    }
+    await assertUserOwnsDevice(req.session.userId, deviceId);
+    const incoming = Math.max(0, Number(encryptedSize) || 0);
+    if (incoming > config.filebase.maxQuotaBytes) {
+      return res.status(507).json({ error: 'File exceeds Filebase quota', code: 'STORAGE_QUOTA_EXCEEDED' });
+    }
+    await evictOldestFilebaseObjects(req.session.userId, incoming);
+    const cleanFileId = String(fileId).replace(/[^A-Za-z0-9_-]/g, '');
+    const objectKey = `cache/${req.session.userId}/${deviceId}/${cleanFileId}.clde2`;
+    const uploadUrl = await fb.presignUpload({ objectKey, expiresSec: 900, contentLength: incoming });
+    return res.status(201).json({ objectKey, uploadUrl, fileId: cleanFileId, volumeKey });
+  } catch (err) {
+    return res.status(err.status || 500).json({ error: err.message || 'Filebase cache init failed' });
+  }
+});
+
+router.post('/filebase/cache-complete', requireAuth, async (req, res) => {
+  try {
+    const { deviceId, volumeKey = 'internal', fileId, objectKey, encryptedSize = 0 } = req.body || {};
+    if (!deviceId || !fileId || !objectKey) {
+      return res.status(400).json({ error: 'deviceId, fileId, and objectKey are required' });
+    }
+    await assertUserOwnsDevice(req.session.userId, deviceId);
+    const cacheCol = await col('file_metadata_cache');
+    const now = new Date();
+    await cacheCol.updateOne(
+      { id: `${deviceId}:${volumeKey}:${fileId}` },
+      {
+        $set: {
+          filebase_object_key: String(objectKey),
+          filebase_size: Number(encryptedSize || 0),
+          filebase_last_accessed_at: now,
+        },
+      }
+    );
+    return res.json({ ok: true });
+  } catch (err) {
+    return res.status(err.status || 500).json({ error: err.message || 'Filebase cache complete failed' });
   }
 });
 

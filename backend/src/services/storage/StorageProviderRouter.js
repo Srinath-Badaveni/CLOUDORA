@@ -1,6 +1,8 @@
 import { config } from '../../config.js';
 import { col } from '../../db/mongo.js';
 import { BackblazeB2EmergencyProvider } from './BackblazeB2EmergencyProvider.js';
+import { DbbyteStorageProvider } from './DbbyteStorageProvider.js';
+import { FilebaseStorageProvider } from './FilebaseStorageProvider.js';
 import { TigrisStorageProvider } from './TigrisStorageProvider.js';
 
 const ACTIVE_STAGING_STATUSES = [
@@ -19,17 +21,61 @@ function currentMonth() {
   return `${d.getUTCFullYear()}-${String(d.getUTCMonth() + 1).padStart(2, '0')}`;
 }
 
+/**
+ * Evicts the least-recently-used (LRU) long-term cached objects from Filebase
+ * until `usedBytes + bytesNeeded <= config.filebase.maxQuotaBytes`.
+ */
+export async function evictOldestFilebaseObjects(userId, bytesNeeded = 0) {
+  const fb = new FilebaseStorageProvider();
+  if (!fb.isConfigured()) return 0;
+  const cacheCol = await col('file_metadata_cache');
+  const docs = await cacheCol
+    .find({ user_id: userId, filebase_object_key: { $exists: true, $ne: '' } })
+    .toArray();
+  let used = docs.reduce((sum, d) => sum + Number(d.filebase_size || d.size || 0), 0);
+  if (used + bytesNeeded <= config.filebase.maxQuotaBytes) {
+    return used;
+  }
+  const sorted = [...docs].sort((a, b) => {
+    const ta = new Date(a.filebase_last_accessed_at || a.cached_at || 0).getTime();
+    const tb = new Date(b.filebase_last_accessed_at || b.cached_at || 0).getTime();
+    return ta - tb;
+  });
+  for (const doc of sorted) {
+    if (used + bytesNeeded <= config.filebase.maxQuotaBytes) break;
+    const key = String(doc.filebase_object_key || '');
+    const objBytes = Number(doc.filebase_size || doc.size || 0);
+    if (key) {
+      await fb.deleteObject(key);
+    }
+    await cacheCol.updateOne(
+      { id: doc.id },
+      {
+        $unset: { filebase_object_key: '', filebase_size: '', filebase_last_accessed_at: '' },
+        $set: { storage_backend: doc.b2_head_key ? 'hybrid' : 'agent' },
+      }
+    );
+    used = Math.max(0, used - objBytes);
+  }
+  return used;
+}
+
 export async function getStagingUsageSummary() {
   const jobsCol = await col('delivery_jobs');
   const usageCol = await col('storage_provider_usage');
+  const cacheCol = await col('file_metadata_cache');
 
   const activeJobs = await jobsCol
     .find({ status: { $in: ACTIVE_STAGING_STATUSES } })
     .toArray();
 
   let tigrisActiveBytes = 0;
+  let dbbyteActiveBytes = 0;
+  let filebaseStagingBytes = 0;
   let b2EmergencyActiveBytes = 0;
   let tigrisActiveCount = 0;
+  let dbbyteActiveCount = 0;
+  let filebaseStagingCount = 0;
   let b2EmergencyActiveCount = 0;
 
   for (const job of activeJobs) {
@@ -37,19 +83,35 @@ export async function getStagingUsageSummary() {
     if (job.provider === 'tigris') {
       tigrisActiveBytes += bytes;
       tigrisActiveCount += 1;
+    } else if (job.provider === 'dbbyte') {
+      dbbyteActiveBytes += bytes;
+      dbbyteActiveCount += 1;
+    } else if (job.provider === 'filebase') {
+      filebaseStagingBytes += bytes;
+      filebaseStagingCount += 1;
     } else if (job.provider === 'b2_emergency') {
       b2EmergencyActiveBytes += bytes;
       b2EmergencyActiveCount += 1;
     }
   }
 
+  const fbCachedDocs = await cacheCol
+    .find({ filebase_object_key: { $exists: true, $ne: '' } })
+    .toArray();
+  const filebaseLruBytes = fbCachedDocs.reduce((sum, d) => sum + Number(d.filebase_size || d.size || 0), 0);
+  const filebaseTotalBytes = filebaseStagingBytes + filebaseLruBytes;
+
   const m = currentMonth();
   const tigrisReq = (await usageCol.findOne({ id: `tigris:${m}` })) || { class_a_requests: 0, class_b_requests: 0 };
+  const dbbyteReq = (await usageCol.findOne({ id: `dbbyte:${m}` })) || { class_a_requests: 0, class_b_requests: 0 };
+  const filebaseReq = (await usageCol.findOne({ id: `filebase:${m}` })) || { class_a_requests: 0, class_b_requests: 0 };
   const b2Req = (await usageCol.findOne({ id: `b2_emergency:${m}` })) || { class_a_requests: 0, class_b_requests: 0 };
 
   const tigrisBudget = config.tigris.freeStorageBudgetBytes;
   const classALimit = config.tigris.classAMonthlyLimit;
   const classBLimit = config.tigris.classBMonthlyLimit;
+  const dbbyteBudget = config.dbbyte.freeStorageBudgetBytes;
+  const filebaseBudget = config.filebase.maxQuotaBytes;
 
   const warnings = [];
   if (tigrisActiveBytes >= tigrisBudget * 0.85) {
@@ -74,6 +136,27 @@ export async function getStagingUsageSummary() {
       classBRequests: tigrisReq.class_b_requests || 0,
       classBLimit,
     },
+    dbbyte: {
+      configured: new DbbyteStorageProvider().isConfigured(),
+      activeBytes: dbbyteActiveBytes,
+      activeJobs: dbbyteActiveCount,
+      budgetBytes: dbbyteBudget,
+      remainingBytes: Math.max(0, dbbyteBudget - dbbyteActiveBytes),
+      classARequests: dbbyteReq.class_a_requests || 0,
+      classALimit: config.dbbyte.classAMonthlyLimit,
+      classBRequests: dbbyteReq.class_b_requests || 0,
+      classBLimit: config.dbbyte.classBMonthlyLimit,
+    },
+    filebase: {
+      configured: new FilebaseStorageProvider().isConfigured(),
+      activeBytes: filebaseTotalBytes,
+      cachedObjects: fbCachedDocs.length,
+      activeJobs: filebaseStagingCount,
+      budgetBytes: filebaseBudget,
+      remainingBytes: Math.max(0, filebaseBudget - filebaseTotalBytes),
+      classARequests: filebaseReq.class_a_requests || 0,
+      classBRequests: filebaseReq.class_b_requests || 0,
+    },
     b2EmergencyFallback: {
       enabled: config.staging.enableB2OfflineSharingFallback,
       configured: new BackblazeB2EmergencyProvider().isConfigured(),
@@ -88,12 +171,11 @@ export async function getStagingUsageSummary() {
 }
 
 /**
- * Selects the staging provider according to strict Cloudora V3 priority:
- *   1. Direct device-to-device transfer (handled by caller when online & direct-capable)
- *   2. Tigris temporary staging (default for cloud-assisted sharing)
- *   3. Wait/Retry Tigris if capacity or request budget is exhausted
- *   4. B2 emergency offline-sharing fallback ONLY when ENABLE_B2_OFFLINE_SHARING_FALLBACK=true,
- *      destination is offline, and within B2's daily egress/cost budget.
+ * Selects the staging provider according to Cloudora V3 priority:
+ *   1. Tigris primary temporary staging
+ *   2. DBByte secondary temporary staging overflow
+ *   3. Filebase tertiary staging overflow (long-term LRU pool)
+ *   4. B2 emergency offline-sharing fallback ONLY when ENABLE_B2_OFFLINE_SHARING_FALLBACK=true
  */
 export async function selectStagingProvider({
   encryptedSize,
@@ -102,10 +184,12 @@ export async function selectStagingProvider({
 }) {
   const size = Math.max(0, Number(encryptedSize) || 0);
   const tigris = new TigrisStorageProvider();
+  const dbbyte = new DbbyteStorageProvider();
+  const filebase = new FilebaseStorageProvider();
   const b2Emergency = new BackblazeB2EmergencyProvider();
   const summary = await getStagingUsageSummary();
 
-  // Check if a single file exceeds Tigris's entire 5 GB free budget
+  // 1. Tigris primary temporary staging
   const exceedsTotalTigrisBudget = size > summary.tigris.budgetBytes;
   const fitsRemainingTigris = size <= summary.tigris.remainingBytes;
   const withinTigrisRequests =
@@ -129,7 +213,35 @@ export async function selectStagingProvider({
     ? 'Tigris free staging pool is currently full; waiting for pending deliveries to complete'
     : 'Tigris monthly free request budget reached';
 
-  // B2 emergency fallback is ONLY permitted when explicitly enabled, destination is offline, and within budget
+  // 2. DBByte secondary temporary staging overflow
+  const fitsDbbyte =
+    dbbyte.isConfigured() &&
+    size <= summary.dbbyte.budgetBytes &&
+    size <= summary.dbbyte.remainingBytes &&
+    summary.dbbyte.classARequests < summary.dbbyte.classALimit &&
+    summary.dbbyte.classBRequests < summary.dbbyte.classBLimit;
+  if (fitsDbbyte) {
+    return {
+      ok: true,
+      providerName: 'dbbyte',
+      provider: dbbyte,
+      reason: `DBByte overflow staging selected (${tigrisReason})`,
+      fallbackReason: tigrisReason,
+    };
+  }
+
+  // 3. Filebase tertiary staging overflow
+  if (filebase.isConfigured() && size <= summary.filebase.budgetBytes && size <= summary.filebase.remainingBytes) {
+    return {
+      ok: true,
+      providerName: 'filebase',
+      provider: filebase,
+      reason: `Filebase overflow staging selected (${tigrisReason})`,
+      fallbackReason: tigrisReason,
+    };
+  }
+
+  // 4. B2 emergency fallback (only when explicitly enabled)
   if (
     config.staging.enableB2OfflineSharingFallback &&
     allowEmergencyFallback &&

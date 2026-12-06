@@ -548,6 +548,30 @@ export const FilesPage: React.FC<Props> = ({
           await createEncryptedThumbIfImage(job.file, fileId);
         }
 
+        if (totalCipherLen <= 50 * 1024 * 1024) {
+          try {
+            const fbInit = await apiFetch<{ objectKey: string; uploadUrl: string }>('/api/delivery/filebase/cache-init', {
+              method: 'POST',
+              body: JSON.stringify({ deviceId, volumeKey, fileId, encryptedSize: totalCipherLen }),
+            });
+            if (fbInit.uploadUrl) {
+              const fbPut = await fetch(fbInit.uploadUrl, {
+                method: 'PUT',
+                headers: { 'Content-Type': 'application/octet-stream' },
+                body: cipherBlob,
+              });
+              if (fbPut.ok) {
+                await apiFetch('/api/delivery/filebase/cache-complete', {
+                  method: 'POST',
+                  body: JSON.stringify({ deviceId, volumeKey, fileId, objectKey: fbInit.objectKey, encryptedSize: totalCipherLen }),
+                });
+              }
+            }
+          } catch {
+            // Filebase long-term LRU cache is optional
+          }
+        }
+
         updateJob(job.id, { status: 'completed', offset: job.file.size, error: undefined });
         showToast(`${job.file.name} staged on ${jobResp.provider} for automatic delivery when online`, 'info');
         loadFiles();

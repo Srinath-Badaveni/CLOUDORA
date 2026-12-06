@@ -446,16 +446,7 @@ router.post('/jobs/:id/staged', requireAuth, async (req, res) => {
       await cacheCol.updateOne(
         { id: `${job.dest_device_id}:${job.volume_key}:${job.file_id}` },
         {
-          $setOnInsert: {
-            id: `${job.dest_device_id}:${job.volume_key}:${job.file_id}`,
-            user_id: req.session.userId,
-            device_id: job.dest_device_id,
-            volume_key: job.volume_key,
-            entry_id: job.file_id,
-            parent_id: job.parent_id || 'root',
-            relative_path: '',
-            storage_backend: 'staged',
-            is_dir: false,
+          $set: {
             size: Number(job.encrypted_size || job.plain_size || 0),
             plain_size: Number(job.plain_size || 0),
             modified_at: now,
@@ -466,8 +457,24 @@ router.post('/jobs/:id/staged', requireAuth, async (req, res) => {
             encrypted_meta: job.encrypted_meta,
             cached_at: now,
           },
+          $setOnInsert: {
+            id: `${job.dest_device_id}:${job.volume_key}:${job.file_id}`,
+            user_id: req.session.userId,
+            device_id: job.dest_device_id,
+            volume_key: job.volume_key,
+            entry_id: job.file_id,
+            parent_id: job.parent_id || 'root',
+            relative_path: '',
+            storage_backend: 'staged',
+            is_dir: false,
+          },
         },
         { upsert: true }
+      );
+      const devicesCol = await col('devices');
+      await devicesCol.updateOne(
+        { id: job.dest_device_id },
+        { $inc: { catalog_version: 1 } }
       );
     }
 

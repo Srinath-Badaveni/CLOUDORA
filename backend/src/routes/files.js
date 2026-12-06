@@ -57,7 +57,12 @@ function mapCacheRowToDto(r, online) {
     name: r.encryption_version === "e2ee-v1" ? undefined : r.name,
     relativePath: r.encryption_version === "e2ee-v1" ? undefined : r.relative_path,
     mimeCategory: r.encryption_version === "e2ee-v1" ? undefined : r.mime_category,
-    available: online,
+    available:
+      online ||
+      r.storage_backend === "staged" ||
+      r.storage_backend === "b2" ||
+      r.storage_backend === "hybrid" ||
+      Boolean(r.filebase_object_key || r.b2_head_key),
   };
 }
 

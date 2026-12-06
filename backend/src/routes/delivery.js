@@ -618,11 +618,200 @@ router.post('/filebase/cache-complete', requireAuth, async (req, res) => {
           filebase_size: Number(encryptedSize || 0),
           filebase_last_accessed_at: now,
         },
+        $unset: {
+          filebase_pin_requested: '',
+          filebase_pin_requested_at: '',
+        },
       }
     );
     return res.json({ ok: true });
   } catch (err) {
     return res.status(err.status || 500).json({ error: err.message || 'Filebase cache complete failed' });
+  }
+});
+
+// List all files currently stored in Filebase LRU cache or pending pin sync
+router.get('/filebase/cached', requireAuth, async (req, res) => {
+  try {
+    const cacheCol = await col('file_metadata_cache');
+    const docs = await cacheCol
+      .find({
+        user_id: req.session.userId,
+        $or: [
+          { filebase_object_key: { $exists: true, $ne: '' } },
+          { filebase_pin_requested: true },
+        ],
+      })
+      .sort({ filebase_last_accessed_at: -1, filebase_pin_requested_at: -1, cached_at: -1 })
+      .toArray();
+    return res.json({
+      items: docs.map((d) => ({
+        id: d.id,
+        deviceId: d.device_id,
+        volumeKey: d.volume_key || 'internal',
+        fileId: d.entry_id || d.id,
+        name: d.name || d.path || d.entry_id || d.id,
+        size: Number(d.filebase_size || d.size || 0),
+        objectKey: d.filebase_object_key || null,
+        lastAccessedAt: d.filebase_last_accessed_at || null,
+        pinRequested: Boolean(d.filebase_pin_requested),
+        pinRequestedAt: d.filebase_pin_requested_at || null,
+      })),
+    });
+  } catch (err) {
+    return res.status(500).json({ error: err.message || 'Failed to list Filebase cached files' });
+  }
+});
+
+// Mark one or more files as Important / Pin to Filebase (queues if Agent is offline)
+router.post('/filebase/pin', requireAuth, async (req, res) => {
+  try {
+    const rawItems = Array.isArray(req.body?.items) ? req.body.items : [req.body || {}];
+    const pinned = req.body?.pinned !== false;
+    const cacheCol = await col('file_metadata_cache');
+    const now = new Date();
+    let updated = 0;
+
+    for (const item of rawItems) {
+      const { deviceId, volumeKey = 'internal', fileId, name, size } = item || {};
+      if (!deviceId || !fileId) continue;
+      await assertUserOwnsDevice(req.session.userId, deviceId);
+      const docId = `${deviceId}:${volumeKey}:${fileId}`;
+      if (pinned) {
+        await cacheCol.updateOne(
+          { id: docId },
+          {
+            $set: {
+              filebase_pin_requested: true,
+              filebase_pin_requested_at: now,
+            },
+            $setOnInsert: {
+              id: docId,
+              user_id: req.session.userId,
+              device_id: String(deviceId),
+              volume_key: String(volumeKey),
+              entry_id: String(fileId),
+              name: String(name || fileId),
+              size: Number(size || 0),
+              storage_backend: 'agent',
+              cached_at: now,
+            },
+          },
+          { upsert: true }
+        );
+      } else {
+        await cacheCol.updateOne(
+          { id: docId, user_id: req.session.userId },
+          {
+            $unset: {
+              filebase_pin_requested: '',
+              filebase_pin_requested_at: '',
+            },
+          }
+        );
+      }
+      updated += 1;
+    }
+
+    return res.json({ ok: true, updated, pinned });
+  } catch (err) {
+    return res.status(err.status || 500).json({ error: err.message || 'Failed to update Filebase pin' });
+  }
+});
+
+// Pending pin requests for an Agent that just came back online
+router.get('/filebase/pending-pins', requireAuthOrAgentDevice, async (req, res) => {
+  try {
+    const deviceId = req.agentDevice ? req.agentDevice.id : String(req.query.deviceId || '');
+    const cacheCol = await col('file_metadata_cache');
+    const query = {
+      user_id: req.session.userId,
+      filebase_pin_requested: true,
+      $or: [{ filebase_object_key: { $exists: false } }, { filebase_object_key: '' }],
+    };
+    if (deviceId) query.device_id = deviceId;
+    const docs = await cacheCol.find(query).sort({ filebase_pin_requested_at: 1 }).toArray();
+    return res.json({
+      items: docs.map((d) => ({
+        id: d.id,
+        deviceId: d.device_id,
+        volumeKey: d.volume_key || 'internal',
+        fileId: d.entry_id || d.id,
+        name: d.name || d.entry_id || d.id,
+        size: Number(d.size || 0),
+      })),
+    });
+  } catch (err) {
+    return res.status(500).json({ error: err.message || 'Failed to list pending Filebase pins' });
+  }
+});
+
+// Presigned download URL from Filebase (refreshes LRU timestamp)
+router.post('/filebase/download-url', requireAuth, async (req, res) => {
+  try {
+    const fb = new FilebaseStorageProvider();
+    if (!fb.isConfigured()) {
+      return res.status(503).json({ error: 'Filebase is not configured', code: 'FILEBASE_NOT_CONFIGURED' });
+    }
+    const { deviceId, volumeKey = 'internal', fileId } = req.body || {};
+    if (!deviceId || !fileId) {
+      return res.status(400).json({ error: 'deviceId and fileId are required' });
+    }
+    await assertUserOwnsDevice(req.session.userId, deviceId);
+    const cacheCol = await col('file_metadata_cache');
+    const doc = await cacheCol.findOne({
+      id: `${deviceId}:${volumeKey}:${fileId}`,
+      user_id: req.session.userId,
+    });
+    if (!doc || !doc.filebase_object_key) {
+      return res.status(404).json({ error: 'File is not currently cached in Filebase' });
+    }
+    const downloadUrl = await fb.presignDownload({ objectKey: doc.filebase_object_key, expiresSec: 900 });
+    await cacheCol.updateOne(
+      { id: doc.id },
+      { $set: { filebase_last_accessed_at: new Date() } }
+    );
+    return res.json({ downloadUrl, objectKey: doc.filebase_object_key, size: Number(doc.filebase_size || doc.size || 0) });
+  } catch (err) {
+    return res.status(err.status || 500).json({ error: err.message || 'Failed to get Filebase download URL' });
+  }
+});
+
+// Manually evict a cached object or cancel a pending Filebase pin
+router.delete('/filebase/cached/:deviceId/:volumeKey/:fileId', requireAuth, async (req, res) => {
+  try {
+    const { deviceId, volumeKey, fileId } = req.params;
+    await assertUserOwnsDevice(req.session.userId, deviceId);
+    const cacheCol = await col('file_metadata_cache');
+    const doc = await cacheCol.findOne({
+      id: `${deviceId}:${volumeKey}:${fileId}`,
+      user_id: req.session.userId,
+    });
+    if (!doc) {
+      return res.status(404).json({ error: 'Cached file record not found' });
+    }
+    if (doc.filebase_object_key) {
+      const fb = new FilebaseStorageProvider();
+      if (fb.isConfigured()) {
+        await fb.deleteObject(doc.filebase_object_key);
+      }
+    }
+    await cacheCol.updateOne(
+      { id: doc.id },
+      {
+        $unset: {
+          filebase_object_key: '',
+          filebase_size: '',
+          filebase_last_accessed_at: '',
+          filebase_pin_requested: '',
+          filebase_pin_requested_at: '',
+        },
+        $set: { storage_backend: doc.b2_head_key ? 'hybrid' : 'agent' },
+      }
+    );
+    return res.json({ ok: true });
+  } catch (err) {
+    return res.status(err.status || 500).json({ error: err.message || 'Failed to evict Filebase object' });
   }
 });
 

@@ -1,6 +1,6 @@
 import React, { useCallback, useEffect, useState } from 'react';
 import {
-  Activity, AlertTriangle, ArrowRight, CheckCircle2, Cloud, Database,
+  Activity, AlertTriangle, ArrowRight, CheckCircle2, Cloud, Database, Download,
   HardDrive, Layers, Pause, Play, RefreshCw, Server, Trash2, Wifi, WifiOff,
 } from 'lucide-react';
 import { apiFetch, formatBytes, formatTime } from '../api/client';
@@ -113,10 +113,24 @@ function jobTone(status: string): 'ok' | 'warn' | 'danger' | 'accent' {
   return 'accent';
 }
 
+interface FilebaseCachedItem {
+  id: string;
+  deviceId: string;
+  volumeKey: string;
+  fileId: string;
+  name: string;
+  size: number;
+  objectKey: string | null;
+  lastAccessedAt: string | null;
+  pinRequested: boolean;
+  pinRequestedAt: string | null;
+}
+
 export const CloudServicesPage: React.FC<Props> = ({ devices, onReload }) => {
   const { showToast } = useToast();
   const [usage, setUsage] = useState<UsageSummary | null>(null);
   const [jobs, setJobs] = useState<DeliveryJob[]>([]);
+  const [fbItems, setFbItems] = useState<FilebaseCachedItem[]>([]);
   const [loading, setLoading] = useState(true);
   const [cleaning, setCleaning] = useState(false);
   const [livePolling, setLivePolling] = useState(true);
@@ -125,12 +139,14 @@ export const CloudServicesPage: React.FC<Props> = ({ devices, onReload }) => {
   const loadCloudState = useCallback(async (silent = false) => {
     if (!silent) setLoading(true);
     try {
-      const [uRes, jRes] = await Promise.all([
+      const [uRes, jRes, fbRes] = await Promise.all([
         apiFetch<UsageSummary>('/api/delivery/usage'),
         apiFetch<{ jobs: DeliveryJob[] }>('/api/delivery/jobs'),
+        apiFetch<{ items: FilebaseCachedItem[] }>('/api/delivery/filebase/cached'),
       ]);
       setUsage(uRes);
       setJobs(jRes.jobs || []);
+      setFbItems(fbRes.items || []);
       setLastUpdated(new Date());
     } catch (err: any) {
       if (!silent) showToast(err?.message || 'Failed to load cloud service telemetry', 'danger');
@@ -162,6 +178,37 @@ export const CloudServicesPage: React.FC<Props> = ({ devices, onReload }) => {
       showToast(err?.message || 'Staging cleanup failed', 'danger');
     } finally {
       setCleaning(false);
+    }
+  };
+
+  const handleFilebaseDownload = async (item: FilebaseCachedItem) => {
+    try {
+      const res = await apiFetch<{ downloadUrl: string }>('/api/delivery/filebase/download-url', {
+        method: 'POST',
+        body: JSON.stringify({
+          deviceId: item.deviceId,
+          volumeKey: item.volumeKey,
+          fileId: item.fileId,
+        }),
+      });
+      window.open(res.downloadUrl, '_blank', 'noopener,noreferrer');
+      showToast(`Opened "${item.name}" from Filebase (LRU timestamp refreshed)`, 'ok');
+      await loadCloudState(true);
+    } catch (err: any) {
+      showToast(err?.message || 'Failed to download from Filebase', 'danger');
+    }
+  };
+
+  const handleFilebaseEvict = async (item: FilebaseCachedItem) => {
+    try {
+      await apiFetch(
+        `/api/delivery/filebase/cached/${encodeURIComponent(item.deviceId)}/${encodeURIComponent(item.volumeKey)}/${encodeURIComponent(item.fileId)}`,
+        { method: 'DELETE' }
+      );
+      showToast(`Removed "${item.name}" from Filebase cache`, 'ok');
+      await loadCloudState(true);
+    } catch (err: any) {
+      showToast(err?.message || 'Failed to remove from Filebase', 'danger');
     }
   };
 
@@ -732,6 +779,72 @@ export const CloudServicesPage: React.FC<Props> = ({ devices, onReload }) => {
                     <td style={{ padding: '8px 10px', color: 'var(--muted)', fontSize: 'var(--text-xs)' }}>
                       {job.updated_at ? formatTime(job.updated_at) : job.created_at ? formatTime(job.created_at) : '—'}
                       {job.expires_at ? ` · exp ${formatTime(job.expires_at)}` : ''}
+                    </td>
+                  </tr>
+                ))}
+              </tbody>
+            </table>
+          </div>
+        )}
+      </Card>
+
+      {/* Filebase LRU Cache & Pinned Files */}
+      <Card title={`Filebase LRU Cache & Pinned Files (${fbItems.length})`}>
+        {fbItems.length === 0 ? (
+          <div style={{ color: 'var(--muted)', fontSize: 'var(--text-sm)', padding: '6px 0' }}>
+            No files pinned to Filebase yet. Select files in <strong>My Files</strong> and click{' '}
+            <strong>Store in Filebase</strong> to cache them (oldest unused files auto-evict when full).
+          </div>
+        ) : (
+          <div style={{ overflowX: 'auto' }}>
+            <table style={{ width: '100%', borderCollapse: 'collapse', fontSize: 'var(--text-sm)' }}>
+              <thead>
+                <tr style={{ textAlign: 'left', color: 'var(--muted)', borderBottom: '1px solid var(--border)' }}>
+                  <th style={{ padding: '8px 10px' }}>File</th>
+                  <th style={{ padding: '8px 10px' }}>State</th>
+                  <th style={{ padding: '8px 10px' }}>Size</th>
+                  <th style={{ padding: '8px 10px' }}>Last Accessed (LRU)</th>
+                  <th style={{ padding: '8px 10px' }}>Actions</th>
+                </tr>
+              </thead>
+              <tbody>
+                {fbItems.map((item) => (
+                  <tr key={item.id} style={{ borderBottom: '1px solid var(--border)' }}>
+                    <td style={{ padding: '8px 10px', fontWeight: 600 }}>{item.name}</td>
+                    <td style={{ padding: '8px 10px' }}>
+                      <StatusPill tone={item.objectKey ? 'ok' : 'warn'}>
+                        {item.objectKey ? 'Cached in Filebase' : 'Pending Agent Sync'}
+                      </StatusPill>
+                    </td>
+                    <td style={{ padding: '8px 10px' }}>{formatBytes(item.size || 0)}</td>
+                    <td style={{ padding: '8px 10px', color: 'var(--muted)', fontSize: 'var(--text-xs)' }}>
+                      {item.lastAccessedAt
+                        ? formatTime(item.lastAccessedAt)
+                        : item.pinRequestedAt
+                          ? `Requested ${formatTime(item.pinRequestedAt)}`
+                          : '—'}
+                    </td>
+                    <td style={{ padding: '8px 10px' }}>
+                      <div style={{ display: 'flex', gap: 6 }}>
+                        {item.objectKey && (
+                          <Button
+                            variant="secondary"
+                            size="sm"
+                            onClick={() => handleFilebaseDownload(item)}
+                          >
+                            <Download size={13} />
+                            <span>Fetch</span>
+                          </Button>
+                        )}
+                        <Button
+                          variant="secondary"
+                          size="sm"
+                          onClick={() => handleFilebaseEvict(item)}
+                        >
+                          <Trash2 size={13} />
+                          <span>{item.objectKey ? 'Evict' : 'Unpin'}</span>
+                        </Button>
+                      </div>
                     </td>
                   </tr>
                 ))}

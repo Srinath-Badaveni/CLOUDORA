@@ -1,6 +1,6 @@
 import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
-  AlertTriangle, ArrowUpDown, ChevronLeft, ChevronRight, Download, Eye, FolderOpen, FolderPlus,
+  AlertTriangle, ArrowUpDown, ChevronLeft, ChevronRight, Cloud, Download, Eye, FolderOpen, FolderPlus,
   Grid, List, Move, Pause, Pencil, RefreshCw, RotateCcw, Share2,
   SlidersHorizontal, Trash2, Upload, X, XCircle,
 } from 'lucide-react';
@@ -1499,6 +1499,31 @@ export const FilesPage: React.FC<Props> = ({
     setShareTargets([entry]);
   }, []);
 
+  const handlePinToFilebase = useCallback(async (files: FileEntry[]) => {
+    if (!files.length || !deviceId) return;
+    try {
+      const items = files.map((f) => ({
+        deviceId,
+        volumeKey: f.volumeKey || volumeKey || 'internal',
+        fileId: f.entryId || f.relativePath,
+        name: f.name,
+        size: f.size || 0,
+      }));
+      await apiFetch('/api/delivery/filebase/pin', {
+        method: 'POST',
+        body: JSON.stringify({ items, pinned: true }),
+      });
+      showToast(
+        isOnline
+          ? `Pinned ${items.length} file(s) to Filebase LRU cache`
+          : `Marked ${items.length} file(s) for Filebase (will sync when Agent reconnects)`,
+        'ok'
+      );
+    } catch (err: any) {
+      showToast(err?.message || 'Failed to pin files to Filebase', 'danger');
+    }
+  }, [deviceId, volumeKey, isOnline, showToast]);
+
   const handleRenameEntry = useCallback((entry: FileEntry) => {
     setRenameValue(entry.name);
     setRenameTarget(entry);
@@ -1609,6 +1634,14 @@ export const FilesPage: React.FC<Props> = ({
                 >
                   <Share2 size={14} strokeWidth={1.75} />
                   Share ({selectedFiles.length})
+                </Button>
+                <Button
+                  variant="secondary"
+                  size="sm"
+                  onClick={() => handlePinToFilebase(selectedFiles)}
+                >
+                  <Cloud size={14} strokeWidth={1.75} />
+                  Store in Filebase ({selectedFiles.length})
                 </Button>
               </>
             )}

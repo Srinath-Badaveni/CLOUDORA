@@ -776,11 +776,6 @@ class MainActivity : ComponentActivity() {
                                         onUploadCompleteCallback = { cloudViewModel.reloadCloud(serverUrl, cookie, prefs) }
                                         nativeUploadPicker.launch(arrayOf("*/*"))
                                     },
-                                    onUploadFolderClick = {
-                                        pendingUploadTarget = Triple(cloudState.activeDeviceId, cloudState.activeVolume, cloudState.currentPath)
-                                        onUploadCompleteCallback = { cloudViewModel.reloadCloud(serverUrl, cookie, prefs) }
-                                        cloudFolderUploadPicker.launch(null)
-                                    },
                                     onOpenBackup = { selectedTab = 2 },
                                     onOpenProfile = { selectedTab = 3 },
                                     onOpenProgress = { selectedTab = 4 },
@@ -1350,7 +1345,7 @@ class MainActivity : ComponentActivity() {
                                 onClick = {
                                     val ck = prefs.getCookie().orEmpty()
                                     val srv = prefs.getServerUrl()
-                                    if (ck.isBlank() || srv.isBlank()) return@Button
+                                    if (ck.isBlank() || srv.isBlank()) return@OutlinedButton
                                     vaultBusy = true
                                     scope.launch(Dispatchers.IO) {
                                         val sRes = CloudApiClient.enrollAndSyncWithWebApproval(prefs, srv, ck)

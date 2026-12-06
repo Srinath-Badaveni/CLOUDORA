@@ -634,11 +634,11 @@ class E2eeVideoStreamProxy(
                                         chunkIdx++
                                     }
                                 }
+                                if (!stopped.get() && !decStream.finalized) {
+                                    throw IllegalStateException("ENCRYPTED_STREAM_TRUNCATED")
+                                }
                             } finally {
                                 fek.fill(0)
-                            }
-                            if (!stopped.get() && !decStream.finalized) {
-                                throw IllegalStateException("ENCRYPTED_STREAM_TRUNCATED")
                             }
                         } else {
                             val buf = ByteArray(64 * 1024)

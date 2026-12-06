@@ -863,7 +863,7 @@ class PocketCloudClient(
     )
 
     private fun requirePairedCreds(): PairedCredentials =
-        credentialStore.loadCredentials()
+        credentialStore.getCredentials()
             ?: throw IllegalStateException("Device not paired yet")
 
     private fun agentRequest(path: String): Request.Builder {

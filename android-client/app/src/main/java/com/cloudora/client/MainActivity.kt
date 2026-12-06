@@ -782,44 +782,73 @@ class MainActivity : ComponentActivity() {
                                     },
                                 )
                             }
-                            2 -> AutoBackupTab(
-                                prefs = prefs,
-                                devices = cloudState.devices,
-                                isSignedIn = cookie != null,
-                                folderVersion = folderVersion,
-                                onDevicesLoaded = { list, newCookie ->
-                                    cloudViewModel.updateDevices(list)
-                                    cookie = newCookie
-                                },
-                                onPickFolder = { backupFolderPicker.launch(null) },
-                                onClearFolders = {
-                                    prefs.clearSourceUris()
-                                    folderVersion++
-                                },
-                                onSchedule = { enabled ->
-                                    val wm = WorkManager.getInstance(this@MainActivity)
-                                    if (enabled) {
-                                        val c = Constraints.Builder().setRequiredNetworkType(NetworkType.CONNECTED).build()
-                                        val req = PeriodicWorkRequestBuilder<FolderBackupWorker>(15, TimeUnit.MINUTES)
-                                            .setConstraints(c)
-                                            .addTag("cloudora_backup_now")
-                                            .build()
-                                        wm.enqueueUniquePeriodicWork("cloudora_client_backup", ExistingPeriodicWorkPolicy.UPDATE, req)
-                                    } else {
-                                        wm.cancelUniqueWork("cloudora_client_backup")
+                            2 -> {
+                                var backupSubTab by remember { mutableIntStateOf(0) }
+                                Column(modifier = Modifier.fillMaxSize()) {
+                                    Row(
+                                        modifier = Modifier
+                                            .fillMaxWidth()
+                                            .padding(horizontal = 16.dp, vertical = 6.dp),
+                                        horizontalArrangement = Arrangement.spacedBy(8.dp),
+                                    ) {
+                                        FilterChip(
+                                            selected = backupSubTab == 0,
+                                            onClick = { backupSubTab = 0 },
+                                            label = { Text("Auto Backup") },
+                                        )
+                                        FilterChip(
+                                            selected = backupSubTab == 1,
+                                            onClick = { backupSubTab = 1 },
+                                            label = { Text("Cloud Services") },
+                                        )
                                     }
-                                },
-                                onBackupNow = {
-                                    val c = Constraints.Builder().setRequiredNetworkType(NetworkType.CONNECTED).build()
-                                    val req = OneTimeWorkRequestBuilder<FolderBackupWorker>()
-                                        .setConstraints(c)
-                                        .addTag("cloudora_backup_now")
-                                        .build()
-                                    WorkManager.getInstance(this@MainActivity).enqueue(req)
-                                    selectedTab = 4
-                                },
-                                onOpenProgress = { selectedTab = 4 },
-                            )
+                                    if (backupSubTab == 0) {
+                                        AutoBackupTab(
+                                            prefs = prefs,
+                                            devices = cloudState.devices,
+                                            isSignedIn = cookie != null,
+                                            folderVersion = folderVersion,
+                                            onDevicesLoaded = { list, newCookie ->
+                                                cloudViewModel.updateDevices(list)
+                                                cookie = newCookie
+                                            },
+                                            onPickFolder = { backupFolderPicker.launch(null) },
+                                            onClearFolders = {
+                                                prefs.clearSourceUris()
+                                                folderVersion++
+                                            },
+                                            onSchedule = { enabled ->
+                                                val wm = WorkManager.getInstance(this@MainActivity)
+                                                if (enabled) {
+                                                    val c = Constraints.Builder().setRequiredNetworkType(NetworkType.CONNECTED).build()
+                                                    val req = PeriodicWorkRequestBuilder<FolderBackupWorker>(15, TimeUnit.MINUTES)
+                                                        .setConstraints(c)
+                                                        .addTag("cloudora_backup_now")
+                                                        .build()
+                                                    wm.enqueueUniquePeriodicWork("cloudora_client_backup", ExistingPeriodicWorkPolicy.UPDATE, req)
+                                                } else {
+                                                    wm.cancelUniqueWork("cloudora_client_backup")
+                                                }
+                                            },
+                                            onBackupNow = {
+                                                val c = Constraints.Builder().setRequiredNetworkType(NetworkType.CONNECTED).build()
+                                                val req = OneTimeWorkRequestBuilder<FolderBackupWorker>()
+                                                    .setConstraints(c)
+                                                    .addTag("cloudora_backup_now")
+                                                    .build()
+                                                WorkManager.getInstance(this@MainActivity).enqueue(req)
+                                                selectedTab = 4
+                                            },
+                                            onOpenProgress = { selectedTab = 4 },
+                                        )
+                                    } else {
+                                        NativeCloudServicesScreen(
+                                            serverUrl = serverUrl,
+                                            cookie = cookie,
+                                        )
+                                    }
+                                }
+                            }
                             4 -> BackupProgressScreen(
                                 onBack = { selectedTab = 2 },
                                 onBackupNow = {

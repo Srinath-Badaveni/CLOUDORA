@@ -6,6 +6,7 @@ import okhttp3.MediaType.Companion.toMediaType
 import okhttp3.OkHttpClient
 import okhttp3.Request
 import okhttp3.RequestBody.Companion.toRequestBody
+import org.json.JSONArray
 import org.json.JSONObject
 import java.io.IOException
 import java.io.InputStream
@@ -1755,5 +1756,230 @@ object CloudApiClient {
             if (!resp.isSuccessful) throw IllegalStateException("Mark staged failed (${resp.code})")
         }
         jobId
+    }
+
+    data class CloudProviderUsage(
+        val key: String,
+        val label: String,
+        val configured: Boolean,
+        val activeBytes: Long,
+        val budgetBytes: Long,
+        val remainingBytes: Long,
+        val activeJobs: Int,
+        val cachedObjects: Int,
+        val classARequests: Long,
+        val classALimit: Long,
+        val classBRequests: Long,
+        val classBLimit: Long,
+    )
+
+    data class CloudJobItem(
+        val id: String,
+        val provider: String,
+        val status: String,
+        val encryptedSize: Long,
+        val destDeviceId: String,
+        val lastError: String,
+    )
+
+    data class FilebasePinItem(
+        val id: String,
+        val deviceId: String,
+        val volumeKey: String,
+        val fileId: String,
+        val name: String,
+        val size: Long,
+        val objectKey: String,
+        val lastAccessedAt: String,
+        val pinRequested: Boolean,
+    )
+
+    data class CloudServicesSnapshot(
+        val primaryProvider: String,
+        val nextOfflineProvider: String,
+        val totalIndexedFiles: Int,
+        val providers: List<CloudProviderUsage>,
+        val jobs: List<CloudJobItem>,
+        val fbItems: List<FilebasePinItem>,
+        val warnings: List<String>,
+    )
+
+    fun fetchCloudServicesState(serverUrl: String, cookie: String): Result<CloudServicesSnapshot> = runCatching {
+        val base = serverUrl.trim().trimEnd('/')
+        fun getJson(path: String): JSONObject {
+            val req = Request.Builder().url("$base$path").header("Cookie", cookie).get().build()
+            return http.newCall(req).execute().use { resp ->
+                val j = JSONObject(resp.body?.string() ?: "{}")
+                if (!resp.isSuccessful) throw IllegalStateException(j.optString("error", "Request failed (${resp.code})"))
+                j
+            }
+        }
+        val usageJson = getJson("/api/delivery/usage")
+        val jobsJson = getJson("/api/delivery/jobs")
+        val fbJson = getJson("/api/delivery/filebase/cached")
+
+        val routing = usageJson.optJSONObject("routing") ?: JSONObject()
+        val primaryProvider = routing.optString("primaryProvider", "tigris")
+        val nextOffline = routing.optString("nextOfflineProvider", "")
+        val totalIndexed = routing.optInt("totalIndexedFiles", 0)
+
+        fun parseProv(key: String, label: String, obj: JSONObject?): CloudProviderUsage {
+            val o = obj ?: JSONObject()
+            return CloudProviderUsage(
+                key = key,
+                label = label,
+                configured = o.optBoolean("configured", false),
+                activeBytes = o.optLong("activeBytes", 0L),
+                budgetBytes = o.optLong("budgetBytes", 0L),
+                remainingBytes = o.optLong("remainingBytes", 0L),
+                activeJobs = o.optInt("activeJobs", 0),
+                cachedObjects = o.optInt("cachedObjects", 0),
+                classARequests = o.optLong("classARequests", 0L),
+                classALimit = o.optLong("classALimit", 0L),
+                classBRequests = o.optLong("classBRequests", 0L),
+                classBLimit = o.optLong("classBLimit", 0L),
+            )
+        }
+
+        val providers = listOf(
+            parseProv("tigris", "Tigris", usageJson.optJSONObject("tigris")),
+            parseProv("dbbyte", "DBByte", usageJson.optJSONObject("dbbyte")),
+            parseProv("filebase", "Filebase", usageJson.optJSONObject("filebase")),
+            parseProv("b2", "Backblaze B2", usageJson.optJSONObject("b2")),
+        )
+
+        val jobsArr = jobsJson.optJSONArray("jobs") ?: JSONArray()
+        val jobs = (0 until minOf(jobsArr.length(), 40)).map { idx ->
+            val o = jobsArr.getJSONObject(idx)
+            CloudJobItem(
+                id = o.optString("id", ""),
+                provider = o.optString("provider", ""),
+                status = o.optString("status", ""),
+                encryptedSize = o.optLong("encrypted_size", 0L),
+                destDeviceId = o.optString("dest_device_id", ""),
+                lastError = o.optString("last_error", ""),
+            )
+        }
+
+        val fbArr = fbJson.optJSONArray("items") ?: JSONArray()
+        val fbItems = (0 until fbArr.length()).map { idx ->
+            val o = fbArr.getJSONObject(idx)
+            FilebasePinItem(
+                id = o.optString("id", ""),
+                deviceId = o.optString("deviceId", ""),
+                volumeKey = o.optString("volumeKey", "internal"),
+                fileId = o.optString("fileId", ""),
+                name = o.optString("name", o.optString("fileId", "")),
+                size = o.optLong("size", 0L),
+                objectKey = o.optString("objectKey", ""),
+                lastAccessedAt = o.optString("lastAccessedAt", ""),
+                pinRequested = o.optBoolean("pinRequested", false),
+            )
+        }
+
+        val warnArr = usageJson.optJSONArray("warnings") ?: JSONArray()
+        val warnings = (0 until warnArr.length()).map { warnArr.optString(it, "") }.filter { it.isNotBlank() }
+
+        CloudServicesSnapshot(
+            primaryProvider = primaryProvider,
+            nextOfflineProvider = nextOffline,
+            totalIndexedFiles = totalIndexed,
+            providers = providers,
+            jobs = jobs,
+            fbItems = fbItems,
+            warnings = warnings,
+        )
+    }
+
+    fun switchPrimaryCloudProvider(serverUrl: String, cookie: String, primaryProvider: String): Result<String> = runCatching {
+        val base = serverUrl.trim().trimEnd('/')
+        val body = JSONObject().put("primaryProvider", primaryProvider)
+            .toString().toRequestBody("application/json".toMediaType())
+        val req = Request.Builder().url("$base/api/delivery/routing/primary").header("Cookie", cookie).post(body).build()
+        http.newCall(req).execute().use { resp ->
+            val j = JSONObject(resp.body?.string() ?: "{}")
+            if (!resp.isSuccessful) throw IllegalStateException(j.optString("error", "Switch failed (${resp.code})"))
+            j.optString("primaryProvider", primaryProvider)
+        }
+    }
+
+    fun runCloudCleanup(serverUrl: String, cookie: String, purgeFailed: Boolean): Result<String> = runCatching {
+        val base = serverUrl.trim().trimEnd('/')
+        val body = JSONObject().put("purgeFailed", purgeFailed)
+            .toString().toRequestBody("application/json".toMediaType())
+        val req = Request.Builder().url("$base/api/delivery/cleanup").header("Cookie", cookie).post(body).build()
+        http.newCall(req).execute().use { resp ->
+            val j = JSONObject(resp.body?.string() ?: "{}")
+            if (!resp.isSuccessful) throw IllegalStateException(j.optString("error", "Cleanup failed (${resp.code})"))
+            if (purgeFailed) {
+                "Cleared ${j.optInt("purgedFailed", 0)} failed/stuck job(s)"
+            } else {
+                val total = j.optInt("cleanedDelivered", 0) + j.optInt("cleanedExpired", 0)
+                "Cleaned $total expired/delivered object(s)"
+            }
+        }
+    }
+
+    fun evictFilebaseItem(
+        serverUrl: String,
+        cookie: String,
+        deviceId: String,
+        volumeKey: String,
+        fileId: String,
+    ): Result<Unit> = runCatching {
+        val base = serverUrl.trim().trimEnd('/')
+        val req = Request.Builder()
+            .url("$base/api/delivery/filebase/cached/${enc(deviceId)}/${enc(volumeKey)}/${enc(fileId)}")
+            .header("Cookie", cookie)
+            .delete()
+            .build()
+        http.newCall(req).execute().use { resp ->
+            if (!resp.isSuccessful) {
+                val j = JSONObject(resp.body?.string() ?: "{}")
+                throw IllegalStateException(j.optString("error", "Evict failed (${resp.code})"))
+            }
+        }
+    }
+
+    fun syncFilebasePinItem(serverUrl: String, cookie: String, item: FilebasePinItem): Result<Boolean> = runCatching {
+        val base = serverUrl.trim().trimEnd('/')
+        val dlReq = Request.Builder()
+            .url("$base/api/transfers/download?deviceId=${enc(item.deviceId)}&volumeKey=${enc(item.volumeKey)}&fileId=${enc(item.fileId)}")
+            .header("Cookie", cookie)
+            .get()
+            .build()
+        val cipherBytes = streamHttp.newCall(dlReq).execute().use { resp ->
+            if (!resp.isSuccessful) return@runCatching false
+            resp.body?.bytes() ?: return@runCatching false
+        }
+        val initBody = JSONObject().apply {
+            put("deviceId", item.deviceId)
+            put("volumeKey", item.volumeKey)
+            put("fileId", item.fileId)
+            put("encryptedSize", cipherBytes.size.toLong())
+        }.toString().toRequestBody("application/json".toMediaType())
+        val initReq = Request.Builder().url("$base/api/delivery/filebase/cache-init").header("Cookie", cookie).post(initBody).build()
+        val (objKey, uploadUrl) = http.newCall(initReq).execute().use { resp ->
+            val j = JSONObject(resp.body?.string() ?: "{}")
+            if (!resp.isSuccessful) throw IllegalStateException(j.optString("error", "Filebase init failed (${resp.code})"))
+            j.getString("objectKey") to j.getString("uploadUrl")
+        }
+        val putReq = Request.Builder().url(uploadUrl).header("Connection", "close")
+            .put(cipherBytes.toRequestBody("text/plain".toMediaType())).build()
+        streamHttp.newCall(putReq).execute().use { resp ->
+            if (!resp.isSuccessful) throw IllegalStateException("Filebase upload failed (${resp.code})")
+        }
+        val compBody = JSONObject().apply {
+            put("deviceId", item.deviceId)
+            put("volumeKey", item.volumeKey)
+            put("fileId", item.fileId)
+            put("objectKey", objKey)
+            put("encryptedSize", cipherBytes.size.toLong())
+        }.toString().toRequestBody("application/json".toMediaType())
+        val compReq = Request.Builder().url("$base/api/delivery/filebase/cache-complete").header("Cookie", cookie).post(compBody).build()
+        http.newCall(compReq).execute().use { resp ->
+            if (!resp.isSuccessful) throw IllegalStateException("Filebase complete failed (${resp.code})")
+        }
+        true
     }
 }

@@ -38,7 +38,11 @@ import androidx.compose.ui.viewinterop.AndroidView
 import com.pocketcloud.agent.BuildConfig
 import com.pocketcloud.agent.R
 import com.pocketcloud.agent.network.AgentUiState
+import com.pocketcloud.agent.network.PocketCloudClient
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
 import com.pocketcloud.agent.service.RemoteFileItem
 import com.pocketcloud.agent.storage.VolumeStatus
 import com.pocketcloud.agent.transfer.TransferRecordUi
@@ -1427,4 +1431,361 @@ fun CloudWebScreen(
             }
         },
     )
+}
+
+@Composable
+fun CloudServicesScreen(
+    client: PocketCloudClient,
+    isPaired: Boolean,
+) {
+    val palette = CloudoraTheme.palette
+    val scope = rememberCoroutineScope()
+    var snapshot by remember { mutableStateOf<PocketCloudClient.CloudServicesSnapshot?>(null) }
+    var loading by remember { mutableStateOf(false) }
+    var actionMsg by remember { mutableStateOf<String?>(null) }
+    var subTab by remember { mutableIntStateOf(0) } // 0 = Providers & Jobs, 1 = Filebase LRU
+    var livePolling by remember { mutableStateOf(true) }
+
+    fun refresh(silent: Boolean = false) {
+        if (!isPaired) return
+        scope.launch {
+            if (!silent) loading = true
+            val res = withContext(Dispatchers.IO) { client.fetchCloudServicesState() }
+            if (res.isSuccess) {
+                snapshot = res.getOrNull()
+            } else if (!silent) {
+                actionMsg = res.exceptionOrNull()?.message ?: "Failed to load cloud telemetry"
+            }
+            loading = false
+        }
+    }
+
+    LaunchedEffect(isPaired) {
+        if (isPaired) refresh(silent = false)
+    }
+
+    LaunchedEffect(isPaired, livePolling) {
+        while (isPaired && livePolling) {
+            delay(5000)
+            refresh(silent = true)
+        }
+    }
+
+    LazyColumn(
+        modifier = Modifier.fillMaxSize().padding(horizontal = CloudoraSpacing.md),
+        contentPadding = PaddingValues(top = 4.dp, bottom = CloudoraSpacing.md),
+        verticalArrangement = Arrangement.spacedBy(CloudoraSpacing.xs),
+    ) {
+        item {
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.SpaceBetween,
+                verticalAlignment = Alignment.CenterVertically,
+            ) {
+                Column {
+                    Text("Cloud Services", style = MaterialTheme.typography.headlineSmall, color = palette.text)
+                    Text(
+                        if (snapshot != null) "Next: ${snapshot!!.nextOfflineProvider.ifBlank { "None" }} · ${snapshot!!.totalIndexedFiles} indexed"
+                        else "Multi-cloud routing & limits",
+                        style = MaterialTheme.typography.bodySmall,
+                        color = palette.muted,
+                    )
+                }
+                Row(horizontalArrangement = Arrangement.spacedBy(6.dp), verticalAlignment = Alignment.CenterVertically) {
+                    StatusPill(
+                        text = if (livePolling) "Live 5s" else "Paused",
+                        tone = if (livePolling) StatusTone.Ok else StatusTone.Warn,
+                        showDot = livePolling,
+                    )
+                    IconButton(onClick = { livePolling = !livePolling }) {
+                        Icon(
+                            if (livePolling) Icons.Rounded.Pause else Icons.Rounded.PlayArrow,
+                            contentDescription = "Toggle Live",
+                            tint = palette.text,
+                        )
+                    }
+                    IconButton(onClick = { refresh(silent = false) }, enabled = !loading) {
+                        Icon(Icons.Rounded.Refresh, contentDescription = "Refresh", tint = palette.text)
+                    }
+                }
+            }
+        }
+
+        if (!isPaired) {
+            item {
+                CloudoraCard {
+                    Text(
+                        "Pair this device first in Service → Device Pairing to manage Cloud Services.",
+                        style = MaterialTheme.typography.bodySmall,
+                        color = palette.muted,
+                    )
+                }
+            }
+            return@LazyColumn
+        }
+
+        actionMsg?.let { msg ->
+            item {
+                CloudoraCard {
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                        verticalAlignment = Alignment.CenterVertically,
+                    ) {
+                        Text(msg, style = MaterialTheme.typography.bodySmall, color = palette.accent, modifier = Modifier.weight(1f))
+                        TextButton(onClick = { actionMsg = null }) { Text("OK") }
+                    }
+                }
+            }
+        }
+
+        // Optimistic Primary Tier 1 Switcher + Cleanup Controls
+        item {
+            val activePrimary = snapshot?.primaryProvider ?: "tigris"
+            CloudoraCard {
+                Text("Primary Tier 1 Target", style = MaterialTheme.typography.labelLarge, color = palette.text)
+                Spacer(Modifier.height(6.dp))
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.spacedBy(6.dp),
+                ) {
+                    listOf("tigris" to "Tigris", "dbbyte" to "DBByte", "filebase" to "Filebase").forEach { (key, label) ->
+                        FilterChip(
+                            selected = activePrimary == key,
+                            onClick = {
+                                val prev = snapshot
+                                // Optimistic update immediately
+                                if (prev != null) {
+                                    snapshot = prev.copy(primaryProvider = key, nextOfflineProvider = key)
+                                }
+                                scope.launch {
+                                    val r = withContext(Dispatchers.IO) { client.switchPrimaryCloudProvider(key) }
+                                    if (r.isSuccess) {
+                                        actionMsg = "Primary set to $label"
+                                        refresh(silent = true)
+                                    } else {
+                                        snapshot = prev
+                                        actionMsg = r.exceptionOrNull()?.message ?: "Switch failed"
+                                    }
+                                }
+                            },
+                            label = { Text(label, maxLines = 1) },
+                            modifier = Modifier.weight(1f),
+                        )
+                    }
+                }
+                Spacer(Modifier.height(6.dp))
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                ) {
+                    CloudoraButton(
+                        text = "Cleanup",
+                        variant = ButtonVariant.Secondary,
+                        height = 38.dp,
+                        modifier = Modifier.weight(1f),
+                        onClick = {
+                            scope.launch {
+                                val r = withContext(Dispatchers.IO) { client.runCloudCleanup(purgeFailed = false) }
+                                actionMsg = r.getOrElse { it.message ?: "Cleanup failed" }
+                                refresh(silent = true)
+                            }
+                        },
+                    )
+                    CloudoraButton(
+                        text = "Clear Failed",
+                        variant = ButtonVariant.Secondary,
+                        height = 38.dp,
+                        modifier = Modifier.weight(1f),
+                        onClick = {
+                            val prev = snapshot
+                            if (prev != null) {
+                                val failedSet = setOf("FAILED_PERMANENT", "FAILED_RETRYABLE", "WAITING_FOR_STORAGE", "UPLOADING_TO_STAGING", "EXPIRED")
+                                snapshot = prev.copy(jobs = prev.jobs.filterNot { it.status in failedSet })
+                            }
+                            scope.launch {
+                                val r = withContext(Dispatchers.IO) { client.runCloudCleanup(purgeFailed = true) }
+                                if (r.isSuccess) {
+                                    actionMsg = r.getOrNull()
+                                    refresh(silent = true)
+                                } else {
+                                    snapshot = prev
+                                    actionMsg = r.exceptionOrNull()?.message ?: "Clear failed"
+                                }
+                            }
+                        },
+                    )
+                }
+            }
+        }
+
+        // Compact 2-column Provider Capacity Cards
+        val providers = snapshot?.providers.orEmpty()
+        if (providers.isNotEmpty()) {
+            items(providers.chunked(2)) { pair ->
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.spacedBy(CloudoraSpacing.xs),
+                ) {
+                    pair.forEach { p ->
+                        val ratio = if (p.budgetBytes > 0L) (p.activeBytes.toFloat() / p.budgetBytes.toFloat()).coerceIn(0f, 1f) else 0f
+                        val isTarget = snapshot?.nextOfflineProvider == p.key
+                        CloudoraCard(modifier = Modifier.weight(1f)) {
+                            Row(
+                                modifier = Modifier.fillMaxWidth(),
+                                horizontalArrangement = Arrangement.SpaceBetween,
+                                verticalAlignment = Alignment.CenterVertically,
+                            ) {
+                                Text(p.label, style = MaterialTheme.typography.labelLarge, color = palette.text, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                                StatusPill(
+                                    text = if (!p.configured) "Off" else if (isTarget) "Active" else "Ready",
+                                    tone = if (!p.configured) StatusTone.Danger else if (isTarget) StatusTone.Accent else StatusTone.Ok,
+                                )
+                            }
+                            Spacer(Modifier.height(4.dp))
+                            Text(
+                                "${formatBytes(p.remainingBytes)} left",
+                                style = MaterialTheme.typography.bodySmall.merge(TabularStyle),
+                                fontWeight = FontWeight.SemiBold,
+                                color = palette.text,
+                            )
+                            Spacer(Modifier.height(4.dp))
+                            LinearProgressIndicator(
+                                progress = { ratio },
+                                modifier = Modifier.fillMaxWidth().height(5.dp).clip(RoundedCornerShape(3.dp)),
+                                color = if (ratio > 0.85f) palette.danger else palette.accent,
+                                trackColor = palette.border,
+                            )
+                            Spacer(Modifier.height(4.dp))
+                            val reqText = if (p.classALimit > 0L) {
+                                "A:${p.classARequests}/${p.classALimit} · B:${p.classBRequests}"
+                            } else if (p.key == "filebase") {
+                                "${p.cachedObjects} LRU · ${p.activeJobs} job"
+                            } else {
+                                "Used: ${formatBytes(p.activeBytes)}"
+                            }
+                            Text(reqText, style = MaterialTheme.typography.labelSmall.merge(TabularStyle), color = palette.muted, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                        }
+                    }
+                }
+            }
+        }
+
+        // Sub-tab switcher: Jobs vs Filebase LRU
+        item {
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.spacedBy(8.dp),
+            ) {
+                FilterChip(
+                    selected = subTab == 0,
+                    onClick = { subTab = 0 },
+                    label = { Text("Jobs (${snapshot?.jobs?.size ?: 0})") },
+                )
+                FilterChip(
+                    selected = subTab == 1,
+                    onClick = { subTab = 1 },
+                    label = { Text("Filebase LRU (${snapshot?.fbItems?.size ?: 0})") },
+                )
+            }
+        }
+
+        if (subTab == 0) {
+            val jobs = snapshot?.jobs.orEmpty()
+            if (jobs.isEmpty()) {
+                item {
+                    CloudoraCard {
+                        Text("No cloud staging jobs yet.", style = MaterialTheme.typography.bodySmall, color = palette.muted)
+                    }
+                }
+            } else {
+                items(jobs.take(20), key = { it.id }) { job ->
+                    CloudoraCard {
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            horizontalArrangement = Arrangement.SpaceBetween,
+                            verticalAlignment = Alignment.CenterVertically,
+                        ) {
+                            Column(modifier = Modifier.weight(1f)) {
+                                Text(
+                                    job.provider.ifBlank { "direct" }.uppercase(),
+                                    style = MaterialTheme.typography.labelLarge,
+                                    color = palette.text,
+                                )
+                                Text(
+                                    formatBytes(job.encryptedSize),
+                                    style = MaterialTheme.typography.bodySmall.merge(TabularStyle),
+                                    color = palette.muted,
+                                )
+                            }
+                            StatusPill(
+                                text = job.status,
+                                tone = when (job.status) {
+                                    "DELIVERED", "COMPLETED" -> StatusTone.Ok
+                                    "FAILED_PERMANENT" -> StatusTone.Danger
+                                    "FAILED_RETRYABLE", "WAITING_FOR_STORAGE" -> StatusTone.Warn
+                                    else -> StatusTone.Accent
+                                },
+                            )
+                        }
+                        if (job.lastError.isNotBlank()) {
+                            Spacer(Modifier.height(4.dp))
+                            Text(job.lastError, style = MaterialTheme.typography.bodySmall, color = palette.danger, maxLines = 2, overflow = TextOverflow.Ellipsis)
+                        }
+                    }
+                }
+            }
+        } else {
+            val fbItems = snapshot?.fbItems.orEmpty()
+            if (fbItems.isEmpty()) {
+                item {
+                    CloudoraCard {
+                        Text("No files pinned or cached in Filebase yet.", style = MaterialTheme.typography.bodySmall, color = palette.muted)
+                    }
+                }
+            } else {
+                items(fbItems, key = { it.id }) { item ->
+                    CloudoraCard {
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            horizontalArrangement = Arrangement.SpaceBetween,
+                            verticalAlignment = Alignment.CenterVertically,
+                        ) {
+                            Column(modifier = Modifier.weight(1f)) {
+                                Text(item.name, style = MaterialTheme.typography.labelLarge, color = palette.text, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                                Text(
+                                    "${formatBytes(item.size)} · ${if (item.objectKey.isNotBlank()) "Verified in Filebase" else "Pending Sync"}",
+                                    style = MaterialTheme.typography.bodySmall,
+                                    color = if (item.objectKey.isNotBlank()) palette.ok else palette.warn,
+                                )
+                            }
+                            TextButton(
+                                onClick = {
+                                    val prev = snapshot
+                                    // Optimistic remove
+                                    if (prev != null) {
+                                        snapshot = prev.copy(fbItems = prev.fbItems.filterNot { it.id == item.id })
+                                    }
+                                    scope.launch {
+                                        val r = withContext(Dispatchers.IO) {
+                                            client.evictFilebaseItem(item.deviceId, item.volumeKey, item.fileId)
+                                        }
+                                        if (r.isSuccess) {
+                                            actionMsg = "Removed ${item.name} from Filebase"
+                                            refresh(silent = true)
+                                        } else {
+                                            snapshot = prev
+                                            actionMsg = r.exceptionOrNull()?.message ?: "Evict failed"
+                                        }
+                                    }
+                                },
+                            ) {
+                                Text(if (item.objectKey.isNotBlank()) "Evict" else "Unpin", color = palette.danger)
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
 }

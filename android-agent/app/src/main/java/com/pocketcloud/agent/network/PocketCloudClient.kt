@@ -27,6 +27,7 @@ import okhttp3.WebSocketListener
 import okio.ByteString
 import org.json.JSONArray
 import org.json.JSONObject
+import java.net.URLEncoder
 import java.time.Instant
 import java.util.UUID
 import java.util.concurrent.TimeUnit
@@ -814,4 +815,198 @@ class PocketCloudClient(
             put("status", "error")
             put("error", err.message ?: "Operation failed")
         }
+
+    data class CloudProviderUsage(
+        val key: String,
+        val label: String,
+        val configured: Boolean,
+        val activeBytes: Long,
+        val budgetBytes: Long,
+        val remainingBytes: Long,
+        val activeJobs: Int,
+        val cachedObjects: Int,
+        val classARequests: Long,
+        val classALimit: Long,
+        val classBRequests: Long,
+        val classBLimit: Long,
+    )
+
+    data class CloudJobItem(
+        val id: String,
+        val provider: String,
+        val status: String,
+        val encryptedSize: Long,
+        val destDeviceId: String,
+        val lastError: String,
+    )
+
+    data class FilebasePinItem(
+        val id: String,
+        val deviceId: String,
+        val volumeKey: String,
+        val fileId: String,
+        val name: String,
+        val size: Long,
+        val objectKey: String,
+        val lastAccessedAt: String,
+        val pinRequested: Boolean,
+    )
+
+    data class CloudServicesSnapshot(
+        val primaryProvider: String,
+        val nextOfflineProvider: String,
+        val totalIndexedFiles: Int,
+        val providers: List<CloudProviderUsage>,
+        val jobs: List<CloudJobItem>,
+        val fbItems: List<FilebasePinItem>,
+        val warnings: List<String>,
+    )
+
+    private fun requirePairedCreds(): PairedCredentials =
+        credentialStore.loadCredentials()
+            ?: throw IllegalStateException("Device not paired yet")
+
+    private fun agentRequest(path: String): Request.Builder {
+        val creds = requirePairedCreds()
+        val base = creds.serverUrl.trim().trimEnd('/')
+        return Request.Builder()
+            .url("$base$path")
+            .header("x-device-id", creds.deviceId)
+            .header("x-device-token", creds.deviceToken)
+    }
+
+    fun fetchCloudServicesState(): Result<CloudServicesSnapshot> = runCatching {
+        val usageJson = httpClient.newCall(agentRequest("/api/delivery/usage").get().build()).execute().use { resp ->
+            val raw = resp.body?.string() ?: "{}"
+            val j = JSONObject(raw)
+            if (!resp.isSuccessful) throw IllegalStateException(j.optString("error", "Usage failed (${resp.code})"))
+            j
+        }
+        val jobsJson = httpClient.newCall(agentRequest("/api/delivery/jobs").get().build()).execute().use { resp ->
+            val raw = resp.body?.string() ?: "{}"
+            val j = JSONObject(raw)
+            if (!resp.isSuccessful) throw IllegalStateException(j.optString("error", "Jobs failed (${resp.code})"))
+            j
+        }
+        val fbJson = httpClient.newCall(agentRequest("/api/delivery/filebase/cached").get().build()).execute().use { resp ->
+            val raw = resp.body?.string() ?: "{}"
+            val j = JSONObject(raw)
+            if (!resp.isSuccessful) throw IllegalStateException(j.optString("error", "Filebase list failed (${resp.code})"))
+            j
+        }
+
+        val routing = usageJson.optJSONObject("routing") ?: JSONObject()
+        val primaryProvider = routing.optString("primaryProvider", "tigris")
+        val nextOffline = routing.optString("nextOfflineProvider", "")
+        val totalIndexed = routing.optInt("totalIndexedFiles", 0)
+
+        fun parseProv(key: String, label: String, obj: JSONObject?): CloudProviderUsage {
+            val o = obj ?: JSONObject()
+            return CloudProviderUsage(
+                key = key,
+                label = label,
+                configured = o.optBoolean("configured", false),
+                activeBytes = o.optLong("activeBytes", 0L),
+                budgetBytes = o.optLong("budgetBytes", 0L),
+                remainingBytes = o.optLong("remainingBytes", 0L),
+                activeJobs = o.optInt("activeJobs", 0),
+                cachedObjects = o.optInt("cachedObjects", 0),
+                classARequests = o.optLong("classARequests", 0L),
+                classALimit = o.optLong("classALimit", 0L),
+                classBRequests = o.optLong("classBRequests", 0L),
+                classBLimit = o.optLong("classBLimit", 0L),
+            )
+        }
+
+        val providers = listOf(
+            parseProv("tigris", "Tigris", usageJson.optJSONObject("tigris")),
+            parseProv("dbbyte", "DBByte", usageJson.optJSONObject("dbbyte")),
+            parseProv("filebase", "Filebase", usageJson.optJSONObject("filebase")),
+            parseProv("b2", "Backblaze B2", usageJson.optJSONObject("b2")),
+        )
+
+        val jobsArr = jobsJson.optJSONArray("jobs") ?: JSONArray()
+        val jobs = (0 until minOf(jobsArr.length(), 40)).map { idx ->
+            val o = jobsArr.getJSONObject(idx)
+            CloudJobItem(
+                id = o.optString("id", ""),
+                provider = o.optString("provider", ""),
+                status = o.optString("status", ""),
+                encryptedSize = o.optLong("encrypted_size", 0L),
+                destDeviceId = o.optString("dest_device_id", ""),
+                lastError = o.optString("last_error", ""),
+            )
+        }
+
+        val fbArr = fbJson.optJSONArray("items") ?: JSONArray()
+        val fbItems = (0 until fbArr.length()).map { idx ->
+            val o = fbArr.getJSONObject(idx)
+            FilebasePinItem(
+                id = o.optString("id", ""),
+                deviceId = o.optString("deviceId", ""),
+                volumeKey = o.optString("volumeKey", "internal"),
+                fileId = o.optString("fileId", ""),
+                name = o.optString("name", o.optString("fileId", "")),
+                size = o.optLong("size", 0L),
+                objectKey = o.optString("objectKey", ""),
+                lastAccessedAt = o.optString("lastAccessedAt", ""),
+                pinRequested = o.optBoolean("pinRequested", false),
+            )
+        }
+
+        val warnArr = usageJson.optJSONArray("warnings") ?: JSONArray()
+        val warnings = (0 until warnArr.length()).map { warnArr.optString(it, "") }.filter { it.isNotBlank() }
+
+        CloudServicesSnapshot(
+            primaryProvider = primaryProvider,
+            nextOfflineProvider = nextOffline,
+            totalIndexedFiles = totalIndexed,
+            providers = providers,
+            jobs = jobs,
+            fbItems = fbItems,
+            warnings = warnings,
+        )
+    }
+
+    fun switchPrimaryCloudProvider(primaryProvider: String): Result<String> = runCatching {
+        val body = JSONObject().put("primaryProvider", primaryProvider)
+            .toString()
+            .toRequestBody("application/json".toMediaType())
+        httpClient.newCall(agentRequest("/api/delivery/routing/primary").post(body).build()).execute().use { resp ->
+            val raw = resp.body?.string() ?: "{}"
+            val j = JSONObject(raw)
+            if (!resp.isSuccessful) throw IllegalStateException(j.optString("error", "Switch failed (${resp.code})"))
+            j.optString("primaryProvider", primaryProvider)
+        }
+    }
+
+    fun runCloudCleanup(purgeFailed: Boolean): Result<String> = runCatching {
+        val body = JSONObject().put("purgeFailed", purgeFailed)
+            .toString()
+            .toRequestBody("application/json".toMediaType())
+        httpClient.newCall(agentRequest("/api/delivery/cleanup").post(body).build()).execute().use { resp ->
+            val raw = resp.body?.string() ?: "{}"
+            val j = JSONObject(raw)
+            if (!resp.isSuccessful) throw IllegalStateException(j.optString("error", "Cleanup failed (${resp.code})"))
+            if (purgeFailed) {
+                "Cleared ${j.optInt("purgedFailed", 0)} failed/stuck job(s)"
+            } else {
+                val total = j.optInt("cleanedDelivered", 0) + j.optInt("cleanedExpired", 0)
+                "Cleaned $total expired/delivered object(s)"
+            }
+        }
+    }
+
+    fun evictFilebaseItem(deviceId: String, volumeKey: String, fileId: String): Result<Unit> = runCatching {
+        val d = URLEncoder.encode(deviceId, "UTF-8")
+        val v = URLEncoder.encode(volumeKey, "UTF-8")
+        val f = URLEncoder.encode(fileId, "UTF-8")
+        httpClient.newCall(agentRequest("/api/delivery/filebase/cached/$d/$v/$f").delete().build()).execute().use { resp ->
+            if (!resp.isSuccessful) {
+                val raw = resp.body?.string() ?: "{}"
+                val j = JSONObject(raw)
+                throw IllegalStateException(j.optString("error", "Evict failed (${resp.code})"))
+            }
+        }
+    }
 }

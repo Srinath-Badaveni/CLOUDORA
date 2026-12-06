@@ -92,7 +92,7 @@ async function assertUserOwnsDevice(userId, deviceId) {
 }
 
 // Provider storage & request budget monitor
-router.get('/usage', requireAuth, async (_req, res) => {
+router.get('/usage', requireAuthOrAgentDevice, async (_req, res) => {
   try {
     const summary = await getStagingUsageSummary();
     return res.json({
@@ -106,7 +106,7 @@ router.get('/usage', requireAuth, async (_req, res) => {
 });
 
 // Switch Primary Tier 1 staging provider between Tigris, DBByte, and Filebase anytime
-router.post('/routing/primary', requireAuth, async (req, res) => {
+router.post('/routing/primary', requireAuthOrAgentDevice, async (req, res) => {
   try {
     const { primaryProvider } = req.body || {};
     if (primaryProvider !== 'tigris' && primaryProvider !== 'dbbyte' && primaryProvider !== 'filebase') {
@@ -121,11 +121,11 @@ router.post('/routing/primary', requireAuth, async (req, res) => {
 });
 
 // List delivery jobs for the authenticated user
-router.get('/jobs', requireAuth, async (req, res) => {
+router.get('/jobs', requireAuthOrAgentDevice, async (req, res) => {
   try {
     const jobsCol = await col('delivery_jobs');
     const jobs = await jobsCol
-      .find({ user_id: req.session.userId })
+      .find({ user_id: req.authUserId })
       .sort({ created_at: -1 })
       .limit(100)
       .toArray();
@@ -779,12 +779,12 @@ router.post('/filebase/cache-complete', requireAuth, async (req, res) => {
 });
 
 // List all files currently stored in Filebase LRU cache or pending pin sync
-router.get('/filebase/cached', requireAuth, async (req, res) => {
+router.get('/filebase/cached', requireAuthOrAgentDevice, async (req, res) => {
   try {
     const cacheCol = await col('file_metadata_cache');
     const docs = await cacheCol
       .find({
-        user_id: req.session.userId,
+        user_id: req.authUserId,
         $or: [
           { filebase_object_key: { $exists: true, $ne: '' } },
           { filebase_pin_requested: true },
@@ -926,14 +926,14 @@ router.post('/filebase/download-url', requireAuth, async (req, res) => {
 });
 
 // Manually evict a cached object or cancel a pending Filebase pin
-router.delete('/filebase/cached/:deviceId/:volumeKey/:fileId', requireAuth, async (req, res) => {
+router.delete('/filebase/cached/:deviceId/:volumeKey/:fileId', requireAuthOrAgentDevice, async (req, res) => {
   try {
     const { deviceId, volumeKey, fileId } = req.params;
-    await assertUserOwnsDevice(req.session.userId, deviceId);
+    await assertUserOwnsDevice(req.authUserId, deviceId);
     const cacheCol = await col('file_metadata_cache');
     const doc = await cacheCol.findOne({
       id: `${deviceId}:${volumeKey}:${fileId}`,
-      user_id: req.session.userId,
+      user_id: req.authUserId,
     });
     if (!doc) {
       return res.status(404).json({ error: 'Cached file record not found' });
@@ -964,7 +964,7 @@ router.delete('/filebase/cached/:deviceId/:volumeKey/:fileId', requireAuth, asyn
 });
 
 // Manual cleanup trigger (also invoked on periodic interval)
-router.post('/cleanup', requireAuth, async (req, res) => {
+router.post('/cleanup', requireAuthOrAgentDevice, async (req, res) => {
   try {
     const result = await runDeliveryCleanup();
     let purgedFailed = 0;
@@ -973,7 +973,7 @@ router.post('/cleanup', requireAuth, async (req, res) => {
       const cacheCol = await col('file_metadata_cache');
       const staleStatuses = ['FAILED_PERMANENT', 'FAILED_RETRYABLE', 'WAITING_FOR_STORAGE', 'UPLOADING_TO_STAGING', 'EXPIRED'];
       const staleJobs = await jobsCol
-        .find({ user_id: req.session.userId, status: { $in: staleStatuses } })
+        .find({ user_id: req.authUserId, status: { $in: staleStatuses } })
         .toArray();
       for (const job of staleJobs) {
         const provider = getProvider(job.provider);

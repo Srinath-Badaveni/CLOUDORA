@@ -337,6 +337,7 @@ class MainActivity : ComponentActivity() {
                                 DockWheelItem(0, "Dash", Icons.Rounded.Home),
                                 DockWheelItem(1, "Storage", Icons.Rounded.Folder),
                                 DockWheelItem(2, "Service", Icons.Rounded.Settings),
+                                DockWheelItem(3, "Clouds", Icons.Rounded.Cloud),
                             ),
                             selectedId = selectedTab,
                             onSelect = { tabId -> selectedTab = tabId },
@@ -528,6 +529,10 @@ class MainActivity : ComponentActivity() {
                                     )
                                 }
                             }
+                            3 -> CloudServicesScreen(
+                                client = AgentForegroundService.sharedClient ?: pairingClient,
+                                isPaired = uiState.isPaired,
+                            )
                         }
                     }
                 }

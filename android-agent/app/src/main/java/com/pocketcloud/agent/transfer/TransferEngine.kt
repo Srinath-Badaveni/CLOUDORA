@@ -42,8 +42,41 @@ class TransferEngine(
 ) {
     private val credentialStore = com.pocketcloud.agent.security.CredentialStore(context)
 
-    private fun resolveVrk(): ByteArray? =
-        AgentVaultSession.vrk ?: credentialStore.getRawVrk()?.also { AgentVaultSession.vrk = it }
+    private fun ensureKeysLoaded() {
+        if (LocalVaultCrypto.activeVrk == null) {
+            credentialStore.getRawVrk()?.let {
+                LocalVaultCrypto.activeVrk = it
+                AgentVaultSession.vrk = it
+            }
+        }
+        if (LocalVaultCrypto.activeVaultKeys.isEmpty()) {
+            credentialStore.loadV3Hierarchy()
+        }
+        if (AgentVaultSession.vrk == null) {
+            AgentVaultSession.vrk = LocalVaultCrypto.activeVrk
+        }
+    }
+
+    private fun resolveVrk(): ByteArray? {
+        ensureKeysLoaded()
+        return AgentVaultSession.vrk ?: LocalVaultCrypto.activeVrk
+    }
+
+    private fun canDecryptHierarchyEntry(
+        encryptionVersion: String,
+        vaultId: String,
+        keyWrapNonce: String,
+    ): Boolean {
+        val vrk = resolveVrk() ?: return false
+        if (vrk.isEmpty()) return false
+        if (encryptionVersion == "e2ee-v3" || (vaultId.isNotBlank() && keyWrapNonce.isNotBlank())) {
+            return vaultId.isNotBlank() &&
+                keyWrapNonce.isNotBlank() &&
+                LocalVaultCrypto.activeVaultKeys.containsKey(vaultId) &&
+                LocalVaultCrypto.activeUserId.isNotBlank()
+        }
+        return true
+    }
 
     private data class ActiveUpload(
         val transferId: String,
@@ -59,7 +92,11 @@ class TransferEngine(
         val fileId: String = "",
         val encryptionVersion: String = "",
         val keyVersion: Int = 1,
+        val vaultKeyVersion: Int = 1,
         val wrappedFek: String = "",
+        val keyWrapNonce: String = "",
+        val vaultId: String = "",
+        val userId: String = "",
         val streamHeader: String = "",
         val encryptedMeta: String = "",
     )
@@ -144,7 +181,11 @@ class TransferEngine(
             fileId = msg.optString("fileId", ""),
             encryptionVersion = msg.optString("encryptionVersion", ""),
             keyVersion = msg.optInt("keyVersion", 1),
+            vaultKeyVersion = msg.optInt("vaultKeyVersion", msg.optInt("keyVersion", 1)),
             wrappedFek = msg.optString("wrappedFek", ""),
+            keyWrapNonce = msg.optString("keyWrapNonce", ""),
+            vaultId = msg.optString("vaultId", ""),
+            userId = msg.optString("userId", ""),
             streamHeader = msg.optString("streamHeader", ""),
             encryptedMeta = msg.optString("encryptedMeta", ""),
         )
@@ -245,7 +286,13 @@ class TransferEngine(
         val finalName: String
         val finalRel: String
 
-        if (vrk != null && state.encryptionVersion != "e2ee-v3" && state.fileId.isNotBlank() && state.wrappedFek.isNotBlank() && state.encryptedMeta.isNotBlank()) {
+        if (
+            vrk != null &&
+            canDecryptHierarchyEntry(state.encryptionVersion, state.vaultId, state.keyWrapNonce) &&
+            state.fileId.isNotBlank() &&
+            state.wrappedFek.isNotBlank() &&
+            state.encryptedMeta.isNotBlank()
+        ) {
             val meta = LocalVaultCrypto.decryptMetadata(vrk, state.encryptedMeta, state.fileId)
             val originalName = PathSanitizer.sanitizeName(meta.optString("name", state.desiredName), state.desiredName)
             val targetFolder = resolveTargetFolderFromMeta(meta)
@@ -257,10 +304,36 @@ class TransferEngine(
             try {
                 context.contentResolver.openInputStream(state.tempDoc.uri)?.use { cIn ->
                     adapter.openOutputStream(tempPlainDoc, append = false).use { pOut ->
-                        if (state.encryptionVersion == "e2ee-v2") {
-                            LocalVaultCrypto.decryptV2FileStream(vrk, state.wrappedFek, state.fileId, state.keyVersion, cIn, pOut)
+                        val isSecretStream = state.streamHeader.isNotBlank() && state.encryptionVersion != "e2ee-v2"
+                        if (isSecretStream) {
+                            LocalVaultCrypto.decryptFileStream(
+                                vrk = vrk,
+                                wrappedFekB64 = state.wrappedFek,
+                                streamHeaderB64 = state.streamHeader,
+                                fileId = state.fileId,
+                                keyVersion = state.keyVersion,
+                                cipherIn = cIn,
+                                plainOut = pOut,
+                                vaultId = state.vaultId,
+                                keyWrapNonce = state.keyWrapNonce,
+                                vaultKeyVersion = state.vaultKeyVersion,
+                                userIdHint = state.userId,
+                                encryptionVersion = state.encryptionVersion.ifBlank { LocalVaultCrypto.E2EE_VERSION_V1 },
+                            )
                         } else {
-                            LocalVaultCrypto.decryptFileStream(vrk, state.wrappedFek, state.streamHeader, state.fileId, state.keyVersion, cIn, pOut)
+                            LocalVaultCrypto.decryptV2FileStream(
+                                vrk = vrk,
+                                wrappedFekB64 = state.wrappedFek,
+                                fileId = state.fileId,
+                                keyVersion = state.keyVersion,
+                                cipherIn = cIn,
+                                plainOut = pOut,
+                                vaultId = state.vaultId,
+                                keyWrapNonce = state.keyWrapNonce,
+                                vaultKeyVersion = state.vaultKeyVersion,
+                                userIdHint = state.userId,
+                                encryptionVersion = state.encryptionVersion.ifBlank { LocalVaultCrypto.E2EE_VERSION_V2 },
+                            )
                         }
                         pOut.flush()
                     }
@@ -281,6 +354,10 @@ class TransferEngine(
                     encryptionVersion = state.encryptionVersion.ifBlank { "e2ee-v2" },
                     keyVersion = state.keyVersion,
                     wrappedFek = state.wrappedFek,
+                    vaultId = state.vaultId,
+                    vaultKeyVersion = state.vaultKeyVersion,
+                    keyWrapNonce = state.keyWrapNonce,
+                    userId = state.userId.ifBlank { LocalVaultCrypto.activeUserId },
                 )
             } catch (t: Throwable) {
                 runCatching { tempPlainDoc.delete() }
@@ -359,10 +436,27 @@ class TransferEngine(
         ws: WebSocket,
         wrappedFekHint: String = "",
         keyVersionHint: Int = 1,
+        encryptionVersionHint: String = "",
+        vaultIdHint: String = "",
+        vaultKeyVersionHint: Int = keyVersionHint,
+        keyWrapNonceHint: String = "",
+        userIdHint: String = "",
     ) {
         val adapter = adapters[volumeKey] ?: throw IllegalArgumentException("Unknown volume: $volumeKey")
         val extractedFileId = fileId.ifBlank { relPath.substringAfterLast('/').substringBefore('.') }
-        val resolved = resolveOutboundEncryptedSource(adapter, volumeKey, relPath, extractedFileId, wrappedFekHint, keyVersionHint)
+        val resolved = resolveOutboundEncryptedSource(
+            adapter = adapter,
+            volumeKey = volumeKey,
+            relPath = relPath,
+            fileId = extractedFileId,
+            wrappedFekHint = wrappedFekHint,
+            keyVersionHint = keyVersionHint,
+            encryptionVersionHint = encryptionVersionHint,
+            vaultIdHint = vaultIdHint,
+            vaultKeyVersionHint = vaultKeyVersionHint,
+            keyWrapNonceHint = keyWrapNonceHint,
+            userIdHint = userIdHint,
+        )
         val totalSize = resolved.totalSize
         val effectiveChunk = chunkSize.coerceIn(64 * 1024, 512 * 1024)
         val buffer = ByteArray(effectiveChunk)
@@ -740,9 +834,26 @@ class TransferEngine(
         endByte: Long,
         wrappedFekHint: String = "",
         keyVersionHint: Int = 1,
+        encryptionVersionHint: String = "",
+        vaultIdHint: String = "",
+        vaultKeyVersionHint: Int = keyVersionHint,
+        keyWrapNonceHint: String = "",
+        userIdHint: String = "",
     ) {
         val adapter = adapters[volumeKey] ?: throw IllegalArgumentException("Unknown volume: $volumeKey")
-        val resolved = resolveOutboundEncryptedSource(adapter, volumeKey, relPath, fileId, wrappedFekHint, keyVersionHint)
+        val resolved = resolveOutboundEncryptedSource(
+            adapter = adapter,
+            volumeKey = volumeKey,
+            relPath = relPath,
+            fileId = fileId,
+            wrappedFekHint = wrappedFekHint,
+            keyVersionHint = keyVersionHint,
+            encryptionVersionHint = encryptionVersionHint,
+            vaultIdHint = vaultIdHint,
+            vaultKeyVersionHint = vaultKeyVersionHint,
+            keyWrapNonceHint = keyWrapNonceHint,
+            userIdHint = userIdHint,
+        )
         resolved.inputStream.close()
         val tempReenc: File? = resolved.cleanupTempFile
         val directDoc = if (tempReenc == null) {
@@ -830,6 +941,10 @@ class TransferEngine(
         encryptionVersion: String,
         keyVersion: Int,
         wrappedFek: String,
+        vaultId: String = "",
+        vaultKeyVersion: Int = keyVersion,
+        keyWrapNonce: String = "",
+        userId: String = "",
     ) {
         if (fileId.isBlank()) return
         synchronized(this) {
@@ -843,6 +958,10 @@ class TransferEngine(
                     put("encryptionVersion", encryptionVersion)
                     put("keyVersion", keyVersion)
                     put("wrappedFek", wrappedFek)
+                    if (vaultId.isNotBlank()) put("vaultId", vaultId)
+                    if (vaultKeyVersion > 0) put("vaultKeyVersion", vaultKeyVersion)
+                    if (keyWrapNonce.isNotBlank()) put("keyWrapNonce", keyWrapNonce)
+                    if (userId.isNotBlank()) put("userId", userId)
                 }
             )
             f.writeText(root.toString())
@@ -862,8 +981,8 @@ class TransferEngine(
     /**
      * Resolves an outbound transfer source as ENCRYPTED bytes only:
      * - If the ciphertext blob exists directly in .cloudora-vault/, streams it directly.
-     * - If the file was decrypted & saved in original plaintext format under cloudora/,
-     *   re-encrypts it on the fly with E2EE (e2ee-v2) before any bytes leave the Agent.
+     * - If the file was decrypted & saved in original plaintext format, re-encrypts it on the fly
+     *   using either v3 (Vault Key) or v2 (VRK) before any bytes leave the Agent.
      */
     private fun resolveOutboundEncryptedSource(
         adapter: SafStorageAdapter,
@@ -872,20 +991,41 @@ class TransferEngine(
         fileId: String,
         wrappedFekHint: String = "",
         keyVersionHint: Int = 1,
+        encryptionVersionHint: String = "",
+        vaultIdHint: String = "",
+        vaultKeyVersionHint: Int = keyVersionHint,
+        keyWrapNonceHint: String = "",
+        userIdHint: String = "",
     ): OutboundCipherSource {
         val entry = lookupPlainIndexEntry(fileId)
         if (entry != null) {
             val vrk = resolveVrk()
-                ?: throw IllegalStateException("Cloudora encryption key is not saved on Agent; save it in Service settings to re-encrypt original file for transfer")
             val plainRelPath = entry.getString("plainRelPath")
             val wrappedFek = entry.getString("wrappedFek")
             val keyVersion = entry.optInt("keyVersion", 1)
+            val vId = entry.optString("vaultId", vaultIdHint)
+            val vVer = entry.optInt("vaultKeyVersion", vaultKeyVersionHint)
+            val kwNonce = entry.optString("keyWrapNonce", keyWrapNonceHint)
+            val uid = entry.optString("userId", userIdHint)
+            val encVer = entry.optString("encryptionVersion", encryptionVersionHint.ifBlank { "e2ee-v2" })
             val (_, plainIn) = adapter.openFileInputStream(plainRelPath)
             val encDir = File(context.cacheDir, "outbound_enc").apply { mkdirs() }
             val outEnc = File(encDir, "${PathSanitizer.sanitizeName(fileId)}_${System.nanoTime()}.clde2")
             plainIn.use { input ->
                 FileOutputStream(outEnc).use { out ->
-                    LocalVaultCrypto.encryptV2FileStream(vrk, wrappedFek, fileId, keyVersion, input, out)
+                    LocalVaultCrypto.encryptV2FileStream(
+                        vrk = vrk,
+                        wrappedFekB64 = wrappedFek,
+                        fileId = fileId,
+                        keyVersion = keyVersion,
+                        plainIn = input,
+                        cipherOut = out,
+                        vaultId = vId,
+                        keyWrapNonce = kwNonce,
+                        vaultKeyVersion = vVer,
+                        userIdHint = uid,
+                        encryptionVersion = encVer,
+                    )
                 }
             }
             return OutboundCipherSource(
@@ -914,15 +1054,38 @@ class TransferEngine(
             val plainAttempt = runCatching { adapter.openFileInputStream(relPath) }.getOrNull()
             if (plainAttempt != null) {
                 val vrk = resolveVrk()
-                    ?: throw IllegalStateException("Cloudora encryption key is not saved on Agent; save it in Service settings to re-encrypt original file for transfer")
+                val encVer = encryptionVersionHint.ifBlank { "e2ee-v2" }
                 val encDir = File(context.cacheDir, "outbound_enc").apply { mkdirs() }
                 val outEnc = File(encDir, "${PathSanitizer.sanitizeName(fileId)}_${System.nanoTime()}.clde2")
                 plainAttempt.second.use { input ->
                     FileOutputStream(outEnc).use { out ->
-                        LocalVaultCrypto.encryptV2FileStream(vrk, wrappedFekHint, fileId, keyVersionHint, input, out)
+                        LocalVaultCrypto.encryptV2FileStream(
+                            vrk = vrk,
+                            wrappedFekB64 = wrappedFekHint,
+                            fileId = fileId,
+                            keyVersion = keyVersionHint,
+                            plainIn = input,
+                            cipherOut = out,
+                            vaultId = vaultIdHint,
+                            keyWrapNonce = keyWrapNonceHint,
+                            vaultKeyVersion = vaultKeyVersionHint,
+                            userIdHint = userIdHint,
+                            encryptionVersion = encVer,
+                        )
                     }
                 }
-                savePlainIndexEntry(fileId, volumeKey, relPath, "e2ee-v2", keyVersionHint, wrappedFekHint)
+                savePlainIndexEntry(
+                    fileId = fileId,
+                    volumeKey = volumeKey,
+                    plainRelPath = relPath,
+                    encryptionVersion = encVer,
+                    keyVersion = keyVersionHint,
+                    wrappedFek = wrappedFekHint,
+                    vaultId = vaultIdHint,
+                    vaultKeyVersion = vaultKeyVersionHint,
+                    keyWrapNonce = keyWrapNonceHint,
+                    userId = userIdHint,
+                )
                 return OutboundCipherSource(
                     displayName = relPath.substringAfterLast('/'),
                     totalSize = outEnc.length(),
@@ -979,7 +1142,11 @@ class TransferEngine(
         downloadUrl: String,
         encryptionVersion: String = "e2ee-v2",
         keyVersion: Int = 1,
+        vaultKeyVersion: Int = keyVersion,
         wrappedFek: String = "",
+        keyWrapNonce: String = "",
+        vaultId: String = "",
+        userId: String = "",
         streamHeader: String = "",
         encryptedMeta: String = "",
         plainSha256: String = "",
@@ -1055,7 +1222,12 @@ class TransferEngine(
             if (!downloaded) throw lastIoErr ?: java.io.IOException("Staging download failed")
 
             val vrk = resolveVrk()
-            if (vrk != null && encryptionVersion != "e2ee-v3" && wrappedFek.isNotBlank() && encryptedMeta.isNotBlank()) {
+            if (
+                vrk != null &&
+                canDecryptHierarchyEntry(encryptionVersion, vaultId, keyWrapNonce) &&
+                wrappedFek.isNotBlank() &&
+                encryptedMeta.isNotBlank()
+            ) {
                 val meta = LocalVaultCrypto.decryptMetadata(vrk, encryptedMeta, fileId)
                 val originalName = PathSanitizer.sanitizeName(meta.optString("name", fileId), fileId)
                 val targetFolder = resolveTargetFolderFromMeta(meta)
@@ -1067,10 +1239,36 @@ class TransferEngine(
                 try {
                     context.contentResolver.openInputStream(tempCipherDoc.uri)?.use { cIn ->
                         adapter.openOutputStream(tempPlainDoc, append = false).use { pOut ->
-                            if (encryptionVersion == "e2ee-v2") {
-                                LocalVaultCrypto.decryptV2FileStream(vrk, wrappedFek, fileId, keyVersion, cIn, pOut)
+                            val isSecretStream = streamHeader.isNotBlank() && encryptionVersion != "e2ee-v2"
+                            if (isSecretStream) {
+                                LocalVaultCrypto.decryptFileStream(
+                                    vrk = vrk,
+                                    wrappedFekB64 = wrappedFek,
+                                    streamHeaderB64 = streamHeader,
+                                    fileId = fileId,
+                                    keyVersion = keyVersion,
+                                    cipherIn = cIn,
+                                    plainOut = pOut,
+                                    vaultId = vaultId,
+                                    keyWrapNonce = keyWrapNonce,
+                                    vaultKeyVersion = vaultKeyVersion,
+                                    userIdHint = userId,
+                                    encryptionVersion = encryptionVersion.ifBlank { LocalVaultCrypto.E2EE_VERSION_V1 },
+                                )
                             } else {
-                                LocalVaultCrypto.decryptFileStream(vrk, wrappedFek, streamHeader, fileId, keyVersion, cIn, pOut)
+                                LocalVaultCrypto.decryptV2FileStream(
+                                    vrk = vrk,
+                                    wrappedFekB64 = wrappedFek,
+                                    fileId = fileId,
+                                    keyVersion = keyVersion,
+                                    cipherIn = cIn,
+                                    plainOut = pOut,
+                                    vaultId = vaultId,
+                                    keyWrapNonce = keyWrapNonce,
+                                    vaultKeyVersion = vaultKeyVersion,
+                                    userIdHint = userId,
+                                    encryptionVersion = encryptionVersion.ifBlank { LocalVaultCrypto.E2EE_VERSION_V2 },
+                                )
                             }
                             pOut.flush()
                         }
@@ -1098,7 +1296,18 @@ class TransferEngine(
                     tempCipherDoc.delete()
 
                     val finalRelPath = if (targetFolder.isBlank()) originalName else "$targetFolder/$originalName"
-                    savePlainIndexEntry(fileId, volumeKey, finalRelPath, encryptionVersion, keyVersion, wrappedFek)
+                    savePlainIndexEntry(
+                        fileId = fileId,
+                        volumeKey = volumeKey,
+                        plainRelPath = finalRelPath,
+                        encryptionVersion = encryptionVersion,
+                        keyVersion = keyVersion,
+                        wrappedFek = wrappedFek,
+                        vaultId = vaultId,
+                        vaultKeyVersion = vaultKeyVersion,
+                        keyWrapNonce = keyWrapNonce,
+                        userId = userId.ifBlank { LocalVaultCrypto.activeUserId },
+                    )
                     upsertRecord(
                         TransferRecordUi(
                             transferId = jobId,

@@ -162,37 +162,188 @@ class CredentialStore(context: Context) {
 
     fun saveRawVrk(vrk: ByteArray, keyVersion: Int = 1) {
         val b64 = android.util.Base64.encodeToString(vrk, android.util.Base64.NO_WRAP)
+        val sealed = KeystoreManager.sealBytes(vrk)
         prefs.edit()
             .putString("raw_vrk_b64", b64)
+            .putString("sealed_vrk_json", sealed)
             .putInt("raw_vrk_ver", keyVersion)
             .apply()
+        LocalVaultCrypto.activeVrk = vrk.copyOf()
     }
 
     fun getRawVrk(): ByteArray? {
+        val sealed = prefs.getString("sealed_vrk_json", null)
+        if (!sealed.isNullOrBlank()) {
+            val unsealed = runCatching { KeystoreManager.unsealBytes(sealed) }.getOrNull()
+            if (unsealed != null) return unsealed
+        }
         val b64 = prefs.getString("raw_vrk_b64", null) ?: return null
         return runCatching { android.util.Base64.decode(b64, android.util.Base64.NO_WRAP) }.getOrNull()
     }
 
     fun getRawVrkVersion(): Int = prefs.getInt("raw_vrk_ver", 1)
 
-    fun hasSavedEncryptionKey(): Boolean = prefs.getString("raw_vrk_b64", null) != null
+    fun hasSavedEncryptionKey(): Boolean =
+        prefs.getString("sealed_vrk_json", null) != null ||
+            prefs.getString("raw_vrk_b64", null) != null ||
+            prefs.getString("e2ee_v3_hierarchy_sealed", null) != null
 
     fun clearRawVrk() {
         prefs.edit()
             .remove("raw_vrk_b64")
+            .remove("sealed_vrk_json")
             .remove("raw_vrk_ver")
             .apply()
     }
 
     fun clearOfflineWrappedVrk() {
+        LocalVaultCrypto.clearHierarchyMemory()
         prefs.edit()
             .remove("offline_vault_salt")
             .remove("offline_vault_wrapped")
             .remove("offline_vault_ver")
             .remove("vault_catalog_cache")
             .remove("raw_vrk_b64")
+            .remove("sealed_vrk_json")
             .remove("raw_vrk_ver")
+            .remove("e2ee_v3_hierarchy_sealed")
+            .remove("e2ee_pending_master_packet_sealed")
             .apply()
+    }
+
+    data class AgentV3DeviceIdentity(
+        val deviceId: String,
+        val boxPublicKey: String,
+        val boxSecretKey: ByteArray,
+        val signPublicKey: String,
+        val fingerprint: String,
+    )
+
+    fun saveV3Hierarchy(
+        userId: String,
+        ark: ByteArray,
+        arkVersion: Int,
+        vaultKeys: Map<String, Pair<ByteArray, Int>>,
+    ) {
+        val vaultsJson = org.json.JSONObject()
+        vaultKeys.forEach { (vaultId, pair) ->
+            vaultsJson.put(vaultId, org.json.JSONObject().apply {
+                put("keyB64", LocalVaultCrypto.toB64Url(pair.first))
+                put("keyVersion", pair.second)
+            })
+        }
+        val payload = org.json.JSONObject().apply {
+            put("userId", userId)
+            put("arkB64", LocalVaultCrypto.toB64Url(ark))
+            put("arkVersion", arkVersion)
+            put("vaults", vaultsJson)
+        }.toString().toByteArray(Charsets.UTF_8)
+
+        val sealed = KeystoreManager.sealBytes(payload)
+        payload.fill(0)
+        prefs.edit().putString("e2ee_v3_hierarchy_sealed", sealed).apply()
+
+        LocalVaultCrypto.activeUserId = userId
+        LocalVaultCrypto.activeArk = ark.copyOf()
+        LocalVaultCrypto.activeArkVersion = arkVersion
+        LocalVaultCrypto.activeVaultKeys.values.forEach { it.first.fill(0) }
+        LocalVaultCrypto.activeVaultKeys.clear()
+        vaultKeys.forEach { (k, v) ->
+            LocalVaultCrypto.activeVaultKeys[k] = v.first.copyOf() to v.second
+        }
+    }
+
+    fun loadV3Hierarchy(): Boolean {
+        getRawVrk()?.let { LocalVaultCrypto.activeVrk = it }
+        val sealed = prefs.getString("e2ee_v3_hierarchy_sealed", null) ?: return false
+        return runCatching {
+            val raw = KeystoreManager.unsealBytes(sealed)
+            val obj = org.json.JSONObject(String(raw, Charsets.UTF_8))
+            raw.fill(0)
+            val userId = obj.optString("userId", "")
+            val ark = LocalVaultCrypto.fromB64Url(obj.getString("arkB64"))
+            val arkVer = obj.optInt("arkVersion", 1)
+            val vaultsObj = obj.optJSONObject("vaults") ?: org.json.JSONObject()
+            LocalVaultCrypto.activeUserId = userId
+            LocalVaultCrypto.activeArk = ark
+            LocalVaultCrypto.activeArkVersion = arkVer
+            LocalVaultCrypto.activeVaultKeys.values.forEach { it.first.fill(0) }
+            LocalVaultCrypto.activeVaultKeys.clear()
+            vaultsObj.keys().forEach { vId ->
+                val item = vaultsObj.optJSONObject(vId) ?: return@forEach
+                val vKey = LocalVaultCrypto.fromB64Url(item.getString("keyB64"))
+                val vVer = item.optInt("keyVersion", 1)
+                LocalVaultCrypto.activeVaultKeys[vId] = vKey to vVer
+            }
+            true
+        }.getOrDefault(false)
+    }
+
+    fun savePendingMasterPacket(packetJson: String) {
+        val raw = packetJson.toByteArray(Charsets.UTF_8)
+        val sealed = KeystoreManager.sealBytes(raw)
+        raw.fill(0)
+        prefs.edit().putString("e2ee_pending_master_packet_sealed", sealed).apply()
+    }
+
+    fun getPendingMasterPacket(): String? {
+        val sealed = prefs.getString("e2ee_pending_master_packet_sealed", null) ?: return null
+        return runCatching {
+            val raw = KeystoreManager.unsealBytes(sealed)
+            val txt = String(raw, Charsets.UTF_8)
+            raw.fill(0)
+            txt
+        }.getOrNull()
+    }
+
+    fun clearPendingMasterPacket() {
+        prefs.edit().remove("e2ee_pending_master_packet_sealed").apply()
+    }
+
+    fun getOrCreateAgentV3DeviceIdentity(): AgentV3DeviceIdentity {
+        val existing = prefs.getString("e2ee_v3_device_identity_sealed", null)
+        if (!existing.isNullOrBlank()) {
+            val loaded = runCatching {
+                val raw = KeystoreManager.unsealBytes(existing)
+                val obj = org.json.JSONObject(String(raw, Charsets.UTF_8))
+                raw.fill(0)
+                AgentV3DeviceIdentity(
+                    deviceId = obj.getString("deviceId"),
+                    boxPublicKey = obj.getString("boxPublicKey"),
+                    boxSecretKey = LocalVaultCrypto.fromB64Url(obj.getString("boxSecretB64")),
+                    signPublicKey = obj.getString("signPublicKey"),
+                    fingerprint = obj.getString("fingerprint"),
+                )
+            }.getOrNull()
+            if (loaded != null) return loaded
+        }
+
+        val boxKp = LocalVaultCrypto.generateBoxKeyPair()
+        val signPub = LocalVaultCrypto.generateSignPublicKeyB64()
+        val fpBytes = java.security.MessageDigest.getInstance("SHA-256")
+            .digest("${boxKp.publicKeyB64}|$signPub".toByteArray(Charsets.UTF_8))
+        val fp = fpBytes.joinToString("") { "%02x".format(it) }.take(32)
+        val pairedId = getCredentials()?.deviceId?.takeIf { it.isNotBlank() }
+        val devId = pairedId ?: "android-agent-${fp.take(12)}"
+
+        val payload = org.json.JSONObject().apply {
+            put("deviceId", devId)
+            put("boxPublicKey", boxKp.publicKeyB64)
+            put("boxSecretB64", LocalVaultCrypto.toB64Url(boxKp.secretKey))
+            put("signPublicKey", signPub)
+            put("fingerprint", fp)
+        }.toString().toByteArray(Charsets.UTF_8)
+        val sealed = KeystoreManager.sealBytes(payload)
+        payload.fill(0)
+        prefs.edit().putString("e2ee_v3_device_identity_sealed", sealed).apply()
+
+        return AgentV3DeviceIdentity(
+            deviceId = devId,
+            boxPublicKey = boxKp.publicKeyB64,
+            boxSecretKey = boxKp.secretKey,
+            signPublicKey = signPub,
+            fingerprint = fp,
+        )
     }
 
     fun saveVaultCatalogCache(jsonStr: String) {

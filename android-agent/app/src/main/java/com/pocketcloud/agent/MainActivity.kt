@@ -260,7 +260,11 @@ class MainActivity : ComponentActivity() {
         enableEdgeToEdge()
 
         credentialStore = CredentialStore(this)
-        credentialStore.getRawVrk()?.let { com.pocketcloud.agent.ui.AgentVaultSession.vrk = it }
+        credentialStore.loadV3Hierarchy()
+        (com.pocketcloud.agent.security.LocalVaultCrypto.activeVrk ?: credentialStore.getRawVrk())?.let {
+            com.pocketcloud.agent.security.LocalVaultCrypto.activeVrk = it
+            com.pocketcloud.agent.ui.AgentVaultSession.vrk = it
+        }
         adapters = mapOf(
             "internal" to SafStorageAdapter(this, credentialStore, "internal", "Internal Storage"),
             "microsd" to SafStorageAdapter(this, credentialStore, "microsd", "Portable microSD"),

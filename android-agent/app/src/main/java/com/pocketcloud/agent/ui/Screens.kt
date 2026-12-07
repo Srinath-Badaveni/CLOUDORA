@@ -32,6 +32,7 @@ import androidx.compose.ui.draw.clip
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.res.painterResource
 import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.input.PasswordVisualTransformation
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.viewinterop.AndroidView
@@ -769,14 +770,51 @@ fun ServiceScreen(
             }
         }
 
-        // Cloudora E2EE Key Management (used to decrypt incoming files & re-encrypt outbound transfers)
+        // Cloudora Master RSA-2048 + ARK + VRK Key Management (used to decrypt incoming files & re-encrypt outbound transfers)
         item {
             val credStore = remember { com.pocketcloud.agent.security.CredentialStore(context) }
             var keySaved by remember { mutableStateOf(credStore.hasSavedEncryptionKey()) }
-            var recoveryInput by remember { mutableStateOf("") }
+            var syncStatus by remember { mutableStateOf(if (keySaved) "SYNCED" else "CHECKING") } // CHECKING | NEED_LOGIN | PENDING_APPROVAL | AWAITING_MASTER_PASSWORD | NOT_INITIALIZED | SYNCED
+            var deviceFp by remember { mutableStateOf("") }
+            var masterPwInput by remember { mutableStateOf("") }
             var keyBusy by remember { mutableStateOf(false) }
             var keyMsg by remember { mutableStateOf("") }
+            var keyErr by remember { mutableStateOf("") }
             val keyScope = rememberCoroutineScope()
+
+            LaunchedEffect(state.serverUrl, keySaved) {
+                val id = withContext(Dispatchers.IO) {
+                    credStore.getOrCreateAgentV3DeviceIdentity().also { it.boxSecretKey.fill(0) }
+                }
+                deviceFp = id.fingerprint
+                if (keySaved) {
+                    syncStatus = "SYNCED"
+                    withContext(Dispatchers.IO) { credStore.loadV3Hierarchy() }
+                    return@LaunchedEffect
+                }
+                val cookie = credStore.getClientCookie().orEmpty()
+                if (cookie.isBlank() || !state.serverUrl.startsWith("http")) {
+                    syncStatus = "NEED_LOGIN"
+                    return@LaunchedEffect
+                }
+                val res = withContext(Dispatchers.IO) {
+                    com.pocketcloud.agent.security.AgentKeySyncManager.enrollAndSyncWithWebApproval(
+                        credStore,
+                        state.serverUrl,
+                        cookie,
+                    )
+                }
+                res.onSuccess { st ->
+                    syncStatus = st
+                    if (st == "SYNCED") {
+                        keySaved = true
+                        AgentVaultSession.vrk = com.pocketcloud.agent.security.LocalVaultCrypto.activeVrk
+                    }
+                }.onFailure { err ->
+                    syncStatus = if (err.message == "SESSION_EXPIRED") "NEED_LOGIN" else "PENDING_APPROVAL"
+                    if (err.message != "SESSION_EXPIRED") keyErr = err.message ?: ""
+                }
+            }
 
             CloudoraCard {
                 Row(
@@ -785,83 +823,204 @@ fun ServiceScreen(
                     verticalAlignment = Alignment.CenterVertically,
                 ) {
                     Column(modifier = Modifier.weight(1f)) {
-                        Text("Cloudora Encryption Key", style = MaterialTheme.typography.titleMedium, color = palette.text)
                         Text(
-                            if (keySaved) "Encryption key saved in secure storage. Incoming files are decrypted to original format automatically."
-                            else "Save your Cloudora recovery passphrase once so incoming files are decrypted & saved in original format.",
+                            when {
+                                keySaved -> "Master RSA-2048 · ARK + VRK Active"
+                                syncStatus == "AWAITING_MASTER_PASSWORD" -> "Encrypted Packet Ready"
+                                syncStatus == "PENDING_APPROVAL" -> "Device Pending Web Approval"
+                                syncStatus == "NEED_LOGIN" -> "Sign In Needed for Key Sync"
+                                else -> "Master RSA-2048 Vault"
+                            },
+                            style = MaterialTheme.typography.titleMedium,
+                            color = palette.text,
+                        )
+                        Text(
+                            if (keySaved) {
+                                "Hardware-sealed keys (${com.pocketcloud.agent.security.KeystoreManager.hardwareSecurityLevel()}), ${com.pocketcloud.agent.security.LocalVaultCrypto.activeVaultKeys.size} compartment(s). Incoming files decrypt & re-encrypt automatically."
+                            } else {
+                                "Enroll Agent with Web approval, then enter your Long Master Password to unlock ARK + VRK locally."
+                            },
                             style = MaterialTheme.typography.bodySmall,
                             color = palette.muted,
                         )
                     }
                     StatusPill(
-                        text = if (keySaved) "Saved" else "Not Saved",
+                        text = when {
+                            keySaved -> "Unlocked"
+                            syncStatus == "AWAITING_MASTER_PASSWORD" -> "Enter Password"
+                            syncStatus == "PENDING_APPROVAL" -> "Pending Approval"
+                            else -> "Locked"
+                        },
                         tone = if (keySaved) StatusTone.Ok else StatusTone.Warn,
                     )
                 }
 
+                if (deviceFp.isNotBlank()) {
+                    Spacer(Modifier.height(4.dp))
+                    Text("Agent Fingerprint: $deviceFp", style = MaterialTheme.typography.labelSmall, color = palette.muted)
+                }
+
                 Spacer(Modifier.height(CloudoraSpacing.sm))
                 if (keySaved) {
+                    if (keyMsg.isNotBlank()) {
+                        Text(keyMsg, style = MaterialTheme.typography.bodySmall, color = palette.ok)
+                        Spacer(Modifier.height(6.dp))
+                    }
                     CloudoraButton(
-                        text = "Clear Saved Encryption Key",
+                        text = "Clear Saved Encryption Keys",
                         variant = ButtonVariant.Danger,
                         onClick = {
                             credStore.clearOfflineWrappedVrk()
                             AgentVaultSession.lock(context.cacheDir)
                             keySaved = false
-                            keyMsg = "Saved key cleared."
+                            syncStatus = "AWAITING_MASTER_PASSWORD"
+                            keyMsg = "Saved keys cleared."
+                        },
+                        modifier = Modifier.fillMaxWidth(),
+                    )
+                } else if (syncStatus == "NEED_LOGIN") {
+                    Text(
+                        "Open the Vault tab and sign in to your Cloudora account first, or check approval after signing in.",
+                        style = MaterialTheme.typography.bodySmall,
+                        color = palette.muted,
+                    )
+                    Spacer(Modifier.height(CloudoraSpacing.sm))
+                    CloudoraButton(
+                        text = if (keyBusy) "Checking..." else "Enroll & Check Approval",
+                        enabled = !keyBusy && state.serverUrl.startsWith("http"),
+                        onClick = {
+                            val cookie = credStore.getClientCookie().orEmpty()
+                            if (cookie.isBlank()) {
+                                keyErr = "Sign in on the Vault tab first."
+                                return@CloudoraButton
+                            }
+                            keyBusy = true
+                            keyErr = ""
+                            keyScope.launch(Dispatchers.IO) {
+                                val res = com.pocketcloud.agent.security.AgentKeySyncManager.enrollAndSyncWithWebApproval(
+                                    credStore,
+                                    state.serverUrl,
+                                    cookie,
+                                )
+                                withContext(Dispatchers.Main) {
+                                    keyBusy = false
+                                    res.onSuccess { st ->
+                                        syncStatus = st
+                                        if (st == "SYNCED") {
+                                            keySaved = true
+                                            AgentVaultSession.vrk = com.pocketcloud.agent.security.LocalVaultCrypto.activeVrk
+                                        }
+                                    }.onFailure { err ->
+                                        keyErr = err.message ?: "Check failed"
+                                    }
+                                }
+                            }
+                        },
+                        modifier = Modifier.fillMaxWidth(),
+                    )
+                } else if (syncStatus == "PENDING_APPROVAL" || syncStatus == "NOT_INITIALIZED" || syncStatus == "CHECKING") {
+                    Text(
+                        if (syncStatus == "NOT_INITIALIZED") {
+                            "Initialize your Master RSA-2048 Vault on Web first, then tap Check Approval."
+                        } else {
+                            "Approve this Agent device on Web (Devices -> Approve & Send Encrypted Packet), then tap Check Approval."
+                        },
+                        style = MaterialTheme.typography.bodySmall,
+                        color = palette.muted,
+                    )
+                    if (keyErr.isNotBlank()) {
+                        Spacer(Modifier.height(4.dp))
+                        Text(keyErr, style = MaterialTheme.typography.bodySmall, color = palette.danger)
+                    }
+                    if (keyMsg.isNotBlank()) {
+                        Spacer(Modifier.height(4.dp))
+                        Text(keyMsg, style = MaterialTheme.typography.bodySmall, color = palette.muted)
+                    }
+                    Spacer(Modifier.height(CloudoraSpacing.sm))
+                    CloudoraButton(
+                        text = if (keyBusy) "Checking..." else "Check Web Approval",
+                        enabled = !keyBusy && state.serverUrl.startsWith("http"),
+                        onClick = {
+                            val cookie = credStore.getClientCookie().orEmpty()
+                            if (cookie.isBlank()) {
+                                syncStatus = "NEED_LOGIN"
+                                return@CloudoraButton
+                            }
+                            keyBusy = true
+                            keyErr = ""
+                            keyMsg = ""
+                            keyScope.launch(Dispatchers.IO) {
+                                val res = com.pocketcloud.agent.security.AgentKeySyncManager.enrollAndSyncWithWebApproval(
+                                    credStore,
+                                    state.serverUrl,
+                                    cookie,
+                                )
+                                withContext(Dispatchers.Main) {
+                                    keyBusy = false
+                                    res.onSuccess { st ->
+                                        syncStatus = st
+                                        if (st == "SYNCED") {
+                                            keySaved = true
+                                            AgentVaultSession.vrk = com.pocketcloud.agent.security.LocalVaultCrypto.activeVrk
+                                        } else if (st == "PENDING_APPROVAL") {
+                                            keyMsg = "Still awaiting approval on Web."
+                                        }
+                                    }.onFailure { err ->
+                                        keyErr = err.message ?: "Approval check failed"
+                                    }
+                                }
+                            }
                         },
                         modifier = Modifier.fillMaxWidth(),
                     )
                 } else {
+                    Text(
+                        "Encrypted RSA-2048 shared packet received. Enter your Long Master Password to decrypt ARK + VRK + Vault Keys and save them encrypted locally.",
+                        style = MaterialTheme.typography.bodySmall,
+                        color = palette.muted,
+                    )
+                    Spacer(Modifier.height(8.dp))
                     OutlinedTextField(
-                        value = recoveryInput,
-                        onValueChange = { recoveryInput = it },
-                        label = { Text("Account Recovery Passphrase") },
+                        value = masterPwInput,
+                        onValueChange = { masterPwInput = it },
+                        label = { Text("Long Master Password") },
+                        visualTransformation = PasswordVisualTransformation(),
                         singleLine = true,
                         modifier = Modifier.fillMaxWidth(),
                     )
-                    if (keyMsg.isNotBlank()) {
+                    if (keyErr.isNotBlank()) {
                         Spacer(Modifier.height(4.dp))
-                        Text(keyMsg, style = MaterialTheme.typography.bodySmall, color = palette.danger)
+                        Text(keyErr, style = MaterialTheme.typography.bodySmall, color = palette.danger)
                     }
                     Spacer(Modifier.height(CloudoraSpacing.sm))
                     CloudoraButton(
-                        text = if (keyBusy) "Saving Key..." else "Fetch & Save Encryption Key",
-                        enabled = !keyBusy && recoveryInput.isNotBlank() && state.serverUrl.startsWith("http"),
+                        text = if (keyBusy) "Decrypting Packet..." else "Open Packet & Save Locally",
+                        enabled = !keyBusy && masterPwInput.isNotEmpty() && state.serverUrl.startsWith("http"),
                         onClick = {
                             val cookie = credStore.getClientCookie().orEmpty()
                             if (cookie.isBlank()) {
-                                keyMsg = "Sign in with Account Login first."
+                                syncStatus = "NEED_LOGIN"
                                 return@CloudoraButton
                             }
                             keyBusy = true
-                            keyMsg = ""
-                            keyScope.launch(kotlinx.coroutines.Dispatchers.IO) {
-                                val res = runCatching {
-                                    val base = state.serverUrl.trim().trimEnd('/')
-                                    val client = okhttp3.OkHttpClient()
-                                    val req = okhttp3.Request.Builder()
-                                        .url("$base/api/keys/recovery")
-                                        .header("Cookie", cookie)
-                                        .get()
-                                        .build()
-                                    val (saltB64, wrappedVrk, ver) = client.newCall(req).execute().use { resp ->
-                                        val j = org.json.JSONObject(resp.body?.string() ?: "{}")
-                                        if (!resp.isSuccessful) throw IllegalStateException(j.optString("error", "Failed (${resp.code})"))
-                                        Triple(j.getString("saltB64"), j.getString("wrappedVrk"), j.optInt("keyVersion", 1))
-                                    }
-                                    val unlocked = com.pocketcloud.agent.security.LocalVaultCrypto.unlockWithRecovery(recoveryInput, saltB64, wrappedVrk)
-                                    credStore.saveRawVrk(unlocked, ver)
-                                    AgentVaultSession.vrk = unlocked
-                                }
-                                kotlinx.coroutines.withContext(kotlinx.coroutines.Dispatchers.Main) {
+                            keyErr = ""
+                            keyScope.launch(Dispatchers.IO) {
+                                val res = com.pocketcloud.agent.security.AgentKeySyncManager.unlockWithMasterPassword(
+                                    credStore,
+                                    state.serverUrl,
+                                    cookie,
+                                    masterPwInput,
+                                )
+                                withContext(Dispatchers.Main) {
                                     keyBusy = false
-                                    res.onSuccess {
+                                    res.onSuccess { secLevel ->
                                         keySaved = true
-                                        recoveryInput = ""
-                                        keyMsg = ""
+                                        syncStatus = "SYNCED"
+                                        AgentVaultSession.vrk = com.pocketcloud.agent.security.LocalVaultCrypto.activeVrk
+                                        masterPwInput = ""
+                                        keyMsg = "ARK + VRK + Vault Keys saved ($secLevel)"
                                     }.onFailure { err ->
-                                        keyMsg = err.message ?: "Failed to save key"
+                                        keyErr = err.message ?: "Invalid Long Master Password"
                                     }
                                 }
                             }

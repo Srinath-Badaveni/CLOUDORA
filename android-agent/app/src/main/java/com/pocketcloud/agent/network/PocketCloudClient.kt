@@ -332,6 +332,7 @@ class PocketCloudClient(
                     startHeartbeatLoop(ws, creds)
                     sendStorageStatus()
                     launchIndexSync(ws, creds, force = false)
+                    pollPendingDeliveries(ws, creds)
                 } else {
                     AgentStateStore.update {
                         it.copy(connectionState = "Rejected", lastError = msg.optString("error"))
@@ -521,6 +522,11 @@ class PocketCloudClient(
                             endByte = msg.optLong("endByte", -1L),
                             wrappedFekHint = msg.optString("wrappedFek", ""),
                             keyVersionHint = msg.optInt("keyVersion", 1),
+                            encryptionVersionHint = msg.optString("encryptionVersion", ""),
+                            vaultIdHint = msg.optString("vaultId", ""),
+                            vaultKeyVersionHint = msg.optInt("vaultKeyVersion", msg.optInt("keyVersion", 1)),
+                            keyWrapNonceHint = msg.optString("keyWrapNonce", ""),
+                            userIdHint = msg.optString("userId", ""),
                         )
                         JSONObject().apply {
                             put("protocolVersion", Protocol.VERSION)
@@ -539,52 +545,7 @@ class PocketCloudClient(
                 val fileId = msg.optString("fileId", "")
                 scope.launch(Dispatchers.IO) {
                     val reply = runCatching {
-                        if (jobId.isBlank()) throw IllegalArgumentException("Missing jobId")
-                        val cleanUrl = creds.serverUrl.trim().trimEnd('/')
-                        val urlReq = Request.Builder()
-                            .url("$cleanUrl/api/delivery/jobs/$jobId/download-url")
-                            .header("x-device-id", creds.deviceId)
-                            .header("x-device-token", creds.deviceToken)
-                            .post("{}".toRequestBody("application/json".toMediaType()))
-                            .build()
-                        val metaJson = httpClient.newCall(urlReq).execute().use { resp ->
-                            val raw = resp.body?.string() ?: "{}"
-                            val j = JSONObject(raw)
-                            if (!resp.isSuccessful) {
-                                throw IllegalStateException(j.optString("error", "download-url failed (${resp.code})"))
-                            }
-                            j
-                        }
-                        val localPath = transferEngine.downloadStagedObject(
-                            jobId = jobId,
-                            volumeKey = volumeKey,
-                            fileId = fileId,
-                            downloadUrl = metaJson.getString("downloadUrl"),
-                            encryptionVersion = metaJson.optString("encryptionVersion", "e2ee-v2"),
-                            keyVersion = metaJson.optInt("keyVersion", 1),
-                            wrappedFek = metaJson.optString("wrappedFek", ""),
-                            streamHeader = metaJson.optString("streamHeader", ""),
-                            encryptedMeta = metaJson.optString("encryptedMeta", ""),
-                            plainSha256 = metaJson.optString("plainSha256", ""),
-                            expectedCipherSize = metaJson.optLong("encryptedSize", 0L),
-                        )
-                        val ackBody = JSONObject().apply {
-                            put("localPath", localPath)
-                            put("verifiedSha256", metaJson.optString("plainSha256", ""))
-                            put("immediateCleanup", true)
-                        }
-                        val ackReq = Request.Builder()
-                            .url("$cleanUrl/api/delivery/jobs/$jobId/ack")
-                            .header("x-device-id", creds.deviceId)
-                            .header("x-device-token", creds.deviceToken)
-                            .post(ackBody.toString().toRequestBody("application/json".toMediaType()))
-                            .build()
-                        httpClient.newCall(ackReq).execute().use { resp ->
-                            if (!resp.isSuccessful) {
-                                val raw = resp.body?.string() ?: "{}"
-                                throw IllegalStateException(JSONObject(raw).optString("error", "ack failed (${resp.code})"))
-                            }
-                        }
+                        val localPath = executeDeliveryJob(creds, jobId, volumeKey, fileId)
                         JSONObject().apply {
                             put("protocolVersion", Protocol.VERSION)
                             put("type", Protocol.DELIVERY_ACK)
@@ -613,6 +574,11 @@ class PocketCloudClient(
                             ws = ws,
                             wrappedFekHint = msg.optString("wrappedFek", ""),
                             keyVersionHint = msg.optInt("keyVersion", 1),
+                            encryptionVersionHint = msg.optString("encryptionVersion", ""),
+                            vaultIdHint = msg.optString("vaultId", ""),
+                            vaultKeyVersionHint = msg.optInt("vaultKeyVersion", msg.optInt("keyVersion", 1)),
+                            keyWrapNonceHint = msg.optString("keyWrapNonce", ""),
+                            userIdHint = msg.optString("userId", ""),
                         )
                     }.onFailure { err ->
                         ws.send(
@@ -739,6 +705,106 @@ class PocketCloudClient(
             }
             delay(delayMs)
             if (!stopped) connect()
+        }
+    }
+
+    private fun executeDeliveryJob(
+        creds: PairedCredentials,
+        jobId: String,
+        volumeKey: String,
+        fileId: String,
+    ): String {
+        if (jobId.isBlank()) throw IllegalArgumentException("Missing jobId")
+        val cleanUrl = creds.serverUrl.trim().trimEnd('/')
+        val urlReq = Request.Builder()
+            .url("$cleanUrl/api/delivery/jobs/$jobId/download-url")
+            .header("x-device-id", creds.deviceId)
+            .header("x-device-token", creds.deviceToken)
+            .post("{}".toRequestBody("application/json".toMediaType()))
+            .build()
+        val metaJson = httpClient.newCall(urlReq).execute().use { resp ->
+            val raw = resp.body?.string() ?: "{}"
+            val j = JSONObject(raw)
+            if (!resp.isSuccessful) {
+                throw IllegalStateException(j.optString("error", "download-url failed (${resp.code})"))
+            }
+            j
+        }
+        val localPath = transferEngine.downloadStagedObject(
+            jobId = jobId,
+            volumeKey = volumeKey,
+            fileId = fileId,
+            downloadUrl = metaJson.getString("downloadUrl"),
+            encryptionVersion = metaJson.optString("encryptionVersion", "e2ee-v2"),
+            keyVersion = metaJson.optInt("keyVersion", 1),
+            vaultKeyVersion = metaJson.optInt("vaultKeyVersion", metaJson.optInt("keyVersion", 1)),
+            wrappedFek = metaJson.optString("wrappedFek", ""),
+            keyWrapNonce = metaJson.optString("keyWrapNonce", ""),
+            vaultId = metaJson.optString("vaultId", ""),
+            userId = metaJson.optString("userId", ""),
+            streamHeader = metaJson.optString("streamHeader", ""),
+            encryptedMeta = metaJson.optString("encryptedMeta", ""),
+            plainSha256 = metaJson.optString("plainSha256", ""),
+            expectedCipherSize = metaJson.optLong("encryptedSize", 0L),
+        )
+        val ackBody = JSONObject().apply {
+            put("localPath", localPath)
+            put("verifiedSha256", metaJson.optString("plainSha256", ""))
+            put("immediateCleanup", true)
+        }
+        val ackReq = Request.Builder()
+            .url("$cleanUrl/api/delivery/jobs/$jobId/ack")
+            .header("x-device-id", creds.deviceId)
+            .header("x-device-token", creds.deviceToken)
+            .post(ackBody.toString().toRequestBody("application/json".toMediaType()))
+            .build()
+        httpClient.newCall(ackReq).execute().use { resp ->
+            if (!resp.isSuccessful) {
+                val raw = resp.body?.string() ?: "{}"
+                throw IllegalStateException(JSONObject(raw).optString("error", "ack failed (${resp.code})"))
+            }
+        }
+        return localPath
+    }
+
+    private fun pollPendingDeliveries(ws: WebSocket, creds: PairedCredentials) {
+        scope.launch(Dispatchers.IO) {
+            runCatching {
+                val cleanUrl = creds.serverUrl.trim().trimEnd('/')
+                val req = Request.Builder()
+                    .url("$cleanUrl/api/delivery/jobs/pending?deviceId=${creds.deviceId}")
+                    .header("x-device-id", creds.deviceId)
+                    .header("x-device-token", creds.deviceToken)
+                    .get()
+                    .build()
+                val jobs = httpClient.newCall(req).execute().use { resp ->
+                    if (!resp.isSuccessful) return@runCatching
+                    val j = JSONObject(resp.body?.string() ?: "{}")
+                    j.optJSONArray("jobs")
+                } ?: return@runCatching
+                for (i in 0 until jobs.length()) {
+                    val job = jobs.optJSONObject(i) ?: continue
+                    val jobId = job.optString("id", "")
+                    val volKey = job.optString("volume_key", "").ifBlank { adapters.keys.firstOrNull() ?: "internal" }
+                    val fileId = job.optString("file_id", "")
+                    if (jobId.isBlank() || fileId.isBlank()) continue
+                    runCatching {
+                        val localPath = executeDeliveryJob(creds, jobId, volKey, fileId)
+                        ws.send(
+                            JSONObject().apply {
+                                put("protocolVersion", Protocol.VERSION)
+                                put("type", Protocol.DELIVERY_ACK)
+                                put("requestId", UUID.randomUUID().toString())
+                                put("jobId", jobId)
+                                put("localPath", localPath)
+                                put("status", "delivered")
+                            }.toString()
+                        )
+                    }.onFailure { err ->
+                        AgentStateStore.update { s -> s.copy(lastError = err.message) }
+                    }
+                }
+            }
         }
     }
 

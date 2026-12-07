@@ -136,16 +136,16 @@ router.get('/jobs', requireAuthOrAgentDevice, async (req, res) => {
 });
 
 // Agent HTTP polling fallback for pending deliveries (used on reconnect or if WS notification missed)
-router.get('/jobs/pending', requireAuth, async (req, res) => {
+router.get('/jobs/pending', requireAuthOrAgentDevice, async (req, res) => {
   try {
-    const deviceId = String(req.query.deviceId || '');
+    const deviceId = String(req.query.deviceId || req.authDeviceId || '');
     if (!deviceId) return res.status(400).json({ error: 'deviceId is required' });
-    await assertUserOwnsDevice(req.session.userId, deviceId);
+    await assertUserOwnsDevice(req.authUserId, deviceId);
 
     const jobsCol = await col('delivery_jobs');
     const jobs = await jobsCol
       .find({
-        user_id: req.session.userId,
+        user_id: req.authUserId,
         dest_device_id: deviceId,
         status: { $in: ['STAGED', 'WAITING_FOR_AGENT', 'AGENT_CONNECTED', 'FAILED_RETRYABLE'] },
       })
@@ -565,9 +565,11 @@ router.post('/jobs/:id/download-url', requireAuthOrAgentDevice, async (req, res)
       objectKey: job.object_key,
       encryptionVersion: job.encryption_version,
       keyVersion: job.key_version,
+      vaultKeyVersion: job.vault_key_version || job.key_version || 1,
       wrappedFek: job.wrapped_fek,
       keyWrapNonce: job.key_wrap_nonce || '',
       vaultId: job.vault_id || '',
+      userId: String(req.authUserId),
       frameSize: job.frame_size || 0,
       integrityHash: job.integrity_hash || '',
       streamHeader: job.stream_header,

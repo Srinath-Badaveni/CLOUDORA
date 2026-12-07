@@ -8,16 +8,56 @@ import com.goterl.lazysodium.interfaces.Box
 import com.goterl.lazysodium.interfaces.GenericHash
 import com.goterl.lazysodium.interfaces.PwHash
 import com.goterl.lazysodium.interfaces.SecretStream
+import com.goterl.lazysodium.interfaces.Sign
 import org.json.JSONObject
 import java.io.InputStream
 import java.io.OutputStream
+import java.security.KeyFactory
+import java.security.KeyPairGenerator
 import java.security.SecureRandom
+import java.security.spec.MGF1ParameterSpec
+import java.security.spec.PKCS8EncodedKeySpec
+import java.util.concurrent.ConcurrentHashMap
+import javax.crypto.Cipher
+import javax.crypto.spec.GCMParameterSpec
+import javax.crypto.spec.OAEPParameterSpec
+import javax.crypto.spec.PSource
+import javax.crypto.spec.SecretKeySpec
 
 object LocalVaultCrypto {
     private val sodium = LazySodiumAndroid(SodiumAndroid())
     private val rng = SecureRandom()
 
     private const val PLAIN_CHUNK_SIZE = 4 * 1024 * 1024
+    const val E2EE_VERSION_V1 = "e2ee-v1"
+    const val E2EE_VERSION_V2 = "e2ee-v2"
+    const val E2EE_VERSION_V3 = "e2ee-v3"
+
+    @Volatile
+    var activeVrk: ByteArray? = null
+
+    @Volatile
+    var activeArk: ByteArray? = null
+
+    @Volatile
+    var activeArkVersion: Int = 1
+
+    @Volatile
+    var activeUserId: String = ""
+
+    val activeVaultKeys = ConcurrentHashMap<String, Pair<ByteArray, Int>>()
+
+    fun clearHierarchyMemory() {
+        activeVrk?.fill(0)
+        activeVrk = null
+        activeArk?.fill(0)
+        activeArk = null
+        activeVaultKeys.values.forEach { it.first.fill(0) }
+        activeVaultKeys.clear()
+        activeUserId = ""
+    }
+
+    fun randomBytes(len: Int): ByteArray = ByteArray(len).also { rng.nextBytes(it) }
 
     fun toB64Url(bytes: ByteArray): String =
         Base64.encodeToString(bytes, Base64.URL_SAFE or Base64.NO_WRAP or Base64.NO_PADDING)
@@ -136,20 +176,30 @@ object LocalVaultCrypto {
     }
 
     fun decryptFileStream(
-        vrk: ByteArray,
+        vrk: ByteArray?,
         wrappedFekB64: String,
         streamHeaderB64: String,
         fileId: String,
         keyVersion: Int,
         cipherIn: InputStream,
         plainOut: OutputStream,
+        vaultId: String = "",
+        keyWrapNonce: String = "",
+        vaultKeyVersion: Int = keyVersion,
+        userIdHint: String = "",
+        encryptionVersion: String = E2EE_VERSION_V1,
     ) {
-        val wrapKey = deriveSubkey(vrk, 4L, "CLDRFEKW")
-        val fek = try {
-            aeadDecrypt(wrapKey, wrappedFekB64, "fek:$fileId:v$keyVersion")
-        } finally {
-            wrapKey.fill(0)
-        }
+        val fek = resolveEntryFek(
+            vrk = vrk,
+            wrappedFekB64 = wrappedFekB64,
+            fileId = fileId,
+            keyVersion = keyVersion,
+            encryptionVersion = encryptionVersion,
+            vaultId = vaultId,
+            keyWrapNonce = keyWrapNonce,
+            vaultKeyVersion = vaultKeyVersion,
+            userIdHint = userIdHint,
+        )
         try {
             val header = fromB64Url(streamHeaderB64)
             require(header.size == SecretStream.HEADERBYTES) { "Invalid secretstream header" }
@@ -198,19 +248,29 @@ object LocalVaultCrypto {
     }
 
     fun decryptV2FileStream(
-        vrk: ByteArray,
+        vrk: ByteArray?,
         wrappedFekB64: String,
         fileId: String,
         keyVersion: Int,
         cipherIn: InputStream,
         plainOut: OutputStream,
+        vaultId: String = "",
+        keyWrapNonce: String = "",
+        vaultKeyVersion: Int = keyVersion,
+        userIdHint: String = "",
+        encryptionVersion: String = E2EE_VERSION_V2,
     ) {
-        val wrapKey = deriveSubkey(vrk, 4L, "CLDRFEKW")
-        val fek = try {
-            aeadDecrypt(wrapKey, wrappedFekB64, "fek:$fileId:v$keyVersion")
-        } finally {
-            wrapKey.fill(0)
-        }
+        val fek = resolveEntryFek(
+            vrk = vrk,
+            wrappedFekB64 = wrappedFekB64,
+            fileId = fileId,
+            keyVersion = keyVersion,
+            encryptionVersion = encryptionVersion,
+            vaultId = vaultId,
+            keyWrapNonce = keyWrapNonce,
+            vaultKeyVersion = vaultKeyVersion,
+            userIdHint = userIdHint,
+        )
         try {
             val npub = AEAD.XCHACHA20POLY1305_IETF_NPUBBYTES
             val overhead = npub + AEAD.XCHACHA20POLY1305_IETF_ABYTES
@@ -252,19 +312,29 @@ object LocalVaultCrypto {
     }
 
     fun encryptV2FileStream(
-        vrk: ByteArray,
+        vrk: ByteArray?,
         wrappedFekB64: String,
         fileId: String,
         keyVersion: Int,
         plainIn: InputStream,
         cipherOut: OutputStream,
+        vaultId: String = "",
+        keyWrapNonce: String = "",
+        vaultKeyVersion: Int = keyVersion,
+        userIdHint: String = "",
+        encryptionVersion: String = E2EE_VERSION_V2,
     ) {
-        val wrapKey = deriveSubkey(vrk, 4L, "CLDRFEKW")
-        val fek = try {
-            aeadDecrypt(wrapKey, wrappedFekB64, "fek:$fileId:v$keyVersion")
-        } finally {
-            wrapKey.fill(0)
-        }
+        val fek = resolveEntryFek(
+            vrk = vrk,
+            wrappedFekB64 = wrappedFekB64,
+            fileId = fileId,
+            keyVersion = keyVersion,
+            encryptionVersion = encryptionVersion,
+            vaultId = vaultId,
+            keyWrapNonce = keyWrapNonce,
+            vaultKeyVersion = vaultKeyVersion,
+            userIdHint = userIdHint,
+        )
         try {
             val npub = AEAD.XCHACHA20POLY1305_IETF_NPUBBYTES
             val abytes = AEAD.XCHACHA20POLY1305_IETF_ABYTES
@@ -413,5 +483,224 @@ object LocalVaultCrypto {
             chunkIdx++
         }
         check(finalized) { "Truncated ciphertext: missing TAG_FINAL" }
+    }
+
+    fun generateSignPublicKeyB64(): String {
+        val pub = ByteArray(Sign.PUBLICKEYBYTES)
+        val priv = ByteArray(Sign.SECRETKEYBYTES)
+        check(sodium.cryptoSignKeypair(pub, priv)) { "Failed to generate Ed25519 signing keypair" }
+        priv.fill(0)
+        return toB64Url(pub)
+    }
+
+    fun buildKeyWrapAad(
+        purpose: String,
+        userId: String,
+        vaultId: String,
+        fileId: String,
+        keyVersion: Int,
+        encryptionVersion: String = E2EE_VERSION_V3,
+    ): String = listOf(
+        "v3",
+        purpose,
+        "u:$userId",
+        "v:$vaultId",
+        "f:$fileId",
+        "kv:$keyVersion",
+        "fmt:$encryptionVersion",
+    ).joinToString("|")
+
+    fun aeadWrapWithNonce(wrappingKey: ByteArray, plaintextKey: ByteArray, aad: String): Pair<String, String> {
+        val nonce = randomBytes(AEAD.XCHACHA20POLY1305_IETF_NPUBBYTES)
+        val ct = ByteArray(plaintextKey.size + AEAD.XCHACHA20POLY1305_IETF_ABYTES)
+        val ctLen = longArrayOf(0L)
+        val adBytes = aad.toByteArray(Charsets.UTF_8)
+        val ok = sodium.cryptoAeadXChaCha20Poly1305IetfEncrypt(
+            ct,
+            ctLen,
+            plaintextKey,
+            plaintextKey.size.toLong(),
+            adBytes,
+            adBytes.size.toLong(),
+            null,
+            nonce,
+            wrappingKey,
+        )
+        check(ok) { "Key wrap AEAD encryption failed" }
+        return toB64Url(ct.copyOf(ctLen[0].toInt())) to toB64Url(nonce)
+    }
+
+    fun aeadUnwrapWithNonce(
+        wrappingKey: ByteArray,
+        wrappedKeyB64: String,
+        nonceB64: String,
+        aad: String,
+    ): ByteArray {
+        val nonce = fromB64Url(nonceB64)
+        require(nonce.size == AEAD.XCHACHA20POLY1305_IETF_NPUBBYTES) { "Invalid key-wrap nonce length" }
+        val ct = fromB64Url(wrappedKeyB64)
+        require(ct.size > AEAD.XCHACHA20POLY1305_IETF_ABYTES) { "Wrapped key ciphertext too short" }
+        val pt = ByteArray(ct.size - AEAD.XCHACHA20POLY1305_IETF_ABYTES)
+        val ptLen = longArrayOf(0L)
+        val adBytes = aad.toByteArray(Charsets.UTF_8)
+        val ok = sodium.cryptoAeadXChaCha20Poly1305IetfDecrypt(
+            pt,
+            ptLen,
+            null,
+            ct,
+            ct.size.toLong(),
+            adBytes,
+            adBytes.size.toLong(),
+            nonce,
+            wrappingKey,
+        )
+        check(ok) { "Key unwrap AEAD authentication failed" }
+        return pt.copyOf(ptLen[0].toInt())
+    }
+
+    fun unwrapVaultKeyWithArk(
+        ark: ByteArray,
+        wrappedVaultKey: String,
+        wrappingNonce: String,
+        userId: String,
+        vaultId: String,
+        keyVersion: Int,
+    ): ByteArray {
+        val aad = buildKeyWrapAad("vault-wrap", userId, vaultId, vaultId, keyVersion, E2EE_VERSION_V3)
+        return aeadUnwrapWithNonce(ark, wrappedVaultKey, wrappingNonce, aad)
+    }
+
+    fun unwrapFekWithVaultKey(
+        vaultKey: ByteArray,
+        wrappedFileKey: String,
+        keyWrapNonce: String,
+        userId: String,
+        vaultId: String,
+        fileId: String,
+        keyVersion: Int,
+        encryptionVersion: String = E2EE_VERSION_V3,
+    ): ByteArray {
+        val aad = buildKeyWrapAad("fek-wrap", userId, vaultId, fileId, keyVersion, encryptionVersion)
+        return aeadUnwrapWithNonce(vaultKey, wrappedFileKey, keyWrapNonce, aad)
+    }
+
+    fun resolveEntryFek(
+        vrk: ByteArray?,
+        wrappedFekB64: String,
+        fileId: String,
+        keyVersion: Int,
+        encryptionVersion: String = E2EE_VERSION_V1,
+        vaultId: String = "",
+        keyWrapNonce: String = "",
+        vaultKeyVersion: Int = keyVersion,
+        userIdHint: String = "",
+    ): ByteArray {
+        if (vaultId.isNotBlank() && keyWrapNonce.isNotBlank()) {
+            val vEntry = activeVaultKeys[vaultId]
+                ?: throw IllegalStateException("Vault compartment '$vaultId' is locked; enter your Long Master Password")
+            val uid = activeUserId.ifBlank { userIdHint }
+            require(uid.isNotBlank()) { "Active user ID missing for v3 FEK unwrap" }
+            return unwrapFekWithVaultKey(
+                vaultKey = vEntry.first,
+                wrappedFileKey = wrappedFekB64,
+                keyWrapNonce = keyWrapNonce,
+                userId = uid,
+                vaultId = vaultId,
+                fileId = fileId,
+                keyVersion = vaultKeyVersion,
+                encryptionVersion = encryptionVersion.ifBlank { E2EE_VERSION_V3 },
+            )
+        }
+        val effectiveVrk = vrk ?: activeVrk
+            ?: throw IllegalStateException("Cloudora encryption keys are locked")
+        val wrapKey = deriveSubkey(effectiveVrk, 4L, "CLDRFEKW")
+        return try {
+            aeadDecrypt(wrapKey, wrappedFekB64, "fek:$fileId:v$keyVersion")
+        } finally {
+            wrapKey.fill(0)
+        }
+    }
+
+    fun decryptDeviceSyncPayload(
+        envelopeJson: String,
+        myBoxPriv: ByteArray,
+        myBoxPub: ByteArray,
+        myDeviceId: String,
+    ): JSONObject {
+        val env = JSONObject(envelopeJson)
+        val senderDeviceId = env.getString("senderDeviceId")
+        val senderBoxPub = env.getString("senderBoxPublicKey")
+        val arkVersion = env.optInt("arkVersion", 1)
+        val cipherB64 = env.getString("ciphertext")
+        val myBoxPubB64 = toB64Url(myBoxPub)
+        val aad = "v3-dev-env:$myDeviceId:$senderDeviceId:$arkVersion:$myBoxPubB64:$senderBoxPub"
+        val syncKey = deriveTransitKey(myBoxPriv, myBoxPub, senderBoxPub)
+        return try {
+            val pt = aeadDecrypt(syncKey, cipherB64, aad)
+            val json = JSONObject(String(pt, Charsets.UTF_8))
+            pt.fill(0)
+            json
+        } finally {
+            syncKey.fill(0)
+        }
+    }
+
+    fun unlockMasterRsaLock(
+        masterPassword: String,
+        userId: String,
+        masterLock: JSONObject,
+    ): JSONObject {
+        val saltB64 = masterLock.getString("masterRsaPrivSalt")
+        val salt = fromB64Url(saltB64)
+        val kdf = masterLock.optJSONObject("kdfParameters")
+        val opsLimit = kdf?.optLong("opsLimit", PwHash.OPSLIMIT_INTERACTIVE.toLong()) ?: PwHash.OPSLIMIT_INTERACTIVE.toLong()
+        val memLimit = kdf?.optLong("memLimit", PwHash.MEMLIMIT_INTERACTIVE.toLong()) ?: PwHash.MEMLIMIT_INTERACTIVE.toLong()
+        val arkVer = masterLock.optInt("arkVersion", 1)
+        val kdfKey = ByteArray(32)
+        val passBytes = masterPassword.toByteArray(Charsets.UTF_8)
+        val ok = sodium.cryptoPwHash(
+            kdfKey,
+            kdfKey.size,
+            passBytes,
+            passBytes.size,
+            salt,
+            opsLimit,
+            com.sun.jna.NativeLong(memLimit),
+            PwHash.Alg.PWHASH_ALG_ARGON2ID13,
+        )
+        check(ok) { "Argon2id key derivation failed" }
+        var pkcs8Bytes: ByteArray? = null
+        var ewkRaw: ByteArray? = null
+        return try {
+            val aad = buildKeyWrapAad("master-rsa-priv", userId, "salt:$saltB64", "master-rsa", arkVer, E2EE_VERSION_V3)
+            pkcs8Bytes = aeadUnwrapWithNonce(
+                kdfKey,
+                masterLock.getString("encryptedMasterRsaPriv"),
+                masterLock.getString("masterRsaPrivNonce"),
+                aad,
+            )
+            val privKey = KeyFactory.getInstance("RSA").generatePrivate(PKCS8EncodedKeySpec(pkcs8Bytes))
+            val encRoot = masterLock.getJSONObject("masterEncryptedRoot")
+            val rsaBytes = Base64.decode(encRoot.getString("rsaWrappedKeyB64"), Base64.DEFAULT)
+            val rsaCipher = Cipher.getInstance("RSA/ECB/OAEPPadding")
+            val oaepParams = OAEPParameterSpec("SHA-256", "MGF1", MGF1ParameterSpec.SHA256, PSource.PSpecified.DEFAULT)
+            rsaCipher.init(Cipher.DECRYPT_MODE, privKey, oaepParams)
+            ewkRaw = rsaCipher.doFinal(rsaBytes)
+
+            val iv = Base64.decode(encRoot.getString("payloadIvB64"), Base64.DEFAULT)
+            val ct = Base64.decode(encRoot.getString("payloadCipherB64"), Base64.DEFAULT)
+            val aesCipher = Cipher.getInstance("AES/GCM/NoPadding")
+            aesCipher.init(Cipher.DECRYPT_MODE, SecretKeySpec(ewkRaw, "AES"), GCMParameterSpec(128, iv))
+            val pt = aesCipher.doFinal(ct)
+            try {
+                JSONObject(String(pt, Charsets.UTF_8))
+            } finally {
+                pt.fill(0)
+            }
+        } finally {
+            kdfKey.fill(0)
+            pkcs8Bytes?.fill(0)
+            ewkRaw?.fill(0)
+        }
     }
 }

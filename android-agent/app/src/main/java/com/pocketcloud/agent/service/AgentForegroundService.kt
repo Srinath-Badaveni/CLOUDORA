@@ -19,8 +19,10 @@ import com.pocketcloud.agent.MainActivity
 import com.pocketcloud.agent.network.AgentStateStore
 import com.pocketcloud.agent.network.PocketCloudClient
 import com.pocketcloud.agent.security.CredentialStore
+import com.pocketcloud.agent.security.LocalVaultCrypto
 import com.pocketcloud.agent.storage.SafStorageAdapter
 import com.pocketcloud.agent.transfer.TransferEngine
+import com.pocketcloud.agent.ui.AgentVaultSession
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
@@ -57,6 +59,8 @@ class AgentForegroundService : Service() {
         super.onCreate()
         createNotificationChannel()
         val credStore = CredentialStore(this)
+        credStore.loadV3Hierarchy()
+        LocalVaultCrypto.activeVrk?.let { AgentVaultSession.vrk = it }
         val adapters = mapOf(
             "internal" to SafStorageAdapter(this, credStore, "internal", "Internal Storage"),
             "microsd" to SafStorageAdapter(this, credStore, "microsd", "Portable microSD"),

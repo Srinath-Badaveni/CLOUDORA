@@ -88,6 +88,10 @@ data class VaultFileEntry(
     val streamHeader: String,
     val keyVersion: Int,
     val encryptionVersion: String = "e2ee-v1",
+    val vaultId: String = "",
+    val vaultKeyVersion: Int = keyVersion,
+    val keyWrapNonce: String = "",
+    val userId: String = "",
 )
 
 /**
@@ -153,7 +157,11 @@ fun LocalVaultScreen(
     val palette = CloudoraTheme.palette
     val scope = rememberCoroutineScope()
 
-    var vrk by remember { mutableStateOf(AgentVaultSession.vrk) }
+    var vrk by remember {
+        mutableStateOf(
+            AgentVaultSession.vrk ?: LocalVaultCrypto.activeVrk?.also { AgentVaultSession.vrk = it }
+        )
+    }
     var hasOfflineVault by remember { mutableStateOf(credentialStore.getOfflineWrappedVrk() != null) }
 
     var setupStep by remember {
@@ -163,8 +171,10 @@ fun LocalVaultScreen(
     var email by remember { mutableStateOf(credentialStore.getClientEmail()) }
     var password by remember { mutableStateOf("") }
     var totpCode by remember { mutableStateOf("") }
-    var recoveryKey by remember { mutableStateOf("") }
+    var masterPasswordInput by remember { mutableStateOf("") }
     var localPassphrase by remember { mutableStateOf("") }
+    var v3SyncStatus by remember { mutableStateOf("CHECKING") }
+    var deviceFp by remember { mutableStateOf("") }
 
     var busy by remember { mutableStateOf(false) }
     var statusMsg by remember { mutableStateOf("") }
@@ -201,31 +211,52 @@ fun LocalVaultScreen(
             runCatching {
                 val opened = adapters[target.volumeKey]?.openVaultFileInputStream(target.entryId)
                     ?: adapters.values.firstNotNullOfOrNull { it.openVaultFileInputStream(target.entryId) }
-                    ?: throw IllegalStateException("Encrypted file not found on ${target.volumeKey}")
-                val (_, cipherIn) = opened
-                cipherIn.use { input ->
-                    context.contentResolver.openOutputStream(destUri)?.use { output ->
-                        if (target.encryptionVersion == "e2ee-v2") {
-                            LocalVaultCrypto.decryptV2FileStream(
-                                vrk = activeVrk,
-                                wrappedFekB64 = target.wrappedFek,
-                                fileId = target.entryId,
-                                keyVersion = target.keyVersion,
-                                cipherIn = input,
-                                plainOut = output,
-                            )
-                        } else {
-                            LocalVaultCrypto.decryptFileStream(
-                                vrk = activeVrk,
-                                wrappedFekB64 = target.wrappedFek,
-                                streamHeaderB64 = target.streamHeader,
-                                fileId = target.entryId,
-                                keyVersion = target.keyVersion,
-                                cipherIn = input,
-                                plainOut = output,
-                            )
-                        }
-                    } ?: throw IllegalStateException("Cannot open destination file")
+                if (opened != null) {
+                    val (_, cipherIn) = opened
+                    cipherIn.use { input ->
+                        context.contentResolver.openOutputStream(destUri)?.use { output ->
+                            val isSecretStream = target.streamHeader.isNotBlank() && target.encryptionVersion != "e2ee-v2"
+                            if (isSecretStream) {
+                                LocalVaultCrypto.decryptFileStream(
+                                    vrk = activeVrk,
+                                    wrappedFekB64 = target.wrappedFek,
+                                    streamHeaderB64 = target.streamHeader,
+                                    fileId = target.entryId,
+                                    keyVersion = target.keyVersion,
+                                    cipherIn = input,
+                                    plainOut = output,
+                                    vaultId = target.vaultId,
+                                    keyWrapNonce = target.keyWrapNonce,
+                                    vaultKeyVersion = target.vaultKeyVersion,
+                                    userIdHint = target.userId,
+                                    encryptionVersion = target.encryptionVersion,
+                                )
+                            } else {
+                                LocalVaultCrypto.decryptV2FileStream(
+                                    vrk = activeVrk,
+                                    wrappedFekB64 = target.wrappedFek,
+                                    fileId = target.entryId,
+                                    keyVersion = target.keyVersion,
+                                    cipherIn = input,
+                                    plainOut = output,
+                                    vaultId = target.vaultId,
+                                    keyWrapNonce = target.keyWrapNonce,
+                                    vaultKeyVersion = target.vaultKeyVersion,
+                                    userIdHint = target.userId,
+                                    encryptionVersion = target.encryptionVersion,
+                                )
+                            }
+                        } ?: throw IllegalStateException("Cannot open destination file")
+                    }
+                } else {
+                    val plainOpened = runCatching { adapters[target.volumeKey]?.openFileInputStream(target.relativePath) }.getOrNull()
+                        ?: adapters.values.firstNotNullOfOrNull { runCatching { it.openFileInputStream(target.relativePath) }.getOrNull() }
+                        ?: throw IllegalStateException("File not found on ${target.volumeKey}")
+                    plainOpened.second.use { input ->
+                        context.contentResolver.openOutputStream(destUri)?.use { output ->
+                            input.copyTo(output, bufferSize = 64 * 1024)
+                        } ?: throw IllegalStateException("Cannot open destination file")
+                    }
                 }
             }.onSuccess {
                 withContext(Dispatchers.Main) {
@@ -259,30 +290,53 @@ fun LocalVaultScreen(
 
             val opened = adapters[item.volumeKey]?.openVaultFileInputStream(item.entryId)
                 ?: adapters.values.firstNotNullOfOrNull { it.openVaultFileInputStream(item.entryId) }
+                ?: runCatching { adapters[item.volumeKey]?.openFileInputStream(".cloudora-vault/${item.entryId}.clde3") }.getOrNull()
+                ?: runCatching { adapters[item.volumeKey]?.openFileInputStream(".cloudora-vault/${item.entryId}.clde2") }.getOrNull()
                 ?: runCatching { adapters[item.volumeKey]?.openFileInputStream(".cloudora-vault/${item.entryId}.clde") }.getOrNull()
-                ?: throw IllegalStateException("Encrypted file not found on ${item.volumeKey} (.cloudora-vault/${item.entryId})")
-            val (_, cipherIn) = opened
-            cipherIn.use { input ->
-                outFile.outputStream().use { output ->
-                    if (item.encryptionVersion == "e2ee-v2") {
-                        LocalVaultCrypto.decryptV2FileStream(
-                            vrk = activeVrk,
-                            wrappedFekB64 = item.wrappedFek,
-                            fileId = item.entryId,
-                            keyVersion = item.keyVersion,
-                            cipherIn = input,
-                            plainOut = output,
-                        )
-                    } else {
-                        LocalVaultCrypto.decryptFileStream(
-                            vrk = activeVrk,
-                            wrappedFekB64 = item.wrappedFek,
-                            streamHeaderB64 = item.streamHeader,
-                            fileId = item.entryId,
-                            keyVersion = item.keyVersion,
-                            cipherIn = input,
-                            plainOut = output,
-                        )
+            if (opened != null) {
+                val (_, cipherIn) = opened
+                cipherIn.use { input ->
+                    outFile.outputStream().use { output ->
+                        val isSecretStream = item.streamHeader.isNotBlank() && item.encryptionVersion != "e2ee-v2"
+                        if (isSecretStream) {
+                            LocalVaultCrypto.decryptFileStream(
+                                vrk = activeVrk,
+                                wrappedFekB64 = item.wrappedFek,
+                                streamHeaderB64 = item.streamHeader,
+                                fileId = item.entryId,
+                                keyVersion = item.keyVersion,
+                                cipherIn = input,
+                                plainOut = output,
+                                vaultId = item.vaultId,
+                                keyWrapNonce = item.keyWrapNonce,
+                                vaultKeyVersion = item.vaultKeyVersion,
+                                userIdHint = item.userId,
+                                encryptionVersion = item.encryptionVersion,
+                            )
+                        } else {
+                            LocalVaultCrypto.decryptV2FileStream(
+                                vrk = activeVrk,
+                                wrappedFekB64 = item.wrappedFek,
+                                fileId = item.entryId,
+                                keyVersion = item.keyVersion,
+                                cipherIn = input,
+                                plainOut = output,
+                                vaultId = item.vaultId,
+                                keyWrapNonce = item.keyWrapNonce,
+                                vaultKeyVersion = item.vaultKeyVersion,
+                                userIdHint = item.userId,
+                                encryptionVersion = item.encryptionVersion,
+                            )
+                        }
+                    }
+                }
+            } else {
+                val plainOpened = runCatching { adapters[item.volumeKey]?.openFileInputStream(item.relativePath) }.getOrNull()
+                    ?: adapters.values.firstNotNullOfOrNull { runCatching { it.openFileInputStream(item.relativePath) }.getOrNull() }
+                    ?: throw IllegalStateException("File not found on ${item.volumeKey} (${item.relativePath})")
+                plainOpened.second.use { input ->
+                    outFile.outputStream().use { output ->
+                        input.copyTo(output, bufferSize = 64 * 1024)
                     }
                 }
             }
@@ -397,14 +451,17 @@ fun LocalVaultScreen(
                 for (i in 0 until arr.length()) {
                     val e = arr.getJSONObject(i)
                     val encVer = e.optString("encryptionVersion", "e2ee-v1")
-                    if (encVer !in setOf("e2ee-v1", "e2ee-v2")) continue
+                    if (encVer !in setOf("e2ee-v1", "e2ee-v2", "e2ee-v3")) continue
                     val isDir = e.optBoolean("isDir", false)
                     val entryId = e.optString("entryId", "")
                     val encMeta = e.optString("encryptedMeta", "")
                     val wFek = e.optString("wrappedFek", "")
                     val sHdr = e.optString("streamHeader", "")
+                    val vId = e.optString("vaultId", "")
+                    val vKeyVer = e.optInt("vaultKeyVersion", e.optInt("keyVersion", 1))
+                    val kwNonce = e.optString("keyWrapNonce", "")
                     if (entryId.isBlank() || encMeta.isBlank()) continue
-                    if (!isDir && (wFek.isBlank() || (encVer == "e2ee-v1" && sHdr.isBlank()))) continue
+                    if (!isDir && (wFek.isBlank() || ((encVer == "e2ee-v1" || (encVer == "e2ee-v3" && sHdr.isBlank() && kwNonce.isBlank())) && sHdr.isBlank()))) continue
                     val meta = runCatching { LocalVaultCrypto.decryptMetadata(activeVrk, encMeta, entryId) }.getOrNull() ?: continue
                     val rel = meta.optString("relativePath", entryId).trim('/')
                     val pPath = meta.optString(
@@ -429,6 +486,10 @@ fun LocalVaultScreen(
                             streamHeader = sHdr,
                             keyVersion = e.optInt("keyVersion", 1),
                             encryptionVersion = encVer,
+                            vaultId = vId,
+                            vaultKeyVersion = vKeyVer,
+                            keyWrapNonce = kwNonce,
+                            userId = LocalVaultCrypto.activeUserId,
                         )
                     )
                 }
@@ -564,7 +625,10 @@ fun LocalVaultScreen(
                                     }
                                     scope.launch(Dispatchers.IO) {
                                         runCatching {
-                                            LocalVaultCrypto.unwrapVrkWithLocalPassphrase(localPassphrase, saved.first, saved.second)
+                                            val unwrapped = LocalVaultCrypto.unwrapVrkWithLocalPassphrase(localPassphrase, saved.first, saved.second)
+                                            LocalVaultCrypto.activeVrk = unwrapped
+                                            credentialStore.loadV3Hierarchy()
+                                            unwrapped
                                         }.onSuccess { unlocked ->
                                             withContext(Dispatchers.Main) {
                                                 busy = false
@@ -640,87 +704,207 @@ fun LocalVaultScreen(
                             )
                         }
                     } else {
-                        VaultStepHeader(step = "3 / 3", title = "Offline Vault Passphrase")
-                        Spacer(Modifier.height(6.dp))
-                        Text("Enter your E2EE Recovery Key once, then choose an Offline Passphrase for future unlocks.", style = MaterialTheme.typography.bodySmall, color = palette.muted)
-                        Spacer(Modifier.height(10.dp))
-                        OutlinedTextField(value = recoveryKey, onValueChange = { recoveryKey = it }, label = { Text("E2EE Recovery Key") }, singleLine = true, modifier = Modifier.fillMaxWidth())
-                        Spacer(Modifier.height(8.dp))
-                        OutlinedTextField(
-                            value = localPassphrase,
-                            onValueChange = { localPassphrase = it },
-                            label = { Text("Create Offline Passphrase (min 6 chars)") },
-                            visualTransformation = PasswordVisualTransformation(),
-                            singleLine = true,
-                            modifier = Modifier.fillMaxWidth(),
-                        )
-                        if (errorMsg.isNotBlank()) {
-                            Spacer(Modifier.height(6.dp))
-                            Text(errorMsg, style = MaterialTheme.typography.bodySmall, color = palette.danger)
+                        LaunchedEffect(setupStep, resolvedServerUrl) {
+                            val id = withContext(Dispatchers.IO) {
+                                credentialStore.getOrCreateAgentV3DeviceIdentity().also { it.boxSecretKey.fill(0) }
+                            }
+                            deviceFp = id.fingerprint
+                            val cookie = credentialStore.getClientCookie().orEmpty()
+                            if (cookie.isNotBlank() && resolvedServerUrl.startsWith("http")) {
+                                val res = withContext(Dispatchers.IO) {
+                                    com.pocketcloud.agent.security.AgentKeySyncManager.enrollAndSyncWithWebApproval(
+                                        credentialStore,
+                                        normalizeServerOrigin(resolvedServerUrl),
+                                        cookie,
+                                    )
+                                }
+                                res.onSuccess { st ->
+                                    v3SyncStatus = st
+                                    if (st == "SYNCED") {
+                                        val activeVrk = LocalVaultCrypto.activeVrk ?: credentialStore.getRawVrk()
+                                        if (activeVrk != null) {
+                                            AgentVaultSession.vrk = activeVrk
+                                            vrk = activeVrk
+                                            loadCatalog(activeVrk)
+                                        }
+                                    }
+                                }.onFailure { err ->
+                                    if (err.message == "SESSION_EXPIRED") {
+                                        credentialStore.saveClientSession(resolvedServerUrl, email, "")
+                                        setupStep = 1
+                                        errorMsg = "Session expired, please sign in again."
+                                    } else {
+                                        v3SyncStatus = "PENDING_APPROVAL"
+                                        errorMsg = err.message ?: ""
+                                    }
+                                }
+                            }
                         }
-                        Spacer(Modifier.height(12.dp))
-                        Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                            CloudoraButton(
-                                text = "Sign Out",
-                                variant = ButtonVariant.Ghost,
-                                onClick = {
-                                    credentialStore.saveClientSession(resolvedServerUrl, email, "")
-                                    setupStep = 1
-                                    errorMsg = ""
+
+                        VaultStepHeader(step = "3 / 3", title = "Master RSA-2048 Packet & Long Master Password")
+                        Spacer(Modifier.height(6.dp))
+                        if (deviceFp.isNotBlank()) {
+                            Text("Device Fingerprint: $deviceFp", style = MaterialTheme.typography.labelSmall, color = palette.muted)
+                            Spacer(Modifier.height(4.dp))
+                        }
+
+                        if (v3SyncStatus == "PENDING_APPROVAL" || v3SyncStatus == "CHECKING" || v3SyncStatus == "NOT_INITIALIZED") {
+                            Text(
+                                if (v3SyncStatus == "NOT_INITIALIZED") {
+                                    "Initialize your Master RSA-2048 Vault on Web first, then tap Check Web Approval."
+                                } else {
+                                    "Approve this device on Web (Devices -> Approve & Send Encrypted Packet), then tap Check Web Approval."
                                 },
+                                style = MaterialTheme.typography.bodySmall,
+                                color = palette.muted,
                             )
-                            CloudoraButton(
-                                text = if (busy) "Setting up..." else "Save & Unlock",
-                                enabled = !busy && recoveryKey.isNotBlank() && localPassphrase.length >= 6,
-                                modifier = Modifier.weight(1f),
-                                onClick = {
-                                    busy = true
-                                    errorMsg = ""
-                                    scope.launch(Dispatchers.IO) {
-                                        runCatching {
-                                            val base = normalizeServerOrigin(resolvedServerUrl)
+                            if (errorMsg.isNotBlank()) {
+                                Spacer(Modifier.height(6.dp))
+                                Text(errorMsg, style = MaterialTheme.typography.bodySmall, color = palette.danger)
+                            }
+                            Spacer(Modifier.height(12.dp))
+                            Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                                CloudoraButton(
+                                    text = "Sign Out",
+                                    variant = ButtonVariant.Ghost,
+                                    onClick = {
+                                        credentialStore.saveClientSession(resolvedServerUrl, email, "")
+                                        setupStep = 1
+                                        errorMsg = ""
+                                    },
+                                )
+                                CloudoraButton(
+                                    text = if (busy) "Checking..." else "Check Web Approval",
+                                    enabled = !busy,
+                                    modifier = Modifier.weight(1f),
+                                    onClick = {
+                                        busy = true
+                                        errorMsg = ""
+                                        scope.launch(Dispatchers.IO) {
                                             val cookie = credentialStore.getClientCookie().orEmpty()
-                                            if (cookie.isBlank()) throw IllegalStateException("Session expired. Please sign in again.")
-                                            val recReq = Request.Builder()
-                                                .url("$base/api/keys/recovery")
-                                                .header("Cookie", cookie)
-                                                .get()
-                                                .build()
-                                            val (saltB64, wrappedVrk, ver) = http.newCall(recReq).execute().use { resp ->
-                                                val j = JSONObject(resp.body?.string() ?: "{}")
-                                                if (resp.code == 401) throw IllegalStateException("SESSION_EXPIRED")
-                                                if (!resp.isSuccessful) throw IllegalStateException(j.optString("error", "Recovery fetch failed"))
-                                                Triple(j.getString("saltB64"), j.getString("wrappedVrk"), j.optInt("keyVersion", 1))
-                                            }
-                                            val unlockedVrk = LocalVaultCrypto.unlockWithRecovery(recoveryKey, saltB64, wrappedVrk)
-                                            val (localSalt, localWrapped) = LocalVaultCrypto.wrapVrkWithLocalPassphrase(unlockedVrk, localPassphrase)
-                                            credentialStore.saveOfflineWrappedVrk(localSalt, localWrapped, ver)
-                                            unlockedVrk
-                                        }.onSuccess { unlocked ->
+                                            val res = com.pocketcloud.agent.security.AgentKeySyncManager.enrollAndSyncWithWebApproval(
+                                                credentialStore,
+                                                normalizeServerOrigin(resolvedServerUrl),
+                                                cookie,
+                                            )
                                             withContext(Dispatchers.Main) {
                                                 busy = false
-                                                hasOfflineVault = true
-                                                AgentVaultSession.vrk = unlocked
-                                                vrk = unlocked
-                                                recoveryKey = ""
-                                                localPassphrase = ""
-                                                loadCatalog(unlocked)
-                                            }
-                                        }.onFailure { err ->
-                                            withContext(Dispatchers.Main) {
-                                                busy = false
-                                                if (err.message == "SESSION_EXPIRED") {
-                                                    credentialStore.saveClientSession(resolvedServerUrl, email, "")
-                                                    setupStep = 1
-                                                    errorMsg = "Session expired, please sign in again."
-                                                } else {
-                                                    errorMsg = err.message ?: "Setup failed"
+                                                res.onSuccess { st ->
+                                                    v3SyncStatus = st
+                                                    if (st == "PENDING_APPROVAL") {
+                                                        statusMsg = "Still awaiting approval on Web."
+                                                    } else if (st == "SYNCED") {
+                                                        val activeVrk = LocalVaultCrypto.activeVrk ?: credentialStore.getRawVrk()
+                                                        if (activeVrk != null) {
+                                                            AgentVaultSession.vrk = activeVrk
+                                                            vrk = activeVrk
+                                                            loadCatalog(activeVrk)
+                                                        }
+                                                    }
+                                                }.onFailure { err ->
+                                                    if (err.message == "SESSION_EXPIRED") {
+                                                        credentialStore.saveClientSession(resolvedServerUrl, email, "")
+                                                        setupStep = 1
+                                                        errorMsg = "Session expired, please sign in again."
+                                                    } else {
+                                                        errorMsg = err.message ?: "Approval check failed"
+                                                    }
                                                 }
                                             }
                                         }
-                                    }
-                                },
+                                    },
+                                )
+                            }
+                        } else {
+                            Text(
+                                "Encrypted RSA-2048 shared packet received. Enter your Long Master Password to decrypt ARK + VRK + Vault Keys and optionally set an Offline Passphrase.",
+                                style = MaterialTheme.typography.bodySmall,
+                                color = palette.muted,
                             )
+                            Spacer(Modifier.height(10.dp))
+                            OutlinedTextField(
+                                value = masterPasswordInput,
+                                onValueChange = { masterPasswordInput = it },
+                                label = { Text("Long Master Password") },
+                                visualTransformation = PasswordVisualTransformation(),
+                                singleLine = true,
+                                modifier = Modifier.fillMaxWidth(),
+                            )
+                            Spacer(Modifier.height(8.dp))
+                            OutlinedTextField(
+                                value = localPassphrase,
+                                onValueChange = { localPassphrase = it },
+                                label = { Text("Offline Unlock Passphrase (optional, min 6 chars)") },
+                                visualTransformation = PasswordVisualTransformation(),
+                                singleLine = true,
+                                modifier = Modifier.fillMaxWidth(),
+                            )
+                            if (errorMsg.isNotBlank()) {
+                                Spacer(Modifier.height(6.dp))
+                                Text(errorMsg, style = MaterialTheme.typography.bodySmall, color = palette.danger)
+                            }
+                            Spacer(Modifier.height(12.dp))
+                            Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                                CloudoraButton(
+                                    text = "Sign Out",
+                                    variant = ButtonVariant.Ghost,
+                                    onClick = {
+                                        credentialStore.saveClientSession(resolvedServerUrl, email, "")
+                                        setupStep = 1
+                                        errorMsg = ""
+                                    },
+                                )
+                                CloudoraButton(
+                                    text = if (busy) "Decrypting..." else "Open Packet & Unlock",
+                                    enabled = !busy && masterPasswordInput.isNotEmpty(),
+                                    modifier = Modifier.weight(1f),
+                                    onClick = {
+                                        busy = true
+                                        errorMsg = ""
+                                        scope.launch(Dispatchers.IO) {
+                                            runCatching {
+                                                val base = normalizeServerOrigin(resolvedServerUrl)
+                                                val cookie = credentialStore.getClientCookie().orEmpty()
+                                                if (cookie.isBlank()) throw IllegalStateException("SESSION_EXPIRED")
+                                                com.pocketcloud.agent.security.AgentKeySyncManager.unlockWithMasterPassword(
+                                                    credentialStore,
+                                                    base,
+                                                    cookie,
+                                                    masterPasswordInput,
+                                                ).getOrThrow()
+                                                val unlockedVrk = LocalVaultCrypto.activeVrk ?: credentialStore.getRawVrk()
+                                                    ?: throw IllegalStateException("Unlocked VRK missing")
+                                                if (localPassphrase.length >= 6) {
+                                                    val (localSalt, localWrapped) = LocalVaultCrypto.wrapVrkWithLocalPassphrase(unlockedVrk, localPassphrase)
+                                                    credentialStore.saveOfflineWrappedVrk(localSalt, localWrapped, credentialStore.getRawVrkVersion())
+                                                }
+                                                unlockedVrk
+                                            }.onSuccess { unlocked ->
+                                                withContext(Dispatchers.Main) {
+                                                    busy = false
+                                                    hasOfflineVault = credentialStore.getOfflineWrappedVrk() != null
+                                                    AgentVaultSession.vrk = unlocked
+                                                    vrk = unlocked
+                                                    masterPasswordInput = ""
+                                                    localPassphrase = ""
+                                                    loadCatalog(unlocked)
+                                                }
+                                            }.onFailure { err ->
+                                                withContext(Dispatchers.Main) {
+                                                    busy = false
+                                                    if (err.message == "SESSION_EXPIRED") {
+                                                        credentialStore.saveClientSession(resolvedServerUrl, email, "")
+                                                        setupStep = 1
+                                                        errorMsg = "Session expired, please sign in again."
+                                                    } else {
+                                                        errorMsg = err.message ?: "Invalid Long Master Password"
+                                                    }
+                                                }
+                                            }
+                                        }
+                                    },
+                                )
+                            }
                         }
                     }
                 }

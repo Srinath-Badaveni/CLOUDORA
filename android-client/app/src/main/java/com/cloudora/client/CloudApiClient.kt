@@ -1231,13 +1231,6 @@ object CloudApiClient {
                 integrityHash = fileSha256,
             ).getOrThrow()
 
-            // Mirror Web stageOffline(): populate Filebase LRU cache for files <= 50 MiB
-            if (cipherBytesAll.size <= 50 * 1024 * 1024) {
-                runCatching {
-                    uploadToFilebaseLruCache(base, cookie, deviceId, cleanVolume, fileId, cipherBytesAll)
-                }
-            }
-
             if (mimeCat == "image" || mimeCat == "video") {
                 runCatching {
                     uploadEncryptedMediaThumbnail(context, base, cookie, deviceId, cleanVolume, fileId, sourceUri, vrk, isVideo = mimeCat == "video")

@@ -167,10 +167,10 @@ export async function getStagingUsageSummary() {
   const primaryProvider = await getPrimaryStagingProvider();
   const tierOrder =
     primaryProvider === 'dbbyte'
-      ? ['dbbyte', 'tigris', 'filebase']
+      ? ['dbbyte', 'tigris']
       : primaryProvider === 'filebase'
       ? ['filebase', 'tigris', 'dbbyte']
-      : ['tigris', 'dbbyte', 'filebase'];
+      : ['tigris', 'dbbyte'];
 
   const hasCapacity = (name) => {
     if (name === 'tigris') return tigrisConfigured && tigrisActiveBytes < tigrisBudget;
@@ -326,18 +326,7 @@ export async function selectStagingProvider({
   const primaryReason = first.reason;
   const exceedsPrimaryBudget = first.exceedsBudget && second.exceedsBudget;
 
-  // 3. Filebase tertiary staging overflow
-  if (filebase.isConfigured() && size <= summary.filebase.budgetBytes && size <= summary.filebase.remainingBytes) {
-    return {
-      ok: true,
-      providerName: 'filebase',
-      provider: filebase,
-      reason: `Filebase overflow staging selected (${primaryReason})`,
-      fallbackReason: primaryReason,
-    };
-  }
-
-  // 4. B2 emergency fallback (only when explicitly enabled)
+  // 3. B2 emergency fallback (only when explicitly enabled); Filebase is manual-only unless set as primaryProvider
   if (
     config.staging.enableB2OfflineSharingFallback &&
     allowEmergencyFallback &&

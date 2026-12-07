@@ -647,12 +647,13 @@ fun LocalVaultScreen(
                                 },
                             )
                             CloudoraButton(
-                                text = "Reset Setup",
+                                text = "Use Master Password / Key",
                                 variant = ButtonVariant.Ghost,
                                 onClick = {
                                     credentialStore.clearOfflineWrappedVrk()
                                     hasOfflineVault = false
                                     setupStep = if (credentialStore.getClientCookie().isNullOrBlank()) 1 else 3
+                                    v3SyncStatus = "AWAITING_MASTER_PASSWORD"
                                     errorMsg = ""
                                 },
                             )
@@ -814,10 +815,19 @@ fun LocalVaultScreen(
                                         }
                                     },
                                 )
+                                CloudoraButton(
+                                    text = "Enter Key",
+                                    variant = ButtonVariant.Secondary,
+                                    enabled = !busy,
+                                    onClick = {
+                                        v3SyncStatus = "AWAITING_MASTER_PASSWORD"
+                                        errorMsg = ""
+                                    },
+                                )
                             }
                         } else {
                             Text(
-                                "Encrypted RSA-2048 shared packet received. Enter your Long Master Password to decrypt ARK + VRK + Vault Keys and optionally set an Offline Passphrase.",
+                                "Enter your Long Master Password (or Recovery Secret / Account Key) to decrypt ARK + VRK + Vault Keys and optionally set an Offline Passphrase.",
                                 style = MaterialTheme.typography.bodySmall,
                                 color = palette.muted,
                             )
@@ -825,7 +835,7 @@ fun LocalVaultScreen(
                             OutlinedTextField(
                                 value = masterPasswordInput,
                                 onValueChange = { masterPasswordInput = it },
-                                label = { Text("Long Master Password") },
+                                label = { Text("Long Master Password or Recovery Key") },
                                 visualTransformation = PasswordVisualTransformation(),
                                 singleLine = true,
                                 modifier = Modifier.fillMaxWidth(),

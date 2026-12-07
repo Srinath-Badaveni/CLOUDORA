@@ -183,6 +183,8 @@ class CredentialStore(context: Context) {
 
     fun getRawVrkVersion(): Int = prefs.getInt("raw_vrk_ver", 1)
 
+    fun hasV3Hierarchy(): Boolean = prefs.getString("e2ee_v3_hierarchy_sealed", null) != null
+
     fun hasSavedEncryptionKey(): Boolean =
         prefs.getString("sealed_vrk_json", null) != null ||
             prefs.getString("raw_vrk_b64", null) != null ||

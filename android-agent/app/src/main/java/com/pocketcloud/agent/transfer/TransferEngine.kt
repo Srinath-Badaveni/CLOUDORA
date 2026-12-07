@@ -283,8 +283,8 @@ class TransferEngine(
 
         val adapter = adapters[state.volumeKey]!!
         val vrk = resolveVrk()
-        val finalName: String
-        val finalRel: String
+        var decryptedName: String? = null
+        var decryptedRel: String? = null
 
         if (
             vrk != null &&
@@ -293,15 +293,15 @@ class TransferEngine(
             state.wrappedFek.isNotBlank() &&
             state.encryptedMeta.isNotBlank()
         ) {
-            val meta = LocalVaultCrypto.decryptMetadata(vrk, state.encryptedMeta, state.fileId)
-            val originalName = PathSanitizer.sanitizeName(meta.optString("name", state.desiredName), state.desiredName)
-            val targetFolder = resolveTargetFolderFromMeta(meta)
             val tmpDir = adapter.getOrCreateTempDir()
             val plainPartName = "${PathSanitizer.sanitizeName(transferId)}.plainpart"
             tmpDir.findFile(plainPartName)?.delete()
             val tempPlainDoc = tmpDir.createFile("application/octet-stream", plainPartName)
                 ?: throw IllegalStateException("Cannot create plaintext temp file")
             try {
+                val meta = LocalVaultCrypto.decryptMetadata(vrk, state.encryptedMeta, state.fileId)
+                val originalName = PathSanitizer.sanitizeName(meta.optString("name", state.desiredName), state.desiredName)
+                val targetFolder = resolveTargetFolderFromMeta(meta)
                 context.contentResolver.openInputStream(state.tempDoc.uri)?.use { cIn ->
                     adapter.openOutputStream(tempPlainDoc, append = false).use { pOut ->
                         val isSecretStream = state.streamHeader.isNotBlank() && state.encryptionVersion != "e2ee-v2"
@@ -341,16 +341,17 @@ class TransferEngine(
 
                 val destDir = adapter.resolveDirectory(targetFolder)
                 destDir.findFile(originalName)?.delete()
-                finalName = originalName
-                val ext = finalName.substringAfterLast('.', "").lowercase()
+                val ext = originalName.substringAfterLast('.', "").lowercase()
                 val mimeType = MimeTypeMap.getSingleton().getMimeTypeFromExtension(ext) ?: "application/octet-stream"
-                moveTempDocToTarget(adapter, tempPlainDoc, destDir, finalName, mimeType)
+                moveTempDocToTarget(adapter, tempPlainDoc, destDir, originalName, mimeType)
                 runCatching { state.tempDoc.delete() }
-                finalRel = if (targetFolder.isBlank()) finalName else "$targetFolder/$finalName"
+                val finalRelPath = if (targetFolder.isBlank()) originalName else "$targetFolder/$originalName"
+                decryptedName = originalName
+                decryptedRel = finalRelPath
                 savePlainIndexEntry(
                     fileId = state.fileId,
                     volumeKey = state.volumeKey,
-                    plainRelPath = finalRel,
+                    plainRelPath = finalRelPath,
                     encryptionVersion = state.encryptionVersion.ifBlank { "e2ee-v2" },
                     keyVersion = state.keyVersion,
                     wrappedFek = state.wrappedFek,
@@ -359,10 +360,17 @@ class TransferEngine(
                     keyWrapNonce = state.keyWrapNonce,
                     userId = state.userId.ifBlank { LocalVaultCrypto.activeUserId },
                 )
-            } catch (t: Throwable) {
+            } catch (_: Throwable) {
+                // Keep verified encrypted upload in .cloudora-vault if local key is stale/mismatched
                 runCatching { tempPlainDoc.delete() }
-                throw t
             }
+        }
+
+        val finalName: String
+        val finalRel: String
+        if (decryptedName != null && decryptedRel != null) {
+            finalName = decryptedName
+            finalRel = decryptedRel
         } else {
             val targetDir = adapter.resolveDirectory(state.targetDirRel)
             val existing = targetDir.listFiles().mapNotNull { it.name }.toSet()
@@ -1228,15 +1236,15 @@ class TransferEngine(
                 wrappedFek.isNotBlank() &&
                 encryptedMeta.isNotBlank()
             ) {
-                val meta = LocalVaultCrypto.decryptMetadata(vrk, encryptedMeta, fileId)
-                val originalName = PathSanitizer.sanitizeName(meta.optString("name", fileId), fileId)
-                val targetFolder = resolveTargetFolderFromMeta(meta)
                 val plainPartName = "${PathSanitizer.sanitizeName(jobId)}.plainpart"
                 tmpDir.findFile(plainPartName)?.delete()
                 val tempPlainDoc = tmpDir.createFile("application/octet-stream", plainPartName)
                     ?: throw IllegalStateException("Cannot create plaintext temp file")
 
-                try {
+                val decryptedRelPath = runCatching {
+                    val meta = LocalVaultCrypto.decryptMetadata(vrk, encryptedMeta, fileId)
+                    val originalName = PathSanitizer.sanitizeName(meta.optString("name", fileId), fileId)
+                    val targetFolder = resolveTargetFolderFromMeta(meta)
                     context.contentResolver.openInputStream(tempCipherDoc.uri)?.use { cIn ->
                         adapter.openOutputStream(tempPlainDoc, append = false).use { pOut ->
                             val isSecretStream = streamHeader.isNotBlank() && encryptionVersion != "e2ee-v2"
@@ -1320,34 +1328,34 @@ class TransferEngine(
                             sha256 = actualPlainSha,
                         )
                     )
-                    return finalRelPath
-                } catch (t: Throwable) {
+                    finalRelPath
+                }.getOrElse {
                     runCatching { tempPlainDoc.delete() }
-                    throw t
+                    null
                 }
-            } else {
-                val ext = when (encryptionVersion) {
-                    "e2ee-v3" -> "clde3"
-                    "e2ee-v2" -> "clde2"
-                    else -> "clde"
-                }
-                val vaultName = "${PathSanitizer.sanitizeName(fileId)}.$ext"
-                val vaultDir = adapter.resolveDirectory(".cloudora-vault")
-                vaultDir.findFile(vaultName)?.delete()
-                moveTempDocToTarget(adapter, tempCipherDoc, vaultDir, vaultName, "application/octet-stream")
-                upsertRecord(
-                    TransferRecordUi(
-                        transferId = jobId,
-                        direction = "download",
-                        fileName = vaultName,
-                        volumeKey = volumeKey,
-                        bytesTransferred = received,
-                        totalSize = received,
-                        status = "completed",
-                    )
-                )
-                return ".cloudora-vault/$vaultName"
+                if (decryptedRelPath != null) return decryptedRelPath
             }
+            val ext = when (encryptionVersion) {
+                "e2ee-v3" -> "clde3"
+                "e2ee-v2" -> "clde2"
+                else -> "clde"
+            }
+            val vaultName = "${PathSanitizer.sanitizeName(fileId)}.$ext"
+            val vaultDir = adapter.resolveDirectory(".cloudora-vault")
+            vaultDir.findFile(vaultName)?.delete()
+            moveTempDocToTarget(adapter, tempCipherDoc, vaultDir, vaultName, "application/octet-stream")
+            upsertRecord(
+                TransferRecordUi(
+                    transferId = jobId,
+                    direction = "download",
+                    fileName = vaultName,
+                    volumeKey = volumeKey,
+                    bytesTransferred = received,
+                    totalSize = received,
+                    status = "completed",
+                )
+            )
+            return ".cloudora-vault/$vaultName"
         } catch (t: Throwable) {
             runCatching { tempCipherDoc.delete() }
             upsertRecord(

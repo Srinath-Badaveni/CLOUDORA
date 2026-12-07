@@ -50,12 +50,19 @@ object AgentKeySyncManager {
                 return@runCatching "NOT_INITIALIZED"
             }
 
-            if (creds.loadV3Hierarchy() && LocalVaultCrypto.activeVrk != null && LocalVaultCrypto.activeVaultKeys.isNotEmpty()) {
-                return@runCatching "SYNCED"
-            }
-
             val userId = meta.optString("userId", "")
             val arkVersion = meta.optInt("arkVersion", 1)
+            val hasCurrentHierarchy = creds.loadV3Hierarchy() &&
+                LocalVaultCrypto.activeVrk != null &&
+                LocalVaultCrypto.activeVaultKeys.isNotEmpty() &&
+                (userId.isBlank() || LocalVaultCrypto.activeUserId == userId) &&
+                LocalVaultCrypto.activeArkVersion == arkVersion
+            if (hasCurrentHierarchy) {
+                return@runCatching "SYNCED"
+            }
+            if (creds.hasV3Hierarchy() && (LocalVaultCrypto.activeUserId != userId || LocalVaultCrypto.activeArkVersion != arkVersion)) {
+                creds.clearOfflineWrappedVrk()
+            }
             val devices = meta.optJSONArray("devices")
             var enrolledObj: JSONObject? = null
             if (devices != null) {
@@ -182,32 +189,126 @@ object AgentKeySyncManager {
         val meta = fetchEncryptionMetadata(base, cookie).getOrThrow()
         val userId = meta.optString("userId", "")
         if (userId.isBlank()) throw IllegalStateException("Missing userId in encryption metadata")
+        val arkVersion = meta.optInt("arkVersion", 1)
+
+        var resolvedArk: ByteArray? = null
+        var resolvedArkVer = arkVersion
+        var resolvedVrk: ByteArray? = null
+        var resolvedVrkVer = 1
 
         val pendingStr = creds.getPendingMasterPacket()
         val lockJson = pendingStr?.let { runCatching { JSONObject(it) }.getOrNull() }
             ?: meta.optJSONObject("masterLock")
-            ?: throw IllegalStateException("No Master RSA-2048 encrypted packet found. Approve this device on Web first.")
 
-        val unlocked = LocalVaultCrypto.unlockMasterRsaLock(
-            masterPassword = masterPassword,
-            userId = userId,
-            masterLock = lockJson,
-        )
-        val vrkB64 = unlocked.getString("vrkB64")
-        val vrkVer = unlocked.optInt("vrkVersion", 1)
-        val arkB64 = unlocked.getString("arkB64")
-        val arkVer = unlocked.optInt("arkVersion", meta.optInt("arkVersion", 1))
-        val resolvedArk = LocalVaultCrypto.fromB64Url(arkB64)
-        val resolvedVrk = LocalVaultCrypto.fromB64Url(vrkB64)
+        if (lockJson != null) {
+            runCatching {
+                LocalVaultCrypto.unlockMasterRsaLock(
+                    masterPassword = masterPassword,
+                    userId = userId,
+                    masterLock = lockJson,
+                )
+            }.onSuccess { unlocked ->
+                resolvedArk = LocalVaultCrypto.fromB64Url(unlocked.getString("arkB64"))
+                resolvedArkVer = unlocked.optInt("arkVersion", arkVersion)
+                resolvedVrk = LocalVaultCrypto.fromB64Url(unlocked.getString("vrkB64"))
+                resolvedVrkVer = unlocked.optInt("vrkVersion", 1)
+            }
+        }
 
-        val vaultKeys = unwrapAllVaultKeys(resolvedArk, userId, meta)
-        creds.saveRawVrk(resolvedVrk, vrkVer)
-        creds.saveV3Hierarchy(userId, resolvedArk, arkVer, vaultKeys)
-        creds.clearPendingMasterPacket()
+        // Fallback to ARK recovery backups (password / 256-bit recovery_secret) + legacy /api/keys/recovery if needed
+        if (resolvedArk == null) {
+            val backups = meta.optJSONArray("recoveryBackups")
+            if (backups != null) {
+                for (i in 0 until backups.length()) {
+                    val b = backups.optJSONObject(i) ?: continue
+                    val method = b.optString("method", "")
+                    val encArk = b.optString("encryptedArkBackup", "")
+                    val nonce = b.optString("recoveryNonce", "")
+                    val bVer = b.optInt("arkVersion", arkVersion)
+                    if (encArk.isBlank() || nonce.isBlank()) continue
+                    if (method == "password") {
+                        val salt = b.optString("recoverySalt", "")
+                        val kdf = b.optJSONObject("kdfParameters")
+                        val ops = kdf?.optLong("opsLimit", com.goterl.lazysodium.interfaces.PwHash.OPSLIMIT_INTERACTIVE.toLong())
+                            ?: com.goterl.lazysodium.interfaces.PwHash.OPSLIMIT_INTERACTIVE.toLong()
+                        val mem = kdf?.optLong("memLimit", com.goterl.lazysodium.interfaces.PwHash.MEMLIMIT_INTERACTIVE.toLong())
+                            ?: com.goterl.lazysodium.interfaces.PwHash.MEMLIMIT_INTERACTIVE.toLong()
+                        if (salt.isNotBlank()) {
+                            runCatching {
+                                LocalVaultCrypto.unlockArkWithPassword(
+                                    password = masterPassword,
+                                    encryptedArkBackup = encArk,
+                                    recoveryNonce = nonce,
+                                    recoverySalt = salt,
+                                    opsLimit = ops,
+                                    memLimit = mem,
+                                    userId = userId,
+                                    arkVersion = bVer,
+                                )
+                            }.onSuccess {
+                                resolvedArk = it
+                                resolvedArkVer = bVer
+                            }
+                        }
+                    } else if (method == "recovery_secret") {
+                        runCatching {
+                            LocalVaultCrypto.unlockArkWithRecoverySecret(
+                                secretB64 = masterPassword,
+                                encryptedArkBackup = encArk,
+                                recoveryNonce = nonce,
+                                userId = userId,
+                                arkVersion = bVer,
+                            )
+                        }.onSuccess {
+                            resolvedArk = it
+                            resolvedArkVer = bVer
+                        }
+                    }
+                    if (resolvedArk != null) break
+                }
+            }
+        }
 
-        resolvedArk.fill(0)
-        resolvedVrk.fill(0)
-        vaultKeys.values.forEach { it.first.fill(0) }
+        if (resolvedVrk == null) {
+            runCatching {
+                val recReq = Request.Builder()
+                    .url("$base/api/keys/recovery")
+                    .header("Cookie", cookie)
+                    .get()
+                    .build()
+                http.newCall(recReq).execute().use { resp ->
+                    if (!resp.isSuccessful) return@use
+                    val j = JSONObject(resp.body?.string() ?: "{}")
+                    val saltB64 = j.optString("saltB64", "")
+                    val wrappedVrk = j.optString("wrappedVrk", "")
+                    val ver = j.optInt("keyVersion", 1)
+                    if (saltB64.isNotBlank() && wrappedVrk.isNotBlank()) {
+                        resolvedVrk = LocalVaultCrypto.unlockWithRecovery(masterPassword, saltB64, wrappedVrk)
+                        resolvedVrkVer = ver
+                    }
+                }
+            }
+        }
+
+        val finalArk = resolvedArk
+        if (finalArk == null && resolvedVrk == null) {
+            throw IllegalStateException("Decryption failed: check your Long Master Password or Recovery Key and try again.")
+        }
+
+        try {
+            if (resolvedVrk != null) {
+                creds.saveRawVrk(resolvedVrk!!, resolvedVrkVer)
+            }
+            if (finalArk != null) {
+                val vaultKeys = unwrapAllVaultKeys(finalArk, userId, meta)
+                creds.saveV3Hierarchy(userId, finalArk, resolvedArkVer, vaultKeys)
+                vaultKeys.values.forEach { it.first.fill(0) }
+            }
+            creds.clearPendingMasterPacket()
+        } finally {
+            finalArk?.fill(0)
+            resolvedVrk?.fill(0)
+        }
         KeystoreManager.hardwareSecurityLevel()
     }
 

@@ -760,6 +760,29 @@ object E2eeCrypto {
         return unwrapFekBytes(vrk, wrappedFekB64, fileId, keyVersion)
     }
 
+    fun deriveSyncEnvelopeKey(
+        myBoxPriv: ByteArray,
+        myBoxPub: ByteArray,
+        senderBoxPubB64: String,
+    ): ByteArray {
+        val senderPub = fromB64Url(senderBoxPubB64)
+        require(senderPub.size == Box.PUBLICKEYBYTES) { "Invalid sender public key" }
+        val shared = ByteArray(Box.BEFORENMBYTES)
+        check(sodium.cryptoBoxBeforeNm(shared, senderPub, myBoxPriv)) { "ECDH key agreement failed" }
+        val contextBytes = ByteArray(shared.size + myBoxPub.size + senderPub.size)
+        System.arraycopy(shared, 0, contextBytes, 0, shared.size)
+        System.arraycopy(myBoxPub, 0, contextBytes, shared.size, myBoxPub.size)
+        System.arraycopy(senderPub, 0, contextBytes, shared.size + myBoxPub.size, senderPub.size)
+        shared.fill(0)
+        val out = ByteArray(32)
+        val domain = "CLDR_TX1".toByteArray(Charsets.UTF_8)
+        check(sodium.cryptoGenericHash(out, out.size, contextBytes, contextBytes.size.toLong(), domain, domain.size)) {
+            "Sync envelope key derivation failed"
+        }
+        contextBytes.fill(0)
+        return out
+    }
+
     /**
      * Unwraps an X25519 + Blake2b + XChaCha20-Poly1305 device sync envelope sent by an
      * already-enrolled device (e.g. Web Browser "Approve & Sync Keys").
@@ -777,7 +800,7 @@ object E2eeCrypto {
         val cipherB64 = env.getString("ciphertext")
         val myBoxPubB64 = toB64Url(myBoxPub)
         val aad = "v3-dev-env:$myDeviceId:$senderDeviceId:$arkVersion:$myBoxPubB64:$senderBoxPub"
-        val syncKey = deriveTransitKey(myBoxPriv, myBoxPub, senderBoxPub)
+        val syncKey = deriveSyncEnvelopeKey(myBoxPriv, myBoxPub, senderBoxPub)
         return try {
             val pt = aeadDecrypt(syncKey, cipherB64, aad)
             val json = JSONObject(String(pt, Charsets.UTF_8))

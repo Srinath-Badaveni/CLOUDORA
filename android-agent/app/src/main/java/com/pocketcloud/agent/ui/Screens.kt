@@ -773,7 +773,7 @@ fun ServiceScreen(
         // Cloudora Master RSA-2048 + ARK + VRK Key Management (used to decrypt incoming files & re-encrypt outbound transfers)
         item {
             val credStore = remember { com.pocketcloud.agent.security.CredentialStore(context) }
-            var keySaved by remember { mutableStateOf(credStore.hasSavedEncryptionKey()) }
+            var keySaved by remember { mutableStateOf(credStore.hasV3Hierarchy() && credStore.hasSavedEncryptionKey()) }
             var syncStatus by remember { mutableStateOf(if (keySaved) "SYNCED" else "CHECKING") } // CHECKING | NEED_LOGIN | PENDING_APPROVAL | AWAITING_MASTER_PASSWORD | NOT_INITIALIZED | SYNCED
             var deviceFp by remember { mutableStateOf("") }
             var masterPwInput by remember { mutableStateOf("") }
@@ -787,14 +787,10 @@ fun ServiceScreen(
                     credStore.getOrCreateAgentV3DeviceIdentity().also { it.boxSecretKey.fill(0) }
                 }
                 deviceFp = id.fingerprint
-                if (keySaved) {
-                    syncStatus = "SYNCED"
-                    withContext(Dispatchers.IO) { credStore.loadV3Hierarchy() }
-                    return@LaunchedEffect
-                }
                 val cookie = credStore.getClientCookie().orEmpty()
                 if (cookie.isBlank() || !state.serverUrl.startsWith("http")) {
-                    syncStatus = "NEED_LOGIN"
+                    syncStatus = if (keySaved) "SYNCED" else "NEED_LOGIN"
+                    if (keySaved) withContext(Dispatchers.IO) { credStore.loadV3Hierarchy() }
                     return@LaunchedEffect
                 }
                 val res = withContext(Dispatchers.IO) {
@@ -809,6 +805,8 @@ fun ServiceScreen(
                     if (st == "SYNCED") {
                         keySaved = true
                         AgentVaultSession.vrk = com.pocketcloud.agent.security.LocalVaultCrypto.activeVrk
+                    } else {
+                        keySaved = false
                     }
                 }.onFailure { err ->
                     syncStatus = if (err.message == "SESSION_EXPIRED") "NEED_LOGIN" else "PENDING_APPROVAL"
@@ -937,45 +935,57 @@ fun ServiceScreen(
                         Text(keyMsg, style = MaterialTheme.typography.bodySmall, color = palette.muted)
                     }
                     Spacer(Modifier.height(CloudoraSpacing.sm))
-                    CloudoraButton(
-                        text = if (keyBusy) "Checking..." else "Check Web Approval",
-                        enabled = !keyBusy && state.serverUrl.startsWith("http"),
-                        onClick = {
-                            val cookie = credStore.getClientCookie().orEmpty()
-                            if (cookie.isBlank()) {
-                                syncStatus = "NEED_LOGIN"
-                                return@CloudoraButton
-                            }
-                            keyBusy = true
-                            keyErr = ""
-                            keyMsg = ""
-                            keyScope.launch(Dispatchers.IO) {
-                                val res = com.pocketcloud.agent.security.AgentKeySyncManager.enrollAndSyncWithWebApproval(
-                                    credStore,
-                                    state.serverUrl,
-                                    cookie,
-                                )
-                                withContext(Dispatchers.Main) {
-                                    keyBusy = false
-                                    res.onSuccess { st ->
-                                        syncStatus = st
-                                        if (st == "SYNCED") {
-                                            keySaved = true
-                                            AgentVaultSession.vrk = com.pocketcloud.agent.security.LocalVaultCrypto.activeVrk
-                                        } else if (st == "PENDING_APPROVAL") {
-                                            keyMsg = "Still awaiting approval on Web."
+                    Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                        CloudoraButton(
+                            text = if (keyBusy) "Checking..." else "Check Approval",
+                            enabled = !keyBusy && state.serverUrl.startsWith("http"),
+                            onClick = {
+                                val cookie = credStore.getClientCookie().orEmpty()
+                                if (cookie.isBlank()) {
+                                    syncStatus = "NEED_LOGIN"
+                                    return@CloudoraButton
+                                }
+                                keyBusy = true
+                                keyErr = ""
+                                keyMsg = ""
+                                keyScope.launch(Dispatchers.IO) {
+                                    val res = com.pocketcloud.agent.security.AgentKeySyncManager.enrollAndSyncWithWebApproval(
+                                        credStore,
+                                        state.serverUrl,
+                                        cookie,
+                                    )
+                                    withContext(Dispatchers.Main) {
+                                        keyBusy = false
+                                        res.onSuccess { st ->
+                                            syncStatus = st
+                                            if (st == "SYNCED") {
+                                                keySaved = true
+                                                AgentVaultSession.vrk = com.pocketcloud.agent.security.LocalVaultCrypto.activeVrk
+                                            } else if (st == "PENDING_APPROVAL") {
+                                                keyMsg = "Still awaiting approval on Web."
+                                            }
+                                        }.onFailure { err ->
+                                            keyErr = err.message ?: "Approval check failed"
                                         }
-                                    }.onFailure { err ->
-                                        keyErr = err.message ?: "Approval check failed"
                                     }
                                 }
-                            }
-                        },
-                        modifier = Modifier.fillMaxWidth(),
-                    )
+                            },
+                            modifier = Modifier.weight(1f),
+                        )
+                        CloudoraButton(
+                            text = "Enter Key",
+                            variant = ButtonVariant.Secondary,
+                            enabled = !keyBusy,
+                            onClick = {
+                                syncStatus = "AWAITING_MASTER_PASSWORD"
+                                keyErr = ""
+                                keyMsg = ""
+                            },
+                        )
+                    }
                 } else {
                     Text(
-                        "Encrypted RSA-2048 shared packet received. Enter your Long Master Password to decrypt ARK + VRK + Vault Keys and save them encrypted locally.",
+                        "Enter your Long Master Password (or Recovery Secret / Account Key) to decrypt ARK + VRK + Vault Keys and save them encrypted locally.",
                         style = MaterialTheme.typography.bodySmall,
                         color = palette.muted,
                     )
@@ -983,7 +993,7 @@ fun ServiceScreen(
                     OutlinedTextField(
                         value = masterPwInput,
                         onValueChange = { masterPwInput = it },
-                        label = { Text("Long Master Password") },
+                        label = { Text("Long Master Password or Recovery Key") },
                         visualTransformation = PasswordVisualTransformation(),
                         singleLine = true,
                         modifier = Modifier.fillMaxWidth(),

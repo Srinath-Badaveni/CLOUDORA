@@ -621,6 +621,33 @@ object LocalVaultCrypto {
         }
     }
 
+    /**
+     * Derives the X25519 + Blake2b-256 device sync key matching Web `wrapV3SyncEnvelopeForDevice`:
+     * context = sharedSecret || recipientBoxPub (myBoxPub) || senderBoxPub.
+     */
+    fun deriveSyncEnvelopeKey(
+        myBoxPriv: ByteArray,
+        myBoxPub: ByteArray,
+        senderBoxPubB64: String,
+    ): ByteArray {
+        val senderPub = fromB64Url(senderBoxPubB64)
+        require(senderPub.size == Box.PUBLICKEYBYTES) { "Invalid sender public key" }
+        val shared = ByteArray(Box.BEFORENMBYTES)
+        check(sodium.cryptoBoxBeforeNm(shared, senderPub, myBoxPriv)) { "ECDH key agreement failed" }
+        val contextBytes = ByteArray(shared.size + myBoxPub.size + senderPub.size)
+        System.arraycopy(shared, 0, contextBytes, 0, shared.size)
+        System.arraycopy(myBoxPub, 0, contextBytes, shared.size, myBoxPub.size)
+        System.arraycopy(senderPub, 0, contextBytes, shared.size + myBoxPub.size, senderPub.size)
+        shared.fill(0)
+        val out = ByteArray(32)
+        val domain = "CLDR_TX1".toByteArray(Charsets.UTF_8)
+        check(sodium.cryptoGenericHash(out, out.size, contextBytes, contextBytes.size.toLong(), domain, domain.size)) {
+            "Sync envelope key derivation failed"
+        }
+        contextBytes.fill(0)
+        return out
+    }
+
     fun decryptDeviceSyncPayload(
         envelopeJson: String,
         myBoxPriv: ByteArray,
@@ -634,7 +661,7 @@ object LocalVaultCrypto {
         val cipherB64 = env.getString("ciphertext")
         val myBoxPubB64 = toB64Url(myBoxPub)
         val aad = "v3-dev-env:$myDeviceId:$senderDeviceId:$arkVersion:$myBoxPubB64:$senderBoxPub"
-        val syncKey = deriveTransitKey(myBoxPriv, myBoxPub, senderBoxPub)
+        val syncKey = deriveSyncEnvelopeKey(myBoxPriv, myBoxPub, senderBoxPub)
         return try {
             val pt = aeadDecrypt(syncKey, cipherB64, aad)
             val json = JSONObject(String(pt, Charsets.UTF_8))
@@ -701,6 +728,55 @@ object LocalVaultCrypto {
             kdfKey.fill(0)
             pkcs8Bytes?.fill(0)
             ewkRaw?.fill(0)
+        }
+    }
+
+    fun unlockArkWithRecoverySecret(
+        secretB64: String,
+        encryptedArkBackup: String,
+        recoveryNonce: String,
+        userId: String,
+        arkVersion: Int,
+    ): ByteArray {
+        val key = fromB64Url(secretB64.trim())
+        require(key.size == 32) { "Recovery secret must decode to 32 bytes (256-bit)" }
+        val aad = buildKeyWrapAad("ark-recovery-secret", userId, "account-root", "ark", arkVersion, E2EE_VERSION_V3)
+        return try {
+            aeadUnwrapWithNonce(key, encryptedArkBackup, recoveryNonce, aad)
+        } finally {
+            key.fill(0)
+        }
+    }
+
+    fun unlockArkWithPassword(
+        password: String,
+        encryptedArkBackup: String,
+        recoveryNonce: String,
+        recoverySalt: String,
+        opsLimit: Long = PwHash.OPSLIMIT_INTERACTIVE.toLong(),
+        memLimit: Long = PwHash.MEMLIMIT_INTERACTIVE.toLong(),
+        userId: String,
+        arkVersion: Int,
+    ): ByteArray {
+        val salt = fromB64Url(recoverySalt)
+        val kdfKey = ByteArray(32)
+        val passBytes = password.toByteArray(Charsets.UTF_8)
+        val ok = sodium.cryptoPwHash(
+            kdfKey,
+            kdfKey.size,
+            passBytes,
+            passBytes.size,
+            salt,
+            opsLimit,
+            com.sun.jna.NativeLong(memLimit),
+            PwHash.Alg.PWHASH_ALG_ARGON2ID13,
+        )
+        check(ok) { "Argon2id key derivation failed" }
+        val aad = buildKeyWrapAad("ark-recovery-password", userId, "salt:$recoverySalt", "ark", arkVersion, E2EE_VERSION_V3)
+        return try {
+            aeadUnwrapWithNonce(kdfKey, encryptedArkBackup, recoveryNonce, aad)
+        } finally {
+            kdfKey.fill(0)
         }
     }
 }

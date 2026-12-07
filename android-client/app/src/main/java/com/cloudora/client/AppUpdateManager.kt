@@ -60,6 +60,37 @@ class AppUpdateEngine(
         private val SHA256_REGEX = Regex("\\b([a-fA-F0-9]{64})\\b")
         private val BODY_VC_REGEX = Regex("versionCode\\s*[:=]\\s*(\\d+)", RegexOption.IGNORE_CASE)
         private val TAG_VC_REGEX = Regex("-vc(\\d+)$", RegexOption.IGNORE_CASE)
+        private val NUMERIC_VER_REGEX = Regex("(\\d+(?:\\.\\d+)*)")
+
+        private fun compareReleaseCandidates(a: JSONObject, b: JSONObject, tagPrefix: String): Int {
+            val aBody = a.optString("body", "")
+            val bBody = b.optString("body", "")
+            val aTag = a.optString("tag_name", "")
+            val bTag = b.optString("tag_name", "")
+
+            val aVc = BODY_VC_REGEX.find(aBody)?.groupValues?.get(1)?.toIntOrNull()
+                ?: TAG_VC_REGEX.find(aTag)?.groupValues?.get(1)?.toIntOrNull()
+                ?: 0
+            val bVc = BODY_VC_REGEX.find(bBody)?.groupValues?.get(1)?.toIntOrNull()
+                ?: TAG_VC_REGEX.find(bTag)?.groupValues?.get(1)?.toIntOrNull()
+                ?: 0
+            if (aVc != bVc) return aVc.compareTo(bVc)
+
+            val aNums = NUMERIC_VER_REGEX.find(aTag.removePrefix(tagPrefix))?.groupValues?.get(1)
+                ?.split(".")?.mapNotNull { it.toIntOrNull() }.orEmpty()
+            val bNums = NUMERIC_VER_REGEX.find(bTag.removePrefix(tagPrefix))?.groupValues?.get(1)
+                ?.split(".")?.mapNotNull { it.toIntOrNull() }.orEmpty()
+            val maxLen = maxOf(aNums.size, bNums.size)
+            for (idx in 0 until maxLen) {
+                val av = aNums.getOrElse(idx) { 0 }
+                val bv = bNums.getOrElse(idx) { 0 }
+                if (av != bv) return av.compareTo(bv)
+            }
+
+            val aPub = a.optString("published_at", a.optString("created_at", ""))
+            val bPub = b.optString("published_at", b.optString("created_at", ""))
+            return aPub.compareTo(bPub)
+        }
 
         fun defaultClient(): OkHttpClient = OkHttpClient.Builder()
             .connectTimeout(15, TimeUnit.SECONDS)
@@ -84,7 +115,7 @@ class AppUpdateEngine(
 
     fun fetchLatestRelease(installedVersionCode: Int): UpdateCheckResult {
         return try {
-            val url = "${config.apiBaseUrl.trimEnd('/')}/repos/${config.owner}/${config.repo}/releases?per_page=20"
+            val url = "${config.apiBaseUrl.trimEnd('/')}/repos/${config.owner}/${config.repo}/releases?per_page=50"
             val req = Request.Builder()
                 .url(url)
                 .header("Accept", "application/vnd.github+json")
@@ -106,7 +137,7 @@ class AppUpdateEngine(
             }
 
             val releases = JSONArray(bodyStr)
-            var matchedRelease: JSONObject? = null
+            val candidates = mutableListOf<JSONObject>()
             for (i in 0 until releases.length()) {
                 val rel = releases.optJSONObject(i) ?: continue
                 if (rel.optBoolean("draft", false) || rel.optBoolean("prerelease", false)) continue
@@ -117,9 +148,12 @@ class AppUpdateEngine(
                     name.startsWith(config.apkAssetPrefix, ignoreCase = true) && name.endsWith(".apk", ignoreCase = true)
                 }
                 if (tag.startsWith(config.tagPrefix, ignoreCase = true) || hasMatchingAsset) {
-                    matchedRelease = rel
-                    break
+                    candidates.add(rel)
                 }
+            }
+
+            val matchedRelease = candidates.maxWithOrNull { a, b ->
+                compareReleaseCandidates(a, b, config.tagPrefix)
             }
 
             if (matchedRelease == null) {

@@ -2108,6 +2108,7 @@ fun NativeCloudServicesScreen(
         "staging" -> "Staging Only (Delete After Sync)"
         "lru_cache" -> "Keep in Cloud + Auto LRU (Pinned Safe)"
         "important_only" -> "Save Important / Pinned Only"
+        "video_cache" -> "Video Cache (Fast-Start & Streaming)"
         "emergency" -> "Emergency Fallback Only"
         "disabled" -> "Blocked / Disabled (Never Use)"
         else -> mode
@@ -2117,6 +2118,7 @@ fun NativeCloudServicesScreen(
         "staging" -> "Staging"
         "lru_cache" -> "Cloud Cache"
         "important_only" -> "Pinned Safe"
+        "video_cache" -> "Video Cache"
         "emergency" -> "Emergency"
         "disabled" -> "Blocked"
         else -> mode
@@ -2162,7 +2164,7 @@ fun NativeCloudServicesScreen(
                         )
                         Spacer(Modifier.height(4.dp))
                         Text("Behavior Role", style = MaterialTheme.typography.labelMedium, color = palette.text)
-                        listOf("staging", "lru_cache", "important_only", "emergency", "disabled").forEach { m ->
+                        listOf("staging", "lru_cache", "important_only", "video_cache", "emergency", "disabled").forEach { m ->
                             val selected = p.mode == m
                             Row(
                                 modifier = Modifier
@@ -2244,7 +2246,7 @@ fun NativeCloudServicesScreen(
                             color = palette.muted,
                         )
                         Text("Account Role", style = MaterialTheme.typography.labelMedium, color = palette.text)
-                        listOf("lru_cache", "staging", "important_only", "emergency", "disabled").forEach { m ->
+                        listOf("lru_cache", "staging", "important_only", "video_cache", "emergency", "disabled").forEach { m ->
                             val selected = acc.mode == m
                             Row(
                                 modifier = Modifier

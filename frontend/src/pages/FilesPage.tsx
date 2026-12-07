@@ -526,7 +526,7 @@ export const FilesPage: React.FC<Props> = ({
       ) => {
         const probe = await probeVideoAndThumb(file);
         try {
-          const b2Stat = await apiFetch<{ enabled: boolean; videoCacheAllowed?: boolean }>('/api/transfers/b2/status');
+          const b2Stat = await apiFetch<{ enabled: boolean; videoCacheAllowed?: boolean }>('/api/transfers/video-cache/status');
           if (b2Stat.enabled && b2Stat.videoCacheAllowed && headChunks.length > 0) {
             const isSmall360 =
               probe.height > 0 &&
@@ -554,26 +554,51 @@ export const FilesPage: React.FC<Props> = ({
             }
 
             const htBytes = encodeHeadTailBundle(bundleItems);
-            const htInit = await apiFetch<{ alreadyExists?: boolean; headKey: string; uploadUrl: string }>(
-              '/api/transfers/b2/headtail-init',
-              {
+            const htInit = await apiFetch<{
+              alreadyExists?: boolean;
+              provider?: string;
+              accountId?: string;
+              driveFileId?: string;
+              sessionUri?: string;
+              headKey?: string;
+              uploadUrl?: string;
+            }>('/api/transfers/video-cache/headtail-init', {
+              method: 'POST',
+              body: JSON.stringify({ deviceId, volumeKey, fileId: fId, headTailSize: htBytes.length }),
+            });
+
+            if (htInit.provider === 'gdrive' && htInit.sessionUri && htInit.accountId) {
+              const upDrive = await uploadToDriveResumable(htInit.sessionUri, new Uint8Array(htBytes));
+              await apiFetch('/api/transfers/video-cache/headtail-complete', {
                 method: 'POST',
-                body: JSON.stringify({ deviceId, volumeKey, fileId: fId, headTailSize: htBytes.length }),
-              }
-            );
-            if (htInit.uploadUrl) {
+                body: JSON.stringify({
+                  deviceId,
+                  volumeKey,
+                  fileId: fId,
+                  provider: 'gdrive',
+                  driveAccountId: htInit.accountId,
+                  driveFileId: upDrive.id || htInit.driveFileId || '',
+                  headSize: htBytes.length,
+                  headChunkCount: uploadIsPreview ? bundleItems.length : headChunks.length,
+                  tailChunkIndex: uploadIsPreview ? -1 : (tailChunk?.index ?? -1),
+                  isPreview: uploadIsPreview,
+                  isPartialPreview: false,
+                }),
+              });
+            } else if (htInit.uploadUrl) {
               const putResp = await fetch(htInit.uploadUrl, {
                 method: 'PUT',
                 headers: { 'Content-Type': 'application/octet-stream' },
                 body: new Uint8Array(htBytes),
               });
               if (!putResp.ok) throw new Error(`HeadTail PUT failed (${putResp.status})`);
-              await apiFetch('/api/transfers/b2/headtail-complete', {
+              await apiFetch('/api/transfers/video-cache/headtail-complete', {
                 method: 'POST',
                 body: JSON.stringify({
                   deviceId,
                   volumeKey,
                   fileId: fId,
+                  provider: htInit.provider || 'b2_emergency',
                   headKey: htInit.headKey,
                   headSize: htBytes.length,
                   headChunkCount: uploadIsPreview ? bundleItems.length : headChunks.length,
@@ -775,12 +800,14 @@ export const FilesPage: React.FC<Props> = ({
         return;
       }
 
-      // Option 2: Zero-Render Online Uploads — stage directly Browser -> GDrive/Tigris/DBByte -> Online Agent
+      // Option 2: Zero-Render Online Uploads OR any enabled Cloud LRU role -> upload into Cloud first
       const routingUsage = await apiFetch<{
-        routing?: { zeroRenderOnlineUploads?: boolean };
+        routing?: { zeroRenderOnlineUploads?: boolean; hasLruCacheProvider?: boolean };
       }>('/api/delivery/usage').catch(() => null);
-      const zeroRenderEnabled = routingUsage?.routing?.zeroRenderOnlineUploads !== false;
-      if (zeroRenderEnabled) {
+      const useCloudUpload =
+        routingUsage?.routing?.zeroRenderOnlineUploads !== false ||
+        Boolean(routingUsage?.routing?.hasLruCacheProvider);
+      if (useCloudUpload) {
         const directOk = await stageViaCloud(true).catch(() => false);
         if (directOk) return;
       }
@@ -1345,6 +1372,48 @@ export const FilesPage: React.FC<Props> = ({
       if (!vrk || !entry.entryId) {
         throw new Error('Vault locked or missing E2EE entry ID');
       }
+      const mime = isVideoPreview(entry) ? inferVideoMime(entry.name) : 'application/octet-stream';
+
+      // Always fetch directly from Cloud (Google Drive / S3 LRU) if present — do not touch Agent device
+      const cloudPlan = await apiFetch<{
+        mode: string;
+        downloadUrl?: string;
+        accessToken?: string;
+      }>('/api/transfers/resolve-source', {
+        method: 'POST',
+        body: JSON.stringify({ deviceId, volumeKey, fileId: entry.entryId }),
+      }).catch(() => null);
+
+      let directCloudCipher: Uint8Array | null = null;
+      if (cloudPlan?.mode === 'gdrive_direct' && cloudPlan.downloadUrl && cloudPlan.accessToken) {
+        directCloudCipher = await downloadFromDriveDirect(cloudPlan.downloadUrl, cloudPlan.accessToken).catch(() => null);
+      } else if (cloudPlan?.mode === 's3_direct' && cloudPlan.downloadUrl) {
+        const s3Resp = await fetch(cloudPlan.downloadUrl).catch(() => null);
+        if (s3Resp && s3Resp.ok) {
+          directCloudCipher = new Uint8Array(await s3Resp.arrayBuffer());
+        }
+      }
+      if (directCloudCipher) {
+        if (!entry.wrappedFek) throw new Error('Missing wrapped FEK for e2ee-v2 file');
+        const keyVer = entry.keyVersion || 1;
+        const fek = await unwrapEntryFek(entry);
+        const parts: BlobPart[] = [];
+        try {
+          let off = 0;
+          let idx = 0;
+          while (off < directCloudCipher.length) {
+            const end = Math.min(directCloudCipher.length, off + V2_CIPHER_CHUNK_SIZE);
+            const pt = await decryptV2Chunk(fek, entry.entryId, keyVer, idx, directCloudCipher.subarray(off, end));
+            parts.push(new Uint8Array(pt));
+            off = end;
+            idx += 1;
+          }
+          return { blob: new Blob(parts, { type: mime }), isPartialPreview: false };
+        } finally {
+          zeroizeBytes(fek);
+        }
+      }
+
       const planQs = new URLSearchParams({
         deviceId,
         volumeKey,
@@ -1352,11 +1421,9 @@ export const FilesPage: React.FC<Props> = ({
         quality,
         ...(mode ? { mode } : {}),
       });
-      const planResp = await fetch(`/api/transfers/b2/stream-plan?${planQs.toString()}`, {
+      const planResp = await fetch(`/api/transfers/video-cache/stream-plan?${planQs.toString()}`, {
         credentials: 'include',
       });
-
-      const mime = isVideoPreview(entry) ? inferVideoMime(entry.name) : 'application/octet-stream';
 
       // Fallback to direct Agent download whenever B2 stream-plan is unavailable (404/503/507/403/etc.)
       if (!planResp.ok) {
@@ -1398,6 +1465,7 @@ export const FilesPage: React.FC<Props> = ({
         isPreview?: boolean;
         isPartialPreview?: boolean;
         headTailUrl?: string;
+        headAccessToken?: string;
         stageUrl?: string;
         stageStartChunk?: number;
         stageEndChunk?: number;
@@ -1444,16 +1512,21 @@ export const FilesPage: React.FC<Props> = ({
       const chunkMap = new Map<number, Uint8Array>();
 
       if (plan.headTailUrl) {
-        const htResp = await fetch(plan.headTailUrl);
-        if (!htResp.ok) {
+        const htBuf = plan.headAccessToken
+          ? await downloadFromDriveDirect(plan.headTailUrl, plan.headAccessToken).catch(() => null)
+          : await fetch(plan.headTailUrl).then(async (r) => (r.ok ? new Uint8Array(await r.arrayBuffer()) : null)).catch(() => null);
+        if (!htBuf) {
           return directAgentDownload();
         }
-        const htBuf = new Uint8Array(await htResp.arrayBuffer());
         const encodedMap = decodeHeadTailBundle(htBuf);
         for (const [idx, ct] of encodedMap.entries()) {
           const pt = await decryptV2Chunk(fek, htFileId, keyVer, idx, ct);
           chunkMap.set(idx, pt);
         }
+      }
+
+      if (plan.stageStatus === 'direct_agent_fallback') {
+        return directAgentDownload();
       }
 
       if ((plan.stageStatus === 'staging' || plan.stageStatus === 'ready') && plan.stageUrl) {
@@ -1484,7 +1557,7 @@ export const FilesPage: React.FC<Props> = ({
           idx += 1;
         }
         if (plan.stageStatus === 'staging') {
-          fetch('/api/transfers/b2/stage-done', {
+          fetch('/api/transfers/video-cache/stage-done', {
             method: 'POST',
             credentials: 'include',
             headers: { 'Content-Type': 'application/json' },

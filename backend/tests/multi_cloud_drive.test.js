@@ -470,7 +470,314 @@ try {
   assert.equal(stagedDocAfterAck.drive_file_id, undefined);
   assert.equal(stagedDocAfterAck.on_agent, true);
 
-  console.log('All Multi-Cloud Permission, Drive Pool, Important+LRU, Save-to-Cloud-LRU, Staging Badge, Thumb Folder, and Strict Block tests PASSED.');
+  // 8. Auto-save ALL uploads to Cloud LRU when enabled + multi-cloud spillover + true LRU eviction + Cloud-first fetch
+  const httpMod = await import('node:http');
+  const s3Store = new Map();
+  let s3DeleteCalls = 0;
+  const mockS3 = httpMod.createServer((req, res) => {
+    const key = req.url.split('?')[0];
+    if (req.method === 'PUT') {
+      const chunks = [];
+      req.on('data', (c) => chunks.push(c));
+      req.on('end', () => {
+        s3Store.set(key, Buffer.concat(chunks));
+        res.writeHead(200).end();
+      });
+      return;
+    }
+    if (req.method === 'GET') {
+      const buf = s3Store.get(key) || Buffer.from('mock-s3-cipher');
+      res.writeHead(200, { 'Content-Length': String(buf.length) }).end(buf);
+      return;
+    }
+    if (req.method === 'DELETE') {
+      s3DeleteCalls += 1;
+      s3Store.delete(key);
+      res.writeHead(200).end();
+      return;
+    }
+    res.writeHead(200).end();
+  });
+  await new Promise((resolve) => mockS3.listen(0, '127.0.0.1', resolve));
+  const mockS3Port = mockS3.address().port;
+
+  try {
+    // Enable Tigris as Primary in 'staging' mode, while Drive #1 is in 'lru_cache' mode -> uploads MUST choose Drive LRU!
+    await fetch(`${baseUrl}/api/cloud/providers/tigris/connect`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', Cookie: cookie },
+      body: JSON.stringify({
+        endpoint: `http://127.0.0.1:${mockS3Port}`,
+        region: 'us-east-1',
+        bucket: 'lru-test-bucket',
+        accessKeyId: 'ak_local',
+        secretAccessKey: 'sk_local',
+        mode: 'staging',
+        priority: 1,
+        budgetBytes: 2048,
+      }),
+    });
+    await fetch(`${baseUrl}/api/delivery/routing/primary`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', Cookie: cookie },
+      body: JSON.stringify({ primaryProvider: 'tigris', zeroRenderOnlineUploads: false }),
+    });
+    await fetch(`${baseUrl}/api/cloud/google-drive/accounts/${drive1Id}`, {
+      method: 'PATCH',
+      headers: { 'Content-Type': 'application/json', Cookie: cookie },
+      body: JSON.stringify({ enabled: true, mode: 'lru_cache' }),
+    });
+
+    const usageWithLru = await (await fetch(`${baseUrl}/api/delivery/usage`, { headers: { Cookie: cookie } })).json();
+    assert.equal(usageWithLru.routing.hasLruCacheProvider, true);
+
+    // Normal upload job must route to lru_cache (gdrive) instead of ephemeral staging primary (tigris)
+    const autoLruJobRes = await fetch(`${baseUrl}/api/delivery/jobs`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', Cookie: cookie },
+      body: JSON.stringify({
+        destDeviceId: deviceId,
+        volumeKey: 'internal',
+        fileId: 'auto_lru_upload_1',
+        wrappedFek: 'wf_auto_lru',
+        encryptedMeta: 'em_auto_lru',
+        plainSize: 900,
+        encryptedSize: 950,
+        encryptionVersion: 'e2ee-v3',
+      }),
+    });
+    assert.equal(autoLruJobRes.status, 201);
+    const autoLruJobJson = await autoLruJobRes.json();
+    assert.equal(autoLruJobJson.provider, 'gdrive');
+
+    // Switch Drive off temporarily & switch Tigris to 'lru_cache' (budget 2048 bytes) to test S3 LRU persistence, eviction & Cloud-first fetch
+    const drivesCol = await col('google_drive_accounts');
+    await drivesCol.updateMany({ user_id: userId }, { $set: { enabled: false } });
+    await fetch(`${baseUrl}/api/cloud/providers/tigris`, {
+      method: 'PATCH',
+      headers: { 'Content-Type': 'application/json', Cookie: cookie },
+      body: JSON.stringify({ enabled: true, mode: 'lru_cache', budgetBytes: 2048 }),
+    });
+
+    // S3 LRU Upload #1 (1200 bytes) -> staged persists cloud_cache_key immediately & ACK keeps it
+    const s3Job1 = await (
+      await fetch(`${baseUrl}/api/delivery/jobs`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json', Cookie: cookie },
+        body: JSON.stringify({
+          destDeviceId: deviceId,
+          volumeKey: 'internal',
+          fileId: 's3_lru_old_1',
+          wrappedFek: 'wf_s3_1',
+          encryptedMeta: 'em_s3_1',
+          plainSize: 1100,
+          encryptedSize: 1200,
+          encryptionVersion: 'e2ee-v3',
+        }),
+      })
+    ).json();
+    assert.equal(s3Job1.provider, 'tigris');
+    await fetch(s3Job1.uploadUrl, { method: 'PUT', body: Buffer.alloc(1200, 65) });
+    await fetch(`${baseUrl}/api/delivery/jobs/${s3Job1.job.id}/staged`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', Cookie: cookie },
+      body: JSON.stringify({}),
+    });
+    await fetch(`${baseUrl}/api/delivery/jobs/${s3Job1.job.id}/ack`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', 'x-device-id': deviceId, 'x-device-token': deviceToken },
+      body: JSON.stringify({ localPath: '/storage/emulated/0/Download/s3_1.bin' }),
+    });
+
+    // Download via /api/transfers/download must stream directly from Tigris S3 Cloud WITHOUT touching offline device (no 503!)
+    const cloudDl = await fetch(`${baseUrl}/api/transfers/download?deviceId=${deviceId}&volumeKey=internal&fileId=s3_lru_old_1`, {
+      headers: { Cookie: cookie },
+    });
+    assert.equal(cloudDl.status, 200);
+    const cloudDlBuf = Buffer.from(await cloudDl.arrayBuffer());
+    assert.equal(cloudDlBuf.length, 1200);
+
+    // S3 LRU Upload #2 (1200 bytes): 1200 + 1200 > 2048 -> triggers automatic LRU eviction of s3_lru_old_1!
+    const s3Job2 = await (
+      await fetch(`${baseUrl}/api/delivery/jobs`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json', Cookie: cookie },
+        body: JSON.stringify({
+          destDeviceId: deviceId,
+          volumeKey: 'internal',
+          fileId: 's3_lru_new_2',
+          wrappedFek: 'wf_s3_2',
+          encryptedMeta: 'em_s3_2',
+          plainSize: 1100,
+          encryptedSize: 1200,
+          encryptionVersion: 'e2ee-v3',
+        }),
+      })
+    ).json();
+    assert.equal(s3Job2.provider, 'tigris');
+    assert.ok(s3DeleteCalls >= 1);
+    const evictedS3Doc = await cacheCol.findOne({ id: `${deviceId}:internal:s3_lru_old_1` });
+    assert.equal(evictedS3Doc.cloud_cache_key, undefined);
+    assert.equal(evictedS3Doc.on_agent, true);
+
+    await fetch(`${baseUrl}/api/delivery/jobs/${s3Job2.job.id}/staged`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', Cookie: cookie },
+      body: JSON.stringify({}),
+    });
+    // Mark s3_lru_new_2 as pinned_important (1200 bytes pinned in 2048 budget -> remaining 848 bytes non-evictable!)
+    await cacheCol.updateOne(
+      { id: `${deviceId}:internal:s3_lru_new_2` },
+      { $set: { pinned_important: true } }
+    );
+
+    // Multi-cloud LRU spillover: re-enable Drive #1 ('lru_cache') while Tigris ('lru_cache') cannot fit another 1200 bytes -> MUST spill to Drive #1!
+    await fetch(`${baseUrl}/api/cloud/google-drive/accounts/${drive1Id}`, {
+      method: 'PATCH',
+      headers: { 'Content-Type': 'application/json', Cookie: cookie },
+      body: JSON.stringify({ enabled: true, mode: 'lru_cache' }),
+    });
+    const spillJob = await (
+      await fetch(`${baseUrl}/api/delivery/jobs`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json', Cookie: cookie },
+        body: JSON.stringify({
+          destDeviceId: deviceId,
+          volumeKey: 'internal',
+          fileId: 'spill_to_drive_3',
+          wrappedFek: 'wf_spill_3',
+          encryptedMeta: 'em_spill_3',
+          plainSize: 1100,
+          encryptedSize: 1200,
+          encryptionVersion: 'e2ee-v3',
+        }),
+      })
+    ).json();
+    assert.equal(spillJob.provider, 'gdrive');
+
+    // 9. Dedicated 'video_cache' role across Google Drive (cloudora-video-cache folder) & S3 (video-cache/ prefix)
+    await cacheCol.updateOne(
+      { id: `${deviceId}:internal:vc_drive_vid_1` },
+      {
+        $set: {
+          id: `${deviceId}:internal:vc_drive_vid_1`,
+          user_id: userId,
+          device_id: deviceId,
+          volume_key: 'internal',
+          entry_id: 'vc_drive_vid_1',
+          parent_id: 'root',
+          relative_path: '.cloudora-vault/vc_drive_vid_1.clde2',
+          storage_backend: 'agent',
+          is_dir: false,
+          size: 4 * (1024 * 1024 + 40),
+          plain_size: 4 * 1024 * 1024,
+          chunk_size: 1048576,
+          encryption_version: 'e2ee-v2',
+          key_version: 1,
+          wrapped_fek: 'wf_vc_drive',
+          encrypted_meta: 'em_vc_drive',
+          cached_at: new Date(),
+        },
+      },
+      { upsert: true }
+    );
+    await fetch(`${baseUrl}/api/cloud/google-drive/accounts/${drive1Id}`, {
+      method: 'PATCH',
+      headers: { 'Content-Type': 'application/json', Cookie: cookie },
+      body: JSON.stringify({ enabled: true, mode: 'video_cache' }),
+    });
+    const vcStatusDrive = await (await fetch(`${baseUrl}/api/transfers/video-cache/status`, { headers: { Cookie: cookie } })).json();
+    assert.equal(vcStatusDrive.videoCacheAllowed, true);
+    assert.equal(vcStatusDrive.driveAccountsCount, 1);
+
+    const vcInitDrive = await (
+      await fetch(`${baseUrl}/api/transfers/video-cache/headtail-init`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json', Cookie: cookie },
+        body: JSON.stringify({ deviceId, volumeKey: 'internal', fileId: 'vc_drive_vid_1', headTailSize: 1024 }),
+      })
+    ).json();
+    assert.equal(vcInitDrive.provider, 'gdrive');
+    assert.equal(vcInitDrive.folderId, 'mock-video_cache_folder_id');
+    assert.notEqual(vcInitDrive.folderId, 'mock-root_folder_id');
+    assert.notEqual(vcInitDrive.folderId, 'mock-thumb_folder_id');
+
+    const vcCompDrive = await fetch(`${baseUrl}/api/transfers/video-cache/headtail-complete`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', Cookie: cookie },
+      body: JSON.stringify({
+        deviceId,
+        volumeKey: 'internal',
+        fileId: 'vc_drive_vid_1',
+        provider: 'gdrive',
+        driveAccountId: drive1Id,
+        driveFileId: vcInitDrive.driveFileId,
+        headSize: 1024,
+        headChunkCount: 4,
+        tailChunkIndex: -1,
+      }),
+    });
+    assert.equal(vcCompDrive.status, 200);
+
+    const vcPlanDrive = await (
+      await fetch(`${baseUrl}/api/transfers/video-cache/stream-plan?deviceId=${deviceId}&volumeKey=internal&fileId=vc_drive_vid_1`, {
+        headers: { Cookie: cookie },
+      })
+    ).json();
+    assert.equal(vcPlanDrive.headProvider, 'gdrive');
+    assert.ok(vcPlanDrive.headTailUrl);
+    assert.ok(vcPlanDrive.headAccessToken);
+
+    // S3 provider with 'video_cache' role stores under isolated 'video-cache/' prefix
+    await fetch(`${baseUrl}/api/cloud/google-drive/accounts/${drive1Id}`, {
+      method: 'PATCH',
+      headers: { 'Content-Type': 'application/json', Cookie: cookie },
+      body: JSON.stringify({ enabled: false }),
+    });
+    await fetch(`${baseUrl}/api/cloud/providers/tigris`, {
+      method: 'PATCH',
+      headers: { 'Content-Type': 'application/json', Cookie: cookie },
+      body: JSON.stringify({ enabled: true, mode: 'video_cache', budgetBytes: 4096 }),
+    });
+    await cacheCol.updateOne(
+      { id: `${deviceId}:internal:vc_s3_vid_2` },
+      {
+        $set: {
+          id: `${deviceId}:internal:vc_s3_vid_2`,
+          user_id: userId,
+          device_id: deviceId,
+          volume_key: 'internal',
+          entry_id: 'vc_s3_vid_2',
+          parent_id: 'root',
+          relative_path: '.cloudora-vault/vc_s3_vid_2.clde2',
+          storage_backend: 'agent',
+          is_dir: false,
+          size: 4 * (1024 * 1024 + 40),
+          plain_size: 4 * 1024 * 1024,
+          chunk_size: 1048576,
+          encryption_version: 'e2ee-v2',
+          key_version: 1,
+          wrapped_fek: 'wf_vc_s3',
+          encrypted_meta: 'em_vc_s3',
+          cached_at: new Date(),
+        },
+      },
+      { upsert: true }
+    );
+    const vcInitS3 = await (
+      await fetch(`${baseUrl}/api/transfers/video-cache/headtail-init`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json', Cookie: cookie },
+        body: JSON.stringify({ deviceId, volumeKey: 'internal', fileId: 'vc_s3_vid_2', headTailSize: 1024 }),
+      })
+    ).json();
+    assert.equal(vcInitS3.provider, 'tigris');
+    assert.ok(vcInitS3.headKey.startsWith('video-cache/'));
+  } finally {
+    await new Promise((resolve) => mockS3.close(resolve));
+  }
+
+  console.log('All Multi-Cloud Permission, Drive Pool, Important+LRU, Save-to-Cloud-LRU, Video Cache Role/Folder, Staging Badge, Thumb Folder, Cloud-First Fetch, and Strict Block tests PASSED.');
 } finally {
   await new Promise((resolve) => server.close(resolve));
   process.exit(0);

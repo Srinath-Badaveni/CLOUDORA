@@ -36,7 +36,7 @@ interface GoogleDriveAccountDto {
   email: string;
   label: string;
   enabled: boolean;
-  mode: 'staging' | 'lru_cache' | 'important_only' | 'emergency' | 'disabled';
+  mode: 'staging' | 'lru_cache' | 'important_only' | 'video_cache' | 'emergency' | 'disabled';
   priority: number;
   status: string;
   limitBytes: number;
@@ -60,7 +60,7 @@ interface ProviderControlDto {
   hasCustomCredentials: boolean;
   disconnected: boolean;
   enabled: boolean;
-  mode: 'staging' | 'lru_cache' | 'important_only' | 'emergency' | 'disabled';
+  mode: 'staging' | 'lru_cache' | 'important_only' | 'video_cache' | 'emergency' | 'disabled';
   priority: number;
   budgetBytes: number;
   autoDeleteAfterAck: boolean;
@@ -137,6 +137,8 @@ interface UsageSummary {
   routing?: {
     primaryProvider?: 'gdrive' | 'tigris' | 'dbbyte' | 'filebase';
     zeroRenderOnlineUploads?: boolean;
+    hasLruCacheProvider?: boolean;
+    videoCacheAllowed?: boolean;
     nextOfflineProvider: string | null;
     totalIndexedFiles: number;
     month: string;
@@ -175,6 +177,7 @@ const MODE_LABELS: Record<string, string> = {
   staging: 'Staging Only (Delete After Delivery)',
   lru_cache: 'Keep in Cloud + Auto LRU (Pinned Safe)',
   important_only: 'Save Important / Pinned Only (Permanent)',
+  video_cache: 'Video Cache (Fast-Start & Streaming)',
   emergency: 'Emergency Fallback Only',
   disabled: 'Blocked / Disabled (Never Use)',
 };
@@ -183,6 +186,7 @@ const MODE_SHORT: Record<string, string> = {
   staging: 'Staging',
   lru_cache: 'Cloud Cache',
   important_only: 'Pinned Safe',
+  video_cache: 'Video Cache',
   emergency: 'Emergency',
   disabled: 'Blocked',
 };
@@ -1272,6 +1276,7 @@ export const CloudServicesPage: React.FC<Props> = ({ devices, onReload }) => {
                 <option value="staging">{MODE_LABELS.staging}</option>
                 <option value="lru_cache">{MODE_LABELS.lru_cache}</option>
                 <option value="important_only">{MODE_LABELS.important_only}</option>
+                <option value="video_cache">{MODE_LABELS.video_cache}</option>
                 <option value="emergency">{MODE_LABELS.emergency}</option>
                 <option value="disabled">{MODE_LABELS.disabled}</option>
               </select>
@@ -1410,6 +1415,7 @@ export const CloudServicesPage: React.FC<Props> = ({ devices, onReload }) => {
                 <option value="lru_cache">{MODE_LABELS.lru_cache}</option>
                 <option value="staging">{MODE_LABELS.staging}</option>
                 <option value="important_only">{MODE_LABELS.important_only}</option>
+                <option value="video_cache">{MODE_LABELS.video_cache}</option>
                 <option value="emergency">{MODE_LABELS.emergency}</option>
                 <option value="disabled">{MODE_LABELS.disabled}</option>
               </select>
@@ -1557,6 +1563,7 @@ export const CloudServicesPage: React.FC<Props> = ({ devices, onReload }) => {
                 <option value="lru_cache">{MODE_LABELS.lru_cache}</option>
                 <option value="staging">{MODE_LABELS.staging}</option>
                 <option value="important_only">{MODE_LABELS.important_only}</option>
+                <option value="video_cache">{MODE_LABELS.video_cache}</option>
               </select>
               <input
                 className="c-input"

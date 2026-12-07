@@ -3,10 +3,19 @@ import { deleteB2Object, isB2Configured, presignB2Url } from '../b2Storage.js';
 import { ObjectStorageProvider } from './ObjectStorageProvider.js';
 import { recordProviderRequest } from './TigrisStorageProvider.js';
 
+const ALLOWED_B2_PREFIXES = ['emergency-staging/', 'cache/', 'video-cache/', 'video-stage/'];
+
+function isAllowedB2Key(objectKey, allowLegacyClde2 = false) {
+  const key = String(objectKey || '');
+  if (!key || key.includes('..')) return false;
+  if (ALLOWED_B2_PREFIXES.some((p) => key.startsWith(p))) return true;
+  if (allowLegacyClde2 && /^[a-zA-Z0-9_-]+\/[a-zA-Z0-9_-]+\/[^/]+\.clde2$/.test(key)) return true;
+  return false;
+}
+
 /**
- * Isolated emergency offline-sharing fallback using Backblaze B2.
- * Uses a dedicated `emergency-staging/` prefix and NEVER touches existing B2 objects/prefixes.
- * Disabled unless ENABLE_B2_OFFLINE_SHARING_FALLBACK=true.
+ * Backblaze B2 storage provider supporting isolated `emergency-staging/`, `cache/`,
+ * `video-cache/`, and `video-stage/` prefixes (plus legacy `.clde2` read/delete).
  */
 export class BackblazeB2EmergencyProvider extends ObjectStorageProvider {
   constructor(override = null) {
@@ -28,16 +37,16 @@ export class BackblazeB2EmergencyProvider extends ObjectStorageProvider {
   }
 
   async presignUpload({ objectKey, expiresSec = 900 }) {
-    if (!String(objectKey).startsWith('emergency-staging/')) {
-      throw new Error('B2 emergency provider restricted to emergency-staging/ prefix');
+    if (!isAllowedB2Key(objectKey)) {
+      throw new Error('B2 provider restricted to Cloudora managed prefixes');
     }
     await recordProviderRequest('b2_emergency', 'A', 1);
     return presignB2Url({ method: 'PUT', objectKey, expiresSec, overrideConfig: this.overrideConfig });
   }
 
   async presignDownload({ objectKey, expiresSec = 900 }) {
-    if (!String(objectKey).startsWith('emergency-staging/')) {
-      throw new Error('B2 emergency provider restricted to emergency-staging/ prefix');
+    if (!isAllowedB2Key(objectKey, true)) {
+      throw new Error('B2 provider restricted to Cloudora managed prefixes');
     }
     await recordProviderRequest('b2_emergency', 'B', 1);
     return presignB2Url({ method: 'GET', objectKey, expiresSec, overrideConfig: this.overrideConfig });
@@ -57,7 +66,7 @@ export class BackblazeB2EmergencyProvider extends ObjectStorageProvider {
   }
 
   async deleteObject(objectKey) {
-    if (!String(objectKey).startsWith('emergency-staging/')) {
+    if (!isAllowedB2Key(objectKey, true)) {
       return false;
     }
     return deleteB2Object(objectKey, this.overrideConfig);

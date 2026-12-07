@@ -10,6 +10,7 @@ import { DbbyteStorageProvider } from '../services/storage/DbbyteStorageProvider
 import { FilebaseStorageProvider } from '../services/storage/FilebaseStorageProvider.js';
 import {
   evictOldestFilebaseObjects,
+  evictOldestS3CacheObjects,
   getEnabledProviderForUser,
   getProviderInstanceForUser,
   getStagingUsageSummary,
@@ -272,8 +273,12 @@ router.post('/jobs', requireAuth, async (req, res) => {
       allowEmergencyFallback: Boolean(allowEmergencyFallback),
       purpose: pinnedImportant ? 'important' : 'staging',
     });
-    if (selection.ok && selection.providerName === 'filebase') {
-      await evictOldestFilebaseObjects(req.session.userId, Number(encryptedSize || 0));
+    if (selection.ok && selection.providerName && selection.providerName !== 'gdrive') {
+      const controls = await getUserProviderControlMap(req.session.userId);
+      const selMode = controls[selection.providerName]?.mode;
+      if (selection.providerName === 'filebase' || selMode === 'lru_cache' || selMode === 'important_only') {
+        await evictOldestS3CacheObjects(req.session.userId, selection.providerName, Number(encryptedSize || 0));
+      }
     }
 
     const jobId = crypto.randomUUID();
@@ -520,11 +525,18 @@ router.post('/jobs/:id/staged', requireAuth, async (req, res) => {
 
     if (job.file_id && job.encrypted_meta) {
       let drivePersistentInCache = false;
+      let s3PersistentInCache = false;
       if (job.provider === 'gdrive' && job.drive_account_id && driveFileId) {
         const drivesCol = await col('google_drive_accounts');
         const gAcc = await drivesCol.findOne({ id: job.drive_account_id, user_id: req.session.userId });
         drivePersistentInCache = Boolean(
           job.pinned_important || gAcc?.mode === 'lru_cache' || gAcc?.mode === 'important_only'
+        );
+      } else if (job.provider && job.provider !== 'gdrive' && job.object_key) {
+        const controls = await getUserProviderControlMap(req.session.userId);
+        const s3Ctrl = controls[job.provider];
+        s3PersistentInCache = Boolean(
+          job.pinned_important || s3Ctrl?.mode === 'lru_cache' || s3Ctrl?.mode === 'important_only'
         );
       }
       const cacheCol = await col('file_metadata_cache');
@@ -544,6 +556,22 @@ router.post('/jobs/:id/staged', requireAuth, async (req, res) => {
             ...(job.frame_size ? { frame_size: job.frame_size } : {}),
             ...(job.integrity_hash ? { integrity_hash: job.integrity_hash } : {}),
             ...(job.pinned_important ? { pinned_important: true } : {}),
+            ...(drivePersistentInCache || s3PersistentInCache ? { storage_backend: 'hybrid' } : {}),
+            ...(s3PersistentInCache
+              ? {
+                  cloud_cache_provider: job.provider,
+                  cloud_cache_key: job.object_key,
+                  cloud_cache_size: Number(job.encrypted_size || 0),
+                  cloud_cache_last_accessed_at: now,
+                  ...(job.provider === 'filebase'
+                    ? {
+                        filebase_object_key: job.object_key,
+                        filebase_size: Number(job.encrypted_size || 0),
+                        filebase_last_accessed_at: now,
+                      }
+                    : {}),
+                }
+              : {}),
             ...(drivePersistentInCache
               ? {
                   drive_account_id: job.drive_account_id,
@@ -564,7 +592,7 @@ router.post('/jobs/:id/staged', requireAuth, async (req, res) => {
             entry_id: job.file_id,
             parent_id: job.parent_id || 'root',
             relative_path: '',
-            storage_backend: 'staged',
+            ...(!drivePersistentInCache && !s3PersistentInCache ? { storage_backend: 'staged' } : {}),
             on_agent: false,
             is_dir: false,
           },
@@ -758,9 +786,13 @@ router.post('/jobs/:id/ack', requireAuthOrAgentDevice, async (req, res) => {
     } else {
       const controls = await getUserProviderControlMap(req.authUserId);
       const ctrl = controls[job.provider];
-      const shouldClean = immediateCleanup && (ctrl?.autoDeleteAfterAck ?? true);
+      const keepInS3 = Boolean(
+        job.object_key &&
+          (Boolean(job.pinned_important) || ['lru_cache', 'important_only'].includes(ctrl?.mode))
+      );
+      const shouldClean = !keepInS3 && immediateCleanup && (ctrl?.autoDeleteAfterAck ?? true);
       const provider = (await getProviderInstanceForUser(req.authUserId, job.provider)) || getProvider(job.provider);
-      if (!shouldClean && job.object_key && ['lru_cache', 'important_only'].includes(ctrl?.mode)) {
+      if (keepInS3 || (!shouldClean && job.object_key)) {
         keptInS3Cache = true;
         keptS3Provider = job.provider;
       } else if (shouldClean && provider && job.object_key) {

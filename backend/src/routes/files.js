@@ -5,12 +5,14 @@ import { requireAuth, requireAuthOrAgentDevice } from "../middleware/auth.js";
 import { deleteB2Object } from "../services/b2Storage.js";
 import { FilebaseStorageProvider } from "../services/storage/FilebaseStorageProvider.js";
 import {
+  deleteDriveFile,
   initiateDriveResumableUpload,
   mintDriveDownloadTicket,
   pickDriveAccountForWrite,
 } from "../services/storage/GoogleDrivePoolProvider.js";
 import {
   evictOldestS3CacheObjects,
+  getProviderInstanceForUser,
   selectCloudTargetForPurpose,
 } from "../services/storage/StorageProviderRouter.js";
 import { logAudit } from "../utils/audit.js";
@@ -73,9 +75,11 @@ function mapCacheRowToDto(r, online) {
     inDrive: Boolean(r.drive_file_id && r.storage_backend !== "staged"),
     inCloudCache: Boolean((r.drive_file_id && r.storage_backend !== "staged") || r.cloud_cache_key || r.filebase_object_key),
     cloudCacheProvider: r.cloud_cache_provider || (r.filebase_object_key ? "filebase" : null),
+    videoCacheProvider: r.video_cache_provider || (r.b2_head_key ? "b2_emergency" : null),
+    hasVideoCache: Boolean(r.video_cache_file_id || r.drive_head_id || r.video_cache_key || r.b2_head_key),
     driveFileId: r.drive_file_id || null,
     driveAccountId: r.drive_account_id || null,
-    driveHeadId: r.drive_head_id || null,
+    driveHeadId: r.drive_head_id || r.video_cache_file_id || null,
     thumbInDrive: Boolean(r.drive_thumb_id || r.thumb_pack_drive_id),
     // Legacy read-only fallback fields (never populated for e2ee-v1 entries)
     name: r.encryption_version === "e2ee-v1" ? undefined : r.name,
@@ -86,7 +90,7 @@ function mapCacheRowToDto(r, online) {
       r.storage_backend === "staged" ||
       r.storage_backend === "b2" ||
       r.storage_backend === "hybrid" ||
-      Boolean(r.drive_file_id || r.drive_head_id || r.cloud_cache_key || r.filebase_object_key || r.b2_head_key),
+      Boolean(r.drive_file_id || r.drive_head_id || r.video_cache_file_id || r.cloud_cache_key || r.filebase_object_key || r.video_cache_key || r.b2_head_key),
   };
 }
 
@@ -1047,12 +1051,43 @@ router.delete("/", requireAuth, async (req, res) => {
       deleteIds.push(doc.id);
       if (doc.entry_id) deleteEntryIds.push(doc.entry_id);
 
-      // 1. Delete from Backblaze B2 and Filebase LRU cache
-      if (doc.b2_object_key) await deleteB2Object(doc.b2_object_key);
-      if (doc.b2_head_key) await deleteB2Object(doc.b2_head_key);
-      if (doc.b2_stage_key) await deleteB2Object(doc.b2_stage_key);
-      if (doc.filebase_object_key) {
-        await new FilebaseStorageProvider().deleteObject(doc.filebase_object_key).catch(() => {});
+      // 1. Delete from Google Drive & S3/B2 cloud caches (including Video Cache & single Drive thumbs)
+      if (doc.drive_account_id && doc.drive_file_id) {
+        const drivesCol = await col("google_drive_accounts");
+        const acc = await drivesCol.findOne({ id: doc.drive_account_id, user_id: req.session.userId });
+        if (acc) await deleteDriveFile(acc, doc.drive_file_id).catch(() => false);
+      }
+      if (doc.drive_thumb_account_id && doc.drive_thumb_id) {
+        const drivesCol = await col("google_drive_accounts");
+        const tAcc = await drivesCol.findOne({ id: doc.drive_thumb_account_id, user_id: req.session.userId });
+        if (tAcc) await deleteDriveFile(tAcc, doc.drive_thumb_id).catch(() => false);
+      }
+      const vcDriveId = doc.video_cache_file_id || doc.drive_head_id;
+      const vcDriveAccId = doc.video_cache_account_id || doc.drive_account_id;
+      if (vcDriveAccId && vcDriveId) {
+        const drivesCol = await col("google_drive_accounts");
+        const vAcc = await drivesCol.findOne({ id: vcDriveAccId, user_id: req.session.userId });
+        if (vAcc) await deleteDriveFile(vAcc, vcDriveId).catch(() => false);
+      }
+      if (doc.cloud_cache_provider && doc.cloud_cache_key) {
+        const cProv = await getProviderInstanceForUser(req.session.userId, doc.cloud_cache_provider);
+        if (cProv?.isConfigured()) await cProv.deleteObject(doc.cloud_cache_key).catch(() => {});
+      }
+      if (doc.video_cache_provider && doc.video_cache_provider !== "gdrive" && doc.video_cache_key) {
+        const vProv = await getProviderInstanceForUser(req.session.userId, doc.video_cache_provider);
+        if (vProv?.isConfigured()) await vProv.deleteObject(doc.video_cache_key).catch(() => {});
+      }
+      if (doc.video_cache_stage_provider && doc.video_cache_stage_key) {
+        const vsProv = await getProviderInstanceForUser(req.session.userId, doc.video_cache_stage_provider);
+        if (vsProv?.isConfigured()) await vsProv.deleteObject(doc.video_cache_stage_key).catch(() => {});
+      }
+      const b2Prov = await getProviderInstanceForUser(req.session.userId, "b2_emergency");
+      if (doc.b2_object_key) await (b2Prov?.isConfigured() ? b2Prov.deleteObject(doc.b2_object_key) : deleteB2Object(doc.b2_object_key)).catch(() => {});
+      if (doc.b2_head_key && doc.b2_head_key !== doc.video_cache_key) await (b2Prov?.isConfigured() ? b2Prov.deleteObject(doc.b2_head_key) : deleteB2Object(doc.b2_head_key)).catch(() => {});
+      if (doc.b2_stage_key && doc.b2_stage_key !== doc.video_cache_stage_key) await (b2Prov?.isConfigured() ? b2Prov.deleteObject(doc.b2_stage_key) : deleteB2Object(doc.b2_stage_key)).catch(() => {});
+      if (doc.filebase_object_key && doc.filebase_object_key !== doc.cloud_cache_key) {
+        const fbProv = await getProviderInstanceForUser(req.session.userId, "filebase");
+        await (fbProv?.isConfigured() ? fbProv.deleteObject(doc.filebase_object_key) : new FilebaseStorageProvider().deleteObject(doc.filebase_object_key)).catch(() => {});
       }
 
       // 2. Delete from Redmi Agent (or queue for deletion when Agent reconnects)

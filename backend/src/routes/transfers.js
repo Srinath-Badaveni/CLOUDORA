@@ -8,15 +8,20 @@ import { BackblazeB2EmergencyProvider } from '../services/storage/BackblazeB2Eme
 import { DbbyteStorageProvider } from '../services/storage/DbbyteStorageProvider.js';
 import { FilebaseStorageProvider } from '../services/storage/FilebaseStorageProvider.js';
 import {
+  deleteDriveFile,
   getUserDrivePoolStats,
   initiateDriveResumableUpload,
   mintDriveDownloadTicket,
   pickDriveAccountForWrite,
 } from '../services/storage/GoogleDrivePoolProvider.js';
 import {
+  evictOldestVideoCacheObjects,
   getEnabledProviderForUser,
   getProviderInstanceForUser,
   getUserB2RuntimeConfig,
+  getUserProviderControlMap,
+  getUserVideoCacheConfig,
+  selectVideoCacheTarget,
 } from '../services/storage/StorageProviderRouter.js';
 import { TigrisStorageProvider } from '../services/storage/TigrisStorageProvider.js';
 import { logAudit } from '../utils/audit.js';
@@ -250,54 +255,91 @@ router.post('/upload', requireAuth, async (req, res) => {
   }
 });
 
-export async function streamFromFilebaseCache({ res, userId, deviceId, volumeKey, fileId }) {
+async function pipeCloudResponseToHttp({ res, upstreamResp, metaDoc, fileId, fallbackFilenameKey = '' }) {
+  if (!upstreamResp.ok || !upstreamResp.body) return false;
+  res.setHeader('Content-Type', 'application/octet-stream');
+  res.setHeader('Cache-Control', 'no-store');
+  const cLen = upstreamResp.headers.get('content-length');
+  if (cLen) res.setHeader('Content-Length', cLen);
+  res.setHeader('X-Cloudora-E2EE', metaDoc.encryption_version || 'e2ee-v2');
+  res.setHeader('X-Cloudora-File-Id', metaDoc.entry_id || metaDoc.file_id || fileId);
+  res.setHeader('X-Cloudora-Wrapped-Fek', metaDoc.wrapped_fek || '');
+  res.setHeader('X-Cloudora-Stream-Header', metaDoc.stream_header || '');
+  res.setHeader('X-Cloudora-Key-Version', String(metaDoc.key_version || 1));
+  if (metaDoc.vault_key_version) res.setHeader('X-Cloudora-Vault-Key-Version', String(metaDoc.vault_key_version));
+  if (metaDoc.vault_id) res.setHeader('X-Cloudora-Vault-Id', metaDoc.vault_id);
+  if (metaDoc.key_wrap_nonce) res.setHeader('X-Cloudora-Key-Wrap-Nonce', metaDoc.key_wrap_nonce);
+  if (metaDoc.frame_size) res.setHeader('X-Cloudora-Frame-Size', String(metaDoc.frame_size));
+  if (metaDoc.integrity_hash) res.setHeader('X-Cloudora-Integrity-Hash', metaDoc.integrity_hash);
+  const reader = upstreamResp.body.getReader();
+  while (true) {
+    const { done, value } = await reader.read();
+    if (done) break;
+    if (value) res.write(Buffer.from(value));
+  }
+  res.end();
+  return true;
+}
+
+export async function streamFromAnyCloudCache({ res, userId, deviceId, volumeKey, fileId }) {
   if (!fileId) return false;
-  const fb = await getEnabledProviderForUser(userId, 'filebase');
-  if (!fb) return false;
   const cacheCol = await col('file_metadata_cache');
-  const fbDoc =
-    (await cacheCol.findOne({
-      device_id: deviceId,
-      volume_key: volumeKey,
-      entry_id: fileId,
-      filebase_object_key: { $exists: true, $ne: '' },
-    })) ||
-    (await cacheCol.findOne({
-      user_id: userId,
-      entry_id: fileId,
-      filebase_object_key: { $exists: true, $ne: '' },
-    }));
-  if (!fbDoc?.filebase_object_key) return false;
-  try {
-    const fbUrl = await fb.presignDownload({ objectKey: fbDoc.filebase_object_key, expiresSec: 600 });
-    const fbResp = await fetch(fbUrl);
-    if (!fbResp.ok || !fbResp.body) return false;
-    await cacheCol.updateOne({ id: fbDoc.id }, { $set: { filebase_last_accessed_at: new Date() } }).catch(() => {});
-    res.setHeader('Content-Type', 'application/octet-stream');
-    res.setHeader('Cache-Control', 'no-store');
-    const cLen = fbResp.headers.get('content-length');
-    if (cLen) res.setHeader('Content-Length', cLen);
-    res.setHeader('X-Cloudora-E2EE', fbDoc.encryption_version || 'e2ee-v2');
-    res.setHeader('X-Cloudora-File-Id', fbDoc.entry_id || fileId);
-    res.setHeader('X-Cloudora-Wrapped-Fek', fbDoc.wrapped_fek || '');
-    res.setHeader('X-Cloudora-Stream-Header', fbDoc.stream_header || '');
-    res.setHeader('X-Cloudora-Key-Version', String(fbDoc.key_version || 1));
-    if (fbDoc.vault_key_version) res.setHeader('X-Cloudora-Vault-Key-Version', String(fbDoc.vault_key_version));
-    if (fbDoc.vault_id) res.setHeader('X-Cloudora-Vault-Id', fbDoc.vault_id);
-    if (fbDoc.key_wrap_nonce) res.setHeader('X-Cloudora-Key-Wrap-Nonce', fbDoc.key_wrap_nonce);
-    if (fbDoc.integrity_hash) res.setHeader('X-Cloudora-Integrity-Hash', fbDoc.integrity_hash);
-    const reader = fbResp.body.getReader();
-    while (true) {
-      const { done, value } = await reader.read();
-      if (done) break;
-      if (value) res.write(Buffer.from(value));
+  const doc =
+    (await cacheCol.findOne({ device_id: deviceId, volume_key: volumeKey, entry_id: fileId })) ||
+    (await cacheCol.findOne({ user_id: userId, entry_id: fileId }));
+  if (!doc) return false;
+
+  // Tier 1: Google Drive Pool (Important or LRU-cached)
+  if (doc.drive_account_id && doc.drive_file_id) {
+    try {
+      const drivesCol = await col('google_drive_accounts');
+      const acc = await drivesCol.findOne({ id: doc.drive_account_id, user_id: userId });
+      if (acc && acc.enabled !== false) {
+        const ticket = await mintDriveDownloadTicket(acc, doc.drive_file_id);
+        const gdResp = await fetch(ticket.downloadUrl, {
+          headers: { Authorization: `Bearer ${ticket.accessToken}` },
+        });
+        if (await pipeCloudResponseToHttp({ res, upstreamResp: gdResp, metaDoc: doc, fileId })) {
+          await cacheCol.updateOne({ id: doc.id }, { $set: { drive_last_accessed_at: new Date() } }).catch(() => {});
+          return true;
+        }
+      }
+    } catch {
+      // Fall through to S3 cache / device
     }
-    res.end();
-    return true;
+  }
+
+  // Tier 2: Any user-permitted S3 Cloud Cache (Tigris / DBByte / Filebase / B2)
+  const provName = doc.cloud_cache_provider || (doc.filebase_object_key ? 'filebase' : '');
+  const objectKey = doc.cloud_cache_key || doc.filebase_object_key || '';
+  if (!provName || !objectKey) return false;
+
+  const prov = await getEnabledProviderForUser(userId, provName);
+  if (!prov) return false;
+  try {
+    const s3Url = await prov.presignDownload({ objectKey, expiresSec: 600 });
+    const s3Resp = await fetch(s3Url);
+    if (await pipeCloudResponseToHttp({ res, upstreamResp: s3Resp, metaDoc: doc, fileId })) {
+      await cacheCol
+        .updateOne(
+          { id: doc.id },
+          {
+            $set: {
+              cloud_cache_last_accessed_at: new Date(),
+              ...(provName === 'filebase' ? { filebase_last_accessed_at: new Date() } : {}),
+            },
+          }
+        )
+        .catch(() => {});
+      return true;
+    }
+    return false;
   } catch {
     return false;
   }
 }
+
+export { streamFromAnyCloudCache as streamFromFilebaseCache };
 
 export async function streamFileFromDevice({
   res,
@@ -311,7 +353,7 @@ export async function streamFileFromDevice({
 }) {
   const presence = getDevicePresence(deviceId);
   if (!presence.connected) {
-    if (fileId && (await streamFromFilebaseCache({ res, userId, deviceId, volumeKey, fileId }))) {
+    if (fileId && (await streamFromAnyCloudCache({ res, userId, deviceId, volumeKey, fileId }))) {
       return;
     }
     return res.status(503).json({ error: presence.reason || 'Device is offline', code: presence.code });
@@ -386,7 +428,7 @@ export async function streamFileFromDevice({
         `[Transfer] failed id=${transferId} device=${deviceId} code=${errCode} chunks=${chunkCount} bytes=${bytesSent} ms=${Date.now() - startedAt}`
       );
       if (!headersSent && !res.headersSent) {
-        if (fileId && (await streamFromFilebaseCache({ res, userId, deviceId, volumeKey, fileId }))) {
+        if (fileId && (await streamFromAnyCloudCache({ res, userId, deviceId, volumeKey, fileId }))) {
           resolve();
           return;
         }
@@ -628,46 +670,40 @@ router.get('/download', requireAuth, async (req, res) => {
       file_id: fileId,
       status: { $in: ['STAGED', 'WAITING_FOR_AGENT', 'AGENT_CONNECTED', 'DELIVERING', 'FAILED_RETRYABLE'] },
     });
-    if (stagedJob?.object_key) {
+    if (stagedJob?.provider === 'gdrive' && stagedJob.drive_account_id && stagedJob.drive_file_id) {
+      try {
+        const drivesCol = await col('google_drive_accounts');
+        const acc = await drivesCol.findOne({ id: stagedJob.drive_account_id, user_id: req.session.userId });
+        if (acc && acc.enabled !== false) {
+          const ticket = await mintDriveDownloadTicket(acc, stagedJob.drive_file_id);
+          const gdResp = await fetch(ticket.downloadUrl, {
+            headers: { Authorization: `Bearer ${ticket.accessToken}` },
+          });
+          if (await pipeCloudResponseToHttp({ res, upstreamResp: gdResp, metaDoc: stagedJob, fileId })) {
+            return;
+          }
+        }
+      } catch {
+        // Fall through to Cloud cache / device stream
+      }
+    } else if (stagedJob?.object_key) {
       const provider = await getEnabledProviderForUser(req.session.userId, stagedJob.provider);
       if (provider && provider.isConfigured()) {
         try {
           const dlUrl = await provider.presignDownload({ objectKey: stagedJob.object_key, expiresSec: 600 });
           const stResp = await fetch(dlUrl);
-          if (stResp.ok && stResp.body) {
-            res.setHeader('Content-Type', 'application/octet-stream');
-            res.setHeader('Cache-Control', 'no-store');
-            const cLen = stResp.headers.get('content-length');
-            if (cLen) res.setHeader('Content-Length', cLen);
-            res.setHeader('X-Cloudora-E2EE', stagedJob.encryption_version || 'e2ee-v2');
-            res.setHeader('X-Cloudora-File-Id', stagedJob.file_id || fileId);
-            res.setHeader('X-Cloudora-Wrapped-Fek', stagedJob.wrapped_fek || '');
-            res.setHeader('X-Cloudora-Stream-Header', stagedJob.stream_header || '');
-            res.setHeader('X-Cloudora-Key-Version', String(stagedJob.key_version || 1));
-            if (stagedJob.vault_key_version) res.setHeader('X-Cloudora-Vault-Key-Version', String(stagedJob.vault_key_version));
-            if (stagedJob.vault_id) res.setHeader('X-Cloudora-Vault-Id', stagedJob.vault_id);
-            if (stagedJob.key_wrap_nonce) res.setHeader('X-Cloudora-Key-Wrap-Nonce', stagedJob.key_wrap_nonce);
-            if (stagedJob.frame_size) res.setHeader('X-Cloudora-Frame-Size', String(stagedJob.frame_size));
-            if (stagedJob.integrity_hash) res.setHeader('X-Cloudora-Integrity-Hash', stagedJob.integrity_hash);
-            const reader = stResp.body.getReader();
-            while (true) {
-              const { done, value } = await reader.read();
-              if (done) break;
-              if (value) res.write(Buffer.from(value));
-            }
-            res.end();
+          if (await pipeCloudResponseToHttp({ res, upstreamResp: stResp, metaDoc: stagedJob, fileId })) {
             return;
           }
         } catch {
-          // Fall through to Filebase LRU cache / Agent stream
+          // Fall through to Cloud cache / device stream
         }
       }
     }
 
-    if (!isDeviceConnected(deviceId)) {
-      if (await streamFromFilebaseCache({ res, userId: req.session.userId, deviceId, volumeKey, fileId })) {
-        return;
-      }
+    // Fetch strictly from Cloud first (Google Drive or any S3 LRU) whenever present — never touch Agent device!
+    if (await streamFromAnyCloudCache({ res, userId: req.session.userId, deviceId, volumeKey, fileId })) {
+      return;
     }
   }
 
@@ -1211,31 +1247,42 @@ router.post('/upload/finish', requireAuth, async (req, res) => {
 
 const B2_STAGE_TTL_MS = 60 * 60 * 1000; // 1 hour max for transient Agent-staged objects
 
-// Never delete initial B2 Head/Tail chunks by age — only evict them via LRU when B2 reaches maxQuotaBytes.
+// Never delete persistent Video Head/Tail caches by age — only evict via Important-protected LRU when quota fills.
 // Only clean up transient .st.clde2 objects staged by the Agent for viewing/downloading.
-async function pruneExpiredB2Objects() {
-  if (!isB2Configured()) return;
+async function pruneExpiredVideoStageObjects() {
   try {
     const cacheCol = await col('file_metadata_cache');
     const stageCutoff = new Date(Date.now() - B2_STAGE_TTL_MS);
 
     const expiredStages = await cacheCol
       .find({
-        b2_stage_key: { $exists: true, $ne: '' },
-        b2_stage_at: { $lt: stageCutoff },
+        $or: [
+          { video_cache_stage_key: { $exists: true, $ne: '' }, video_cache_stage_at: { $lt: stageCutoff } },
+          { b2_stage_key: { $exists: true, $ne: '' }, b2_stage_at: { $lt: stageCutoff } },
+        ],
       })
       .toArray();
 
     for (const doc of expiredStages) {
-      await deleteB2Object(doc.b2_stage_key);
-      await cacheCol.updateOne({ id: doc.id }, { $unset: { b2_stage_key: '', b2_stage_at: '' } });
+      const stKey = doc.video_cache_stage_key || doc.b2_stage_key;
+      const stProvName = doc.video_cache_stage_provider || 'b2_emergency';
+      const prov = doc.user_id ? await getProviderInstanceForUser(doc.user_id, stProvName) : null;
+      if (stKey && prov?.isConfigured()) {
+        await prov.deleteObject(stKey).catch(() => {});
+      } else if (doc.b2_stage_key && isB2Configured()) {
+        await deleteB2Object(doc.b2_stage_key).catch(() => {});
+      }
+      await cacheCol.updateOne(
+        { id: doc.id },
+        { $unset: { video_cache_stage_provider: '', video_cache_stage_key: '', video_cache_stage_at: '', b2_stage_key: '', b2_stage_at: '' } }
+      );
     }
   } catch (err) {
-    console.warn('[B2] Prune error:', err.message);
+    console.warn('[VideoCache] Prune error:', err.message);
   }
 }
 
-const b2PruneTimer = setInterval(pruneExpiredB2Objects, 6 * 60 * 60 * 1000);
+const b2PruneTimer = setInterval(pruneExpiredVideoStageObjects, 6 * 60 * 60 * 1000);
 if (typeof b2PruneTimer.unref === 'function') b2PruneTimer.unref();
 
 async function getUserB2UsedBytes(userId) {
@@ -1250,55 +1297,35 @@ async function getUserB2UsedBytes(userId) {
   );
 }
 
-async function evictOldestB2HeadTails(userId, bytesNeeded, b2Cfg = null) {
-  const maxQuota = b2Cfg?.maxQuotaBytes || config.b2.maxQuotaBytes;
-  const cacheCol = await col('file_metadata_cache');
-  let used = await getUserB2UsedBytes(userId);
-  if (used + bytesNeeded <= maxQuota) return used;
-
-  const candidates = await cacheCol
-    .find({ user_id: userId, b2_head_key: { $exists: true, $ne: '' } })
-    .sort({ b2_last_accessed_at: 1, cached_at: 1 })
-    .toArray();
-
-  for (const doc of candidates) {
-    if (used + bytesNeeded <= maxQuota) break;
-    await deleteB2Object(doc.b2_head_key, b2Cfg?.overrideConfig || null);
-    const freed = Number(doc.b2_head_size || 0);
-    await cacheCol.updateOne(
-      { id: doc.id },
-      {
-        $set: { storage_backend: 'agent' },
-        $unset: {
-          b2_head_key: '',
-          b2_head_size: '',
-          b2_head_chunks: '',
-          b2_tail_chunk_index: '',
-          b2_is_preview: '',
-          b2_is_partial_preview: '',
-          b2_last_accessed_at: '',
-        },
-      }
-    );
-    used = Math.max(0, used - freed);
-  }
-  return used;
+async function evictOldestB2HeadTails(userId, bytesNeeded) {
+  return evictOldestVideoCacheObjects(userId, 'b2_emergency', bytesNeeded);
 }
 
-router.get('/b2/status', requireAuth, async (req, res) => {
+async function handleVideoCacheStatus(req, res) {
   try {
-    const b2Cfg = await getUserB2RuntimeConfig(req.session.userId);
-    const usedBytes = b2Cfg.enabled ? await getUserB2UsedBytes(req.session.userId) : 0;
+    const vcCfg = await getUserVideoCacheConfig(req.session.userId);
+    const b2Cfg = vcCfg.b2Fallback;
+    const usedBytes = vcCfg.videoCacheAllowed
+      ? vcCfg.usedBytes
+      : b2Cfg.enabled
+      ? await getUserB2UsedBytes(req.session.userId)
+      : 0;
+    const quotaBytes = vcCfg.videoCacheAllowed ? vcCfg.quotaBytes : b2Cfg.maxQuotaBytes;
     return res.json({
-      enabled: b2Cfg.enabled,
-      videoCacheAllowed: b2Cfg.videoCacheAllowed,
+      enabled: vcCfg.enabled,
+      videoCacheAllowed: vcCfg.videoCacheAllowed,
       usedBytes,
-      quotaBytes: b2Cfg.maxQuotaBytes,
+      quotaBytes,
+      driveAccountsCount: vcCfg.driveAccounts.length,
+      s3Providers: vcCfg.s3Providers,
     });
   } catch (err) {
-    return res.status(500).json({ error: err.message || 'Failed to read B2 status' });
+    return res.status(500).json({ error: err.message || 'Failed to read Video Cache status' });
   }
-});
+}
+
+router.get('/b2/status', requireAuth, handleVideoCacheStatus);
+router.get('/video-cache/status', requireAuth, handleVideoCacheStatus);
 
 router.post('/b2/upload-init', requireAuth, async (req, res) => {
   try {
@@ -1469,13 +1496,10 @@ router.get('/b2/download-url', requireAuth, async (req, res) => {
   }
 });
 
-// Hybrid Head+Tail cache init (stores only first ~4 chunks + last chunk in B2; full video stays on Agent)
-router.post('/b2/headtail-init', requireAuth, async (req, res) => {
+// Dedicated Video Cache Init: stores Head+Tail or 360p previews ONLY on user-permitted 'video_cache' clouds
+// in isolated folder 'cloudora-video-cache' (Google Drive) or prefix 'video-cache/' (S3 / B2).
+async function handleHeadTailInit(req, res) {
   try {
-    const b2Cfg = await getUserB2RuntimeConfig(req.session.userId);
-    if (!b2Cfg.enabled) {
-      return res.status(503).json({ error: 'Backblaze B2 is disabled or not configured', code: 'B2_NOT_CONFIGURED' });
-    }
     const { deviceId, volumeKey = 'internal', fileId, headTailSize = 0 } = req.body || {};
     if (!deviceId || !fileId) {
       return res.status(400).json({ error: 'deviceId and fileId are required' });
@@ -1484,58 +1508,95 @@ router.post('/b2/headtail-init', requireAuth, async (req, res) => {
     const own = await devicesCol.findOne({ id: String(deviceId), user_id: req.session.userId });
     if (!own) return res.status(404).json({ error: 'Device not found' });
 
-    await pruneExpiredB2Objects();
+    await pruneExpiredVideoStageObjects();
     const cleanFileId = String(fileId).replace(/[^A-Za-z0-9_-]/g, '');
     const cacheCol = await col('file_metadata_cache');
     const existing =
       (await cacheCol.findOne({ id: `${deviceId}:${volumeKey}:${cleanFileId}` })) ||
       (await cacheCol.findOne({ device_id: String(deviceId), entry_id: cleanFileId }));
-    if (existing?.b2_head_key) {
+    if (existing?.video_cache_file_id || existing?.video_cache_key || existing?.b2_head_key) {
       return res.status(200).json({
         alreadyExists: true,
+        provider: existing.video_cache_provider || (existing.video_cache_file_id ? 'gdrive' : 'b2_emergency'),
         fileId: cleanFileId,
-        headKey: existing.b2_head_key,
+        headKey: existing.video_cache_key || existing.b2_head_key || '',
+        driveFileId: existing.video_cache_file_id || existing.drive_head_id || '',
         uploadUrl: '',
       });
     }
 
     const incoming = Math.max(0, Number(headTailSize) || 0);
-    const used = await evictOldestB2HeadTails(req.session.userId, incoming, b2Cfg);
-    if (used + incoming > b2Cfg.maxQuotaBytes) {
-      return res.status(507).json({
-        error: 'B2 Head+Tail cache quota reached',
-        code: 'STORAGE_QUOTA_EXCEEDED',
+    const isLegacyB2 = req.path.startsWith('/b2/');
+    const target = await selectVideoCacheTarget({
+      userId: req.session.userId,
+      bytesNeeded: incoming,
+      allowLegacyB2: isLegacyB2,
+    });
+    if (!target.ok) {
+      const code = target.reason?.includes('quota') ? 'STORAGE_QUOTA_EXCEEDED' : 'VIDEO_CACHE_NOT_ENABLED';
+      return res.status(isLegacyB2 && code === 'VIDEO_CACHE_NOT_ENABLED' ? 503 : 400).json({
+        error: target.reason,
+        code,
       });
     }
 
-    const headKey = `${req.session.userId}/${deviceId}/${cleanFileId}.ht.clde2`;
-    const uploadUrl = presignB2Url({
-      method: 'PUT',
+    if (target.providerName === 'gdrive' && target.driveAccount) {
+      const gSession = await initiateDriveResumableUpload({
+        accountDoc: target.driveAccount._doc,
+        fileName: `${cleanFileId}.ht.clde2`,
+        sizeBytes: incoming,
+        origin: String(req.headers.origin || ''),
+        folderType: 'video_cache',
+      });
+      return res.status(201).json({
+        alreadyExists: false,
+        provider: 'gdrive',
+        accountId: gSession.accountId,
+        driveFileId: gSession.driveFileId,
+        sessionUri: gSession.sessionUri,
+        folderId: gSession.folderId,
+        fileId: cleanFileId,
+        headKey: '',
+        uploadUrl: gSession.sessionUri,
+      });
+    }
+
+    const headKey = `video-cache/${req.session.userId}/${deviceId}/${cleanFileId}.ht.clde2`;
+    const uploadUrl = await target.provider.presignUpload({
       objectKey: headKey,
       expiresSec: 900,
-      overrideConfig: b2Cfg.overrideConfig,
+      contentLength: incoming,
     });
-    return res.status(201).json({ alreadyExists: false, fileId: cleanFileId, headKey, uploadUrl });
+    return res.status(201).json({
+      alreadyExists: false,
+      provider: target.providerName,
+      fileId: cleanFileId,
+      headKey,
+      uploadUrl,
+    });
   } catch (err) {
     return res.status(err.status || 500).json({ error: err.message || 'Head+Tail init failed' });
   }
-});
+}
 
-router.post('/b2/headtail-complete', requireAuth, async (req, res) => {
+async function handleHeadTailComplete(req, res) {
   try {
     const {
       deviceId,
       volumeKey = 'internal',
       fileId,
-      headKey,
+      provider = '',
+      driveAccountId = '',
+      driveFileId = '',
+      headKey = '',
       headSize = 0,
       headChunkCount = 0,
       tailChunkIndex = -1,
       isPreview = false,
       isPartialPreview = false,
     } = req.body || {};
-    if (!deviceId || !fileId || !headKey) {
-      return res.status(400).json({ error: 'deviceId, fileId, and headKey are required' });
+    if (!deviceId || !fileId || (!headKey && !(driveAccountId && driveFileId))) {
+      return res.status(400).json({ error: 'deviceId, fileId, and headKey (or Google Drive file coordinates) are required' });
     }
     const cacheCol = await col('file_metadata_cache');
     const existing =
@@ -1544,34 +1605,56 @@ router.post('/b2/headtail-complete', requireAuth, async (req, res) => {
     if (!existing) {
       return res.status(404).json({ error: 'File metadata not found' });
     }
+
+    const now = new Date();
+    const isDrive = provider === 'gdrive' || Boolean(driveAccountId && driveFileId);
+    const resolvedProvider = isDrive ? 'gdrive' : (provider || 'b2_emergency');
+
     await cacheCol.updateOne(
       { id: existing.id },
       {
         $set: {
-          b2_head_key: String(headKey),
-          b2_head_size: Number(headSize || 0),
-          b2_head_chunks: Number(headChunkCount || 0),
-          b2_tail_chunk_index: Number(tailChunkIndex),
-          b2_is_preview: Boolean(isPreview),
-          b2_is_partial_preview: Boolean(isPartialPreview),
-          b2_last_accessed_at: new Date(),
+          video_cache_provider: resolvedProvider,
+          video_cache_size: Number(headSize || 0),
+          video_cache_chunks: Number(headChunkCount || 0),
+          video_cache_tail_index: Number(tailChunkIndex),
+          video_cache_is_preview: Boolean(isPreview),
+          video_cache_is_partial_preview: Boolean(isPartialPreview),
+          video_cache_last_accessed_at: now,
+          ...(isDrive
+            ? {
+                video_cache_account_id: String(driveAccountId),
+                video_cache_file_id: String(driveFileId),
+                drive_head_id: String(driveFileId),
+              }
+            : {
+                video_cache_key: String(headKey),
+                ...(resolvedProvider === 'b2_emergency'
+                  ? {
+                      b2_head_key: String(headKey),
+                      b2_head_size: Number(headSize || 0),
+                      b2_head_chunks: Number(headChunkCount || 0),
+                      b2_tail_chunk_index: Number(tailChunkIndex),
+                      b2_is_preview: Boolean(isPreview),
+                      b2_is_partial_preview: Boolean(isPartialPreview),
+                      b2_last_accessed_at: now,
+                    }
+                  : {}),
+              }),
           storage_backend: 'hybrid',
         },
       }
     );
-    return res.json({ ok: true });
+    return res.json({ ok: true, provider: resolvedProvider });
   } catch (err) {
     return res.status(500).json({ error: err.message || 'Head+Tail complete failed' });
   }
-});
+}
 
-// Stream plan: returns B2 Head+Tail URL for instant start and triggers Agent -> B2 staging for middle chunks
-router.get('/b2/stream-plan', requireAuth, async (req, res) => {
+// Stream plan: serves fast-start Head+Tail/Preview from any 'video_cache' cloud (Drive / S3 / B2)
+// and stages middle chunks via an enabled S3/B2 provider (never requiring B2 if another cloud is configured).
+async function handleStreamPlan(req, res) {
   try {
-    const b2Cfg = await getUserB2RuntimeConfig(req.session.userId);
-    if (!b2Cfg.enabled) {
-      return res.status(503).json({ error: 'Backblaze B2 is disabled or not configured', code: 'B2_NOT_CONFIGURED' });
-    }
     const deviceId = String(req.query.deviceId || '');
     const volumeKey = String(req.query.volumeKey || 'internal');
     const fileId = String(req.query.fileId || '');
@@ -1594,34 +1677,73 @@ router.get('/b2/stream-plan', requireAuth, async (req, res) => {
       return res.status(404).json({ error: 'File not found' });
     }
 
+    const vcCfg = await getUserVideoCacheConfig(req.session.userId);
+    const hasStoredVc = Boolean(
+      cached.video_cache_file_id || cached.drive_head_id || cached.video_cache_key || cached.b2_head_key || cached.storage_backend === 'b2'
+    );
+    if (!vcCfg.enabled && !hasStoredVc) {
+      return res.status(503).json({ error: 'No video cache cloud enabled or configured', code: 'VIDEO_CACHE_NOT_CONFIGURED' });
+    }
+
     const chunkPlain = Number(cached.chunk_size || 1048576);
     const cipherChunkSize = chunkPlain + 40;
     const plainSize = Number(cached.plain_size || cached.size || 0);
     const totalChunks = plainSize <= 0 ? 1 : Math.ceil(plainSize / chunkPlain);
 
-    const headKey = cached.b2_head_key || '';
-    const isPreviewCached = Boolean(cached.b2_is_preview && headKey);
-    const isPartialPreview = Boolean(isPreviewCached && cached.b2_is_partial_preview);
+    const vcProv = cached.video_cache_provider || (cached.video_cache_file_id || cached.drive_head_id ? 'gdrive' : cached.b2_head_key ? 'b2_emergency' : '');
+    const vcDriveFileId = cached.video_cache_file_id || cached.drive_head_id || '';
+    const vcDriveAccId = cached.video_cache_account_id || cached.drive_account_id || '';
+    const vcS3Key = cached.video_cache_key || cached.b2_head_key || '';
+    const hasHead = Boolean((vcProv === 'gdrive' && vcDriveAccId && vcDriveFileId) || vcS3Key);
+
+    const isPreviewCached = Boolean((cached.video_cache_is_preview ?? cached.b2_is_preview) && hasHead);
+    const isPartialPreview = Boolean(isPreviewCached && (cached.video_cache_is_partial_preview ?? cached.b2_is_partial_preview));
     const forceAgentOriginal = quality === 'original' || mode === 'continue';
     const usePreviewOnly = !forceAgentOriginal && isPreviewCached;
-    const headChunkCount = headKey ? Number(cached.b2_head_chunks || 0) : 0;
-    const tailChunkIndex = headKey ? Number(cached.b2_tail_chunk_index ?? -1) : -1;
-    const headTailUrl = (!forceAgentOriginal || !isPreviewCached) && headKey
-      ? presignB2Url({ method: 'GET', objectKey: headKey, expiresSec: 3600, overrideConfig: b2Cfg.overrideConfig })
-      : '';
-    if (headKey) {
-      await cacheCol.updateOne({ id: cached.id }, { $set: { b2_last_accessed_at: new Date() } });
+    const headChunkCount = hasHead ? Number(cached.video_cache_chunks ?? cached.b2_head_chunks ?? 0) : 0;
+    const tailChunkIndex = hasHead ? Number(cached.video_cache_tail_index ?? cached.b2_tail_chunk_index ?? -1) : -1;
+
+    let headTailUrl = '';
+    let headAccessToken = '';
+    let headProvider = vcProv;
+
+    if ((!forceAgentOriginal || !isPreviewCached) && hasHead) {
+      if (vcProv === 'gdrive' && vcDriveAccId && vcDriveFileId) {
+        const drivesCol = await col('google_drive_accounts');
+        const acc = await drivesCol.findOne({ id: vcDriveAccId, user_id: req.session.userId });
+        if (acc && acc.enabled !== false) {
+          const ticket = await mintDriveDownloadTicket(acc, vcDriveFileId).catch(() => null);
+          if (ticket) {
+            headTailUrl = ticket.downloadUrl;
+            headAccessToken = ticket.accessToken;
+          }
+        }
+      } else if (vcS3Key) {
+        const inst = await getProviderInstanceForUser(req.session.userId, vcProv || 'b2_emergency');
+        if (inst && inst.isConfigured()) {
+          headTailUrl = await inst.presignDownload({ objectKey: vcS3Key, expiresSec: 3600 });
+        }
+      }
+      if (headTailUrl) {
+        await cacheCol.updateOne(
+          { id: cached.id },
+          {
+            $set: {
+              video_cache_last_accessed_at: new Date(),
+              ...(vcProv === 'b2_emergency' ? { b2_last_accessed_at: new Date() } : {}),
+            },
+          }
+        ).catch(() => {});
+      }
     }
 
-    // If quality=standard (and not mode=continue) and a 360p preview is in B2, play from B2 without waking Agent.
-    // If quality=original or mode=continue (watching past 1-min preview), fetch full original from Agent (skipping 360p preview headKey).
     const hasTail = tailChunkIndex >= 0 && tailChunkIndex === totalChunks - 1;
     const startChunk = usePreviewOnly
       ? totalChunks
-      : (forceAgentOriginal && isPreviewCached) || !headKey
+      : (forceAgentOriginal && isPreviewCached) || !headTailUrl
       ? 0
       : headChunkCount;
-    const endChunk = !usePreviewOnly && !isPreviewCached && headKey && hasTail ? totalChunks - 2 : totalChunks - 1;
+    const endChunk = !usePreviewOnly && !isPreviewCached && headTailUrl && hasTail ? totalChunks - 2 : totalChunks - 1;
 
     let stageUrl = '';
     let stageStartChunk = -1;
@@ -1629,21 +1751,41 @@ router.get('/b2/stream-plan', requireAuth, async (req, res) => {
     let stageStatus = 'not_needed';
 
     if (cached.storage_backend === 'b2' && cached.b2_object_key) {
-      // Legacy full-B2 file
+      const b2Cfg = vcCfg.b2Fallback;
       stageUrl = presignB2Url({ method: 'GET', objectKey: cached.b2_object_key, expiresSec: 3600, overrideConfig: b2Cfg.overrideConfig });
       stageStatus = 'ready';
     } else if (startChunk <= endChunk) {
       stageStartChunk = startChunk;
       stageEndChunk = endChunk;
-      const stageKey = `${req.session.userId}/${deviceId}/${cached.entry_id}.st.clde2`;
-      stageUrl = presignB2Url({ method: 'GET', objectKey: stageKey, expiresSec: 3600, overrideConfig: b2Cfg.overrideConfig });
-      const stagePutUrl = presignB2Url({ method: 'PUT', objectKey: stageKey, expiresSec: 900, overrideConfig: b2Cfg.overrideConfig });
+
+      // Pick an enabled S3/B2 provider for transient middle-chunk staging (video_cache -> staging -> lru_cache -> b2Fallback)
+      const controls = await getUserProviderControlMap(req.session.userId);
+      const s3StageCandidates = ['tigris', 'dbbyte', 'filebase', 'b2_emergency']
+        .filter((n) => {
+          const c = controls[n];
+          return c && c.enabled && c.configured && !c.disconnected && ['video_cache', 'staging', 'lru_cache'].includes(c.mode);
+        })
+        .sort((a, b) => {
+          if (a === vcProv) return -1;
+          if (b === vcProv) return 1;
+          return controls[a].priority - controls[b].priority;
+        });
+
+      let stageProvName = req.path.startsWith('/b2/') && vcCfg.b2Fallback.enabled ? 'b2_emergency' : (s3StageCandidates[0] || '');
+      if (!stageProvName && vcCfg.b2Fallback.enabled) stageProvName = 'b2_emergency';
+      const stageInst = stageProvName ? await getProviderInstanceForUser(req.session.userId, stageProvName) : null;
+
+      const stageKey = `video-stage/${req.session.userId}/${deviceId}/${cached.entry_id}.st.clde2`;
+      const existingStageKey = cached.video_cache_stage_key || cached.b2_stage_key || '';
+      const existingStageAt = cached.video_cache_stage_at || cached.b2_stage_at;
+      const isClearedLegacyB2 = req.path.startsWith('/b2/') && !cached.b2_stage_at;
+      const recentlyStaged =
+        !isClearedLegacyB2 &&
+        existingStageKey === stageKey &&
+        existingStageAt &&
+        Date.now() - new Date(existingStageAt).getTime() < 5 * 60 * 1000;
 
       const presence = getDevicePresence(deviceId);
-      const recentlyStaged =
-        cached.b2_stage_key === stageKey &&
-        cached.b2_stage_at &&
-        Date.now() - new Date(cached.b2_stage_at).getTime() < 5 * 60 * 1000;
       if (!presence.connected && !recentlyStaged) {
         const jobsCol = await col('delivery_jobs');
         const stagedJob = await jobsCol.findOne({
@@ -1663,7 +1805,9 @@ router.get('/b2/stream-plan', requireAuth, async (req, res) => {
         } else {
           stageStatus = 'agent_offline';
         }
-      } else {
+      } else if (stageInst && stageInst.isConfigured()) {
+        stageUrl = await stageInst.presignDownload({ objectKey: stageKey, expiresSec: 3600 });
+        const stagePutUrl = await stageInst.presignUpload({ objectKey: stageKey, expiresSec: 900 });
         stageStatus = 'staging';
         if (!recentlyStaged) {
           const startByte = startChunk * cipherChunkSize;
@@ -1675,7 +1819,14 @@ router.get('/b2/stream-plan', requireAuth, async (req, res) => {
 
           await cacheCol.updateOne(
             { id: cached.id },
-            { $set: { b2_stage_key: stageKey, b2_stage_at: new Date() } }
+            {
+              $set: {
+                video_cache_stage_provider: stageProvName,
+                video_cache_stage_key: stageKey,
+                video_cache_stage_at: new Date(),
+                ...(stageProvName === 'b2_emergency' ? { b2_stage_key: stageKey, b2_stage_at: new Date() } : {}),
+              },
+            }
           );
           sendDeviceRpc(
             deviceId,
@@ -1698,6 +1849,8 @@ router.get('/b2/stream-plan', requireAuth, async (req, res) => {
             180000
           ).catch(() => {});
         }
+      } else {
+        stageStatus = 'direct_agent_fallback';
       }
     }
 
@@ -1715,7 +1868,9 @@ router.get('/b2/stream-plan', requireAuth, async (req, res) => {
       totalChunks: usePreviewOnly ? headChunkCount : totalChunks,
       isPreview: usePreviewOnly,
       isPartialPreview,
+      headProvider,
       headTailUrl,
+      ...(headAccessToken ? { headAccessToken } : {}),
       headChunkCount,
       tailChunkIndex,
       stageUrl,
@@ -1726,9 +1881,9 @@ router.get('/b2/stream-plan', requireAuth, async (req, res) => {
   } catch (err) {
     return res.status(err.status || 500).json({ error: err.message || 'Failed to build stream plan' });
   }
-});
+}
 
-router.post('/b2/stage-done', requireAuth, async (req, res) => {
+async function handleStageDone(req, res) {
   try {
     const { deviceId, volumeKey = 'internal', fileId } = req.body || {};
     if (!deviceId || !fileId) {
@@ -1738,15 +1893,34 @@ router.post('/b2/stage-done', requireAuth, async (req, res) => {
     const cached =
       (await cacheCol.findOne({ id: `${deviceId}:${volumeKey}:${fileId}` })) ||
       (await cacheCol.findOne({ device_id: String(deviceId), entry_id: String(fileId) }));
-    if (cached?.b2_stage_key) {
-      await deleteB2Object(cached.b2_stage_key);
-      await cacheCol.updateOne({ id: cached.id }, { $unset: { b2_stage_key: '' } });
+    const stKey = cached?.video_cache_stage_key || cached?.b2_stage_key || '';
+    if (stKey) {
+      const provName = cached.video_cache_stage_provider || 'b2_emergency';
+      const prov = await getProviderInstanceForUser(req.session.userId, provName);
+      if (prov && prov.isConfigured()) {
+        await prov.deleteObject(stKey).catch(() => {});
+      } else if (cached.b2_stage_key) {
+        await deleteB2Object(cached.b2_stage_key).catch(() => {});
+      }
+      await cacheCol.updateOne(
+        { id: cached.id },
+        { $unset: { video_cache_stage_provider: '', video_cache_stage_key: '', video_cache_stage_at: '', b2_stage_key: '', b2_stage_at: '' } }
+      );
     }
     return res.json({ ok: true });
   } catch (err) {
     return res.status(500).json({ error: err.message || 'Failed to clean stage object' });
   }
-});
+}
+
+router.post('/b2/headtail-init', requireAuth, handleHeadTailInit);
+router.post('/video-cache/headtail-init', requireAuth, handleHeadTailInit);
+router.post('/b2/headtail-complete', requireAuth, handleHeadTailComplete);
+router.post('/video-cache/headtail-complete', requireAuth, handleHeadTailComplete);
+router.get('/b2/stream-plan', requireAuth, handleStreamPlan);
+router.get('/video-cache/stream-plan', requireAuth, handleStreamPlan);
+router.post('/b2/stage-done', requireAuth, handleStageDone);
+router.post('/video-cache/stage-done', requireAuth, handleStageDone);
 
 /**
  * 4-Tier Instant Source Waterfall (Zero Render File Bytes):
@@ -1835,6 +2009,42 @@ router.post('/resolve-source', requireAuth, async (req, res) => {
           ...baseEnvelope,
           mode: 's3_direct',
           provider: cacheS3ProvName,
+          downloadUrl,
+        });
+      }
+    }
+
+    // Tier 1C: Active staged delivery job waiting in Cloud -> serve directly from Cloud without touching device
+    const jobsCol = await col('delivery_jobs');
+    const stagedJob = await jobsCol.findOne({
+      user_id: req.session.userId,
+      dest_device_id: String(deviceId),
+      file_id: String(fileId),
+      status: { $in: ['STAGED', 'WAITING_FOR_AGENT', 'AGENT_CONNECTED', 'DELIVERING', 'FAILED_RETRYABLE'] },
+    });
+    if (stagedJob?.provider === 'gdrive' && stagedJob.drive_account_id && stagedJob.drive_file_id) {
+      const drivesCol = await col('google_drive_accounts');
+      const acc = await drivesCol.findOne({ id: stagedJob.drive_account_id, user_id: req.session.userId });
+      if (acc && acc.enabled !== false) {
+        const ticket = await mintDriveDownloadTicket(acc, stagedJob.drive_file_id);
+        return res.json({
+          ...baseEnvelope,
+          mode: 'gdrive_direct',
+          provider: 'gdrive',
+          driveAccountId: ticket.accountId,
+          driveFileId: ticket.driveFileId,
+          downloadUrl: ticket.downloadUrl,
+          accessToken: ticket.accessToken,
+        });
+      }
+    } else if (stagedJob?.object_key && stagedJob.provider) {
+      const stProv = await getEnabledProviderForUser(req.session.userId, stagedJob.provider);
+      if (stProv) {
+        const downloadUrl = await stProv.presignDownload({ objectKey: stagedJob.object_key, expiresSec: 900 });
+        return res.json({
+          ...baseEnvelope,
+          mode: 's3_direct',
+          provider: stagedJob.provider,
           downloadUrl,
         });
       }

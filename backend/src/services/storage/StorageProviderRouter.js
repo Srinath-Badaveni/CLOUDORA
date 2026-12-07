@@ -23,7 +23,7 @@ const ACTIVE_STAGING_STATUSES = [
   'FAILED_RETRYABLE',
 ];
 
-export const VALID_PROVIDER_MODES = ['staging', 'lru_cache', 'important_only', 'emergency', 'disabled'];
+export const VALID_PROVIDER_MODES = ['staging', 'lru_cache', 'important_only', 'video_cache', 'emergency', 'disabled'];
 
 function getS3ProviderDefaults() {
   return {
@@ -142,12 +142,12 @@ export async function getUserProviderControlMap(userId) {
       ? 'emergency'
       : def.defaultMode;
     const autoDeleteAfterAck =
-      doc?.auto_delete_after_ack !== undefined
-        ? Boolean(doc.auto_delete_after_ack)
-        : mode === 'lru_cache' || mode === 'important_only'
+      mode === 'lru_cache' || mode === 'important_only' || mode === 'video_cache'
         ? false
         : mode === 'staging' || mode === 'emergency'
         ? true
+        : doc?.auto_delete_after_ack !== undefined
+        ? Boolean(doc.auto_delete_after_ack)
         : def.autoDeleteAfterAck;
 
     map[name] = {
@@ -202,7 +202,7 @@ export async function getUserB2RuntimeConfig(userId) {
   const controls = await getUserProviderControlMap(userId);
   const ctrl = controls.b2_emergency;
   const enabled = Boolean(ctrl && ctrl.enabled && ctrl.configured && !ctrl.disconnected && ctrl.mode !== 'disabled');
-  const videoCacheAllowed = Boolean(enabled && ['staging', 'lru_cache', 'important_only'].includes(ctrl?.mode));
+  const videoCacheAllowed = Boolean(enabled && ctrl?.mode === 'video_cache');
   const creds = ctrl?.credentials;
   const overrideConfig =
     creds && creds.endpoint && creds.bucket && (creds.keyId || creds.accessKeyId) && (creds.applicationKey || creds.secretAccessKey)
@@ -225,6 +225,256 @@ export async function getUserB2RuntimeConfig(userId) {
 }
 
 /**
+ * Returns aggregated Video Cache permission & usage across all clouds explicitly given role 'video_cache'
+ * (Google Drive Pool, Tigris, DBByte, Filebase, and Backblaze B2).
+ */
+export async function getUserVideoCacheConfig(userId) {
+  const summary = await getStagingUsageSummary(userId);
+  const controls = summary.providerControls;
+  const driveVcAccounts = (summary.gdrive?.accounts || []).filter(
+    (a) => a.enabled && a.status !== 'reauth_required' && a.mode === 'video_cache'
+  );
+  const s3VcNames = ['tigris', 'dbbyte', 'filebase', 'b2_emergency'].filter((name) => {
+    const c = controls[name];
+    return c && c.enabled && c.configured && !c.disconnected && c.mode === 'video_cache';
+  });
+
+  const videoCacheAllowed = driveVcAccounts.length > 0 || s3VcNames.length > 0;
+  let usedBytes = 0;
+  let quotaBytes = 0;
+  for (const acc of driveVcAccounts) {
+    usedBytes += Number(acc.videoCacheBytes || 0);
+    quotaBytes += Number(acc.limitBytes || 0);
+  }
+  for (const name of s3VcNames) {
+    usedBytes += Number(summary[name === 'b2_emergency' ? 'b2EmergencyFallback' : name]?.videoCacheBytes || 0);
+    quotaBytes += Number(controls[name]?.budgetBytes || 0);
+  }
+
+  const b2Cfg = await getUserB2RuntimeConfig(userId);
+  return {
+    enabled: videoCacheAllowed || b2Cfg.enabled,
+    videoCacheAllowed,
+    usedBytes: videoCacheAllowed ? usedBytes : Number(summary.b2?.activeBytes || 0),
+    quotaBytes: videoCacheAllowed ? quotaBytes : b2Cfg.maxQuotaBytes,
+    driveAccounts: driveVcAccounts,
+    s3Providers: s3VcNames,
+    b2Fallback: b2Cfg,
+  };
+}
+
+async function getVideoCacheDocsForS3(cacheCol, userId, providerName) {
+  const userFilter = userId ? { user_id: String(userId) } : {};
+  if (providerName === 'b2_emergency') {
+    return cacheCol
+      .find({
+        ...userFilter,
+        $or: [
+          { video_cache_provider: 'b2_emergency' },
+          {
+            b2_head_key: { $exists: true, $ne: '' },
+            $or: [{ video_cache_provider: { $exists: false } }, { video_cache_provider: '' }, { video_cache_provider: 'b2_emergency' }],
+          },
+        ],
+      })
+      .toArray();
+  }
+  return cacheCol
+    .find({
+      ...userFilter,
+      video_cache_provider: providerName,
+      $or: [{ video_cache_key: { $exists: true, $ne: '' } }, { b2_head_key: { $exists: true, $ne: '' } }],
+    })
+    .toArray();
+}
+
+export async function evictOldestVideoCacheObjects(userId, providerName, bytesNeeded = 0) {
+  const inst = await getProviderInstanceForUser(userId, providerName);
+  const controls = userId ? await getUserProviderControlMap(userId) : null;
+  const maxQuota = controls?.[providerName]?.budgetBytes || config.b2.maxQuotaBytes;
+  if (!inst || !inst.isConfigured()) return 0;
+
+  const cacheCol = await col('file_metadata_cache');
+  const docs = await getVideoCacheDocsForS3(cacheCol, userId, providerName);
+  let used = docs.reduce((sum, d) => sum + Number(d.video_cache_size || d.b2_head_size || 0), 0);
+  if (providerName === 'b2_emergency') {
+    const fullB2Docs = await cacheCol.find({ ...(userId ? { user_id: String(userId) } : {}), storage_backend: 'b2' }).toArray();
+    used += fullB2Docs.reduce((sum, d) => sum + Number(d.size || 0), 0);
+  }
+  if (used + bytesNeeded <= maxQuota) return used;
+
+  // Important-protected LRU eviction of oldest Head+Tail / preview caches
+  const sorted = [...docs]
+    .filter((d) => !d.pinned_important)
+    .sort((a, b) => {
+      const ta = new Date(a.video_cache_last_accessed_at || a.b2_last_accessed_at || a.cached_at || 0).getTime();
+      const tb = new Date(b.video_cache_last_accessed_at || b.b2_last_accessed_at || b.cached_at || 0).getTime();
+      return ta - tb;
+    });
+
+  for (const doc of sorted) {
+    if (used + bytesNeeded <= maxQuota) break;
+    const key = String(doc.video_cache_key || doc.b2_head_key || '');
+    const freed = Number(doc.video_cache_size || doc.b2_head_size || 0);
+    if (key) {
+      await inst.deleteObject(key).catch(() => false);
+    }
+    const stillInCloud = Boolean(doc.drive_file_id || doc.cloud_cache_key || doc.filebase_object_key);
+    await cacheCol.updateOne(
+      { id: doc.id },
+      {
+        $set: { storage_backend: stillInCloud ? 'hybrid' : 'agent' },
+        $unset: {
+          video_cache_provider: '',
+          video_cache_account_id: '',
+          video_cache_file_id: '',
+          video_cache_key: '',
+          video_cache_size: '',
+          video_cache_chunks: '',
+          video_cache_tail_index: '',
+          video_cache_is_preview: '',
+          video_cache_is_partial_preview: '',
+          video_cache_last_accessed_at: '',
+          b2_head_key: '',
+          b2_head_size: '',
+          b2_head_chunks: '',
+          b2_tail_chunk_index: '',
+          b2_is_preview: '',
+          b2_is_partial_preview: '',
+          b2_last_accessed_at: '',
+        },
+      }
+    );
+    used = Math.max(0, used - freed);
+  }
+  return used;
+}
+
+async function canFitVideoCacheS3WithEviction(userId, providerName, bytesNeeded, controlsOverride = null) {
+  const controls = controlsOverride || (userId ? await getUserProviderControlMap(userId) : {});
+  const ctrl = controls?.[providerName];
+  if (!ctrl || !ctrl.enabled || !ctrl.configured || ctrl.disconnected) return false;
+  const maxQuota = Number(ctrl.budgetBytes || 0);
+  if (maxQuota > 0 && bytesNeeded > maxQuota) return false;
+
+  const cacheCol = await col('file_metadata_cache');
+  const docs = await getVideoCacheDocsForS3(cacheCol, userId, providerName);
+  let used = docs.reduce((sum, d) => sum + Number(d.video_cache_size || d.b2_head_size || 0), 0);
+  if (providerName === 'b2_emergency') {
+    const fullB2Docs = await cacheCol.find({ ...(userId ? { user_id: String(userId) } : {}), storage_backend: 'b2' }).toArray();
+    used += fullB2Docs.reduce((sum, d) => sum + Number(d.size || 0), 0);
+  }
+  if (!maxQuota || used + bytesNeeded <= maxQuota) return true;
+  const evictable = docs
+    .filter((d) => !d.pinned_important)
+    .reduce((sum, d) => sum + Number(d.video_cache_size || d.b2_head_size || 0), 0);
+  return used - evictable + bytesNeeded <= maxQuota;
+}
+
+/**
+ * Selects the best target cloud for storing Video Fast-Start Cache (.ht.clde2 / 360p preview)
+ * strictly obeying user-permitted 'video_cache' role across Drive Pool + Tigris + DBByte + Filebase + B2.
+ */
+export async function selectVideoCacheTarget({ userId, bytesNeeded = 0, allowLegacyB2 = false }) {
+  const summary = await getStagingUsageSummary(userId);
+  const controls = summary.providerControls;
+  const rawPrimary = summary.routing?.primaryProvider || 'tigris';
+  const size = Math.max(0, Number(bytesNeeded) || 0);
+
+  const driveVcAccounts = (summary.gdrive?.accounts || []).filter(
+    (a) => a.enabled && a.status !== 'reauth_required' && a.mode === 'video_cache'
+  );
+  const s3VcNames = ['tigris', 'dbbyte', 'filebase', 'b2_emergency']
+    .filter((n) => {
+      const c = controls[n];
+      return c && c.enabled && c.configured && !c.disconnected && c.mode === 'video_cache';
+    })
+    .sort((a, b) => {
+      if (a === rawPrimary) return -1;
+      if (b === rawPrimary) return 1;
+      return controls[a].priority - controls[b].priority;
+    });
+
+  const driveFirst = driveVcAccounts.length > 0 && (rawPrimary === 'gdrive' || !s3VcNames.includes(rawPrimary));
+
+  if (driveFirst) {
+    const pick = await pickDriveAccountForWrite(userId, size, { purpose: 'video_cache', allowScratchZone: true });
+    if (pick.ok) {
+      return { ok: true, providerName: 'gdrive', driveAccount: pick.account };
+    }
+  }
+
+  for (const name of s3VcNames) {
+    const inst = await getEnabledProviderForUser(userId, name);
+    if (!inst) continue;
+    const fits = await canFitVideoCacheS3WithEviction(userId, name, size, controls);
+    if (fits) {
+      await evictOldestVideoCacheObjects(userId, name, size);
+      return { ok: true, providerName: name, provider: inst };
+    }
+  }
+
+  if (!driveFirst && driveVcAccounts.length > 0) {
+    const pick = await pickDriveAccountForWrite(userId, size, { purpose: 'video_cache', allowScratchZone: true });
+    if (pick.ok) {
+      return { ok: true, providerName: 'gdrive', driveAccount: pick.account };
+    }
+  }
+
+  if (allowLegacyB2 && driveVcAccounts.length === 0 && s3VcNames.length === 0) {
+    const b2Cfg = await getUserB2RuntimeConfig(userId);
+    if (b2Cfg.enabled) {
+      const inst = await getProviderInstanceForUser(userId, 'b2_emergency');
+      if (inst && inst.isConfigured()) {
+        await evictOldestVideoCacheObjects(userId, 'b2_emergency', size);
+        return { ok: true, providerName: 'b2_emergency', provider: inst, legacyFallback: true };
+      }
+    }
+  }
+
+  return {
+    ok: false,
+    reason: 'No Cloud Service has "Video Cache (Fast-Start & Streaming)" enabled or quota is full.',
+  };
+}
+
+async function getS3CachedDocsForProvider(cacheCol, userId, providerName) {
+  const userFilter = userId ? { user_id: String(userId) } : {};
+  const providerQuery =
+    providerName === 'filebase'
+      ? { $or: [{ cloud_cache_provider: 'filebase' }, { filebase_object_key: { $exists: true, $ne: '' } }] }
+      : { cloud_cache_provider: providerName, cloud_cache_key: { $exists: true, $ne: '' } };
+  return cacheCol.find({ ...userFilter, ...providerQuery }).toArray();
+}
+
+export async function canFitS3WithLruEviction(userId, providerName, bytesNeeded = 0, controlsOverride = null) {
+  const controls = controlsOverride || (userId ? await getUserProviderControlMap(userId) : {});
+  const ctrl = controls?.[providerName];
+  if (!ctrl || !ctrl.enabled || !ctrl.configured || ctrl.disconnected) return false;
+  const maxQuota = Number(ctrl.budgetBytes || 0);
+  if (maxQuota > 0 && bytesNeeded > maxQuota) return false;
+
+  const cacheCol = await col('file_metadata_cache');
+  const jobsCol = await col('delivery_jobs');
+  const [docs, jobs] = await Promise.all([
+    getS3CachedDocsForProvider(cacheCol, userId, providerName),
+    jobsCol.find({ ...(userId ? { user_id: String(userId) } : {}), provider: providerName, status: { $in: ACTIVE_STAGING_STATUSES } }).toArray(),
+  ]);
+  const lruUsed = docs.reduce(
+    (sum, d) => sum + Number(d.cloud_cache_size || d.filebase_size || d.size || 0),
+    0
+  );
+  const stagingUsed = jobs.reduce((sum, j) => sum + Number(j.encrypted_size || 0), 0);
+  const used = lruUsed + stagingUsed;
+  if (!maxQuota || used + bytesNeeded <= maxQuota) return true;
+
+  const evictableBytes = docs
+    .filter((d) => !d.pinned_important && d.on_agent !== false)
+    .reduce((sum, d) => sum + Number(d.cloud_cache_size || d.filebase_size || d.size || 0), 0);
+  return used - evictableBytes + bytesNeeded <= maxQuota;
+}
+
+/**
  * Evicts the least-recently-used (LRU) non-important cached objects from any S3 cloud provider
  * (`tigris`, `dbbyte`, `filebase`, `b2_emergency`) until `usedBytes + bytesNeeded <= budgetBytes`.
  */
@@ -235,15 +485,14 @@ export async function evictOldestS3CacheObjects(userId, providerName, bytesNeede
   const maxQuota = controls?.[providerName]?.budgetBytes || config.filebase.maxQuotaBytes;
 
   const cacheCol = await col('file_metadata_cache');
-  const query =
-    providerName === 'filebase'
-      ? { user_id: userId, $or: [{ cloud_cache_provider: 'filebase' }, { filebase_object_key: { $exists: true, $ne: '' } }] }
-      : { user_id: userId, cloud_cache_provider: providerName, cloud_cache_key: { $exists: true, $ne: '' } };
-  const docs = await cacheCol.find(query).toArray();
-  let used = docs.reduce(
-    (sum, d) => sum + Number(d.cloud_cache_size || d.filebase_size || d.size || 0),
-    0
-  );
+  const jobsCol = await col('delivery_jobs');
+  const [docs, activeJobs] = await Promise.all([
+    getS3CachedDocsForProvider(cacheCol, userId, providerName),
+    jobsCol.find({ ...(userId ? { user_id: String(userId) } : {}), provider: providerName, status: { $in: ACTIVE_STAGING_STATUSES } }).toArray(),
+  ]);
+  let used =
+    docs.reduce((sum, d) => sum + Number(d.cloud_cache_size || d.filebase_size || d.size || 0), 0) +
+    activeJobs.reduce((sum, j) => sum + Number(j.encrypted_size || 0), 0);
   if (used + bytesNeeded <= maxQuota) return used;
 
   const sorted = [...docs]
@@ -281,43 +530,7 @@ export async function evictOldestS3CacheObjects(userId, providerName, bytesNeede
  * until `usedBytes + bytesNeeded <= budgetBytes`.
  */
 export async function evictOldestFilebaseObjects(userId, bytesNeeded = 0) {
-  const fb = await getEnabledProviderForUser(userId, 'filebase');
-  if (!fb) return 0;
-  const controls = userId ? await getUserProviderControlMap(userId) : null;
-  const maxQuota = controls?.filebase?.budgetBytes || config.filebase.maxQuotaBytes;
-
-  const cacheCol = await col('file_metadata_cache');
-  const docs = await cacheCol
-    .find({ user_id: userId, filebase_object_key: { $exists: true, $ne: '' } })
-    .toArray();
-  let used = docs.reduce((sum, d) => sum + Number(d.filebase_size || d.size || 0), 0);
-  if (used + bytesNeeded <= maxQuota) {
-    return used;
-  }
-  const sorted = [...docs]
-    .filter((d) => !d.pinned_important)
-    .sort((a, b) => {
-      const ta = new Date(a.filebase_last_accessed_at || a.cached_at || 0).getTime();
-      const tb = new Date(b.filebase_last_accessed_at || b.cached_at || 0).getTime();
-      return ta - tb;
-    });
-  for (const doc of sorted) {
-    if (used + bytesNeeded <= maxQuota) break;
-    const key = String(doc.filebase_object_key || '');
-    const objBytes = Number(doc.filebase_size || doc.size || 0);
-    if (key) {
-      await fb.deleteObject(key);
-    }
-    await cacheCol.updateOne(
-      { id: doc.id },
-      {
-        $unset: { filebase_object_key: '', filebase_size: '', filebase_last_accessed_at: '' },
-        $set: { storage_backend: doc.drive_file_id || doc.b2_head_key ? 'hybrid' : 'agent' },
-      }
-    );
-    used = Math.max(0, used - objBytes);
-  }
-  return used;
+  return evictOldestS3CacheObjects(userId, 'filebase', bytesNeeded);
 }
 
 export async function getStagingUsageSummary(userId = null) {
@@ -360,11 +573,30 @@ export async function getStagingUsageSummary(userId = null) {
     }
   }
 
-  const fbCachedDocs = await cacheCol
-    .find({ filebase_object_key: { $exists: true, $ne: '' } })
-    .toArray();
-  const filebaseLruBytes = fbCachedDocs.reduce((sum, d) => sum + Number(d.filebase_size || d.size || 0), 0);
-  const filebaseTotalBytes = filebaseStagingBytes + filebaseLruBytes;
+  const [tigrisDocs, dbbyteDocs, fbCachedDocs, b2LruDocs, vcTigrisDocs, vcDbbyteDocs, vcFbDocs, vcB2Docs] = await Promise.all([
+    getS3CachedDocsForProvider(cacheCol, userId, 'tigris'),
+    getS3CachedDocsForProvider(cacheCol, userId, 'dbbyte'),
+    getS3CachedDocsForProvider(cacheCol, userId, 'filebase'),
+    getS3CachedDocsForProvider(cacheCol, userId, 'b2_emergency'),
+    getVideoCacheDocsForS3(cacheCol, userId, 'tigris'),
+    getVideoCacheDocsForS3(cacheCol, userId, 'dbbyte'),
+    getVideoCacheDocsForS3(cacheCol, userId, 'filebase'),
+    getVideoCacheDocsForS3(cacheCol, userId, 'b2_emergency'),
+  ]);
+  const sumVc = (list) => list.reduce((sum, d) => sum + Number(d.video_cache_size || d.b2_head_size || 0), 0);
+  const tigrisVideoBytes = sumVc(vcTigrisDocs);
+  const dbbyteVideoBytes = sumVc(vcDbbyteDocs);
+  const filebaseVideoBytes = sumVc(vcFbDocs);
+  const b2VideoBytes = sumVc(vcB2Docs);
+
+  const tigrisLruBytes = tigrisDocs.reduce((sum, d) => sum + Number(d.cloud_cache_size || d.size || 0), 0);
+  const dbbyteLruBytes = dbbyteDocs.reduce((sum, d) => sum + Number(d.cloud_cache_size || d.size || 0), 0);
+  const filebaseLruBytes = fbCachedDocs.reduce((sum, d) => sum + Number(d.filebase_size || d.cloud_cache_size || d.size || 0), 0);
+  const b2LruBytes = b2LruDocs.reduce((sum, d) => sum + Number(d.cloud_cache_size || d.size || 0), 0);
+  const filebaseTotalBytes = filebaseStagingBytes + filebaseLruBytes + filebaseVideoBytes;
+  const tigrisTotalBytes = tigrisActiveBytes + tigrisLruBytes + tigrisVideoBytes;
+  const dbbyteTotalBytes = dbbyteActiveBytes + dbbyteLruBytes + dbbyteVideoBytes;
+  const b2EmergencyTotalBytes = b2EmergencyActiveBytes + b2LruBytes + b2VideoBytes;
 
   const b2CachedDocs = await cacheCol
     .find({ $or: [{ storage_backend: 'b2' }, { b2_head_key: { $exists: true, $ne: '' } }] })
@@ -413,6 +645,18 @@ export async function getStagingUsageSummary(userId = null) {
   const b2Configured = controls.b2_emergency.configured;
   const gdriveEnabledAccounts = gdrivePool.accounts.filter((a) => a.enabled && a.mode !== 'disabled');
 
+  const videoCacheAllowed =
+    gdriveEnabledAccounts.some((a) => a.mode === 'video_cache') ||
+    ['tigris', 'dbbyte', 'filebase', 'b2_emergency'].some(
+      (n) => controls[n].enabled && controls[n].configured && controls[n].mode === 'video_cache'
+    );
+
+  const hasLruCacheProvider =
+    gdriveEnabledAccounts.some((a) => a.mode === 'lru_cache') ||
+    ['tigris', 'dbbyte', 'filebase', 'b2_emergency'].some(
+      (n) => controls[n].enabled && controls[n].configured && controls[n].mode === 'lru_cache'
+    );
+
   const primaryProvider = await getPrimaryStagingProvider();
   const zeroRenderOnlineUploads = await getZeroRenderOnlineUploads();
   const s3Candidates = ['tigris', 'dbbyte', 'filebase'].sort(
@@ -426,8 +670,8 @@ export async function getStagingUsageSummary(userId = null) {
     if (!ctrl || !ctrl.enabled || !ctrl.configured || !['staging', 'lru_cache'].includes(ctrl.mode)) {
       return false;
     }
-    if (name === 'tigris') return tigrisActiveBytes < tigrisBudget;
-    if (name === 'dbbyte') return dbbyteActiveBytes < dbbyteBudget;
+    if (name === 'tigris') return tigrisTotalBytes < tigrisBudget;
+    if (name === 'dbbyte') return dbbyteTotalBytes < dbbyteBudget;
     if (name === 'filebase') return filebaseTotalBytes < filebaseBudget;
     return false;
   };
@@ -473,10 +717,14 @@ export async function getStagingUsageSummary(userId = null) {
       enabled: controls.tigris.enabled,
       mode: controls.tigris.mode,
       priority: controls.tigris.priority,
-      activeBytes: tigrisActiveBytes,
+      activeBytes: tigrisTotalBytes,
+      lruBytes: tigrisLruBytes,
+      stagingBytes: tigrisActiveBytes,
+      videoCacheBytes: tigrisVideoBytes,
+      videoCacheCount: vcTigrisDocs.length,
       activeJobs: tigrisActiveCount,
       budgetBytes: tigrisBudget,
-      remainingBytes: Math.max(0, tigrisBudget - tigrisActiveBytes),
+      remainingBytes: Math.max(0, tigrisBudget - tigrisTotalBytes),
       classARequests: tigrisReq.class_a_requests || 0,
       classALimit,
       classBRequests: tigrisReq.class_b_requests || 0,
@@ -487,10 +735,14 @@ export async function getStagingUsageSummary(userId = null) {
       enabled: controls.dbbyte.enabled,
       mode: controls.dbbyte.mode,
       priority: controls.dbbyte.priority,
-      activeBytes: dbbyteActiveBytes,
+      activeBytes: dbbyteTotalBytes,
+      lruBytes: dbbyteLruBytes,
+      stagingBytes: dbbyteActiveBytes,
+      videoCacheBytes: dbbyteVideoBytes,
+      videoCacheCount: vcDbbyteDocs.length,
       activeJobs: dbbyteActiveCount,
       budgetBytes: dbbyteBudget,
-      remainingBytes: Math.max(0, dbbyteBudget - dbbyteActiveBytes),
+      remainingBytes: Math.max(0, dbbyteBudget - dbbyteTotalBytes),
       classARequests: dbbyteReq.class_a_requests || 0,
       classALimit: config.dbbyte.classAMonthlyLimit,
       classBRequests: dbbyteReq.class_b_requests || 0,
@@ -504,6 +756,8 @@ export async function getStagingUsageSummary(userId = null) {
       activeBytes: filebaseTotalBytes,
       lruBytes: filebaseLruBytes,
       stagingBytes: filebaseStagingBytes,
+      videoCacheBytes: filebaseVideoBytes,
+      videoCacheCount: vcFbDocs.length,
       cachedObjects: fbCachedDocs.length,
       activeJobs: filebaseStagingCount,
       budgetBytes: filebaseBudget,
@@ -524,7 +778,11 @@ export async function getStagingUsageSummary(userId = null) {
       configured: b2Configured,
       mode: controls.b2_emergency.mode,
       priority: controls.b2_emergency.priority,
-      activeBytes: b2EmergencyActiveBytes,
+      activeBytes: b2EmergencyTotalBytes,
+      lruBytes: b2LruBytes,
+      stagingBytes: b2EmergencyActiveBytes,
+      videoCacheBytes: b2VideoBytes,
+      videoCacheCount: vcB2Docs.length,
       activeJobs: b2EmergencyActiveCount,
       dailyEgressBudgetBytes: config.staging.b2EmergencyDailyEgressBudgetBytes,
       classARequests: b2Req.class_a_requests || 0,
@@ -534,6 +792,8 @@ export async function getStagingUsageSummary(userId = null) {
     routing: {
       primaryProvider,
       zeroRenderOnlineUploads,
+      hasLruCacheProvider,
+      videoCacheAllowed,
       nextOfflineProvider,
       totalIndexedFiles,
       month: m,
@@ -576,7 +836,91 @@ export async function selectStagingProvider({
     return controls[a].priority - controls[b].priority;
   });
 
-  // Check if Google Drive Pool is connected & permitted for this purpose
+  const labels = { tigris: 'Tigris', dbbyte: 'DBByte', filebase: 'Filebase', b2_emergency: 'Backblaze B2' };
+  const evalS3Candidate = async (name) => {
+    const inst = buildProviderFromCreds(name, controls[name].credentials || null);
+    const stats = summary[name] || { budgetBytes: controls[name].budgetBytes, remainingBytes: controls[name].budgetBytes, classARequests: 0, classALimit: 0, classBRequests: 0, classBLimit: 0 };
+    const exceedsBudget = size > stats.budgetBytes;
+    const isLru = controls[name].mode === 'lru_cache' || name === 'filebase';
+    const fitsRemaining = isLru
+      ? await canFitS3WithLruEviction(userId, name, size, controls)
+      : size <= stats.remainingBytes;
+    const withinRequests =
+      !stats.classALimit || (stats.classARequests < stats.classALimit && stats.classBRequests < stats.classBLimit);
+    const ok = Boolean(inst?.isConfigured()) && !exceedsBudget && fitsRemaining && withinRequests;
+    const reason = !inst?.isConfigured()
+      ? `${labels[name]} is not configured`
+      : exceedsBudget
+      ? `File exceeds ${labels[name]} free storage allowance`
+      : !fitsRemaining
+      ? `${labels[name]} cloud pool is full of protected files`
+      : `${labels[name]} monthly free request budget reached`;
+    return { ok, inst, exceedsBudget, reason };
+  };
+
+  // Prioritize ALL clouds explicitly assigned the 'lru_cache' role before ephemeral 'staging'-only clouds
+  const gdriveLruAccounts = (summary.gdrive?.accounts || []).filter(
+    (a) => a.enabled && a.status !== 'reauth_required' && a.mode === 'lru_cache'
+  );
+  const s3LruNames = s3Names.filter((n) => controls[n].mode === 'lru_cache');
+  const tryDriveLruFirst =
+    userId &&
+    gdriveLruAccounts.length > 0 &&
+    (rawPrimary === 'gdrive' || !s3LruNames.includes(rawPrimary));
+
+  if (tryDriveLruFirst) {
+    const pick = await pickDriveAccountForWrite(userId, size, {
+      purpose: purpose === 'important' ? 'important' : 'cache',
+      allowScratchZone: purpose === 'scratch',
+    });
+    if (pick.ok) {
+      return {
+        ok: true,
+        providerName: 'gdrive',
+        driveAccount: pick.account,
+        evictedCount: pick.evictedCount,
+        freedBytes: pick.freedBytes,
+        reason:
+          pick.evictedCount > 0
+            ? `Google Drive (${pick.account.email}) selected after evicting ${pick.evictedCount} LRU file(s)`
+            : `Google Drive (${pick.account.email}) selected`,
+      };
+    }
+  }
+
+  for (const name of s3LruNames) {
+    const res = await evalS3Candidate(name);
+    if (res.ok) {
+      return {
+        ok: true,
+        providerName: name,
+        provider: res.inst,
+        reason: `${labels[name]} Cloud LRU selected`,
+      };
+    }
+  }
+
+  if (!tryDriveLruFirst && userId && gdriveLruAccounts.length > 0) {
+    const pick = await pickDriveAccountForWrite(userId, size, {
+      purpose: purpose === 'important' ? 'important' : 'cache',
+      allowScratchZone: purpose === 'scratch',
+    });
+    if (pick.ok) {
+      return {
+        ok: true,
+        providerName: 'gdrive',
+        driveAccount: pick.account,
+        evictedCount: pick.evictedCount,
+        freedBytes: pick.freedBytes,
+        reason:
+          pick.evictedCount > 0
+            ? `Google Drive (${pick.account.email}) selected after evicting ${pick.evictedCount} LRU file(s)`
+            : `Google Drive (${pick.account.email}) selected`,
+      };
+    }
+  }
+
+  // Check if Google Drive Pool is connected & permitted for staging / important fallback
   const gdriveActive = (summary.gdrive?.activeAccountCount || 0) > 0;
   const tryDriveFirst =
     userId &&
@@ -603,30 +947,11 @@ export async function selectStagingProvider({
     }
   }
 
-  const labels = { tigris: 'Tigris', dbbyte: 'DBByte', filebase: 'Filebase', b2_emergency: 'Backblaze B2' };
-  const evalS3Candidate = (name) => {
-    const inst = buildProviderFromCreds(name, controls[name].credentials || null);
-    const stats = summary[name] || { budgetBytes: controls[name].budgetBytes, remainingBytes: controls[name].budgetBytes, classARequests: 0, classALimit: 0, classBRequests: 0, classBLimit: 0 };
-    const exceedsBudget = size > stats.budgetBytes;
-    const fitsRemaining = controls[name].mode === 'lru_cache' || name === 'filebase' ? size <= stats.budgetBytes : size <= stats.remainingBytes;
-    const withinRequests =
-      !stats.classALimit || (stats.classARequests < stats.classALimit && stats.classBRequests < stats.classBLimit);
-    const ok = Boolean(inst?.isConfigured()) && !exceedsBudget && fitsRemaining && withinRequests;
-    const reason = !inst?.isConfigured()
-      ? `${labels[name]} is not configured`
-      : exceedsBudget
-      ? `File exceeds ${labels[name]} free storage allowance`
-      : !fitsRemaining
-      ? `${labels[name]} free staging pool is currently full; waiting for pending deliveries to complete`
-      : `${labels[name]} monthly free request budget reached`;
-    return { ok, inst, exceedsBudget, reason };
-  };
-
   let firstReason = 'No cloud storage provider enabled';
   let allExceeded = true;
   for (let i = 0; i < s3Names.length; i++) {
     const name = s3Names[i];
-    const res = evalS3Candidate(name);
+    const res = await evalS3Candidate(name);
     if (i === 0) firstReason = res.reason;
     if (!res.exceedsBudget) allExceeded = false;
     if (res.ok) {
@@ -727,8 +1052,8 @@ export async function selectCloudTargetForPurpose({ userId, encryptedSize = 0, p
   for (const name of eligibleS3) {
     const inst = await getEnabledProviderForUser(userId, name);
     if (!inst) continue;
-    const budget = Number(controls[name]?.budgetBytes || 0);
-    if (budget > 0 && size > budget) continue;
+    const fits = await canFitS3WithLruEviction(userId, name, size, controls);
+    if (!fits) continue;
     return { ok: true, providerName: name, provider: inst, reason: `${name} (${controls[name].mode})` };
   }
 

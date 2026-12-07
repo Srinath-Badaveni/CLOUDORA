@@ -283,6 +283,10 @@ export async function ensureDriveThumbFolder(accountDoc, folderName = 'cloudora-
   return ensureDriveFolder(accountDoc, 'thumb_folder_id', folderName);
 }
 
+export async function ensureDriveVideoCacheFolder(accountDoc, folderName = 'cloudora-video-cache') {
+  return ensureDriveFolder(accountDoc, 'video_cache_folder_id', folderName);
+}
+
 export async function refreshDriveAccountQuota(accountDoc) {
   if (accountDoc.mock_access_token) {
     return {
@@ -346,6 +350,8 @@ export async function initiateDriveResumableUpload({
   const folderId =
     folderType === 'thumbnails'
       ? await ensureDriveThumbFolder(accountDoc)
+      : folderType === 'video_cache'
+      ? await ensureDriveVideoCacheFolder(accountDoc)
       : await ensureDriveVaultFolder(accountDoc);
   const accessToken = await mintAccessTokenForAccount(accountDoc);
   if (accountDoc.mock_access_token) {
@@ -436,7 +442,13 @@ export async function getUserDrivePoolStats(userId) {
   const sortedAccounts = [...accounts].sort((a, b) => Number(a.priority || 10) - Number(b.priority || 10));
 
   const cachedDocs = await cacheCol
-    .find({ user_id: userId, drive_account_id: { $exists: true, $ne: '' } })
+    .find({
+      user_id: userId,
+      $or: [
+        { drive_account_id: { $exists: true, $ne: '' } },
+        { video_cache_account_id: { $exists: true, $ne: '' } },
+      ],
+    })
     .toArray();
   const activeJobs = await jobsCol
     .find({
@@ -448,12 +460,17 @@ export async function getUserDrivePoolStats(userId) {
 
   const statsByAccount = sortedAccounts.map((acc) => {
     const accDocs = cachedDocs.filter((d) => d.drive_account_id === acc.id);
+    const accVideoDocs = cachedDocs.filter(
+      (d) => d.video_cache_account_id === acc.id || (d.drive_account_id === acc.id && d.drive_head_id)
+    );
     const accJobs = activeJobs.filter((j) => j.drive_account_id === acc.id);
     let pinnedBytes = 0;
     let pinnedCount = 0;
     let lruBytes = 0;
     let lruCount = 0;
     let thumbPackBytes = 0;
+    let videoCacheBytes = 0;
+    let videoCacheCount = 0;
 
     for (const doc of accDocs) {
       const sz = Number(doc.drive_size || doc.size || 0);
@@ -469,12 +486,18 @@ export async function getUserDrivePoolStats(userId) {
         }
       }
     }
+    for (const vdoc of accVideoDocs) {
+      if (vdoc.video_cache_file_id || vdoc.drive_head_id) {
+        videoCacheBytes += Number(vdoc.video_cache_size || vdoc.b2_head_size || 0);
+        videoCacheCount += 1;
+      }
+    }
     const stagingBytes = accJobs.reduce((sum, j) => sum + Number(j.encrypted_size || 0), 0);
     const limitBytes = Number(acc.limit_bytes || config.googleDrive.defaultLimitBytes);
     const reservedScratchBytes = Number(
       acc.reserved_scratch_bytes ?? config.googleDrive.defaultReservedScratchBytes
     );
-    const trackedUsedBytes = pinnedBytes + lruBytes + thumbPackBytes + stagingBytes;
+    const trackedUsedBytes = pinnedBytes + lruBytes + thumbPackBytes + videoCacheBytes + stagingBytes;
     const softCeiling = Math.max(0, limitBytes - reservedScratchBytes);
     const freeUsableBytes = Math.max(0, softCeiling - trackedUsedBytes);
     const freeWithScratchBytes = Math.max(0, limitBytes - trackedUsedBytes);
@@ -484,7 +507,7 @@ export async function getUserDrivePoolStats(userId) {
       email: acc.email || 'Google Drive',
       label: acc.label || acc.email || 'Google Drive',
       enabled: acc.enabled !== false,
-      mode: acc.mode || 'lru_cache', // 'staging' | 'lru_cache' | 'important_only' | 'emergency' | 'disabled'
+      mode: acc.mode || 'lru_cache', // 'staging' | 'lru_cache' | 'important_only' | 'video_cache' | 'emergency' | 'disabled'
       priority: Number(acc.priority ?? 10),
       status: acc.status || 'connected',
       limitBytes,
@@ -494,6 +517,8 @@ export async function getUserDrivePoolStats(userId) {
       lruBytes,
       lruCount,
       thumbPackBytes,
+      videoCacheBytes,
+      videoCacheCount,
       stagingBytes,
       trackedUsedBytes,
       driveReportedUsedBytes: Number(acc.drive_reported_used_bytes || 0),
@@ -529,43 +554,93 @@ export async function evictOldestDriveObjects(userId, accountStat, bytesNeeded, 
   const candidates = await cacheCol
     .find({
       user_id: userId,
-      drive_account_id: accountStat.id,
-      on_agent: true,
+      $or: [
+        { drive_account_id: accountStat.id, on_agent: true },
+        { video_cache_account_id: accountStat.id },
+      ],
     })
     .toArray();
 
-  const evictable = candidates
-    .filter((d) => Boolean(d.drive_file_id) && !d.pinned_important && !d.is_thumb_pack)
-    .sort((a, b) => {
-      const ta = new Date(a.drive_last_accessed_at || a.cached_at || 0).getTime();
-      const tb = new Date(b.drive_last_accessed_at || b.cached_at || 0).getTime();
-      return ta - tb;
-    });
+  const evictItems = [];
+  for (const d of candidates) {
+    if (d.pinned_important || d.is_thumb_pack) continue;
+    if (d.drive_account_id === accountStat.id && d.drive_file_id && d.on_agent === true) {
+      evictItems.push({
+        kind: 'full',
+        doc: d,
+        driveFileId: d.drive_file_id,
+        bytes: Number(d.drive_size || d.size || 0),
+        ts: new Date(d.drive_last_accessed_at || d.cached_at || 0).getTime(),
+      });
+    }
+    const vcId = d.video_cache_file_id || d.drive_head_id;
+    const vcAcc = d.video_cache_account_id || d.drive_account_id;
+    if (vcId && vcAcc === accountStat.id) {
+      evictItems.push({
+        kind: 'video_cache',
+        doc: d,
+        driveFileId: vcId,
+        bytes: Number(d.video_cache_size || d.b2_head_size || 0),
+        ts: new Date(d.video_cache_last_accessed_at || d.cached_at || 0).getTime(),
+      });
+    }
+  }
+  evictItems.sort((a, b) => a.ts - b.ts);
 
   let freedBytes = 0;
   let evictedCount = 0;
-  for (const doc of evictable) {
+  for (const item of evictItems) {
     if (freedBytes >= deficit) break;
-    const objBytes = Number(doc.drive_size || doc.size || 0);
-    const ok = await deleteDriveFile(accountStat._doc, doc.drive_file_id);
+    const ok = await deleteDriveFile(accountStat._doc, item.driveFileId);
     if (!ok) continue;
 
-    await cacheCol.updateOne(
-      { id: doc.id },
-      {
-        $unset: {
-          drive_account_id: '',
-          drive_file_id: '',
-          drive_size: '',
-          drive_last_accessed_at: '',
-        },
-        $set: {
-          storage_backend: doc.drive_head_id || doc.b2_head_key ? 'hybrid' : 'agent',
-          catalog_bumped_at: new Date(),
-        },
-      }
-    );
-    freedBytes += objBytes;
+    if (item.kind === 'video_cache') {
+      await cacheCol.updateOne(
+        { id: item.doc.id },
+        {
+          $unset: {
+            video_cache_provider: '',
+            video_cache_account_id: '',
+            video_cache_file_id: '',
+            video_cache_key: '',
+            video_cache_size: '',
+            video_cache_chunks: '',
+            video_cache_tail_index: '',
+            video_cache_is_preview: '',
+            video_cache_is_partial_preview: '',
+            video_cache_last_accessed_at: '',
+            drive_head_id: '',
+          },
+          $set: {
+            storage_backend:
+              item.doc.drive_file_id || item.doc.cloud_cache_key || item.doc.filebase_object_key
+                ? 'hybrid'
+                : 'agent',
+            catalog_bumped_at: new Date(),
+          },
+        }
+      );
+    } else {
+      await cacheCol.updateOne(
+        { id: item.doc.id },
+        {
+          $unset: {
+            drive_account_id: '',
+            drive_file_id: '',
+            drive_size: '',
+            drive_last_accessed_at: '',
+          },
+          $set: {
+            storage_backend:
+              item.doc.video_cache_file_id || item.doc.b2_head_key || item.doc.cloud_cache_key
+                ? 'hybrid'
+                : 'agent',
+            catalog_bumped_at: new Date(),
+          },
+        }
+      );
+    }
+    freedBytes += item.bytes;
     evictedCount += 1;
   }
 
@@ -593,6 +668,7 @@ export async function pickDriveAccountForWrite(
     if (acc.status === 'reauth_required') return false;
     if (purpose === 'important') return ['lru_cache', 'important_only'].includes(acc.mode);
     if (purpose === 'cache') return acc.mode === 'lru_cache';
+    if (purpose === 'video_cache') return acc.mode === 'video_cache';
     if (purpose === 'staging') return ['staging', 'lru_cache'].includes(acc.mode);
     if (purpose === 'scratch') return ['lru_cache', 'staging', 'important_only'].includes(acc.mode);
     return acc.mode !== 'emergency';
@@ -618,8 +694,58 @@ export async function pickDriveAccountForWrite(
     }
   }
 
-  // Pass 2: Run Important-protected LRU eviction across eligible accounts
+  // Pass 2: True-LRU across ALL eligible Drive accounts (pick the account with the globally oldest evictable files first)
+  const cacheCol = await col('file_metadata_cache');
+  const poolDocs = await cacheCol
+    .find({
+      user_id: userId,
+      $or: [
+        { drive_account_id: { $in: ordered.map((a) => a.id) }, on_agent: true },
+        { video_cache_account_id: { $in: ordered.map((a) => a.id) } },
+      ],
+    })
+    .toArray();
+
+  const evictMetaByAcc = new Map();
   for (const acc of ordered) {
+    evictMetaByAcc.set(acc.id, { evictableBytes: 0, oldestTs: Number.POSITIVE_INFINITY });
+  }
+  for (const doc of poolDocs) {
+    if (doc.pinned_important || doc.is_thumb_pack) continue;
+    if (doc.drive_file_id && doc.on_agent === true) {
+      const entry = evictMetaByAcc.get(doc.drive_account_id);
+      if (entry) {
+        entry.evictableBytes += Number(doc.drive_size || doc.size || 0);
+        const ts = new Date(doc.drive_last_accessed_at || doc.cached_at || 0).getTime();
+        if (ts < entry.oldestTs) entry.oldestTs = ts;
+      }
+    }
+    const vcId = doc.video_cache_file_id || doc.drive_head_id;
+    const vcAcc = doc.video_cache_account_id || doc.drive_account_id;
+    if (vcId && vcAcc) {
+      const entry = evictMetaByAcc.get(vcAcc);
+      if (entry) {
+        entry.evictableBytes += Number(doc.video_cache_size || doc.b2_head_size || 0);
+        const ts = new Date(doc.video_cache_last_accessed_at || doc.cached_at || 0).getTime();
+        if (ts < entry.oldestTs) entry.oldestTs = ts;
+      }
+    }
+  }
+
+  const lruOrdered = [...ordered]
+    .filter((acc) => {
+      const avail = allowScratchZone ? acc.freeWithScratchBytes : acc.freeUsableBytes;
+      const meta = evictMetaByAcc.get(acc.id) || { evictableBytes: 0 };
+      return avail + meta.evictableBytes >= size && meta.evictableBytes > 0;
+    })
+    .sort((a, b) => {
+      const ta = evictMetaByAcc.get(a.id)?.oldestTs ?? Number.POSITIVE_INFINITY;
+      const tb = evictMetaByAcc.get(b.id)?.oldestTs ?? Number.POSITIVE_INFINITY;
+      if (ta !== tb) return ta - tb;
+      return a.priority - b.priority;
+    });
+
+  for (const acc of lruOrdered) {
     const ev = await evictOldestDriveObjects(userId, acc, size, { allowScratchZone });
     if (ev.remainingFree >= size) {
       return {
@@ -669,7 +795,7 @@ export async function connectDriveAccountWithTokens({
     ...(clientSecret ? { sealed_client_secret: sealSecret(clientSecret) } : {}),
     ...(mockAccessToken ? { mock_access_token: mockAccessToken } : {}),
     enabled: true,
-    mode: ['staging', 'lru_cache', 'important_only', 'emergency', 'disabled'].includes(mode) ? mode : 'lru_cache',
+    mode: ['staging', 'lru_cache', 'important_only', 'video_cache', 'emergency', 'disabled'].includes(mode) ? mode : 'lru_cache',
     priority: existing?.priority ?? existingCount + 1,
     limit_bytes: Number(limitBytes || config.googleDrive.defaultLimitBytes),
     reserved_scratch_bytes: Number(reservedScratchBytes ?? config.googleDrive.defaultReservedScratchBytes),

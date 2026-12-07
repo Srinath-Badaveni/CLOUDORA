@@ -752,9 +752,126 @@ object CloudApiClient {
         }
     }
 
+    private fun uploadVideoHeadTailBundle(
+        base: String,
+        cookie: String,
+        deviceId: String,
+        volumeKey: String,
+        fileId: String,
+        items: List<Pair<Int, ByteArray>>,
+        headChunkCount: Int,
+        tailChunkIndex: Int,
+        isPreview: Boolean = false,
+        isPartialPreview: Boolean = false,
+    ) {
+        val htBaos = java.io.ByteArrayOutputStream()
+        val dos = java.io.DataOutputStream(htBaos)
+        dos.writeInt(items.size)
+        for ((idx, bytes) in items) {
+            dos.writeInt(idx)
+            dos.writeInt(bytes.size)
+            dos.write(bytes)
+        }
+        dos.flush()
+        val htBytes = htBaos.toByteArray()
+
+        val htInitReq = Request.Builder()
+            .url("$base/api/transfers/video-cache/headtail-init")
+            .header("Cookie", cookie)
+            .post(
+                JSONObject().apply {
+                    put("deviceId", deviceId)
+                    put("volumeKey", volumeKey)
+                    put("fileId", fileId)
+                    put("headTailSize", htBytes.size)
+                }.toString().toRequestBody("application/json".toMediaType())
+            )
+            .build()
+        val initJson = http.newCall(htInitReq).execute().use { resp ->
+            val j = JSONObject(resp.body?.string() ?: "{}")
+            if (!resp.isSuccessful) throw IllegalStateException(j.optString("error", "HeadTail init failed"))
+            j
+        }
+        if (initJson.optBoolean("alreadyExists", false)) return
+
+        val prov = initJson.optString("provider", "")
+        if (prov == "gdrive") {
+            val sessionUri = initJson.optString("sessionUri", "").ifBlank { initJson.optString("uploadUrl", "") }
+            val accId = initJson.optString("accountId", "")
+            var dFileId = initJson.optString("driveFileId", "")
+            if (sessionUri.isNotBlank() && accId.isNotBlank()) {
+                val tot = htBytes.size
+                val putReq = Request.Builder()
+                    .url(sessionUri)
+                    .header("Content-Type", "application/octet-stream")
+                    .apply { if (tot > 0) header("Content-Range", "bytes 0-${tot - 1}/$tot") }
+                    .put(htBytes.toRequestBody("application/octet-stream".toMediaType()))
+                    .build()
+                val uploadedId = streamHttp.newCall(putReq).execute().use { resp ->
+                    if (!resp.isSuccessful) throw IllegalStateException("Drive HeadTail PUT failed (${resp.code})")
+                    JSONObject(resp.body?.string() ?: "{}").optString("id", "")
+                }
+                if (uploadedId.isNotBlank()) dFileId = uploadedId
+                if (dFileId.isBlank()) throw IllegalStateException("Missing Drive file ID for video cache")
+                val compReq = Request.Builder()
+                    .url("$base/api/transfers/video-cache/headtail-complete")
+                    .header("Cookie", cookie)
+                    .post(
+                        JSONObject().apply {
+                            put("deviceId", deviceId)
+                            put("volumeKey", volumeKey)
+                            put("fileId", fileId)
+                            put("provider", "gdrive")
+                            put("driveAccountId", accId)
+                            put("driveFileId", dFileId)
+                            put("headSize", htBytes.size)
+                            put("headChunkCount", headChunkCount)
+                            put("tailChunkIndex", tailChunkIndex)
+                            put("isPreview", isPreview)
+                            put("isPartialPreview", isPartialPreview)
+                        }.toString().toRequestBody("application/json".toMediaType())
+                    )
+                    .build()
+                http.newCall(compReq).execute().close()
+            }
+            return
+        }
+
+        val headKey = initJson.optString("headKey", "")
+        val headPutUrl = initJson.optString("uploadUrl", "")
+        if (headPutUrl.isNotBlank() && headKey.isNotBlank()) {
+            val putHtReq = Request.Builder()
+                .url(headPutUrl)
+                .put(htBytes.toRequestBody("application/octet-stream".toMediaType()))
+                .build()
+            streamHttp.newCall(putHtReq).execute().use { resp ->
+                if (!resp.isSuccessful) throw IllegalStateException("HeadTail PUT failed (${resp.code})")
+            }
+            val htCompReq = Request.Builder()
+                .url("$base/api/transfers/video-cache/headtail-complete")
+                .header("Cookie", cookie)
+                .post(
+                    JSONObject().apply {
+                        put("deviceId", deviceId)
+                        put("volumeKey", volumeKey)
+                        put("fileId", fileId)
+                        put("provider", prov.ifBlank { "b2_emergency" })
+                        put("headKey", headKey)
+                        put("headSize", htBytes.size)
+                        put("headChunkCount", headChunkCount)
+                        put("tailChunkIndex", tailChunkIndex)
+                        put("isPreview", isPreview)
+                        put("isPartialPreview", isPartialPreview)
+                    }.toString().toRequestBody("application/json".toMediaType())
+                )
+                .build()
+            http.newCall(htCompReq).execute().close()
+        }
+    }
+
     fun getB2Status(serverUrl: String, cookie: String): Triple<Boolean, Long, Long> {
         val base = serverUrl.trim().trimEnd('/')
-        val req = Request.Builder().url("$base/api/transfers/b2/status").header("Cookie", cookie).get().build()
+        val req = Request.Builder().url("$base/api/transfers/video-cache/status").header("Cookie", cookie).get().build()
         return runCatching {
             http.newCall(req).execute().use { resp ->
                 val j = JSONObject(resp.body?.string() ?: "{}")
@@ -785,6 +902,57 @@ object CloudApiClient {
         }
     }
 
+    private fun decryptFetchedE2eeBytes(
+        rawBytes: ByteArray,
+        e2eeVer: String,
+        fId: String,
+        wFek: String,
+        sHdr: String,
+        kVer: Int,
+        vId: String,
+        wrapNonce: String,
+        vkVer: Int,
+    ): ByteArray {
+        return when (e2eeVer) {
+            "e2ee-v2" -> {
+                val fek = com.cloudora.client.crypto.E2eeCrypto.resolveEntryFek(wFek, fId, kVer, e2eeVer, vId, wrapNonce, vkVer)
+                try {
+                    val out = java.io.ByteArrayOutputStream()
+                    val maxChunk = com.cloudora.client.crypto.E2eeCrypto.V2_CIPHER_CHUNK_SIZE
+                    var off = 0
+                    var idx = 0
+                    while (off < rawBytes.size) {
+                        val end = minOf(rawBytes.size, off + maxChunk)
+                        val pt = com.cloudora.client.crypto.E2eeCrypto.decryptV2Chunk(
+                            fek, fId, kVer, idx, rawBytes.copyOfRange(off, end)
+                        )
+                        out.write(pt)
+                        off = end
+                        idx++
+                    }
+                    out.toByteArray()
+                } finally {
+                    fek.fill(0)
+                }
+            }
+            "e2ee-v1", "e2ee-v3" -> {
+                val fek = com.cloudora.client.crypto.E2eeCrypto.resolveEntryFek(wFek, fId, kVer, e2eeVer, vId, wrapNonce, vkVer)
+                try {
+                    com.cloudora.client.crypto.E2eeCrypto.decryptFileBytesWithFek(
+                        fek = fek,
+                        streamHeaderB64 = sHdr,
+                        fileId = fId,
+                        keyVersion = kVer,
+                        cipherBytes = rawBytes,
+                    )
+                } finally {
+                    fek.fill(0)
+                }
+            }
+            else -> rawBytes
+        }
+    }
+
     fun fetchPreviewBytes(
         serverUrl: String,
         cookie: String,
@@ -795,6 +963,53 @@ object CloudApiClient {
         encryptionVersion: String = "legacy",
     ): Result<ByteArray> {
         val base = serverUrl.trim().trimEnd('/')
+        if (encryptionVersion in setOf("e2ee-v1", "e2ee-v2", "e2ee-v3") && entryId.isNotBlank()) {
+            val resolved = runCatching {
+                val resReq = Request.Builder()
+                    .url("$base/api/transfers/resolve-source")
+                    .header("Cookie", cookie)
+                    .post(
+                        JSONObject().apply {
+                            put("deviceId", deviceId)
+                            put("volumeKey", volumeKey)
+                            put("fileId", entryId)
+                        }.toString().toRequestBody("application/json".toMediaType())
+                    )
+                    .build()
+                val plan = http.newCall(resReq).execute().use { r ->
+                    if (r.isSuccessful) JSONObject(r.body?.string() ?: "{}") else null
+                }
+                val pMode = plan?.optString("mode", "").orEmpty()
+                val pUrl = plan?.optString("downloadUrl", "").orEmpty()
+                val pToken = plan?.optString("accessToken", "").orEmpty()
+                if (plan != null && pUrl.isNotBlank() && (pMode == "s3_direct" || (pMode == "gdrive_direct" && pToken.isNotBlank()))) {
+                    val dReq = Request.Builder()
+                        .url(pUrl)
+                        .apply { if (pToken.isNotBlank()) header("Authorization", "Bearer $pToken") }
+                        .get()
+                        .build()
+                    val rawBytes = streamHttp.newCall(dReq).execute().use { resp ->
+                        if (!resp.isSuccessful) throw IllegalStateException("Cloud preview failed (${resp.code})")
+                        resp.body?.bytes() ?: ByteArray(0)
+                    }
+                    val encVer = plan.optString("encryptionVersion", encryptionVersion)
+                    val kVer = plan.optInt("keyVersion", 1)
+                    return@runCatching decryptFetchedE2eeBytes(
+                        rawBytes = rawBytes,
+                        e2eeVer = encVer,
+                        fId = entryId,
+                        wFek = plan.optString("wrappedFek", ""),
+                        sHdr = plan.optString("streamHeader", ""),
+                        kVer = kVer,
+                        vId = plan.optString("vaultId", ""),
+                        wrapNonce = plan.optString("keyWrapNonce", ""),
+                        vkVer = plan.optInt("vaultKeyVersion", kVer),
+                    )
+                }
+                null
+            }.getOrNull()
+            if (resolved != null) return Result.success(resolved)
+        }
         val url = if (encryptionVersion in setOf("e2ee-v1", "e2ee-v2", "e2ee-v3") && entryId.isNotBlank()) {
             "$base/api/transfers/download?deviceId=${enc(deviceId)}&volumeKey=${enc(volumeKey)}&fileId=${enc(entryId)}"
         } else {
@@ -806,55 +1021,18 @@ object CloudApiClient {
                 if (!resp.isSuccessful) throw IllegalStateException("Preview failed (${resp.code})")
                 val rawBytes = resp.body?.bytes() ?: ByteArray(0)
                 val e2eeHdr = resp.header("X-Cloudora-E2EE").orEmpty()
-                if (e2eeHdr == "e2ee-v2") {
-                    val fId = resp.header("X-Cloudora-File-Id").orEmpty().ifBlank { entryId }
-                    val wFek = resp.header("X-Cloudora-Wrapped-Fek").orEmpty()
-                    val kVer = resp.header("X-Cloudora-Key-Version")?.toIntOrNull() ?: 1
-                    val vkVer = resp.header("X-Cloudora-Vault-Key-Version")?.toIntOrNull() ?: kVer
-                    val vId = resp.header("X-Cloudora-Vault-Id").orEmpty()
-                    val wrapNonce = resp.header("X-Cloudora-Key-Wrap-Nonce").orEmpty()
-                    val fek = com.cloudora.client.crypto.E2eeCrypto.resolveEntryFek(wFek, fId, kVer, e2eeHdr, vId, wrapNonce, vkVer)
-                    try {
-                        val out = java.io.ByteArrayOutputStream()
-                        val maxChunk = com.cloudora.client.crypto.E2eeCrypto.V2_CIPHER_CHUNK_SIZE
-                        var off = 0
-                        var idx = 0
-                        while (off < rawBytes.size) {
-                            val end = minOf(rawBytes.size, off + maxChunk)
-                            val pt = com.cloudora.client.crypto.E2eeCrypto.decryptV2Chunk(
-                                fek, fId, kVer, idx, rawBytes.copyOfRange(off, end)
-                            )
-                            out.write(pt)
-                            off = end
-                            idx++
-                        }
-                        out.toByteArray()
-                    } finally {
-                        fek.fill(0)
-                    }
-                } else if (e2eeHdr == "e2ee-v1" || e2eeHdr == "e2ee-v3") {
-                    val fId = resp.header("X-Cloudora-File-Id").orEmpty().ifBlank { entryId }
-                    val wFek = resp.header("X-Cloudora-Wrapped-Fek").orEmpty()
-                    val sHdr = resp.header("X-Cloudora-Stream-Header").orEmpty()
-                    val kVer = resp.header("X-Cloudora-Key-Version")?.toIntOrNull() ?: 1
-                    val vkVer = resp.header("X-Cloudora-Vault-Key-Version")?.toIntOrNull() ?: kVer
-                    val vId = resp.header("X-Cloudora-Vault-Id").orEmpty()
-                    val wrapNonce = resp.header("X-Cloudora-Key-Wrap-Nonce").orEmpty()
-                    val fek = com.cloudora.client.crypto.E2eeCrypto.resolveEntryFek(wFek, fId, kVer, e2eeHdr, vId, wrapNonce, vkVer)
-                    try {
-                        com.cloudora.client.crypto.E2eeCrypto.decryptFileBytesWithFek(
-                            fek = fek,
-                            streamHeaderB64 = sHdr,
-                            fileId = fId,
-                            keyVersion = kVer,
-                            cipherBytes = rawBytes,
-                        )
-                    } finally {
-                        fek.fill(0)
-                    }
-                } else {
-                    rawBytes
-                }
+                val kVer = resp.header("X-Cloudora-Key-Version")?.toIntOrNull() ?: 1
+                decryptFetchedE2eeBytes(
+                    rawBytes = rawBytes,
+                    e2eeVer = e2eeHdr,
+                    fId = resp.header("X-Cloudora-File-Id").orEmpty().ifBlank { entryId },
+                    wFek = resp.header("X-Cloudora-Wrapped-Fek").orEmpty(),
+                    sHdr = resp.header("X-Cloudora-Stream-Header").orEmpty(),
+                    kVer = kVer,
+                    vId = resp.header("X-Cloudora-Vault-Id").orEmpty(),
+                    wrapNonce = resp.header("X-Cloudora-Key-Wrap-Nonce").orEmpty(),
+                    vkVer = resp.header("X-Cloudora-Vault-Key-Version")?.toIntOrNull() ?: kVer,
+                )
             }
         }
     }
@@ -996,6 +1174,8 @@ object CloudApiClient {
             if (resolvedMode == "gdrive_direct") {
                 directDownloadUrl = resolvedPlan?.optString("downloadUrl", "").orEmpty()
                 directBearerToken = resolvedPlan?.optString("accessToken", "").orEmpty()
+            } else if (resolvedMode == "s3_direct") {
+                directDownloadUrl = resolvedPlan?.optString("downloadUrl", "").orEmpty()
             } else if (resolvedMode == "agent_online" && resolvedPlan?.optBoolean("canStageToDrive", false) == true) {
                 val stageInitReq = Request.Builder()
                     .url("$base/api/transfers/on-demand-stage")
@@ -1039,11 +1219,13 @@ object CloudApiClient {
                 }
             }
 
-            if (directDownloadUrl.isNotBlank() && directBearerToken.isNotBlank() && resolvedPlan != null) {
+            if (directDownloadUrl.isNotBlank() && (resolvedMode == "s3_direct" || directBearerToken.isNotBlank()) && resolvedPlan != null) {
                 return runCatching {
                     val dReq = Request.Builder()
                         .url(directDownloadUrl)
-                        .header("Authorization", "Bearer $directBearerToken")
+                        .apply {
+                            if (directBearerToken.isNotBlank()) header("Authorization", "Bearer $directBearerToken")
+                        }
                         .get()
                         .build()
                     streamHttp.newCall(dReq).execute().use { resp ->
@@ -1395,60 +1577,18 @@ object CloudApiClient {
                         addAll(headChunks)
                         tailChunk?.let { add(it) }
                     }
-                    val htBaos = java.io.ByteArrayOutputStream()
-                    val dos = java.io.DataOutputStream(htBaos)
-                    dos.writeInt(items.size)
-                    for ((idx, bytes) in items) {
-                        dos.writeInt(idx)
-                        dos.writeInt(bytes.size)
-                        dos.write(bytes)
-                    }
-                    dos.flush()
-                    val htBytes = htBaos.toByteArray()
-                    val htInitReq = Request.Builder()
-                        .url("$base/api/transfers/b2/headtail-init")
-                        .header("Cookie", cookie)
-                        .post(
-                            JSONObject().apply {
-                                put("deviceId", deviceId)
-                                put("volumeKey", cleanVolume)
-                                put("fileId", fileId)
-                                put("headTailSize", htBytes.size)
-                            }.toString().toRequestBody("application/json".toMediaType())
-                        )
-                        .build()
-                    val (headKey, headPutUrl) = http.newCall(htInitReq).execute().use { resp ->
-                        val j = JSONObject(resp.body?.string() ?: "{}")
-                        if (!resp.isSuccessful) throw IllegalStateException(j.optString("error", "HeadTail init failed"))
-                        j.getString("headKey") to j.optString("uploadUrl", "")
-                    }
-                    if (headPutUrl.isNotBlank()) {
-                        val putHtReq = Request.Builder()
-                            .url(headPutUrl)
-                            .put(htBytes.toRequestBody("application/octet-stream".toMediaType()))
-                            .build()
-                        streamHttp.newCall(putHtReq).execute().use { resp ->
-                            if (!resp.isSuccessful) throw IllegalStateException("HeadTail PUT failed (${resp.code})")
-                        }
-                        val htCompReq = Request.Builder()
-                            .url("$base/api/transfers/b2/headtail-complete")
-                            .header("Cookie", cookie)
-                            .post(
-                                JSONObject().apply {
-                                    put("deviceId", deviceId)
-                                    put("volumeKey", cleanVolume)
-                                    put("fileId", fileId)
-                                    put("headKey", headKey)
-                                    put("headSize", htBytes.size)
-                                    put("headChunkCount", headChunks.size)
-                                    put("tailChunkIndex", tailChunk?.first ?: -1)
-                                    put("isPreview", false)
-                                    put("isPartialPreview", false)
-                                }.toString().toRequestBody("application/json".toMediaType())
-                            )
-                            .build()
-                        http.newCall(htCompReq).execute().close()
-                    }
+                    uploadVideoHeadTailBundle(
+                        base = base,
+                        cookie = cookie,
+                        deviceId = deviceId,
+                        volumeKey = cleanVolume,
+                        fileId = fileId,
+                        items = items,
+                        headChunkCount = headChunks.size,
+                        tailChunkIndex = tailChunk?.first ?: -1,
+                        isPreview = false,
+                        isPartialPreview = false,
+                    )
                 }
             }
             onProgress(resolvedTotalSize, resolvedTotalSize)
@@ -1461,17 +1601,20 @@ object CloudApiClient {
             return UploadOutcome(resumedFromBytes = 0L, sha256 = fileSha256)
         }
 
-        // Option 2: Zero-Render Online Uploads — stage directly Client -> GDrive/Tigris/DBByte -> Online Agent
-        val zeroRenderOnline = runCatching {
+        // Option 2: Zero-Render Online Uploads OR any enabled Cloud LRU role -> upload to Cloud first
+        val useCloudStage = runCatching {
             val uReq = Request.Builder().url("$base/api/delivery/usage").header("Cookie", cookie).get().build()
             http.newCall(uReq).execute().use { resp ->
                 if (!resp.isSuccessful) true
-                else JSONObject(resp.body?.string() ?: "{}")
-                    .optJSONObject("routing")
-                    ?.optBoolean("zeroRenderOnlineUploads", true) ?: true
+                else {
+                    val rt = JSONObject(resp.body?.string() ?: "{}").optJSONObject("routing")
+                    val zeroRender = rt?.optBoolean("zeroRenderOnlineUploads", true) ?: true
+                    val hasLru = rt?.optBoolean("hasLruCacheProvider", false) ?: false
+                    zeroRender || hasLru
+                }
             }
         }.getOrDefault(true)
-        if (zeroRenderOnline) {
+        if (useCloudStage) {
             val directOk = runCatching { tryStageViaCloud(onlineFallback = true) }.getOrDefault(false)
             if (directOk) {
                 fek.fill(0)
@@ -1670,61 +1813,18 @@ object CloudApiClient {
                     } finally {
                         runCatching { previewTmp.delete() }
                     }
-                    val htBaos = java.io.ByteArrayOutputStream()
-                    val dos = java.io.DataOutputStream(htBaos)
-                    dos.writeInt(items.size)
-                    for ((idx, bytes) in items) {
-                        dos.writeInt(idx)
-                        dos.writeInt(bytes.size)
-                        dos.write(bytes)
-                    }
-                    dos.flush()
-                    val htBytes = htBaos.toByteArray()
-
-                    val htInitReq = Request.Builder()
-                        .url("$base/api/transfers/b2/headtail-init")
-                        .header("Cookie", cookie)
-                        .post(
-                            JSONObject().apply {
-                                put("deviceId", deviceId)
-                                put("volumeKey", cleanVolume)
-                                put("fileId", fileId)
-                                put("headTailSize", htBytes.size)
-                            }.toString().toRequestBody("application/json".toMediaType())
-                        )
-                        .build()
-                    val (headKey, headPutUrl) = http.newCall(htInitReq).execute().use { resp ->
-                        val j = JSONObject(resp.body?.string() ?: "{}")
-                        if (!resp.isSuccessful) throw IllegalStateException(j.optString("error", "HeadTail init failed"))
-                        j.getString("headKey") to j.optString("uploadUrl", "")
-                    }
-                    if (headPutUrl.isNotBlank()) {
-                        val putHtReq = Request.Builder()
-                            .url(headPutUrl)
-                            .put(htBytes.toRequestBody("application/octet-stream".toMediaType()))
-                            .build()
-                        streamHttp.newCall(putHtReq).execute().use { resp ->
-                            if (!resp.isSuccessful) throw IllegalStateException("HeadTail PUT failed (${resp.code})")
-                        }
-                        val htCompReq = Request.Builder()
-                            .url("$base/api/transfers/b2/headtail-complete")
-                            .header("Cookie", cookie)
-                            .post(
-                                JSONObject().apply {
-                                    put("deviceId", deviceId)
-                                    put("volumeKey", cleanVolume)
-                                    put("fileId", fileId)
-                                    put("headKey", headKey)
-                                    put("headSize", htBytes.size)
-                                    put("headChunkCount", if (uploadIsPreview) previewChunkCount else headChunks.size)
-                                    put("tailChunkIndex", if (uploadIsPreview) -1 else (tailChunk?.first ?: -1))
-                                    put("isPreview", uploadIsPreview)
-                                    put("isPartialPreview", uploadIsPreview && isPartialPreview)
-                                }.toString().toRequestBody("application/json".toMediaType())
-                            )
-                            .build()
-                        http.newCall(htCompReq).execute().close()
-                    }
+                    uploadVideoHeadTailBundle(
+                        base = base,
+                        cookie = cookie,
+                        deviceId = deviceId,
+                        volumeKey = cleanVolume,
+                        fileId = fileId,
+                        items = items,
+                        headChunkCount = if (uploadIsPreview) previewChunkCount else headChunks.size,
+                        tailChunkIndex = if (uploadIsPreview) -1 else (tailChunk?.first ?: -1),
+                        isPreview = uploadIsPreview,
+                        isPartialPreview = uploadIsPreview && isPartialPreview,
+                    )
                 }
             }
 

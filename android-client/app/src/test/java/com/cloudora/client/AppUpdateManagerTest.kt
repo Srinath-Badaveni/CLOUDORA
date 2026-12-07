@@ -150,4 +150,57 @@ class AppUpdateManagerTest {
         assertFalse(File(tempDir, "cloudora-client-v3.apk").exists())
         assertFalse(File(tempDir, "cloudora-client-v3.apk.part").exists())
     }
+
+    @Test
+    fun fetchLatestRelease_picksHighestVersionEvenWhenGithubListsV100AfterV99() {
+        val apkBytes = "v102-apk-bytes".toByteArray()
+        val sha = sha256Hex(apkBytes)
+        val baseUrl = server.url("/").toString().trimEnd('/')
+
+        val releasesJson = """
+            [
+              {
+                "tag_name": "client-v1.0.99",
+                "draft": false,
+                "prerelease": false,
+                "body": "### Cloudora Client v1.0.99 (versionCode: 100)\n\nOlder release",
+                "assets": [
+                  { "name": "cloudora-client-release.apk", "size": 100, "browser_download_url": "$baseUrl/old.apk" }
+                ]
+              },
+              {
+                "tag_name": "client-v1.0.102",
+                "draft": false,
+                "prerelease": false,
+                "body": "### Cloudora Client v1.0.102 (versionCode: 103)\n\nLatest release",
+                "assets": [
+                  { "name": "cloudora-client-release.apk", "size": ${apkBytes.size}, "browser_download_url": "$baseUrl/latest.apk" },
+                  { "name": "update-metadata.json", "size": 140, "browser_download_url": "$baseUrl/meta-102.json" }
+                ]
+              }
+            ]
+        """.trimIndent()
+
+        val metaJson = """
+            {
+              "versionCode": 103,
+              "versionName": "1.0.102",
+              "mandatory": false,
+              "releaseNotes": "Latest release",
+              "sha256": "$sha"
+            }
+        """.trimIndent()
+
+        server.enqueue(MockResponse().setResponseCode(200).setBody(releasesJson))
+        server.enqueue(MockResponse().setResponseCode(200).setBody(metaJson))
+
+        val engine = AppUpdateEngine(
+            UpdateConfig("Srinath-Badaveni", "CLOUDORA", "client-v", "cloudora-client", baseUrl)
+        )
+        val res = engine.fetchLatestRelease(installedVersionCode = 100)
+        assertTrue(res is UpdateCheckResult.UpdateAvailable)
+        val release = (res as UpdateCheckResult.UpdateAvailable).release
+        assertEquals(103, release.versionCode)
+        assertEquals("1.0.102", release.versionName)
+    }
 }

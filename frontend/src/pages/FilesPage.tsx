@@ -159,33 +159,54 @@ export const FilesPage: React.FC<Props> = ({
     async (
       entry: FileEntry,
       overrideWrappedFek?: string,
-      overrideKeyVer?: number
+      overrideKeyVer?: number,
+      overrideMeta?: {
+        vaultId?: string;
+        keyWrapNonce?: string;
+        vaultKeyVersion?: number;
+        encryptionVersion?: string;
+      }
     ): Promise<Uint8Array> => {
       const wFek = overrideWrappedFek || entry.wrappedFek;
       const kVer = overrideKeyVer || entry.keyVersion || 1;
+      const effVaultId = overrideMeta?.vaultId || entry.vaultId;
+      const effWrapNonce = overrideMeta?.keyWrapNonce || entry.keyWrapNonce;
+      const effVkVer = overrideMeta?.vaultKeyVersion || entry.vaultKeyVersion || kVer;
+      const effEncVer = overrideMeta?.encryptionVersion || entry.encryptionVersion || E2EE_VERSION_V3;
       if (!entry.entryId || !wFek) {
         throw new Error('Missing wrapped FEK envelope');
       }
-      if (entry.vaultId && entry.keyWrapNonce && userId) {
-        const vkVer = entry.vaultKeyVersion || kVer;
-        const vk = getVaultKeyById(entry.vaultId, vkVer);
-        if (!vk) {
-          throw new Error(`Vault key missing for compartment ${entry.vaultId} v${vkVer}`);
+      if (effVaultId && effWrapNonce && userId) {
+        const primaryFmt = effEncVer;
+        const altFmt = primaryFmt === E2EE_VERSION_V2 ? E2EE_VERSION_V3 : E2EE_VERSION_V2;
+        const verCandidates = Array.from(new Set([effVkVer, kVer]));
+        let lastErr: unknown = null;
+        for (const vTry of verCandidates) {
+          const vk = getVaultKeyById(effVaultId, vTry);
+          if (!vk) continue;
+          try {
+            for (const fmtTry of [primaryFmt, altFmt]) {
+              try {
+                return await unwrapFekWithVaultKey({
+                  vaultKey: vk,
+                  wrappedFileKey: wFek,
+                  keyWrapNonce: effWrapNonce,
+                  userId,
+                  vaultId: effVaultId,
+                  fileId: entry.entryId,
+                  keyVersion: vTry,
+                  encryptionVersion: fmtTry,
+                });
+              } catch (e) {
+                lastErr = e;
+              }
+            }
+          } finally {
+            zeroizeBytes(vk);
+          }
         }
-        try {
-          return await unwrapFekWithVaultKey({
-            vaultKey: vk,
-            wrappedFileKey: wFek,
-            keyWrapNonce: entry.keyWrapNonce,
-            userId,
-            vaultId: entry.vaultId,
-            fileId: entry.entryId,
-            keyVersion: vkVer,
-            encryptionVersion: entry.encryptionVersion || E2EE_VERSION_V3,
-          });
-        } finally {
-          zeroizeBytes(vk);
-        }
+        if (lastErr) throw lastErr instanceof Error ? lastErr : new Error('Key unwrap AEAD authentication failed');
+        throw new Error(`Vault key missing for compartment ${effVaultId} v${effVkVer}`);
       }
       if (!vrk) throw new Error('Vault locked or missing legacy VRK');
       return unwrapFileKey(vrk, wFek, entry.entryId, kVer);
@@ -542,7 +563,7 @@ export const FilesPage: React.FC<Props> = ({
               while (pOff < file.size) {
                 const pEnd = Math.min(file.size, pOff + V2_PLAIN_CHUNK_SIZE);
                 const pPlain = new Uint8Array(await file.slice(pOff, pEnd).arrayBuffer());
-                const pCt = await encryptV2Chunk(fKey, `prev_${fId}`, keyVersion, pIdx, pPlain);
+                const pCt = await encryptV2Chunk(fKey, `prev_${fId}`, effectiveKeyVersion, pIdx, pPlain);
                 prevList.push({ index: pIdx, bytes: pCt });
                 pOff = pEnd;
                 pIdx += 1;
@@ -1379,6 +1400,14 @@ export const FilesPage: React.FC<Props> = ({
         mode: string;
         downloadUrl?: string;
         accessToken?: string;
+        encryptionVersion?: string;
+        wrappedFek?: string;
+        keyVersion?: number;
+        vaultKeyVersion?: number;
+        keyWrapNonce?: string;
+        vaultId?: string;
+        frameSize?: number;
+        streamHeader?: string;
       }>('/api/transfers/resolve-source', {
         method: 'POST',
         body: JSON.stringify({ deviceId, volumeKey, fileId: entry.entryId }),
@@ -1394,19 +1423,32 @@ export const FilesPage: React.FC<Props> = ({
         }
       }
       if (directCloudCipher) {
-        if (!entry.wrappedFek) throw new Error('Missing wrapped FEK for e2ee-v2 file');
-        const keyVer = entry.keyVersion || 1;
-        const fek = await unwrapEntryFek(entry);
+        const effWrappedFek = cloudPlan?.wrappedFek || entry.wrappedFek;
+        if (!effWrappedFek) throw new Error('Missing wrapped FEK for e2ee video');
+        const keyVer = cloudPlan?.keyVersion || entry.keyVersion || 1;
+        const effEncVer = cloudPlan?.encryptionVersion || entry.encryptionVersion || E2EE_VERSION_V2;
+        const fek = await unwrapEntryFek(entry, effWrappedFek, keyVer, {
+          vaultId: cloudPlan?.vaultId,
+          keyWrapNonce: cloudPlan?.keyWrapNonce,
+          vaultKeyVersion: cloudPlan?.vaultKeyVersion,
+          encryptionVersion: effEncVer,
+        });
         const parts: BlobPart[] = [];
         try {
-          let off = 0;
-          let idx = 0;
-          while (off < directCloudCipher.length) {
-            const end = Math.min(directCloudCipher.length, off + V2_CIPHER_CHUNK_SIZE);
-            const pt = await decryptV2Chunk(fek, entry.entryId, keyVer, idx, directCloudCipher.subarray(off, end));
-            parts.push(new Uint8Array(pt));
-            off = end;
-            idx += 1;
+          if (effEncVer === E2EE_VERSION_V3 && (cloudPlan?.streamHeader || entry.streamHeader)) {
+            const framePlain = cloudPlan?.frameSize || entry.frameSize || PLAIN_CHUNK_SIZE;
+            const stream = await createDecryptStream(fek, cloudPlan?.streamHeader || entry.streamHeader || '', entry.entryId, keyVer);
+            const maxC = framePlain + SECRETSTREAM_ABYTES;
+            for (let off = 0, idx = 0; off < directCloudCipher.length; off += maxC, idx++) {
+              const { plaintext } = stream.decryptChunk(directCloudCipher.subarray(off, Math.min(directCloudCipher.length, off + maxC)), idx);
+              parts.push(new Uint8Array(plaintext));
+            }
+          } else {
+            const v2Max = (cloudPlan?.frameSize || entry.frameSize || V2_PLAIN_CHUNK_SIZE) + V2_OVERHEAD_BYTES;
+            for (let off = 0, idx = 0; off < directCloudCipher.length; off += v2Max, idx++) {
+              const pt = await decryptV2Chunk(fek, entry.entryId, keyVer, idx, directCloudCipher.subarray(off, Math.min(directCloudCipher.length, off + v2Max)));
+              parts.push(new Uint8Array(pt));
+            }
           }
           return { blob: new Blob(parts, { type: mime }), isPartialPreview: false };
         } finally {
@@ -1459,7 +1501,11 @@ export const FilesPage: React.FC<Props> = ({
       }
 
       const plan = (await planResp.json()) as {
+        encryptionVersion?: string;
         keyVersion?: number;
+        vaultKeyVersion?: number;
+        vaultId?: string;
+        keyWrapNonce?: string;
         wrappedFek: string;
         totalChunks: number;
         isPreview?: boolean;
@@ -1473,7 +1519,12 @@ export const FilesPage: React.FC<Props> = ({
       };
 
       const keyVer = plan.keyVersion || entry.keyVersion || 1;
-      const fek = await unwrapEntryFek(entry, plan.wrappedFek, keyVer);
+      const fek = await unwrapEntryFek(entry, plan.wrappedFek, keyVer, {
+        vaultId: plan.vaultId,
+        keyWrapNonce: plan.keyWrapNonce,
+        vaultKeyVersion: plan.vaultKeyVersion,
+        encryptionVersion: plan.encryptionVersion,
+      });
       const isPreview = Boolean(plan.isPreview);
       const isPartialPreview = Boolean(isPreview && plan.isPartialPreview);
       const htFileId = isPreview ? `prev_${entry.entryId}` : entry.entryId;

@@ -703,7 +703,7 @@ object CloudApiClient {
         quality: String = "standard",
     ): JSONObject {
         val base = serverUrl.trim().trimEnd('/')
-        val url = "$base/api/transfers/b2/stream-plan?deviceId=${enc(deviceId)}&volumeKey=${enc(volumeKey)}&fileId=${enc(fileId)}&quality=${enc(quality)}"
+        val url = "$base/api/transfers/video-cache/stream-plan?deviceId=${enc(deviceId)}&volumeKey=${enc(volumeKey)}&fileId=${enc(fileId)}&quality=${enc(quality)}"
         val req = Request.Builder().url(url).header("Cookie", cookie).get().build()
         return http.newCall(req).execute().use { resp ->
             val raw = resp.body?.string() ?: "{}"
@@ -727,7 +727,7 @@ object CloudApiClient {
             put("fileId", fileId)
         }
         val req = Request.Builder()
-            .url("$base/api/transfers/b2/stage-done")
+            .url("$base/api/transfers/video-cache/stage-done")
             .header("Cookie", cookie)
             .post(payload.toString().toRequestBody("application/json".toMediaType()))
             .build()
@@ -1050,19 +1050,52 @@ object CloudApiClient {
         quality: String = "original",
     ): Result<Long> {
         if (encryptionVersion == "e2ee-v2" && entryId.isNotBlank() && inferCategory(path) == "video") {
-            val b2Plan = runCatching {
-                fetchB2StreamPlan(serverUrl, cookie, deviceId, volumeKey, entryId, quality)
+            val directCloudPlan = runCatching {
+                val base = serverUrl.trim().trimEnd('/')
+                val resReq = Request.Builder()
+                    .url("$base/api/transfers/resolve-source")
+                    .header("Cookie", cookie)
+                    .post(
+                        JSONObject().apply {
+                            put("deviceId", deviceId)
+                            put("volumeKey", volumeKey)
+                            put("fileId", entryId)
+                        }.toString().toRequestBody("application/json".toMediaType())
+                    )
+                    .build()
+                http.newCall(resReq).execute().use { r ->
+                    if (r.isSuccessful) JSONObject(r.body?.string() ?: "{}") else null
+                }
             }.getOrNull()
-            if (b2Plan != null) {
+            val dcMode = directCloudPlan?.optString("mode", "").orEmpty()
+            val b2Plan = if (dcMode == "gdrive_direct" || dcMode == "s3_direct") {
+                null
+            } else {
+                runCatching {
+                    fetchB2StreamPlan(serverUrl, cookie, deviceId, volumeKey, entryId, quality)
+                }.getOrNull()
+            }
+            if (b2Plan != null && b2Plan.optString("stageStatus") != "direct_agent_fallback") {
                 return runCatching {
-                    val vrk = com.cloudora.client.crypto.E2eeCrypto.activeVrk
-                        ?: throw IllegalStateException("E2EE Vault locked: unlock your vault to download")
                     val plan = b2Plan
                 val kVer = plan.optInt("keyVersion", 1)
+                val vkVer = plan.optInt("vaultKeyVersion", kVer)
+                val vId = plan.optString("vaultId", "")
+                val wrapNonce = plan.optString("keyWrapNonce", "")
+                val encVer = plan.optString("encryptionVersion", com.cloudora.client.crypto.E2eeCrypto.E2EE_VERSION_V2)
                 val isPreview = plan.optBoolean("isPreview", false)
                 val htFileId = if (isPreview) "prev_$entryId" else entryId
-                val fek = com.cloudora.client.crypto.E2eeCrypto.unwrapFekBytes(vrk, plan.getString("wrappedFek"), entryId, kVer)
+                val fek = com.cloudora.client.crypto.E2eeCrypto.resolveEntryFek(
+                    wrappedFekB64 = plan.getString("wrappedFek"),
+                    fileId = entryId,
+                    keyVersion = kVer,
+                    encryptionVersion = encVer,
+                    vaultId = vId,
+                    keyWrapNonce = wrapNonce,
+                    vaultKeyVersion = vkVer,
+                )
                 val headTailUrl = plan.optString("headTailUrl", "")
+                val headAccessToken = plan.optString("headAccessToken", "")
                 val stageUrl = plan.optString("stageUrl", "")
                 val stageStatus = plan.optString("stageStatus", "not_needed")
                 val stageStart = plan.optInt("stageStartChunk", 0).coerceAtLeast(0)
@@ -1071,9 +1104,13 @@ object CloudApiClient {
                 try {
                     val headMap = HashMap<Int, ByteArray>()
                     if (headTailUrl.isNotBlank()) {
-                        val htReq = Request.Builder().url(headTailUrl).get().build()
+                        val htReq = Request.Builder()
+                            .url(headTailUrl)
+                            .apply { if (headAccessToken.isNotBlank()) header("Authorization", "Bearer $headAccessToken") }
+                            .get()
+                            .build()
                         streamHttp.newCall(htReq).execute().use { resp ->
-                            if (!resp.isSuccessful) throw IllegalStateException("B2 Head+Tail failed (${resp.code})")
+                            if (!resp.isSuccessful) throw IllegalStateException("Video Head+Tail failed (${resp.code})")
                             val dis = java.io.DataInputStream(resp.body!!.byteStream())
                             val count = dis.readInt()
                             for (i in 0 until count) {
@@ -1557,6 +1594,7 @@ object CloudApiClient {
                 cipherBytes = cipherBytesAll,
                 idempotencyKey = "$deviceId:$cleanVolume:$relPath:$resolvedTotalSize",
                 vaultId = effectiveVaultId,
+                vaultKeyVersion = vaultKeyVerForFile,
                 keyWrapNonce = keyWrapNonce,
                 frameSize = stagePlainChunk,
                 integrityHash = fileSha256,
@@ -2180,6 +2218,7 @@ object CloudApiClient {
         cipherBytes: ByteArray,
         idempotencyKey: String = "",
         vaultId: String = "",
+        vaultKeyVersion: Int = keyVersion,
         keyWrapNonce: String = "",
         frameSize: Int = 0,
         integrityHash: String = "",
@@ -2195,6 +2234,7 @@ object CloudApiClient {
             if (idempotencyKey.isNotBlank()) put("idempotencyKey", idempotencyKey)
             put("encryptionVersion", encryptionVersion)
             put("keyVersion", keyVersion)
+            put("vaultKeyVersion", vaultKeyVersion)
             put("wrappedFek", wrappedFek)
             put("streamHeader", streamHeader)
             put("encryptedMeta", encryptedMeta)

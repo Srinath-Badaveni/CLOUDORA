@@ -745,17 +745,23 @@ router.get('/e2ee-meta', requireAuth, async (req, res) => {
   let wrappedFek = '';
   let streamHeader = '';
   let keyVersion = 1;
+  let vaultKeyVersion = 1;
+  let vaultId = '';
+  let keyWrapNonce = '';
 
   if (fileId) {
     const cacheCol = await col('file_metadata_cache');
     const cached = await cacheCol.findOne({ id: `${deviceId}:${volumeKey}:${fileId}` });
     if (cached) {
       storagePath = cached.relative_path || `.cloudora-vault/${fileId}.clde`;
-      if (cached.encryption_version === 'e2ee-v1') {
-        encryptionVersion = 'e2ee-v1';
+      if (['e2ee-v1', 'e2ee-v2', 'e2ee-v3'].includes(cached.encryption_version)) {
+        encryptionVersion = cached.encryption_version;
         wrappedFek = cached.wrapped_fek || '';
         streamHeader = cached.stream_header || '';
         keyVersion = cached.key_version || 1;
+        vaultKeyVersion = Number(cached.vault_key_version || cached.key_version || 1);
+        vaultId = cached.vault_id || '';
+        keyWrapNonce = cached.key_wrap_nonce || '';
       }
     } else if (!storagePath) {
       storagePath = `.cloudora-vault/${fileId}.clde`;
@@ -769,6 +775,9 @@ router.get('/e2ee-meta', requireAuth, async (req, res) => {
     wrappedFek,
     streamHeader,
     keyVersion,
+    vaultKeyVersion,
+    vaultId,
+    keyWrapNonce,
     agentBoxPub: getDeviceAgentPubKey(deviceId),
   });
 });
@@ -1754,7 +1763,18 @@ async function handleStreamPlan(req, res) {
       const b2Cfg = vcCfg.b2Fallback;
       stageUrl = presignB2Url({ method: 'GET', objectKey: cached.b2_object_key, expiresSec: 3600, overrideConfig: b2Cfg.overrideConfig });
       stageStatus = 'ready';
-    } else if (startChunk <= endChunk) {
+    } else if ((cached.cloud_cache_provider || cached.filebase_object_key) && (cached.cloud_cache_key || cached.filebase_object_key)) {
+      const lruProvName = cached.cloud_cache_provider || 'filebase';
+      const lruKey = cached.cloud_cache_key || cached.filebase_object_key;
+      const lruProv = await getEnabledProviderForUser(req.session.userId, lruProvName);
+      if (lruProv && lruProv.isConfigured()) {
+        stageUrl = await lruProv.presignDownload({ objectKey: lruKey, expiresSec: 3600 });
+        stageStartChunk = 0;
+        stageEndChunk = totalChunks - 1;
+        stageStatus = 'ready';
+      }
+    }
+    if (stageStatus === 'not_needed' && startChunk <= endChunk) {
       stageStartChunk = startChunk;
       stageEndChunk = endChunk;
 

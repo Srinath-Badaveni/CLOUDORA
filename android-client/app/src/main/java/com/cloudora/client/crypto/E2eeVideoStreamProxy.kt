@@ -2,7 +2,9 @@ package com.cloudora.client.crypto
 
 import com.cloudora.client.CloudApiClient
 import okhttp3.Call
+import okhttp3.MediaType.Companion.toMediaType
 import okhttp3.Request
+import okhttp3.RequestBody.Companion.toRequestBody
 import org.json.JSONObject
 import java.io.BufferedReader
 import java.io.DataInputStream
@@ -129,7 +131,104 @@ class E2eeVideoStreamProxy(
                 val encPath = URLEncoder.encode(path, "UTF-8")
                 val encEntryId = URLEncoder.encode(entryId, "UTF-8")
 
-                // Hybrid e2ee-v2 mode (videos only): Head+Tail (~5 MB) from B2 + middle chunks staged by Redmi Agent -> B2
+                // Tier 1: Play directly from Cloud LRU (Google Drive / S3 LRU) if present — zero device contact!
+                val isE2eeEntry = encryptionVersion in setOf("e2ee-v1", E2eeCrypto.E2EE_VERSION_V2, E2eeCrypto.E2EE_VERSION_V3) && entryId.isNotBlank()
+                if (isE2eeEntry) {
+                    val cloudPlan = runCatching {
+                        val resBody = JSONObject().apply {
+                            put("deviceId", deviceId)
+                            put("volumeKey", volumeKey.ifBlank { "internal" })
+                            put("fileId", entryId)
+                        }.toString().toRequestBody("application/json".toMediaType())
+                        val resReq = Request.Builder()
+                            .url("$base/api/transfers/resolve-source")
+                            .header("Cookie", cookie)
+                            .post(resBody)
+                            .build()
+                        CloudApiClient.http.newCall(resReq).execute().use { r ->
+                            if (r.isSuccessful) JSONObject(r.body?.string() ?: "{}") else null
+                        }
+                    }.getOrNull()
+                    val cMode = cloudPlan?.optString("mode", "").orEmpty()
+                    val cUrl = cloudPlan?.optString("downloadUrl", "").orEmpty()
+                    val cToken = cloudPlan?.optString("accessToken", "").orEmpty()
+                    if (cloudPlan != null && cUrl.isNotBlank() && (cMode == "s3_direct" || (cMode == "gdrive_direct" && cToken.isNotBlank()))) {
+                        val cEncVer = cloudPlan.optString("encryptionVersion", encryptionVersion)
+                        val cWrappedFek = cloudPlan.optString("wrappedFek", "")
+                        val cKeyVer = cloudPlan.optInt("keyVersion", 1)
+                        val cVkVer = cloudPlan.optInt("vaultKeyVersion", cKeyVer)
+                        val cVaultId = cloudPlan.optString("vaultId", "")
+                        val cWrapNonce = cloudPlan.optString("keyWrapNonce", "")
+                        val cStreamHdr = cloudPlan.optString("streamHeader", "")
+                        val cFrameSize = cloudPlan.optInt("frameSize", if (cEncVer == E2eeCrypto.E2EE_VERSION_V2) E2eeCrypto.V2_PLAIN_CHUNK_SIZE else E2eeCrypto.PLAIN_CHUNK_SIZE)
+                        val fek = E2eeCrypto.resolveEntryFek(cWrappedFek, entryId, cKeyVer, cEncVer, cVaultId, cWrapNonce, cVkVer)
+                        try {
+                            val dReq = Request.Builder()
+                                .url(cUrl)
+                                .apply { if (cToken.isNotBlank()) header("Authorization", "Bearer $cToken") }
+                                .build()
+                            val dCall = CloudApiClient.streamHttp.newCall(dReq)
+                            activeCall = dCall
+                            dCall.execute().use { resp ->
+                                if (!resp.isSuccessful) throw IllegalStateException("Cloud video download failed (${resp.code})")
+                                val body = resp.body ?: throw IllegalStateException("Empty cloud video response")
+                                FileOutputStream(file).use { fos ->
+                                    if (cEncVer == E2eeCrypto.E2EE_VERSION_V2) {
+                                        val buf = ByteArray(cFrameSize + E2eeCrypto.V2_OVERHEAD_BYTES)
+                                        var chunkIdx = 0
+                                        body.byteStream().use { input ->
+                                            while (!stopped.get()) {
+                                                var readTotal = 0
+                                                while (readTotal < buf.size && !stopped.get()) {
+                                                    val n = input.read(buf, readTotal, buf.size - readTotal)
+                                                    if (n < 0) break
+                                                    readTotal += n
+                                                }
+                                                if (readTotal <= 0 || stopped.get()) break
+                                                val plain = E2eeCrypto.decryptV2Chunk(fek, entryId, cKeyVer, chunkIdx, buf.copyOf(readTotal))
+                                                fos.write(plain)
+                                                fos.flush()
+                                                writtenBytes.addAndGet(plain.size.toLong())
+                                                synchronized(dataLock) { dataLock.notifyAll() }
+                                                chunkIdx++
+                                            }
+                                        }
+                                    } else {
+                                        val decStream = E2eeCrypto.DecryptStream.fromFek(fek, cStreamHdr, entryId, cKeyVer)
+                                        val buf = ByteArray(cFrameSize + com.goterl.lazysodium.interfaces.SecretStream.ABYTES)
+                                        var chunkIdx = 0
+                                        body.byteStream().use { input ->
+                                            while (!stopped.get()) {
+                                                var readTotal = 0
+                                                while (readTotal < buf.size && !stopped.get()) {
+                                                    val n = input.read(buf, readTotal, buf.size - readTotal)
+                                                    if (n < 0) break
+                                                    readTotal += n
+                                                }
+                                                if (readTotal <= 0 || stopped.get()) break
+                                                val plain = decStream.decryptChunk(buf, readTotal, chunkIdx)
+                                                fos.write(plain)
+                                                fos.flush()
+                                                writtenBytes.addAndGet(plain.size.toLong())
+                                                synchronized(dataLock) { dataLock.notifyAll() }
+                                                chunkIdx++
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                            if (!stopped.get() && upstreamError.get() == null && writtenBytes.get() > 0L) {
+                                totalPlainSize.set(writtenBytes.get())
+                                onCompletedCallback?.invoke(file)
+                            }
+                            return@thread
+                        } finally {
+                            fek.fill(0)
+                        }
+                    }
+                }
+
+                // Hybrid e2ee-v2 mode (videos only): Head+Tail from Video Cache + middle chunks staged dynamically
                 val extLower = path.substringAfterLast('.', "").lowercase()
                 val isVideoEntry = extLower in setOf("mp4", "mkv", "mov", "avi", "webm", "3gp", "m4v")
                 val planOrNull = if (isVideoEntry && encryptionVersion == E2eeCrypto.E2EE_VERSION_V2 && entryId.isNotBlank()) {
@@ -137,7 +236,7 @@ class E2eeVideoStreamProxy(
                         CloudApiClient.fetchB2StreamPlan(serverUrl, cookie, deviceId, volumeKey.ifBlank { "internal" }, entryId, quality = quality)
                     }.getOrNull()
                 } else null
-                if (planOrNull != null) {
+                if (planOrNull != null && planOrNull.optString("stageStatus") != "direct_agent_fallback") {
                     val plan = planOrNull
                     b2KeyVersion = plan.optInt("keyVersion", 1)
                     val b2VaultId = plan.optString("vaultId", "")
@@ -170,6 +269,7 @@ class E2eeVideoStreamProxy(
                     }
                     blockSize = plan.optInt("chunkPlainSize", E2eeCrypto.V2_PLAIN_CHUNK_SIZE)
                     val headTailUrl = plan.optString("headTailUrl", "")
+                    val headAccessToken = plan.optString("headAccessToken", "")
                     b2DownloadUrl = plan.optString("stageUrl", "")
                     val stageStatus = plan.optString("stageStatus", "not_needed")
                     b2StageStartChunk = plan.optInt("stageStartChunk", 0).coerceAtLeast(0)
@@ -182,10 +282,13 @@ class E2eeVideoStreamProxy(
                     b2Mode.set(true)
                     rangeMode.set(true)
 
-                    // 1. Fetch 360p preview or Head+Tail directly from B2 -> instant <1s startup
+                    // 1. Fetch 360p preview or Head+Tail directly from Video Cache (Drive or S3/B2) -> instant <1s startup
                     var headTailFailed = false
                     if (headTailUrl.isNotBlank()) {
-                        val htReq = Request.Builder().url(headTailUrl).build()
+                        val htReq = Request.Builder()
+                            .url(headTailUrl)
+                            .apply { if (headAccessToken.isNotBlank()) header("Authorization", "Bearer $headAccessToken") }
+                            .build()
                         val htCall = CloudApiClient.streamHttp.newCall(htReq)
                         activeCall = htCall
                         val htRes = runCatching {
@@ -275,6 +378,9 @@ class E2eeVideoStreamProxy(
                 var metaWrappedFek = ""
                 var metaStreamHeader = ""
                 var metaKeyVer = 1
+                var metaVaultKeyVer = 1
+                var metaVaultId = ""
+                var metaKeyWrapNonce = ""
 
                 metaCall.execute().use { resp ->
                     if (!resp.isSuccessful) {
@@ -290,6 +396,9 @@ class E2eeVideoStreamProxy(
                     metaWrappedFek = j.optString("wrappedFek", "")
                     metaStreamHeader = j.optString("streamHeader", "")
                     metaKeyVer = j.optInt("keyVersion", 1)
+                    metaVaultKeyVer = j.optInt("vaultKeyVersion", metaKeyVer)
+                    metaVaultId = j.optString("vaultId", "")
+                    metaKeyWrapNonce = j.optString("keyWrapNonce", "")
                 }
 
                 if (agentBoxPub.isNotBlank() && !stopped.get()) {
@@ -298,7 +407,15 @@ class E2eeVideoStreamProxy(
                     transitKey = tk
                     clientEphPubB64 = clientEph.publicKeyB64
                     if (metaEncVer == "e2ee-v1" && metaWrappedFek.isNotBlank()) {
-                        val fek = E2eeCrypto.resolveEntryFek(metaWrappedFek, resolvedFileId, metaKeyVer, metaEncVer)
+                        val fek = E2eeCrypto.resolveEntryFek(
+                            wrappedFekB64 = metaWrappedFek,
+                            fileId = resolvedFileId,
+                            keyVersion = metaKeyVer,
+                            encryptionVersion = metaEncVer,
+                            vaultId = metaVaultId,
+                            keyWrapNonce = metaKeyWrapNonce,
+                            vaultKeyVersion = metaVaultKeyVer,
+                        )
                         try {
                             sealedKeyB64 = E2eeCrypto.sealKeyPayloadForAgent(
                                 transitKey = tk,
@@ -529,7 +646,7 @@ class E2eeVideoStreamProxy(
         encPath: String,
         encEntryId: String,
     ) {
-        val remoteUrl = if (encryptionVersion == "e2ee-v1" && entryId.isNotBlank()) {
+        val remoteUrl = if (encryptionVersion in setOf("e2ee-v1", E2eeCrypto.E2EE_VERSION_V2, E2eeCrypto.E2EE_VERSION_V3) && entryId.isNotBlank()) {
             "$base/api/transfers/download?deviceId=$encDevice&volumeKey=$encVol&fileId=$encEntryId"
         } else {
             "$base/api/transfers/download?deviceId=$encDevice&volumeKey=$encVol&path=$encPath"

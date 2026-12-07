@@ -746,29 +746,27 @@ object E2eeCrypto {
             if (uid.isBlank()) throw IllegalStateException("Active user ID missing for v3 key unwrap")
             val primaryFmt = encryptionVersion.ifBlank { E2EE_VERSION_V3 }
             val fallbackFmt = if (primaryFmt == E2EE_VERSION_V3) E2EE_VERSION_V2 else E2EE_VERSION_V3
-            return try {
-                unwrapFekWithVaultKey(
-                    vaultKey = vEntry.first,
-                    wrappedFileKey = wrappedFekB64,
-                    keyWrapNonce = keyWrapNonce,
-                    userId = uid,
-                    vaultId = vaultId,
-                    fileId = fileId,
-                    keyVersion = vaultKeyVersion,
-                    encryptionVersion = primaryFmt,
-                )
-            } catch (_: Throwable) {
-                unwrapFekWithVaultKey(
-                    vaultKey = vEntry.first,
-                    wrappedFileKey = wrappedFekB64,
-                    keyWrapNonce = keyWrapNonce,
-                    userId = uid,
-                    vaultId = vaultId,
-                    fileId = fileId,
-                    keyVersion = vaultKeyVersion,
-                    encryptionVersion = fallbackFmt,
-                )
+            val verCandidates = listOf(vaultKeyVersion, keyVersion).distinct()
+            var lastErr: Throwable? = null
+            for (vTry in verCandidates) {
+                for (fmtTry in listOf(primaryFmt, fallbackFmt)) {
+                    try {
+                        return unwrapFekWithVaultKey(
+                            vaultKey = vEntry.first,
+                            wrappedFileKey = wrappedFekB64,
+                            keyWrapNonce = keyWrapNonce,
+                            userId = uid,
+                            vaultId = vaultId,
+                            fileId = fileId,
+                            keyVersion = vTry,
+                            encryptionVersion = fmtTry,
+                        )
+                    } catch (e: Throwable) {
+                        lastErr = e
+                    }
+                }
             }
+            throw lastErr ?: IllegalStateException("Key unwrap AEAD authentication failed")
         }
         val vrk = activeVrk
             ?: throw IllegalStateException("E2EE Vault locked: unlock your vault to access legacy files")

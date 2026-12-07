@@ -58,8 +58,13 @@ jobs:
       - name: Compute version metadata
         id: ver
         run: |
-          VC=$((${{ github.run_number }} + 1))
-          VN="1.0.${{ github.run_number }}"
+          RUN=${{ github.run_number }}
+          OFFSET=$(( RUN > 103 ? RUN - 103 : 0 ))
+          MAJOR=$(( 2 + OFFSET / 100 ))
+          MINOR=$(( (OFFSET % 100) / 10 ))
+          PATCH=$(( OFFSET % 10 ))
+          VC=$(( 1000 + RUN ))
+          VN="${MAJOR}.${MINOR}.${PATCH}"
           TAG="client-v${VN}"
           echo "version_code=${VC}" >> "$GITHUB_OUTPUT"
           echo "version_name=${VN}" >> "$GITHUB_OUTPUT"

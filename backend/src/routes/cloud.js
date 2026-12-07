@@ -213,6 +213,9 @@ router.patch('/providers/:provider', requireAuthOrAgentDevice, async (req, res) 
         return res.status(400).json({ error: `Invalid mode. Use: ${VALID_PROVIDER_MODES.join(', ')}` });
       }
       updateSet.mode = String(mode);
+      if (autoDeleteAfterAck === undefined) {
+        updateSet.auto_delete_after_ack = mode === 'staging' || mode === 'emergency';
+      }
       if (mode !== 'disabled' && enabled === undefined) {
         updateSet.enabled = true;
         updateSet.disconnected = false;

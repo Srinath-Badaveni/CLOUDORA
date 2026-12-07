@@ -582,7 +582,7 @@ export async function pickDriveAccountForWrite(
     if (purpose === 'important') return ['lru_cache', 'important_only', 'staging'].includes(acc.mode);
     if (purpose === 'cache') return acc.mode === 'lru_cache';
     if (purpose === 'staging') return ['staging', 'lru_cache'].includes(acc.mode);
-    if (purpose === 'scratch') return true;
+    if (purpose === 'scratch') return acc.mode !== 'emergency';
     return acc.mode !== 'emergency';
   });
 

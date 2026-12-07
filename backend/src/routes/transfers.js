@@ -13,7 +13,11 @@ import {
   mintDriveDownloadTicket,
   pickDriveAccountForWrite,
 } from '../services/storage/GoogleDrivePoolProvider.js';
-import { getProviderInstanceForUser } from '../services/storage/StorageProviderRouter.js';
+import {
+  getEnabledProviderForUser,
+  getProviderInstanceForUser,
+  getUserB2RuntimeConfig,
+} from '../services/storage/StorageProviderRouter.js';
 import { TigrisStorageProvider } from '../services/storage/TigrisStorageProvider.js';
 import { logAudit } from '../utils/audit.js';
 import {
@@ -248,8 +252,8 @@ router.post('/upload', requireAuth, async (req, res) => {
 
 export async function streamFromFilebaseCache({ res, userId, deviceId, volumeKey, fileId }) {
   if (!fileId) return false;
-  const fb = new FilebaseStorageProvider();
-  if (!fb.isConfigured()) return false;
+  const fb = await getEnabledProviderForUser(userId, 'filebase');
+  if (!fb) return false;
   const cacheCol = await col('file_metadata_cache');
   const fbDoc =
     (await cacheCol.findOne({
@@ -617,13 +621,6 @@ router.get('/download', requireAuth, async (req, res) => {
   }
 
   if (fileId) {
-    const getStagedProvider = (name) => {
-      if (name === 'tigris') return new TigrisStorageProvider();
-      if (name === 'dbbyte') return new DbbyteStorageProvider();
-      if (name === 'filebase') return new FilebaseStorageProvider();
-      if (name === 'b2_emergency') return new BackblazeB2EmergencyProvider();
-      return null;
-    };
     const jobsCol = await col('delivery_jobs');
     const stagedJob = await jobsCol.findOne({
       user_id: req.session.userId,
@@ -632,7 +629,7 @@ router.get('/download', requireAuth, async (req, res) => {
       status: { $in: ['STAGED', 'WAITING_FOR_AGENT', 'AGENT_CONNECTED', 'DELIVERING', 'FAILED_RETRYABLE'] },
     });
     if (stagedJob?.object_key) {
-      const provider = getStagedProvider(stagedJob.provider);
+      const provider = await getEnabledProviderForUser(req.session.userId, stagedJob.provider);
       if (provider && provider.isConfigured()) {
         try {
           const dlUrl = await provider.presignDownload({ objectKey: stagedJob.object_key, expiresSec: 600 });
@@ -1253,10 +1250,11 @@ async function getUserB2UsedBytes(userId) {
   );
 }
 
-async function evictOldestB2HeadTails(userId, bytesNeeded) {
+async function evictOldestB2HeadTails(userId, bytesNeeded, b2Cfg = null) {
+  const maxQuota = b2Cfg?.maxQuotaBytes || config.b2.maxQuotaBytes;
   const cacheCol = await col('file_metadata_cache');
   let used = await getUserB2UsedBytes(userId);
-  if (used + bytesNeeded <= config.b2.maxQuotaBytes) return used;
+  if (used + bytesNeeded <= maxQuota) return used;
 
   const candidates = await cacheCol
     .find({ user_id: userId, b2_head_key: { $exists: true, $ne: '' } })
@@ -1264,8 +1262,8 @@ async function evictOldestB2HeadTails(userId, bytesNeeded) {
     .toArray();
 
   for (const doc of candidates) {
-    if (used + bytesNeeded <= config.b2.maxQuotaBytes) break;
-    await deleteB2Object(doc.b2_head_key);
+    if (used + bytesNeeded <= maxQuota) break;
+    await deleteB2Object(doc.b2_head_key, b2Cfg?.overrideConfig || null);
     const freed = Number(doc.b2_head_size || 0);
     await cacheCol.updateOne(
       { id: doc.id },
@@ -1289,12 +1287,12 @@ async function evictOldestB2HeadTails(userId, bytesNeeded) {
 
 router.get('/b2/status', requireAuth, async (req, res) => {
   try {
-    const enabled = isB2Configured();
-    const usedBytes = enabled ? await getUserB2UsedBytes(req.session.userId) : 0;
+    const b2Cfg = await getUserB2RuntimeConfig(req.session.userId);
+    const usedBytes = b2Cfg.enabled ? await getUserB2UsedBytes(req.session.userId) : 0;
     return res.json({
-      enabled,
+      enabled: b2Cfg.enabled,
       usedBytes,
-      quotaBytes: config.b2.maxQuotaBytes,
+      quotaBytes: b2Cfg.maxQuotaBytes,
     });
   } catch (err) {
     return res.status(500).json({ error: err.message || 'Failed to read B2 status' });
@@ -1303,8 +1301,9 @@ router.get('/b2/status', requireAuth, async (req, res) => {
 
 router.post('/b2/upload-init', requireAuth, async (req, res) => {
   try {
-    if (!isB2Configured()) {
-      return res.status(503).json({ error: 'Backblaze B2 is not configured', code: 'B2_NOT_CONFIGURED' });
+    const b2Cfg = await getUserB2RuntimeConfig(req.session.userId);
+    if (!b2Cfg.enabled) {
+      return res.status(503).json({ error: 'Backblaze B2 is disabled or not configured', code: 'B2_NOT_CONFIGURED' });
     }
     const { deviceId, volumeKey = 'internal', fileId, totalSize = 0 } = req.body || {};
     if (!deviceId || !fileId) {
@@ -1316,19 +1315,24 @@ router.post('/b2/upload-init', requireAuth, async (req, res) => {
     if (own.status === 'revoked') return res.status(403).json({ error: 'Device revoked' });
 
     const incoming = Math.max(0, Number(totalSize) || 0);
-    const usedBytes = await evictOldestB2HeadTails(req.session.userId, incoming);
-    if (usedBytes + incoming > config.b2.maxQuotaBytes) {
+    const usedBytes = await evictOldestB2HeadTails(req.session.userId, incoming, b2Cfg);
+    if (usedBytes + incoming > b2Cfg.maxQuotaBytes) {
       return res.status(507).json({
         error: 'Cloud storage quota reached (9.5 GB free cap)',
         code: 'STORAGE_QUOTA_EXCEEDED',
         usedBytes,
-        quotaBytes: config.b2.maxQuotaBytes,
+        quotaBytes: b2Cfg.maxQuotaBytes,
       });
     }
 
     const cleanFileId = String(fileId).replace(/[^A-Za-z0-9_-]/g, '');
     const objectKey = `${req.session.userId}/${deviceId}/${cleanFileId}.clde2`;
-    const uploadUrl = presignB2Url({ method: 'PUT', objectKey, expiresSec: 1800 });
+    const uploadUrl = presignB2Url({
+      method: 'PUT',
+      objectKey,
+      expiresSec: 1800,
+      overrideConfig: b2Cfg.overrideConfig,
+    });
 
     return res.status(201).json({
       fileId: cleanFileId,
@@ -1336,7 +1340,7 @@ router.post('/b2/upload-init', requireAuth, async (req, res) => {
       uploadUrl,
       chunkSize: 1024 * 1024,
       usedBytes,
-      quotaBytes: config.b2.maxQuotaBytes,
+      quotaBytes: b2Cfg.maxQuotaBytes,
     });
   } catch (err) {
     return res.status(err.status || 500).json({ error: err.message || 'B2 upload init failed' });
@@ -1413,8 +1417,9 @@ router.post('/b2/upload-complete', requireAuth, async (req, res) => {
 
 router.get('/b2/download-url', requireAuth, async (req, res) => {
   try {
-    if (!isB2Configured()) {
-      return res.status(503).json({ error: 'Backblaze B2 is not configured', code: 'B2_NOT_CONFIGURED' });
+    const b2Cfg = await getUserB2RuntimeConfig(req.session.userId);
+    if (!b2Cfg.enabled) {
+      return res.status(503).json({ error: 'Backblaze B2 is disabled or not configured', code: 'B2_NOT_CONFIGURED' });
     }
     const deviceId = String(req.query.deviceId || '');
     const volumeKey = String(req.query.volumeKey || 'internal');
@@ -1441,6 +1446,7 @@ router.get('/b2/download-url', requireAuth, async (req, res) => {
       method: 'GET',
       objectKey: cached.b2_object_key,
       expiresSec: 3600,
+      overrideConfig: b2Cfg.overrideConfig,
     });
 
     return res.json({
@@ -1465,8 +1471,9 @@ router.get('/b2/download-url', requireAuth, async (req, res) => {
 // Hybrid Head+Tail cache init (stores only first ~4 chunks + last chunk in B2; full video stays on Agent)
 router.post('/b2/headtail-init', requireAuth, async (req, res) => {
   try {
-    if (!isB2Configured()) {
-      return res.status(503).json({ error: 'Backblaze B2 is not configured', code: 'B2_NOT_CONFIGURED' });
+    const b2Cfg = await getUserB2RuntimeConfig(req.session.userId);
+    if (!b2Cfg.enabled) {
+      return res.status(503).json({ error: 'Backblaze B2 is disabled or not configured', code: 'B2_NOT_CONFIGURED' });
     }
     const { deviceId, volumeKey = 'internal', fileId, headTailSize = 0 } = req.body || {};
     if (!deviceId || !fileId) {
@@ -1492,8 +1499,8 @@ router.post('/b2/headtail-init', requireAuth, async (req, res) => {
     }
 
     const incoming = Math.max(0, Number(headTailSize) || 0);
-    const used = await evictOldestB2HeadTails(req.session.userId, incoming);
-    if (used + incoming > config.b2.maxQuotaBytes) {
+    const used = await evictOldestB2HeadTails(req.session.userId, incoming, b2Cfg);
+    if (used + incoming > b2Cfg.maxQuotaBytes) {
       return res.status(507).json({
         error: 'B2 Head+Tail cache quota reached',
         code: 'STORAGE_QUOTA_EXCEEDED',
@@ -1501,7 +1508,12 @@ router.post('/b2/headtail-init', requireAuth, async (req, res) => {
     }
 
     const headKey = `${req.session.userId}/${deviceId}/${cleanFileId}.ht.clde2`;
-    const uploadUrl = presignB2Url({ method: 'PUT', objectKey: headKey, expiresSec: 900 });
+    const uploadUrl = presignB2Url({
+      method: 'PUT',
+      objectKey: headKey,
+      expiresSec: 900,
+      overrideConfig: b2Cfg.overrideConfig,
+    });
     return res.status(201).json({ alreadyExists: false, fileId: cleanFileId, headKey, uploadUrl });
   } catch (err) {
     return res.status(err.status || 500).json({ error: err.message || 'Head+Tail init failed' });
@@ -1555,8 +1567,9 @@ router.post('/b2/headtail-complete', requireAuth, async (req, res) => {
 // Stream plan: returns B2 Head+Tail URL for instant start and triggers Agent -> B2 staging for middle chunks
 router.get('/b2/stream-plan', requireAuth, async (req, res) => {
   try {
-    if (!isB2Configured()) {
-      return res.status(503).json({ error: 'Backblaze B2 is not configured', code: 'B2_NOT_CONFIGURED' });
+    const b2Cfg = await getUserB2RuntimeConfig(req.session.userId);
+    if (!b2Cfg.enabled) {
+      return res.status(503).json({ error: 'Backblaze B2 is disabled or not configured', code: 'B2_NOT_CONFIGURED' });
     }
     const deviceId = String(req.query.deviceId || '');
     const volumeKey = String(req.query.volumeKey || 'internal');
@@ -1593,7 +1606,7 @@ router.get('/b2/stream-plan', requireAuth, async (req, res) => {
     const headChunkCount = headKey ? Number(cached.b2_head_chunks || 0) : 0;
     const tailChunkIndex = headKey ? Number(cached.b2_tail_chunk_index ?? -1) : -1;
     const headTailUrl = (!forceAgentOriginal || !isPreviewCached) && headKey
-      ? presignB2Url({ method: 'GET', objectKey: headKey, expiresSec: 3600 })
+      ? presignB2Url({ method: 'GET', objectKey: headKey, expiresSec: 3600, overrideConfig: b2Cfg.overrideConfig })
       : '';
     if (headKey) {
       await cacheCol.updateOne({ id: cached.id }, { $set: { b2_last_accessed_at: new Date() } });
@@ -1616,14 +1629,14 @@ router.get('/b2/stream-plan', requireAuth, async (req, res) => {
 
     if (cached.storage_backend === 'b2' && cached.b2_object_key) {
       // Legacy full-B2 file
-      stageUrl = presignB2Url({ method: 'GET', objectKey: cached.b2_object_key, expiresSec: 3600 });
+      stageUrl = presignB2Url({ method: 'GET', objectKey: cached.b2_object_key, expiresSec: 3600, overrideConfig: b2Cfg.overrideConfig });
       stageStatus = 'ready';
     } else if (startChunk <= endChunk) {
       stageStartChunk = startChunk;
       stageEndChunk = endChunk;
       const stageKey = `${req.session.userId}/${deviceId}/${cached.entry_id}.st.clde2`;
-      stageUrl = presignB2Url({ method: 'GET', objectKey: stageKey, expiresSec: 3600 });
-      const stagePutUrl = presignB2Url({ method: 'PUT', objectKey: stageKey, expiresSec: 900 });
+      stageUrl = presignB2Url({ method: 'GET', objectKey: stageKey, expiresSec: 3600, overrideConfig: b2Cfg.overrideConfig });
+      const stagePutUrl = presignB2Url({ method: 'PUT', objectKey: stageKey, expiresSec: 900, overrideConfig: b2Cfg.overrideConfig });
 
       const presence = getDevicePresence(deviceId);
       const recentlyStaged =
@@ -1638,16 +1651,9 @@ router.get('/b2/stream-plan', requireAuth, async (req, res) => {
           file_id: cached.entry_id,
           status: { $in: ['STAGED', 'WAITING_FOR_AGENT', 'AGENT_CONNECTED', 'DELIVERING', 'FAILED_RETRYABLE'] },
         });
-        const stagedProvider =
-          stagedJob?.provider === 'tigris'
-            ? new TigrisStorageProvider()
-            : stagedJob?.provider === 'dbbyte'
-            ? new DbbyteStorageProvider()
-            : stagedJob?.provider === 'filebase'
-            ? new FilebaseStorageProvider()
-            : stagedJob?.provider === 'b2_emergency'
-            ? new BackblazeB2EmergencyProvider()
-            : null;
+        const stagedProvider = stagedJob?.provider
+          ? await getEnabledProviderForUser(req.session.userId, stagedJob.provider)
+          : null;
         if (stagedJob?.object_key && stagedProvider?.isConfigured()) {
           stageUrl = await stagedProvider.presignDownload({ objectKey: stagedJob.object_key, expiresSec: 3600 });
           stageStartChunk = 0;
@@ -1806,10 +1812,10 @@ router.post('/resolve-source', requireAuth, async (req, res) => {
       }
     }
 
-    // Tier 1B: Cached in Filebase (presigned direct download)
+    // Tier 1B: Cached in Filebase (presigned direct download — only when enabled)
     if (cached.filebase_object_key) {
-      const fb = (await getProviderInstanceForUser(req.session.userId, 'filebase')) || new FilebaseStorageProvider();
-      if (fb.isConfigured()) {
+      const fb = await getEnabledProviderForUser(req.session.userId, 'filebase');
+      if (fb) {
         const downloadUrl = await fb.presignDownload({ objectKey: cached.filebase_object_key, expiresSec: 900 });
         await cacheCol.updateOne({ id: cached.id }, { $set: { filebase_last_accessed_at: new Date() } }).catch(() => {});
         return res.json({

@@ -2035,20 +2035,20 @@ fun NativeCloudServicesScreen(
     var managingDrive by remember { mutableStateOf<CloudApiClient.GoogleDriveAccountItem?>(null) }
 
     fun modeLabel(mode: String): String = when (mode) {
-        "staging" -> "Staging (Auto-Delete)"
-        "lru_cache" -> "Auto LRU (Protected)"
-        "important_only" -> "Important Only"
-        "emergency" -> "Emergency Fallback"
-        "disabled" -> "Paused / Disabled"
+        "staging" -> "Staging Only (Delete After Sync)"
+        "lru_cache" -> "Keep in Cloud + Auto LRU (Pinned Safe)"
+        "important_only" -> "Save Important / Pinned Only"
+        "emergency" -> "Emergency Fallback Only"
+        "disabled" -> "Blocked / Disabled (Never Use)"
         else -> mode
     }
 
     fun modeShort(mode: String): String = when (mode) {
         "staging" -> "Staging"
-        "lru_cache" -> "Auto LRU"
-        "important_only" -> "Pinned"
+        "lru_cache" -> "Cloud Cache"
+        "important_only" -> "Pinned Safe"
         "emergency" -> "Emergency"
-        "disabled" -> "Paused"
+        "disabled" -> "Blocked"
         else -> mode
     }
 

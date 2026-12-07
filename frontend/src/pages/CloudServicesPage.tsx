@@ -172,19 +172,19 @@ const PROVIDER_LABELS: Record<string, string> = {
 };
 
 const MODE_LABELS: Record<string, string> = {
-  staging: 'Staging (Auto-Delete)',
-  lru_cache: 'Auto LRU (Important Safe)',
-  important_only: 'Important Only',
-  emergency: 'Emergency Fallback',
-  disabled: 'Paused / Disabled',
+  staging: 'Staging Only (Delete After Delivery)',
+  lru_cache: 'Keep in Cloud + Auto LRU (Pinned Safe)',
+  important_only: 'Save Important / Pinned Only (Permanent)',
+  emergency: 'Emergency Fallback Only',
+  disabled: 'Blocked / Disabled (Never Use)',
 };
 
 const MODE_SHORT: Record<string, string> = {
   staging: 'Staging',
-  lru_cache: 'Auto LRU',
-  important_only: 'Pinned Only',
+  lru_cache: 'Cloud Cache',
+  important_only: 'Pinned Safe',
   emergency: 'Emergency',
-  disabled: 'Paused',
+  disabled: 'Blocked',
 };
 
 function pct(used: number, budget: number): number {

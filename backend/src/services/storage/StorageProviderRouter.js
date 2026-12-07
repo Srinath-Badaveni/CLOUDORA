@@ -144,7 +144,9 @@ export async function getUserProviderControlMap(userId) {
     const autoDeleteAfterAck =
       doc?.auto_delete_after_ack !== undefined
         ? Boolean(doc.auto_delete_after_ack)
-        : mode === 'staging'
+        : mode === 'lru_cache' || mode === 'important_only'
+        ? false
+        : mode === 'staging' || mode === 'emergency'
         ? true
         : def.autoDeleteAfterAck;
 
@@ -181,12 +183,52 @@ export async function getProviderInstanceForUser(userId, providerName) {
 }
 
 /**
+ * Strict lookup: returns a configured provider ONLY if the user has NOT disabled, paused, or disconnected it.
+ */
+export async function getEnabledProviderForUser(userId, providerName) {
+  if (!userId) return buildProviderFromCreds(providerName, null);
+  const controls = await getUserProviderControlMap(userId);
+  const ctrl = controls[providerName];
+  if (!ctrl || !ctrl.enabled || !ctrl.configured || ctrl.disconnected || ctrl.mode === 'disabled') {
+    return null;
+  }
+  return buildProviderFromCreds(providerName, ctrl.credentials || null);
+}
+
+/**
+ * Strict per-user Backblaze B2 runtime state so pausing/disabling/disconnecting B2 blocks all B2 endpoints.
+ */
+export async function getUserB2RuntimeConfig(userId) {
+  const controls = await getUserProviderControlMap(userId);
+  const ctrl = controls.b2_emergency;
+  const enabled = Boolean(ctrl && ctrl.enabled && ctrl.configured && !ctrl.disconnected && ctrl.mode !== 'disabled');
+  const creds = ctrl?.credentials;
+  const overrideConfig =
+    creds && creds.endpoint && creds.bucket && (creds.keyId || creds.accessKeyId) && (creds.applicationKey || creds.secretAccessKey)
+      ? {
+          endpoint: creds.endpoint,
+          region: creds.region || 'auto',
+          bucket: creds.bucket,
+          keyId: creds.keyId || creds.accessKeyId,
+          applicationKey: creds.applicationKey || creds.secretAccessKey,
+        }
+      : null;
+  return {
+    enabled,
+    configured: Boolean(ctrl?.configured && !ctrl?.disconnected),
+    mode: ctrl?.mode || 'emergency',
+    maxQuotaBytes: Number(ctrl?.budgetBytes || config.b2.maxQuotaBytes),
+    overrideConfig,
+  };
+}
+
+/**
  * Evicts the least-recently-used (LRU) non-important objects from Filebase
  * until `usedBytes + bytesNeeded <= budgetBytes`.
  */
 export async function evictOldestFilebaseObjects(userId, bytesNeeded = 0) {
-  const fb = (await getProviderInstanceForUser(userId, 'filebase')) || new FilebaseStorageProvider();
-  if (!fb.isConfigured()) return 0;
+  const fb = await getEnabledProviderForUser(userId, 'filebase');
+  if (!fb) return 0;
   const controls = userId ? await getUserProviderControlMap(userId) : null;
   const maxQuota = controls?.filebase?.budgetBytes || config.filebase.maxQuotaBytes;
 

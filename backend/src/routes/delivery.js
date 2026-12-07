@@ -10,6 +10,7 @@ import { DbbyteStorageProvider } from '../services/storage/DbbyteStorageProvider
 import { FilebaseStorageProvider } from '../services/storage/FilebaseStorageProvider.js';
 import {
   evictOldestFilebaseObjects,
+  getEnabledProviderForUser,
   getProviderInstanceForUser,
   getStagingUsageSummary,
   getUserProviderControlMap,
@@ -439,9 +440,9 @@ router.put('/jobs/:id/proxy-upload', requireAuth, async (req, res) => {
     if (!job.provider || !job.object_key) {
       return res.status(400).json({ error: 'Delivery job has no staging target' });
     }
-    const provider = getProvider(job.provider);
+    const provider = await getEnabledProviderForUser(req.session.userId, job.provider);
     if (!provider || !provider.isConfigured()) {
-      return res.status(503).json({ error: 'Staging provider is not configured' });
+      return res.status(503).json({ error: `${job.provider} is disabled or not configured` });
     }
     const uploadUrl = await provider.presignUpload({
       objectKey: job.object_key,
@@ -477,8 +478,8 @@ router.post('/jobs/:id/multipart-complete', requireAuth, async (req, res) => {
     if (!job.multipart_upload_id) return res.status(400).json({ error: 'Job is not a multipart upload' });
 
     const { parts = [] } = req.body || {};
-    const provider = getProvider(job.provider);
-    if (!provider) return res.status(503).json({ error: 'Provider unavailable' });
+    const provider = await getEnabledProviderForUser(req.session.userId, job.provider);
+    if (!provider) return res.status(503).json({ error: 'Provider disabled or unavailable' });
 
     await provider.completeMultipart({
       objectKey: job.object_key,
@@ -735,6 +736,7 @@ router.post('/jobs/:id/ack', requireAuthOrAgentDevice, async (req, res) => {
     let keptInDriveCache = false;
     const driveFileId = String(job.drive_file_id || '');
 
+    let keptInFilebaseCache = false;
     if (job.provider === 'gdrive' && job.drive_account_id && driveFileId) {
       const drivesCol = await col('google_drive_accounts');
       const acc = await drivesCol.findOne({ id: job.drive_account_id, user_id: req.authUserId });
@@ -748,7 +750,9 @@ router.post('/jobs/:id/ack', requireAuthOrAgentDevice, async (req, res) => {
       const controls = await getUserProviderControlMap(req.authUserId);
       const shouldClean = immediateCleanup && (controls[job.provider]?.autoDeleteAfterAck ?? true);
       const provider = (await getProviderInstanceForUser(req.authUserId, job.provider)) || getProvider(job.provider);
-      if (shouldClean && provider && job.object_key) {
+      if (job.provider === 'filebase' && !shouldClean && job.object_key) {
+        keptInFilebaseCache = true;
+      } else if (shouldClean && provider && job.object_key) {
         stagingCleaned = await provider.deleteObject(job.object_key);
       }
     }
@@ -790,8 +794,15 @@ router.post('/jobs/:id/ack', requireAuthOrAgentDevice, async (req, res) => {
             entry_id: job.file_id,
             parent_id: job.parent_id || 'root',
             relative_path: String(localPath || ''),
-            storage_backend: keptInDriveCache || existingCache?.b2_head_key ? 'hybrid' : 'agent',
+            storage_backend: keptInDriveCache || keptInFilebaseCache || existingCache?.b2_head_key ? 'hybrid' : 'agent',
             on_agent: true,
+            ...(keptInFilebaseCache
+              ? {
+                  filebase_object_key: job.object_key,
+                  filebase_size: Number(job.encrypted_size || 0),
+                  filebase_last_accessed_at: now,
+                }
+              : {}),
             ...(keptInDriveCache
               ? {
                   drive_account_id: job.drive_account_id,
@@ -877,17 +888,19 @@ router.post('/jobs/:id/fail', requireAuth, async (req, res) => {
 // Long-term Filebase LRU cache endpoints (optional & zero-knowledge)
 router.post('/filebase/cache-init', requireAuth, async (req, res) => {
   try {
-    const fb = new FilebaseStorageProvider();
-    if (!fb.isConfigured()) {
-      return res.status(503).json({ error: 'Filebase is not configured', code: 'FILEBASE_NOT_CONFIGURED' });
+    const fb = await getEnabledProviderForUser(req.session.userId, 'filebase');
+    if (!fb) {
+      return res.status(503).json({ error: 'Filebase is disabled or not configured', code: 'FILEBASE_NOT_CONFIGURED' });
     }
     const { deviceId, volumeKey = 'internal', fileId, encryptedSize = 0 } = req.body || {};
     if (!deviceId || !fileId) {
       return res.status(400).json({ error: 'deviceId and fileId are required' });
     }
     await assertUserOwnsDevice(req.session.userId, deviceId);
+    const controls = await getUserProviderControlMap(req.session.userId);
+    const fbQuota = Number(controls.filebase?.budgetBytes || config.filebase.maxQuotaBytes);
     const incoming = Math.max(0, Number(encryptedSize) || 0);
-    if (incoming > config.filebase.maxQuotaBytes) {
+    if (incoming > fbQuota) {
       return res.status(507).json({ error: 'File exceeds Filebase quota', code: 'STORAGE_QUOTA_EXCEEDED' });
     }
     await evictOldestFilebaseObjects(req.session.userId, incoming);
@@ -903,9 +916,9 @@ router.post('/filebase/cache-init', requireAuth, async (req, res) => {
 // Streaming encrypted proxy upload fallback for Filebase LRU cache when browser CORS blocks OPTIONS
 router.put('/filebase/proxy-upload', requireAuth, async (req, res) => {
   try {
-    const fb = new FilebaseStorageProvider();
-    if (!fb.isConfigured()) {
-      return res.status(503).json({ error: 'Filebase is not configured', code: 'FILEBASE_NOT_CONFIGURED' });
+    const fb = await getEnabledProviderForUser(req.session.userId, 'filebase');
+    if (!fb) {
+      return res.status(503).json({ error: 'Filebase is disabled or not configured', code: 'FILEBASE_NOT_CONFIGURED' });
     }
     const objectKey = String(req.query.objectKey || '');
     const expectedPrefix = `cache/${req.session.userId}/`;
@@ -1082,9 +1095,9 @@ router.get('/filebase/pending-pins', requireAuthOrAgentDevice, async (req, res) 
 // Presigned download URL from Filebase (refreshes LRU timestamp)
 router.post('/filebase/download-url', requireAuth, async (req, res) => {
   try {
-    const fb = new FilebaseStorageProvider();
-    if (!fb.isConfigured()) {
-      return res.status(503).json({ error: 'Filebase is not configured', code: 'FILEBASE_NOT_CONFIGURED' });
+    const fb = await getEnabledProviderForUser(req.session.userId, 'filebase');
+    if (!fb) {
+      return res.status(503).json({ error: 'Filebase is disabled or not configured', code: 'FILEBASE_NOT_CONFIGURED' });
     }
     const { deviceId, volumeKey = 'internal', fileId } = req.body || {};
     if (!deviceId || !fileId) {
@@ -1124,7 +1137,7 @@ router.delete('/filebase/cached/:deviceId/:volumeKey/:fileId', requireAuthOrAgen
       return res.status(404).json({ error: 'Cached file record not found' });
     }
     if (doc.filebase_object_key) {
-      const fb = new FilebaseStorageProvider();
+      const fb = (await getProviderInstanceForUser(req.authUserId, 'filebase')) || new FilebaseStorageProvider();
       if (fb.isConfigured()) {
         await fb.deleteObject(doc.filebase_object_key);
       }

@@ -330,7 +330,47 @@ try {
   const zrOnJson = await zrOn.json();
   assert.equal(zrOnJson.zeroRenderOnlineUploads, true);
 
-  console.log('Multi-Cloud Provider Control, Google Drive Pool, Important+LRU Eviction, Zero-Mongo Thumbnails, Resolve Waterfall, Batch Bundle, and Zero-Render Online Upload tests PASSED.');
+  // 9. Strict provider block check: disabling Filebase / B2 must block B2 & Filebase endpoints even if .env is set
+  await fetch(`${baseUrl}/api/cloud/providers/filebase`, {
+    method: 'PATCH',
+    headers: { 'Content-Type': 'application/json', Cookie: cookie },
+    body: JSON.stringify({ enabled: false, mode: 'disabled' }),
+  });
+  const fbBlocked = await fetch(`${baseUrl}/api/delivery/filebase/cache-init`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json', Cookie: cookie },
+    body: JSON.stringify({ deviceId, volumeKey: 'internal', fileId: 'f1', encryptedSize: 1024 }),
+  });
+  assert.equal(fbBlocked.status, 503);
+
+  await fetch(`${baseUrl}/api/cloud/providers/b2_emergency`, {
+    method: 'PATCH',
+    headers: { 'Content-Type': 'application/json', Cookie: cookie },
+    body: JSON.stringify({ enabled: false, mode: 'disabled' }),
+  });
+  const b2StatusBlocked = await fetch(`${baseUrl}/api/transfers/b2/status`, {
+    headers: { Cookie: cookie },
+  });
+  assert.equal(b2StatusBlocked.status, 200);
+  assert.equal((await b2StatusBlocked.json()).enabled, false);
+  const b2InitBlocked = await fetch(`${baseUrl}/api/transfers/b2/headtail-init`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json', Cookie: cookie },
+    body: JSON.stringify({ deviceId, volumeKey: 'internal', fileId: 'vid1', headTailSize: 1024 }),
+  });
+  assert.equal(b2InitBlocked.status, 503);
+
+  // Switching Tigris to lru_cache must disable autoDeleteAfterAck
+  const tigLru = await fetch(`${baseUrl}/api/cloud/providers/tigris`, {
+    method: 'PATCH',
+    headers: { 'Content-Type': 'application/json', Cookie: cookie },
+    body: JSON.stringify({ mode: 'lru_cache' }),
+  });
+  assert.equal(tigLru.status, 200);
+  const tigLruJson = await tigLru.json();
+  assert.equal(tigLruJson.providerControls.tigris.autoDeleteAfterAck, false);
+
+  console.log('Multi-Cloud Provider Control, Google Drive Pool, Important+LRU Eviction, Zero-Mongo Thumbnails, Resolve Waterfall, Batch Bundle, Zero-Render Online Upload, and Strict Block tests PASSED.');
 } finally {
   await new Promise((resolve) => server.close(resolve));
   process.exit(0);

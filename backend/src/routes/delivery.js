@@ -15,6 +15,7 @@ import {
   getUserProviderControlMap,
   selectStagingProvider,
   setPrimaryStagingProvider,
+  setZeroRenderOnlineUploads,
 } from '../services/storage/StorageProviderRouter.js';
 import {
   deleteDriveFile,
@@ -83,18 +84,29 @@ router.get('/usage', requireAuthOrAgentDevice, async (req, res) => {
   }
 });
 
-// Switch Primary Tier 1 staging provider between Google Drive Pool, Tigris, DBByte, and Filebase anytime
+// Switch Primary Tier 1 staging provider and/or toggle zero-Render online upload routing
 router.post('/routing/primary', requireAuthOrAgentDevice, async (req, res) => {
   try {
-    const { primaryProvider } = req.body || {};
-    if (!['gdrive', 'tigris', 'dbbyte', 'filebase'].includes(String(primaryProvider))) {
-      return res.status(400).json({ error: 'primaryProvider must be "gdrive", "tigris", "dbbyte", or "filebase"' });
+    const { primaryProvider, zeroRenderOnlineUploads } = req.body || {};
+    let active = null;
+    if (primaryProvider !== undefined) {
+      if (!['gdrive', 'tigris', 'dbbyte', 'filebase'].includes(String(primaryProvider))) {
+        return res.status(400).json({ error: 'primaryProvider must be "gdrive", "tigris", "dbbyte", or "filebase"' });
+      }
+      active = await setPrimaryStagingProvider(primaryProvider);
     }
-    const active = await setPrimaryStagingProvider(primaryProvider);
+    if (zeroRenderOnlineUploads !== undefined) {
+      await setZeroRenderOnlineUploads(Boolean(zeroRenderOnlineUploads));
+    }
     const summary = await getStagingUsageSummary(req.authUserId);
-    return res.json({ ok: true, primaryProvider: active, routing: summary.routing });
+    return res.json({
+      ok: true,
+      primaryProvider: active || summary.routing?.primaryProvider || 'tigris',
+      zeroRenderOnlineUploads: summary.routing?.zeroRenderOnlineUploads ?? true,
+      routing: summary.routing,
+    });
   } catch (err) {
-    return res.status(500).json({ error: err.message || 'Failed to switch primary provider' });
+    return res.status(500).json({ error: err.message || 'Failed to update routing settings' });
   }
 });
 
@@ -151,6 +163,7 @@ router.post('/jobs', requireAuth, async (req, res) => {
       idempotencyKey,
       encryptionVersion = 'e2ee-v1',
       keyVersion = 1,
+      vaultKeyVersion = 0,
       wrappedFek,
       keyWrapNonce = '',
       vaultId = '',
@@ -165,6 +178,7 @@ router.post('/jobs', requireAuth, async (req, res) => {
       multipartParts = 1,
       allowEmergencyFallback = false,
       pinnedImportant = false,
+      onlineDirectProbe = false,
     } = req.body || {};
 
     if (!destDeviceId || !fileId || !wrappedFek || !encryptedMeta) {
@@ -221,7 +235,10 @@ router.post('/jobs', requireAuth, async (req, res) => {
               latestJob = { ...existing, ...updateFields };
             }
 
-            const prov = getProvider(existing.provider);
+            const prov =
+              existing.provider !== 'gdrive'
+                ? (await getProviderInstanceForUser(req.session.userId, existing.provider)) || getProvider(existing.provider)
+                : null;
             if (prov && prov.isConfigured()) {
               retryUploadUrl = await prov.presignUpload({
                 objectKey: existing.object_key,
@@ -230,11 +247,18 @@ router.post('/jobs', requireAuth, async (req, res) => {
               });
             }
           }
-          return res.status(200).json({
-            deduplicated: true,
-            job: latestJob,
-            ...(retryUploadUrl ? { uploadUrl: retryUploadUrl, provider: existing.provider } : {}),
-          });
+          if (
+            (existing.status === 'UPLOADING_TO_STAGING' || existing.status === 'WAITING_UPLOAD') &&
+            !retryUploadUrl
+          ) {
+            await jobsCol.deleteOne({ id: existing.id });
+          } else {
+            return res.status(200).json({
+              deduplicated: true,
+              job: latestJob,
+              ...(retryUploadUrl ? { uploadUrl: retryUploadUrl, provider: existing.provider } : {}),
+            });
+          }
         }
       }
     }
@@ -256,6 +280,14 @@ router.post('/jobs', requireAuth, async (req, res) => {
     const expiresAt = new Date(now.getTime() + config.staging.retentionDays * 24 * 60 * 60 * 1000);
 
     if (!selection.ok) {
+      if (onlineDirectProbe && destOnline) {
+        return res.status(200).json({
+          waiting: true,
+          fallbackToRelay: true,
+          reason: selection.reason,
+          exceedsFreeAllowance: Boolean(selection.exceedsFreeAllowance),
+        });
+      }
       const waitingDoc = {
         id: jobId,
         user_id: req.session.userId,
@@ -354,6 +386,7 @@ router.post('/jobs', requireAuth, async (req, res) => {
       multipart_upload_id: multipartUploadId,
       encryption_version: String(encryptionVersion),
       key_version: Number(keyVersion || 1),
+      ...(vaultKeyVersion ? { vault_key_version: Number(vaultKeyVersion) } : {}),
       wrapped_fek: String(wrappedFek),
       ...(keyWrapNonce ? { key_wrap_nonce: String(keyWrapNonce) } : {}),
       ...(vaultId ? { vault_id: String(vaultId) } : {}),
@@ -779,6 +812,7 @@ router.post('/jobs/:id/ack', requireAuthOrAgentDevice, async (req, res) => {
                 ? (job.encryption_version || 'e2ee-v2')
                 : 'e2ee-v2',
             key_version: Number(job.key_version || 1),
+            ...(job.vault_key_version ? { vault_key_version: Number(job.vault_key_version) } : {}),
             wrapped_fek: job.wrapped_fek || '',
             ...(job.key_wrap_nonce ? { key_wrap_nonce: job.key_wrap_nonce } : {}),
             ...(job.vault_id ? { vault_id: job.vault_id } : {}),

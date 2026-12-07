@@ -948,6 +948,7 @@ class PocketCloudClient(
 
     data class CloudServicesSnapshot(
         val primaryProvider: String,
+        val zeroRenderOnlineUploads: Boolean,
         val nextOfflineProvider: String,
         val totalIndexedFiles: Int,
         val gdrive: GoogleDrivePoolSummary,
@@ -992,6 +993,7 @@ class PocketCloudClient(
 
         val routing = usageJson.optJSONObject("routing") ?: JSONObject()
         val primaryProvider = routing.optString("primaryProvider", "tigris")
+        val zeroRenderOnlineUploads = routing.optBoolean("zeroRenderOnlineUploads", true)
         val nextOffline = routing.optString("nextOfflineProvider", "")
         val totalIndexed = routing.optInt("totalIndexedFiles", 0)
         val controls = usageJson.optJSONObject("providerControls") ?: JSONObject()
@@ -1091,6 +1093,7 @@ class PocketCloudClient(
 
         CloudServicesSnapshot(
             primaryProvider = primaryProvider,
+            zeroRenderOnlineUploads = zeroRenderOnlineUploads,
             nextOfflineProvider = nextOffline,
             totalIndexedFiles = totalIndexed,
             gdrive = gdrive,
@@ -1110,6 +1113,18 @@ class PocketCloudClient(
             val j = JSONObject(raw)
             if (!resp.isSuccessful) throw IllegalStateException(j.optString("error", "Switch failed (${resp.code})"))
             j.optString("primaryProvider", primaryProvider)
+        }
+    }
+
+    fun setZeroRenderOnlineUploads(enabled: Boolean): Result<Boolean> = runCatching {
+        val body = JSONObject().put("zeroRenderOnlineUploads", enabled)
+            .toString()
+            .toRequestBody("application/json".toMediaType())
+        httpClient.newCall(agentRequest("/api/delivery/routing/primary").post(body).build()).execute().use { resp ->
+            val raw = resp.body?.string() ?: "{}"
+            val j = JSONObject(raw)
+            if (!resp.isSuccessful) throw IllegalStateException(j.optString("error", "Update failed (${resp.code})"))
+            j.optBoolean("zeroRenderOnlineUploads", enabled)
         }
     }
 

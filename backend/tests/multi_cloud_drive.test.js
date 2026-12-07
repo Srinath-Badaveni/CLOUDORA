@@ -311,7 +311,26 @@ try {
   assert.equal(ackBatch.status, 200);
   assert.equal((await ackBatch.json()).unpacked, 2);
 
-  console.log('Multi-Cloud Provider Control, Google Drive Pool, Important+LRU Eviction, Zero-Mongo Thumbnails, Resolve Waterfall, and Batch Bundle tests PASSED.');
+  // 8. Zero-Render Online Uploads toggle check
+  const zrOff = await fetch(`${baseUrl}/api/delivery/routing/primary`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json', Cookie: cookie },
+    body: JSON.stringify({ zeroRenderOnlineUploads: false }),
+  });
+  assert.equal(zrOff.status, 200);
+  const zrOffJson = await zrOff.json();
+  assert.equal(zrOffJson.zeroRenderOnlineUploads, false);
+
+  const zrOn = await fetch(`${baseUrl}/api/delivery/routing/primary`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json', Cookie: cookie },
+    body: JSON.stringify({ zeroRenderOnlineUploads: true }),
+  });
+  assert.equal(zrOn.status, 200);
+  const zrOnJson = await zrOn.json();
+  assert.equal(zrOnJson.zeroRenderOnlineUploads, true);
+
+  console.log('Multi-Cloud Provider Control, Google Drive Pool, Important+LRU Eviction, Zero-Mongo Thumbnails, Resolve Waterfall, Batch Bundle, and Zero-Render Online Upload tests PASSED.');
 } finally {
   await new Promise((resolve) => server.close(resolve));
   process.exit(0);

@@ -136,6 +136,7 @@ interface UsageSummary {
   };
   routing?: {
     primaryProvider?: 'gdrive' | 'tigris' | 'dbbyte' | 'filebase';
+    zeroRenderOnlineUploads?: boolean;
     nextOfflineProvider: string | null;
     totalIndexedFiles: number;
     month: string;
@@ -432,6 +433,28 @@ export const CloudServicesPage: React.FC<Props> = ({ devices, onReload }) => {
       await loadCloudState(true);
     } catch (err: any) {
       showToast(err?.message || 'Failed to switch primary provider', 'danger');
+    } finally {
+      setSwitchingPrimary(false);
+    }
+  };
+
+  const handleToggleZeroRenderUploads = async () => {
+    setSwitchingPrimary(true);
+    const nextVal = !(usage?.routing?.zeroRenderOnlineUploads !== false);
+    try {
+      await apiFetch('/api/delivery/routing/primary', {
+        method: 'POST',
+        body: JSON.stringify({ zeroRenderOnlineUploads: nextVal }),
+      });
+      showToast(
+        nextVal
+          ? 'Zero-Render Online Uploads enabled (Browser/Client upload straight to cloud -> Agent pulls)'
+          : 'Zero-Render Online Uploads disabled (Online uploads stream through Render WS relay)',
+        'ok'
+      );
+      await loadCloudState(true);
+    } catch (err: any) {
+      showToast(err?.message || 'Failed to update upload routing', 'danger');
     } finally {
       setSwitchingPrimary(false);
     }
@@ -780,19 +803,28 @@ export const CloudServicesPage: React.FC<Props> = ({ devices, onReload }) => {
         }}
       >
         <Card variant="compact">
-          <div style={{ fontSize: 'var(--text-xs)', color: 'var(--muted)', marginBottom: 6 }}>
-            Direct Path (Agent)
+          <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginBottom: 6 }}>
+            <span style={{ fontSize: 'var(--text-xs)', color: 'var(--muted)' }}>Online Upload Path</span>
+            <Chip
+              active={usage?.routing?.zeroRenderOnlineUploads !== false}
+              disabled={switchingPrimary}
+              onClick={handleToggleZeroRenderUploads}
+            >
+              {usage?.routing?.zeroRenderOnlineUploads !== false ? 'Zero-Render Cloud' : 'Render Relay'}
+            </Chip>
           </div>
           <div style={{ display: 'flex', alignItems: 'center', gap: 8, fontWeight: 600 }}>
             {onlineDevices.length > 0 ? <Wifi size={16} color="var(--ok)" /> : <WifiOff size={16} color="var(--warn)" />}
             <span>
               {onlineDevices.length > 0
-                ? `${onlineDevices.length} Online · Zero Cloud Staging`
+                ? usage?.routing?.zeroRenderOnlineUploads !== false
+                  ? `${onlineDevices.length} Online · Direct Cloud -> Phone`
+                  : `${onlineDevices.length} Online · WS Relay`
                 : 'Offline · Cloud Staging Active'}
             </span>
           </div>
           <div style={{ fontSize: 'var(--text-xs)', color: 'var(--muted)', marginTop: 6 }}>
-            {usage?.routing?.totalIndexedFiles ?? 0} indexed files · {activeJobs.length} active transfer(s)
+            {usage?.routing?.totalIndexedFiles ?? 0} indexed files · {activeJobs.length} active job(s)
           </div>
         </Card>
 

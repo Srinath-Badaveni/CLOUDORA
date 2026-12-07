@@ -1303,11 +1303,12 @@ object CloudApiClient {
         }
         val effectiveVaultId = if (hasV3Vault) vIdCandidate else ""
 
-        fun stageUriOffline(): UploadOutcome {
+        fun tryStageViaCloud(onlineFallback: Boolean): Boolean {
             val baos = java.io.ByteArrayOutputStream()
             val headChunks = mutableListOf<Pair<Int, ByteArray>>()
             var tailChunk: Pair<Int, ByteArray>? = null
             val stagePlainChunk = if (useV3) com.cloudora.client.crypto.E2eeCrypto.PLAIN_CHUNK_SIZE else com.cloudora.client.crypto.E2eeCrypto.V2_PLAIN_CHUNK_SIZE
+            val stageStream = if (useV3) com.cloudora.client.crypto.E2eeCrypto.EncryptStream(fek, fileId, effectiveKeyVersion) else null
             val plainBuf = ByteArray(stagePlainChunk)
             context.contentResolver.openInputStream(sourceUri)?.use { input ->
                 var plainOff = 0L
@@ -1321,8 +1322,8 @@ object CloudApiClient {
                     }
                     if (readTotal <= 0 && cIdx > 0) break
                     val isFinal = resolvedTotalSize == 0L || (plainOff + readTotal >= resolvedTotalSize)
-                    val ct = if (useV3) {
-                        encStream.encryptChunk(plainBuf, readTotal, cIdx, isFinal)
+                    val ct = if (stageStream != null) {
+                        stageStream.encryptChunk(plainBuf, readTotal, cIdx, isFinal)
                     } else {
                         com.cloudora.client.crypto.E2eeCrypto.encryptV2Chunk(
                             fek = fek,
@@ -1344,7 +1345,7 @@ object CloudApiClient {
                 }
             } ?: throw IllegalStateException("Cannot read selected file")
             val cipherBytesAll = baos.toByteArray()
-            stageEncryptedBytesForOfflineDelivery(
+            val stagedJobId = stageEncryptedBytesForOfflineDelivery(
                 serverUrl = base,
                 cookie = cookie,
                 destDeviceId = deviceId,
@@ -1354,7 +1355,7 @@ object CloudApiClient {
                 encryptionVersion = effectiveEncVer,
                 keyVersion = effectiveKeyVersion,
                 wrappedFek = wrappedFek,
-                streamHeader = if (useV3) encStream.headerB64 else "",
+                streamHeader = stageStream?.headerB64 ?: "",
                 encryptedMeta = encryptedMeta,
                 plainSize = resolvedTotalSize,
                 plainSha256 = fileSha256,
@@ -1365,7 +1366,11 @@ object CloudApiClient {
                 keyWrapNonce = keyWrapNonce,
                 frameSize = stagePlainChunk,
                 integrityHash = fileSha256,
+                onlineDirectProbe = onlineFallback,
             ).getOrThrow()
+            if (stagedJobId.isBlank()) {
+                return false
+            }
 
             if (mimeCat == "image" || mimeCat == "video") {
                 runCatching {
@@ -1436,7 +1441,30 @@ object CloudApiClient {
             }
             onProgress(resolvedTotalSize, resolvedTotalSize)
             listEtagCache.clear()
+            return true
+        }
+
+        fun stageUriOffline(): UploadOutcome {
+            tryStageViaCloud(onlineFallback = false)
             return UploadOutcome(resumedFromBytes = 0L, sha256 = fileSha256)
+        }
+
+        // Option 2: Zero-Render Online Uploads — stage directly Client -> GDrive/Tigris/DBByte -> Online Agent
+        val zeroRenderOnline = runCatching {
+            val uReq = Request.Builder().url("$base/api/delivery/usage").header("Cookie", cookie).get().build()
+            http.newCall(uReq).execute().use { resp ->
+                if (!resp.isSuccessful) true
+                else JSONObject(resp.body?.string() ?: "{}")
+                    .optJSONObject("routing")
+                    ?.optBoolean("zeroRenderOnlineUploads", true) ?: true
+            }
+        }.getOrDefault(true)
+        if (zeroRenderOnline) {
+            val directOk = runCatching { tryStageViaCloud(onlineFallback = true) }.getOrDefault(false)
+            if (directOk) {
+                fek.fill(0)
+                return@runCatching UploadOutcome(resumedFromBytes = 0L, sha256 = fileSha256)
+            }
         }
 
         // Videos use e2ee-v2 (1 MiB independent chunks) stored permanently on Redmi Agent,
@@ -1998,6 +2026,7 @@ object CloudApiClient {
         keyWrapNonce: String = "",
         frameSize: Int = 0,
         integrityHash: String = "",
+        onlineDirectProbe: Boolean = false,
     ): Result<String> = runCatching {
         val base = serverUrl.trim().trimEnd('/')
         val createJson = JSONObject().apply {
@@ -2016,6 +2045,7 @@ object CloudApiClient {
             if (keyWrapNonce.isNotBlank()) put("keyWrapNonce", keyWrapNonce)
             if (frameSize > 0) put("frameSize", frameSize)
             if (integrityHash.isNotBlank()) put("integrityHash", integrityHash)
+            if (onlineDirectProbe) put("onlineDirectProbe", true)
             put("plainSize", plainSize)
             put("encryptedSize", cipherBytes.size.toLong())
             put("plainSha256", plainSha256)
@@ -2039,6 +2069,7 @@ object CloudApiClient {
             )
         }
         if (uploadUrl.isBlank()) {
+            if (onlineDirectProbe) return@runCatching ""
             if (jobId.isNotBlank() && jobStatus in setOf("STAGED", "WAITING_FOR_AGENT", "AGENT_CONNECTED", "DELIVERING", "VERIFYING", "DELIVERED")) {
                 return@runCatching jobId
             }
@@ -2101,6 +2132,7 @@ object CloudApiClient {
                 }
             }.isSuccess
             if (!directOk) {
+                if (onlineDirectProbe) return@runCatching ""
                 val proxyReq = Request.Builder()
                     .url("$base/api/delivery/jobs/$jobId/proxy-upload")
                     .header("Cookie", cookie)
@@ -2281,6 +2313,7 @@ object CloudApiClient {
 
     data class CloudServicesSnapshot(
         val primaryProvider: String,
+        val zeroRenderOnlineUploads: Boolean,
         val nextOfflineProvider: String,
         val totalIndexedFiles: Int,
         val gdrive: GoogleDrivePoolSummary,
@@ -2306,6 +2339,7 @@ object CloudApiClient {
 
         val routing = usageJson.optJSONObject("routing") ?: JSONObject()
         val primaryProvider = routing.optString("primaryProvider", "tigris")
+        val zeroRenderOnlineUploads = routing.optBoolean("zeroRenderOnlineUploads", true)
         val nextOffline = routing.optString("nextOfflineProvider", "")
         val totalIndexed = routing.optInt("totalIndexedFiles", 0)
         val controls = usageJson.optJSONObject("providerControls") ?: JSONObject()
@@ -2405,6 +2439,7 @@ object CloudApiClient {
 
         CloudServicesSnapshot(
             primaryProvider = primaryProvider,
+            zeroRenderOnlineUploads = zeroRenderOnlineUploads,
             nextOfflineProvider = nextOffline,
             totalIndexedFiles = totalIndexed,
             gdrive = gdrive,
@@ -2513,6 +2548,18 @@ object CloudApiClient {
             val j = JSONObject(resp.body?.string() ?: "{}")
             if (!resp.isSuccessful) throw IllegalStateException(j.optString("error", "Switch failed (${resp.code})"))
             j.optString("primaryProvider", primaryProvider)
+        }
+    }
+
+    fun setZeroRenderOnlineUploads(serverUrl: String, cookie: String, enabled: Boolean): Result<Boolean> = runCatching {
+        val base = serverUrl.trim().trimEnd('/')
+        val body = JSONObject().put("zeroRenderOnlineUploads", enabled)
+            .toString().toRequestBody("application/json".toMediaType())
+        val req = Request.Builder().url("$base/api/delivery/routing/primary").header("Cookie", cookie).post(body).build()
+        http.newCall(req).execute().use { resp ->
+            val j = JSONObject(resp.body?.string() ?: "{}")
+            if (!resp.isSuccessful) throw IllegalStateException(j.optString("error", "Update failed (${resp.code})"))
+            j.optBoolean("zeroRenderOnlineUploads", enabled)
         }
     }
 

@@ -67,6 +67,23 @@ export async function getPrimaryStagingProvider() {
   return 'tigris';
 }
 
+export async function getZeroRenderOnlineUploads() {
+  const usageCol = await col('storage_provider_usage');
+  const doc = await usageCol.findOne({ id: 'routing:config' });
+  return doc?.zero_render_online_uploads !== undefined ? Boolean(doc.zero_render_online_uploads) : true;
+}
+
+export async function setZeroRenderOnlineUploads(enabled) {
+  const usageCol = await col('storage_provider_usage');
+  const val = Boolean(enabled);
+  await usageCol.updateOne(
+    { id: 'routing:config' },
+    { $set: { id: 'routing:config', zero_render_online_uploads: val, updated_at: new Date() } },
+    { upsert: true }
+  );
+  return val;
+}
+
 export async function setPrimaryStagingProvider(provider) {
   const normalized =
     provider === 'dbbyte' || provider === 'filebase' || provider === 'tigris' || provider === 'gdrive'
@@ -301,6 +318,7 @@ export async function getStagingUsageSummary(userId = null) {
   const gdriveEnabledAccounts = gdrivePool.accounts.filter((a) => a.enabled && a.mode !== 'disabled');
 
   const primaryProvider = await getPrimaryStagingProvider();
+  const zeroRenderOnlineUploads = await getZeroRenderOnlineUploads();
   const s3Candidates = ['tigris', 'dbbyte', 'filebase'].sort(
     (a, b) => controls[a].priority - controls[b].priority
   );
@@ -419,6 +437,7 @@ export async function getStagingUsageSummary(userId = null) {
     providerControls: controls,
     routing: {
       primaryProvider,
+      zeroRenderOnlineUploads,
       nextOfflineProvider,
       totalIndexedFiles,
       month: m,

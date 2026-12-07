@@ -1960,11 +1960,37 @@ fun CloudServicesScreen(
             }
         }
 
-        // Compact Primary Target Selector (including GDrive)
+        // Compact Primary Target Selector + Zero-Render Online Upload Toggle
         item {
             val activePrimary = snapshot?.primaryProvider ?: "tigris"
+            val zeroRender = snapshot?.zeroRenderOnlineUploads ?: true
             CloudoraCard {
-                Text("Primary Staging Target", style = MaterialTheme.typography.labelLarge, color = palette.text)
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                    verticalAlignment = Alignment.CenterVertically,
+                ) {
+                    Text("Primary Staging Target", style = MaterialTheme.typography.labelLarge, color = palette.text)
+                    FilterChip(
+                        selected = zeroRender,
+                        onClick = {
+                            val prev = snapshot
+                            val next = !zeroRender
+                            if (prev != null) snapshot = prev.copy(zeroRenderOnlineUploads = next)
+                            scope.launch {
+                                val r = withContext(Dispatchers.IO) { client.setZeroRenderOnlineUploads(next) }
+                                if (r.isSuccess) {
+                                    actionMsg = if (next) "Online uploads: 0-Render Cloud Direct" else "Online uploads: Render WS Relay"
+                                    refresh(silent = true)
+                                } else {
+                                    snapshot = prev
+                                    actionMsg = r.exceptionOrNull()?.message ?: "Update failed"
+                                }
+                            }
+                        },
+                        label = { Text(if (zeroRender) "0-Render: ON" else "0-Render: OFF", maxLines = 1) },
+                    )
+                }
                 Spacer(Modifier.height(6.dp))
                 Row(
                     modifier = Modifier.fillMaxWidth(),

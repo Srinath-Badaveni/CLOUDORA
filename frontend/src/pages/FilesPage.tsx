@@ -592,7 +592,7 @@ export const FilesPage: React.FC<Props> = ({
         }
       };
 
-      const stageOffline = async () => {
+      const stageViaCloud = async (isOnlineFallback: boolean): Promise<boolean> => {
         const plainBufAll = new Uint8Array(await job.file.arrayBuffer());
         const hashBuf = await crypto.subtle.digest('SHA-256', plainBufAll);
         const plainSha256 = Array.from(new Uint8Array(hashBuf))
@@ -603,13 +603,14 @@ export const FilesPage: React.FC<Props> = ({
         const headChunks: Array<{ index: number; bytes: Uint8Array }> = [];
         let tailChunk: { index: number; bytes: Uint8Array } | null = null;
         let totalCipherLen = 0;
-        if (useV3Stream) {
+        const stageStream = useV3Stream ? await createEncryptStream(fek, fileId, effectiveKeyVersion) : null;
+        if (stageStream) {
           let off = 0;
           let idx = 0;
           while (off < plainBufAll.length || (plainBufAll.length === 0 && idx === 0)) {
             const end = Math.min(plainBufAll.length, off + PLAIN_CHUNK_SIZE);
             const isFinal = end >= plainBufAll.length;
-            const ct = stream.encryptChunk(plainBufAll.subarray(off, end), idx, isFinal);
+            const ct = stageStream.encryptChunk(plainBufAll.subarray(off, end), idx, isFinal);
             cipherParts.push(ct);
             totalCipherLen += ct.length;
             off = end;
@@ -636,10 +637,11 @@ export const FilesPage: React.FC<Props> = ({
         const cipherBlob = new Blob(cipherParts as BlobPart[], { type: 'text/plain' });
 
         const jobResp = await apiFetch<{
-          job: { id: string; status?: string };
+          job?: { id: string; status?: string };
           provider?: string;
           uploadUrl?: string;
           waiting?: boolean;
+          fallbackToRelay?: boolean;
           reason?: string;
           deduplicated?: boolean;
         }>(
@@ -660,28 +662,36 @@ export const FilesPage: React.FC<Props> = ({
               ...(vaultId ? { vaultId } : {}),
               frameSize: useV3Stream ? PLAIN_CHUNK_SIZE : V2_PLAIN_CHUNK_SIZE,
               integrityHash: plainSha256,
-              streamHeader: useV3Stream ? stream.headerB64 : '',
+              streamHeader: stageStream ? stageStream.headerB64 : '',
               encryptedMeta,
               plainSize: job.file.size,
               encryptedSize: totalCipherLen,
               plainSha256,
               mimeCategory: mimeCat,
+              onlineDirectProbe: isOnlineFallback,
               idempotencyKey: `${deviceId}:${volumeKey}:${relPath}:${job.file.size}`,
             }),
           }
         );
-        updateJob(job.id, { offset: Math.floor(job.file.size * 0.5), transferId: jobResp.job.id });
-
         if (jobResp.waiting) {
+          if (isOnlineFallback) return false;
           throw new Error(jobResp.reason || 'Staging storage unavailable (queued as WAITING_FOR_STORAGE)');
         }
+        const jobId = jobResp.job?.id || '';
+        if (!jobId) {
+          if (isOnlineFallback) return false;
+          throw new Error('Missing delivery job ID');
+        }
+        updateJob(job.id, { offset: Math.floor(job.file.size * 0.5), transferId: jobId });
+
         if (jobResp.deduplicated && !jobResp.uploadUrl) {
           updateJob(job.id, { status: 'completed', offset: job.file.size, error: undefined });
           showToast(`${job.file.name} already staged for delivery`, 'info');
           loadFiles();
-          return;
+          return true;
         }
         if (!jobResp.uploadUrl) {
+          if (isOnlineFallback) return false;
           throw new Error('Missing staging upload URL from server');
         }
 
@@ -689,15 +699,20 @@ export const FilesPage: React.FC<Props> = ({
         let putStatus = 0;
         let uploadedDriveFileId = '';
         if (jobResp.provider === 'gdrive' && jobResp.uploadUrl) {
-          const driveUploaded = await uploadToDriveResumable(
-            jobResp.uploadUrl,
-            cipherBlob,
-            (doneBytes, _tot) => {
-              updateJob(job.id, { offset: Math.min(job.file.size, Math.floor(doneBytes * 0.9)) });
-            }
-          );
-          uploadedDriveFileId = driveUploaded.id || '';
-          putOk = true;
+          try {
+            const driveUploaded = await uploadToDriveResumable(
+              jobResp.uploadUrl,
+              cipherBlob,
+              (doneBytes, _tot) => {
+                updateJob(job.id, { offset: Math.min(job.file.size, Math.floor(doneBytes * 0.9)) });
+              }
+            );
+            uploadedDriveFileId = driveUploaded.id || '';
+            putOk = true;
+          } catch (err) {
+            if (isOnlineFallback) return false;
+            throw err;
+          }
         } else {
           try {
             const putResp = await fetch(jobResp.uploadUrl, {
@@ -708,11 +723,12 @@ export const FilesPage: React.FC<Props> = ({
             putOk = putResp.ok;
             putStatus = putResp.status;
           } catch {
-            // CORS preflight block (e.g. Filebase OPTIONS 403): fall back to streaming encrypted proxy
             putOk = false;
           }
           if (!putOk) {
-            const proxyResp = await fetch(`/api/delivery/jobs/${encodeURIComponent(jobResp.job.id)}/proxy-upload`, {
+            // When online, skip Render /proxy-upload so we fall back directly to WebSocket relay rather than 2 hops
+            if (isOnlineFallback) return false;
+            const proxyResp = await fetch(`/api/delivery/jobs/${encodeURIComponent(jobId)}/proxy-upload`, {
               method: 'PUT',
               credentials: 'include',
               headers: { 'Content-Type': 'text/plain' },
@@ -723,7 +739,7 @@ export const FilesPage: React.FC<Props> = ({
             }
           }
         }
-        await apiFetch(`/api/delivery/jobs/${encodeURIComponent(jobResp.job.id)}/staged`, {
+        await apiFetch(`/api/delivery/jobs/${encodeURIComponent(jobId)}/staged`, {
           method: 'POST',
           body: JSON.stringify(uploadedDriveFileId ? { driveFileId: uploadedDriveFileId } : {}),
         });
@@ -735,13 +751,33 @@ export const FilesPage: React.FC<Props> = ({
         }
 
         updateJob(job.id, { status: 'completed', offset: job.file.size, error: undefined });
-        showToast(`${job.file.name} staged on ${jobResp.provider} for automatic delivery when online`, 'info');
+        showToast(
+          isOnlineFallback
+            ? `Uploaded ${job.file.name} via ${jobResp.provider} (0 Render bandwidth — delivering to Agent)`
+            : `${job.file.name} staged on ${jobResp.provider} for automatic delivery when online`,
+          isOnlineFallback ? 'ok' : 'info'
+        );
         loadFiles();
+        return true;
+      };
+
+      const stageOffline = async () => {
+        await stageViaCloud(false);
       };
 
       if (!isOnline) {
         await stageOffline();
         return;
+      }
+
+      // Option 2: Zero-Render Online Uploads — stage directly Browser -> GDrive/Tigris/DBByte -> Online Agent
+      const routingUsage = await apiFetch<{
+        routing?: { zeroRenderOnlineUploads?: boolean };
+      }>('/api/delivery/usage').catch(() => null);
+      const zeroRenderEnabled = routingUsage?.routing?.zeroRenderOnlineUploads !== false;
+      if (zeroRenderEnabled) {
+        const directOk = await stageViaCloud(true).catch(() => false);
+        if (directOk) return;
       }
 
       if (mimeCat === 'video') {

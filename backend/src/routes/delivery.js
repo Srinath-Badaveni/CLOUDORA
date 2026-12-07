@@ -576,8 +576,21 @@ router.post('/jobs/:id/download-url', requireAuthOrAgentDevice, async (req, res)
       const acc = await drivesCol.findOne({ id: job.drive_account_id, user_id: req.authUserId });
       if (!acc) return res.status(503).json({ error: 'Google Drive account unavailable' });
       const ticket = await mintDriveDownloadTicket(acc, job.drive_file_id);
-      downloadUrl = ticket.downloadUrl;
-      driveAccessToken = ticket.accessToken;
+      const supportsBearer = String(req.headers['x-supports-bearer'] || '') === '1';
+      if (supportsBearer) {
+        downloadUrl = ticket.downloadUrl;
+        driveAccessToken = ticket.accessToken;
+      } else {
+        // Legacy Agent APK fallback (< v1.0.79 without Authorization: Bearer header support)
+        const exp = Date.now() + 15 * 60 * 1000;
+        const payload = Buffer.from(JSON.stringify({ jobId: job.id, userId: req.authUserId, exp })).toString('base64url');
+        const sig = crypto
+          .createHmac('sha256', config.sessionSecret || 'cloudora-drive-proxy')
+          .update(payload)
+          .digest('base64url');
+        const hostBase = req.headers.host ? `${req.protocol}://${req.headers.host}` : '';
+        downloadUrl = `${hostBase}/api/delivery/jobs/${encodeURIComponent(job.id)}/drive-proxy?token=${encodeURIComponent(`${payload}.${sig}`)}`;
+      }
     } else {
       const provider = (await getProviderInstanceForUser(req.authUserId, job.provider)) || getProvider(job.provider);
       if (!provider || !job.object_key) {
@@ -611,6 +624,51 @@ router.post('/jobs/:id/download-url', requireAuthOrAgentDevice, async (req, res)
     });
   } catch (err) {
     return res.status(500).json({ error: err.message || 'Failed to generate download URL' });
+  }
+});
+
+// Fallback stream for legacy Agent APKs without Authorization header support on Google Drive URLs
+router.get('/jobs/:id/drive-proxy', async (req, res) => {
+  try {
+    const token = String(req.query.token || '');
+    const parts = token.split('.');
+    if (parts.length !== 2) return res.status(401).json({ error: 'Invalid proxy token' });
+    const [payload, sig] = parts;
+    const expectedSig = crypto
+      .createHmac('sha256', config.sessionSecret || 'cloudora-drive-proxy')
+      .update(payload)
+      .digest('base64url');
+    if (sig.length !== expectedSig.length || !crypto.timingSafeEqual(Buffer.from(sig), Buffer.from(expectedSig))) {
+      return res.status(401).json({ error: 'Invalid proxy token signature' });
+    }
+    const parsed = JSON.parse(Buffer.from(payload, 'base64url').toString('utf8'));
+    if (parsed.jobId !== req.params.id || Date.now() > Number(parsed.exp || 0)) {
+      return res.status(401).json({ error: 'Expired proxy token' });
+    }
+
+    const jobsCol = await col('delivery_jobs');
+    const job = await jobsCol.findOne({ id: req.params.id, user_id: parsed.userId });
+    if (!job || job.provider !== 'gdrive' || !job.drive_account_id || !job.drive_file_id) {
+      return res.status(404).json({ error: 'Google Drive delivery job not found' });
+    }
+    const drivesCol = await col('google_drive_accounts');
+    const acc = await drivesCol.findOne({ id: job.drive_account_id, user_id: parsed.userId });
+    if (!acc) return res.status(503).json({ error: 'Google Drive account unavailable' });
+
+    const ticket = await mintDriveDownloadTicket(acc, job.drive_file_id);
+    const upstream = await fetch(ticket.downloadUrl, {
+      headers: { Authorization: `Bearer ${ticket.accessToken}` },
+    });
+    if (!upstream.ok || !upstream.body) {
+      return res.status(upstream.status || 502).json({ error: `Google Drive fetch failed (${upstream.status})` });
+    }
+    res.setHeader('Content-Type', 'application/octet-stream');
+    const cl = upstream.headers.get('content-length');
+    if (cl) res.setHeader('Content-Length', cl);
+    const { Readable } = await import('stream');
+    Readable.fromWeb(upstream.body).pipe(res);
+  } catch (err) {
+    return res.status(500).json({ error: err.message || 'Drive proxy download failed' });
   }
 });
 

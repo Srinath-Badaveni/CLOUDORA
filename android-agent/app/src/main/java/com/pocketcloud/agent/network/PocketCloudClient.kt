@@ -750,6 +750,7 @@ class PocketCloudClient(
             .url("$cleanUrl/api/delivery/jobs/$jobId/download-url")
             .header("x-device-id", creds.deviceId)
             .header("x-device-token", creds.deviceToken)
+            .header("x-supports-bearer", "1")
             .post("{}".toRequestBody("application/json".toMediaType()))
             .build()
         val metaJson = httpClient.newCall(urlReq).execute().use { resp ->

@@ -4,7 +4,6 @@ import android.content.Context
 import android.util.Base64
 import android.util.Log
 import androidx.documentfile.provider.DocumentFile
-import com.pocketcloud.agent.network.PairedCredentials
 import com.pocketcloud.agent.storage.SafStorageAdapter
 import com.pocketcloud.agent.ui.AgentVaultSession
 import okhttp3.MediaType.Companion.toMediaType

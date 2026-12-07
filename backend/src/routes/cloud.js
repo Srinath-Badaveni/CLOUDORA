@@ -186,19 +186,20 @@ router.post('/providers/:provider/connect', requireAuth, async (req, res) => {
 });
 
 // Modify behavior mode, enable/disable, priority, quota, or auto-delete rules for a provider
-router.patch('/providers/:provider', requireAuth, async (req, res) => {
+router.patch('/providers/:provider', requireAuthOrAgentDevice, async (req, res) => {
   try {
+    const userId = req.authUserId;
     const provider = String(req.params.provider || '').trim();
     if (!VALID_S3_PROVIDERS.has(provider)) {
       return res.status(400).json({ error: 'Unsupported provider' });
     }
     const { enabled, mode, priority, budgetBytes, autoDeleteAfterAck } = req.body || {};
     const cfgCol = await col('cloud_provider_configs');
-    const id = `${req.session.userId}:${provider}`;
+    const id = `${userId}:${provider}`;
     const now = new Date();
     const updateSet = {
       id,
-      user_id: req.session.userId,
+      user_id: userId,
       provider,
       updated_at: now,
     };
@@ -232,7 +233,7 @@ router.patch('/providers/:provider', requireAuth, async (req, res) => {
       { $set: updateSet, $setOnInsert: { created_at: now } },
       { upsert: true }
     );
-    const summary = await getStagingUsageSummary(req.session.userId);
+    const summary = await getStagingUsageSummary(userId);
     return res.json({ ok: true, providerControls: sanitizeProviderControls(summary.providerControls) });
   } catch (err) {
     return res.status(500).json({ error: err.message || 'Failed to update provider settings' });
@@ -240,21 +241,22 @@ router.patch('/providers/:provider', requireAuth, async (req, res) => {
 });
 
 // Disconnect an S3 provider (disables it & clears any user-supplied credentials)
-router.delete('/providers/:provider', requireAuth, async (req, res) => {
+router.delete('/providers/:provider', requireAuthOrAgentDevice, async (req, res) => {
   try {
+    const userId = req.authUserId;
     const provider = String(req.params.provider || '').trim();
     if (!VALID_S3_PROVIDERS.has(provider)) {
       return res.status(400).json({ error: 'Unsupported provider' });
     }
     const cfgCol = await col('cloud_provider_configs');
-    const id = `${req.session.userId}:${provider}`;
+    const id = `${userId}:${provider}`;
     const now = new Date();
     await cfgCol.updateOne(
       { id },
       {
         $set: {
           id,
-          user_id: req.session.userId,
+          user_id: userId,
           provider,
           enabled: false,
           disconnected: true,
@@ -267,12 +269,12 @@ router.delete('/providers/:provider', requireAuth, async (req, res) => {
       { upsert: true }
     );
     await logAudit({
-      userId: req.session.userId,
+      userId,
       eventType: 'CLOUD_PROVIDER_DISCONNECTED',
       ipAddress: req.ip,
       details: { provider },
     });
-    const summary = await getStagingUsageSummary(req.session.userId);
+    const summary = await getStagingUsageSummary(userId);
     return res.json({ ok: true, providerControls: sanitizeProviderControls(summary.providerControls) });
   } catch (err) {
     return res.status(500).json({ error: err.message || 'Failed to disconnect provider' });
@@ -280,13 +282,14 @@ router.delete('/providers/:provider', requireAuth, async (req, res) => {
 });
 
 // Verify S3 provider presign + connectivity
-router.post('/providers/:provider/test', requireAuth, async (req, res) => {
+router.post('/providers/:provider/test', requireAuthOrAgentDevice, async (req, res) => {
   try {
+    const userId = req.authUserId;
     const provider = String(req.params.provider || '').trim();
     if (!VALID_S3_PROVIDERS.has(provider)) {
       return res.status(400).json({ error: 'Unsupported provider' });
     }
-    const inst = await getProviderInstanceForUser(req.session.userId, provider);
+    const inst = await getProviderInstanceForUser(userId, provider);
     if (!inst || !inst.isConfigured()) {
       return res.status(400).json({ ok: false, error: `${provider} is disconnected or missing credentials` });
     }
@@ -433,10 +436,11 @@ router.post('/google-drive/connect-token', requireAuth, async (req, res) => {
   }
 });
 
-router.patch('/google-drive/accounts/:id', requireAuth, async (req, res) => {
+router.patch('/google-drive/accounts/:id', requireAuthOrAgentDevice, async (req, res) => {
   try {
+    const userId = req.authUserId;
     const drivesCol = await col('google_drive_accounts');
-    const acc = await drivesCol.findOne({ id: req.params.id, user_id: req.session.userId });
+    const acc = await drivesCol.findOne({ id: req.params.id, user_id: userId });
     if (!acc) return res.status(404).json({ error: 'Google Drive account not found' });
 
     const { enabled, mode, priority, label, limitBytes, reservedScratchBytes } = req.body || {};
@@ -459,55 +463,58 @@ router.patch('/google-drive/accounts/:id', requireAuth, async (req, res) => {
     }
 
     await drivesCol.updateOne({ id: acc.id }, { $set: updateSet });
-    const summary = await getStagingUsageSummary(req.session.userId);
+    const summary = await getStagingUsageSummary(userId);
     return res.json({ ok: true, gdrive: summary.gdrive });
   } catch (err) {
     return res.status(500).json({ error: err.message || 'Failed to update Google Drive account' });
   }
 });
 
-router.post('/google-drive/accounts/:id/refresh-quota', requireAuth, async (req, res) => {
+router.post('/google-drive/accounts/:id/refresh-quota', requireAuthOrAgentDevice, async (req, res) => {
   try {
+    const userId = req.authUserId;
     const drivesCol = await col('google_drive_accounts');
-    const acc = await drivesCol.findOne({ id: req.params.id, user_id: req.session.userId });
+    const acc = await drivesCol.findOne({ id: req.params.id, user_id: userId });
     if (!acc) return res.status(404).json({ error: 'Google Drive account not found' });
 
     await refreshDriveAccountQuota(acc);
     await ensureDriveVaultFolder(acc);
-    const summary = await getStagingUsageSummary(req.session.userId);
+    const summary = await getStagingUsageSummary(userId);
     return res.json({ ok: true, gdrive: summary.gdrive });
   } catch (err) {
     return res.status(err.status || 502).json({ error: err.message || 'Failed to refresh Drive quota' });
   }
 });
 
-router.post('/google-drive/accounts/:id/evict', requireAuth, async (req, res) => {
+router.post('/google-drive/accounts/:id/evict', requireAuthOrAgentDevice, async (req, res) => {
   try {
+    const userId = req.authUserId;
     const bytesToFree = Math.max(1, Number(req.body?.bytesToFree || 256 * 1024 * 1024));
-    const pool = await getUserDrivePoolStats(req.session.userId);
+    const pool = await getUserDrivePoolStats(userId);
     const accStat = pool.accounts.find((a) => a.id === req.params.id);
     if (!accStat) return res.status(404).json({ error: 'Google Drive account not found' });
 
-    const resEvict = await evictOldestDriveObjects(req.session.userId, accStat, accStat.freeUsableBytes + bytesToFree);
-    const summary = await getStagingUsageSummary(req.session.userId);
+    const resEvict = await evictOldestDriveObjects(userId, accStat, accStat.freeUsableBytes + bytesToFree);
+    const summary = await getStagingUsageSummary(userId);
     return res.json({ ok: true, ...resEvict, gdrive: summary.gdrive });
   } catch (err) {
     return res.status(500).json({ error: err.message || 'LRU eviction failed' });
   }
 });
 
-router.delete('/google-drive/accounts/:id', requireAuth, async (req, res) => {
+router.delete('/google-drive/accounts/:id', requireAuthOrAgentDevice, async (req, res) => {
   try {
+    const userId = req.authUserId;
     const drivesCol = await col('google_drive_accounts');
-    const acc = await drivesCol.findOne({ id: req.params.id, user_id: req.session.userId });
+    const acc = await drivesCol.findOne({ id: req.params.id, user_id: userId });
     if (!acc) return res.status(404).json({ error: 'Google Drive account not found' });
 
-    await drivesCol.deleteOne({ id: acc.id, user_id: req.session.userId });
+    await drivesCol.deleteOne({ id: acc.id, user_id: userId });
 
     // Clear Drive location pointers referencing the disconnected account (Agent phone copy remains safe)
     const cacheCol = await col('file_metadata_cache');
     await cacheCol.updateMany(
-      { user_id: req.session.userId, drive_account_id: acc.id },
+      { user_id: userId, drive_account_id: acc.id },
       {
         $unset: {
           drive_account_id: '',
@@ -520,13 +527,13 @@ router.delete('/google-drive/accounts/:id', requireAuth, async (req, res) => {
     );
 
     await logAudit({
-      userId: req.session.userId,
+      userId,
       eventType: 'GOOGLE_DRIVE_DISCONNECTED',
       ipAddress: req.ip,
       details: { accountId: acc.id, email: acc.email },
     });
 
-    const summary = await getStagingUsageSummary(req.session.userId);
+    const summary = await getStagingUsageSummary(userId);
     return res.json({ ok: true, gdrive: summary.gdrive });
   } catch (err) {
     return res.status(500).json({ error: err.message || 'Failed to disconnect Google Drive account' });

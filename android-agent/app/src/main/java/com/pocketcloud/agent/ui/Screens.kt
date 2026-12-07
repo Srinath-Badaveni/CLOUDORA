@@ -1616,8 +1616,29 @@ fun CloudServicesScreen(
     var snapshot by remember { mutableStateOf<PocketCloudClient.CloudServicesSnapshot?>(null) }
     var loading by remember { mutableStateOf(false) }
     var actionMsg by remember { mutableStateOf<String?>(null) }
-    var subTab by remember { mutableIntStateOf(0) } // 0 = Providers & Jobs, 1 = Filebase LRU
+    var activeTab by remember { mutableIntStateOf(0) } // 0 = Clouds, 1 = Drive Pool, 2 = Activity
     var livePolling by remember { mutableStateOf(true) }
+    var menuExpanded by remember { mutableStateOf(false) }
+    var managingProvider by remember { mutableStateOf<PocketCloudClient.CloudProviderUsage?>(null) }
+    var managingDrive by remember { mutableStateOf<PocketCloudClient.GoogleDriveAccountItem?>(null) }
+
+    fun modeLabel(mode: String): String = when (mode) {
+        "staging" -> "Staging (Auto-Delete)"
+        "lru_cache" -> "Auto LRU (Protected)"
+        "important_only" -> "Important Only"
+        "emergency" -> "Emergency Fallback"
+        "disabled" -> "Paused / Disabled"
+        else -> mode
+    }
+
+    fun modeShort(mode: String): String = when (mode) {
+        "staging" -> "Staging"
+        "lru_cache" -> "Auto LRU"
+        "important_only" -> "Pinned"
+        "emergency" -> "Emergency"
+        "disabled" -> "Paused"
+        else -> mode
+    }
 
     fun refresh(silent: Boolean = false) {
         if (!isPaired) return
@@ -1644,29 +1665,217 @@ fun CloudServicesScreen(
         }
     }
 
+    managingProvider?.let { p ->
+        AlertDialog(
+            onDismissRequest = { managingProvider = null },
+            title = { Text("Manage ${p.label}") },
+            text = {
+                Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                    Text(
+                        "Priority #${p.priority} · ${formatBytes(p.remainingBytes)} free / ${formatBytes(p.budgetBytes)}",
+                        style = MaterialTheme.typography.bodySmall,
+                        color = palette.muted,
+                    )
+                    Spacer(Modifier.height(4.dp))
+                    Text("Behavior Role", style = MaterialTheme.typography.labelMedium, color = palette.text)
+                    listOf("staging", "lru_cache", "important_only", "emergency", "disabled").forEach { m ->
+                        val selected = p.mode == m
+                        Row(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .clip(RoundedCornerShape(8.dp))
+                                .clickable {
+                                    managingProvider = null
+                                    scope.launch {
+                                        val r = withContext(Dispatchers.IO) {
+                                            client.updateProviderControl(p.controlKey, mode = m)
+                                        }
+                                        actionMsg = if (r.isSuccess) "${p.label}: ${modeShort(m)}" else (r.exceptionOrNull()?.message ?: "Update failed")
+                                        refresh(silent = true)
+                                    }
+                                }
+                                .padding(vertical = 6.dp, horizontal = 4.dp),
+                            verticalAlignment = Alignment.CenterVertically,
+                        ) {
+                            RadioButton(selected = selected, onClick = null)
+                            Spacer(Modifier.width(8.dp))
+                            Text(modeLabel(m), style = MaterialTheme.typography.bodySmall, color = palette.text)
+                        }
+                    }
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.spacedBy(8.dp),
+                    ) {
+                        OutlinedButton(
+                            modifier = Modifier.weight(1f),
+                            onClick = {
+                                managingProvider = null
+                                scope.launch {
+                                    val r = withContext(Dispatchers.IO) {
+                                        client.updateProviderControl(p.controlKey, enabled = !p.enabled)
+                                    }
+                                    actionMsg = if (r.isSuccess) {
+                                        if (p.enabled) "Paused ${p.label}" else "Resumed ${p.label}"
+                                    } else (r.exceptionOrNull()?.message ?: "Toggle failed")
+                                    refresh(silent = true)
+                                }
+                            },
+                        ) {
+                            Text(if (p.enabled) "Pause" else "Resume")
+                        }
+                        if (p.configured) {
+                            OutlinedButton(
+                                modifier = Modifier.weight(1f),
+                                onClick = {
+                                    managingProvider = null
+                                    scope.launch {
+                                        val r = withContext(Dispatchers.IO) { client.testProviderConnection(p.controlKey) }
+                                        actionMsg = r.getOrElse { it.message ?: "Test failed" }
+                                    }
+                                },
+                            ) {
+                                Text("Test")
+                            }
+                        }
+                    }
+                }
+            },
+            confirmButton = {
+                TextButton(onClick = { managingProvider = null }) { Text("Done") }
+            },
+        )
+    }
+
+    managingDrive?.let { acc ->
+        AlertDialog(
+            onDismissRequest = { managingDrive = null },
+            title = { Text(acc.label.ifBlank { acc.email }, maxLines = 1, overflow = TextOverflow.Ellipsis) },
+            text = {
+                Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                    Text(
+                        "${acc.email}\n${formatBytes(acc.freeUsableBytes)} free / ${formatBytes(acc.limitBytes)}",
+                        style = MaterialTheme.typography.bodySmall,
+                        color = palette.muted,
+                    )
+                    Text("Account Role", style = MaterialTheme.typography.labelMedium, color = palette.text)
+                    listOf("lru_cache", "staging", "important_only", "emergency", "disabled").forEach { m ->
+                        val selected = acc.mode == m
+                        Row(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .clip(RoundedCornerShape(8.dp))
+                                .clickable {
+                                    managingDrive = null
+                                    scope.launch {
+                                        val r = withContext(Dispatchers.IO) { client.updateDriveAccount(acc.id, mode = m) }
+                                        actionMsg = if (r.isSuccess) "Drive role: ${modeShort(m)}" else (r.exceptionOrNull()?.message ?: "Update failed")
+                                        refresh(silent = true)
+                                    }
+                                }
+                                .padding(vertical = 5.dp, horizontal = 4.dp),
+                            verticalAlignment = Alignment.CenterVertically,
+                        ) {
+                            RadioButton(selected = selected, onClick = null)
+                            Spacer(Modifier.width(8.dp))
+                            Text(modeLabel(m), style = MaterialTheme.typography.bodySmall, color = palette.text)
+                        }
+                    }
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.spacedBy(6.dp),
+                    ) {
+                        OutlinedButton(
+                            modifier = Modifier.weight(1f),
+                            onClick = {
+                                managingDrive = null
+                                scope.launch {
+                                    val r = withContext(Dispatchers.IO) { client.refreshDriveQuota(acc.id) }
+                                    actionMsg = if (r.isSuccess) "Refreshed Drive quota" else (r.exceptionOrNull()?.message ?: "Quota refresh failed")
+                                    refresh(silent = true)
+                                }
+                            },
+                        ) {
+                            Text("Quota")
+                        }
+                        OutlinedButton(
+                            modifier = Modifier.weight(1f),
+                            onClick = {
+                                managingDrive = null
+                                scope.launch {
+                                    val r = withContext(Dispatchers.IO) { client.evictDriveLru(acc.id) }
+                                    actionMsg = r.getOrElse { it.message ?: "Evict failed" }
+                                    refresh(silent = true)
+                                }
+                            },
+                        ) {
+                            Text("Evict LRU")
+                        }
+                    }
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.spacedBy(6.dp),
+                    ) {
+                        OutlinedButton(
+                            modifier = Modifier.weight(1f),
+                            onClick = {
+                                managingDrive = null
+                                scope.launch {
+                                    val r = withContext(Dispatchers.IO) { client.updateDriveAccount(acc.id, enabled = !acc.enabled) }
+                                    actionMsg = if (r.isSuccess) (if (acc.enabled) "Paused Drive" else "Resumed Drive") else (r.exceptionOrNull()?.message ?: "Failed")
+                                    refresh(silent = true)
+                                }
+                            },
+                        ) {
+                            Text(if (acc.enabled) "Pause" else "Resume")
+                        }
+                        OutlinedButton(
+                            modifier = Modifier.weight(1f),
+                            onClick = {
+                                managingDrive = null
+                                scope.launch {
+                                    val r = withContext(Dispatchers.IO) { client.disconnectDriveAccount(acc.id) }
+                                    actionMsg = if (r.isSuccess) "Disconnected Drive account" else (r.exceptionOrNull()?.message ?: "Disconnect failed")
+                                    refresh(silent = true)
+                                }
+                            },
+                        ) {
+                            Text("Disconnect", color = palette.danger)
+                        }
+                    }
+                }
+            },
+            confirmButton = {
+                TextButton(onClick = { managingDrive = null }) { Text("Close") }
+            },
+        )
+    }
+
     LazyColumn(
         modifier = Modifier.fillMaxSize().padding(horizontal = CloudoraSpacing.md),
         contentPadding = PaddingValues(top = 4.dp, bottom = CloudoraSpacing.md),
         verticalArrangement = Arrangement.spacedBy(CloudoraSpacing.xs),
     ) {
+        // Slim Header + Overflow Cleanup Menu
         item {
             Row(
                 modifier = Modifier.fillMaxWidth(),
                 horizontalArrangement = Arrangement.SpaceBetween,
                 verticalAlignment = Alignment.CenterVertically,
             ) {
-                Column {
+                Column(modifier = Modifier.weight(1f)) {
                     Text("Cloud Services", style = MaterialTheme.typography.headlineSmall, color = palette.text)
                     Text(
                         if (snapshot != null) "Next: ${snapshot!!.nextOfflineProvider.ifBlank { "None" }} · ${snapshot!!.totalIndexedFiles} indexed"
-                        else "Multi-cloud routing & limits",
+                        else "Multi-cloud routing & Drive pool",
                         style = MaterialTheme.typography.bodySmall,
                         color = palette.muted,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis,
                     )
                 }
-                Row(horizontalArrangement = Arrangement.spacedBy(6.dp), verticalAlignment = Alignment.CenterVertically) {
+                Row(horizontalArrangement = Arrangement.spacedBy(2.dp), verticalAlignment = Alignment.CenterVertically) {
                     StatusPill(
-                        text = if (livePolling) "Live 5s" else "Paused",
+                        text = if (livePolling) "Live" else "Paused",
                         tone = if (livePolling) StatusTone.Ok else StatusTone.Warn,
                         showDot = livePolling,
                     )
@@ -1679,6 +1888,45 @@ fun CloudServicesScreen(
                     }
                     IconButton(onClick = { refresh(silent = false) }, enabled = !loading) {
                         Icon(Icons.Rounded.Refresh, contentDescription = "Refresh", tint = palette.text)
+                    }
+                    Box {
+                        IconButton(onClick = { menuExpanded = true }) {
+                            Icon(Icons.Rounded.MoreVert, contentDescription = "More Actions", tint = palette.text)
+                        }
+                        DropdownMenu(expanded = menuExpanded, onDismissRequest = { menuExpanded = false }) {
+                            DropdownMenuItem(
+                                text = { Text("Run Staging Cleanup") },
+                                onClick = {
+                                    menuExpanded = false
+                                    scope.launch {
+                                        val r = withContext(Dispatchers.IO) { client.runCloudCleanup(purgeFailed = false) }
+                                        actionMsg = r.getOrElse { it.message ?: "Cleanup failed" }
+                                        refresh(silent = true)
+                                    }
+                                },
+                            )
+                            DropdownMenuItem(
+                                text = { Text("Clear Failed Jobs") },
+                                onClick = {
+                                    menuExpanded = false
+                                    val prev = snapshot
+                                    if (prev != null) {
+                                        val failedSet = setOf("FAILED_PERMANENT", "FAILED_RETRYABLE", "WAITING_FOR_STORAGE", "UPLOADING_TO_STAGING", "EXPIRED")
+                                        snapshot = prev.copy(jobs = prev.jobs.filterNot { it.status in failedSet })
+                                    }
+                                    scope.launch {
+                                        val r = withContext(Dispatchers.IO) { client.runCloudCleanup(purgeFailed = true) }
+                                        if (r.isSuccess) {
+                                            actionMsg = r.getOrNull()
+                                            refresh(silent = true)
+                                        } else {
+                                            snapshot = prev
+                                            actionMsg = r.exceptionOrNull()?.message ?: "Clear failed"
+                                        }
+                                    }
+                                },
+                            )
+                        }
                     }
                 }
             }
@@ -1712,22 +1960,29 @@ fun CloudServicesScreen(
             }
         }
 
-        // Optimistic Primary Tier 1 Switcher + Cleanup Controls
+        // Compact Primary Target Selector (including GDrive)
         item {
             val activePrimary = snapshot?.primaryProvider ?: "tigris"
             CloudoraCard {
-                Text("Primary Tier 1 Target", style = MaterialTheme.typography.labelLarge, color = palette.text)
+                Text("Primary Staging Target", style = MaterialTheme.typography.labelLarge, color = palette.text)
                 Spacer(Modifier.height(6.dp))
                 Row(
                     modifier = Modifier.fillMaxWidth(),
                     horizontalArrangement = Arrangement.spacedBy(6.dp),
                 ) {
-                    listOf("tigris" to "Tigris", "dbbyte" to "DBByte", "filebase" to "Filebase").forEach { (key, label) ->
+                    val hasGDrive = (snapshot?.gdrive?.activeAccountCount ?: 0) > 0
+                    val targets = listOf(
+                        Triple("gdrive", "GDrive", hasGDrive),
+                        Triple("tigris", "Tigris", snapshot?.providers?.firstOrNull { it.key == "tigris" }?.configured == true),
+                        Triple("dbbyte", "DBByte", snapshot?.providers?.firstOrNull { it.key == "dbbyte" }?.configured == true),
+                        Triple("filebase", "Filebase", snapshot?.providers?.firstOrNull { it.key == "filebase" }?.configured == true),
+                    )
+                    targets.forEach { (key, label, isEnabled) ->
                         FilterChip(
                             selected = activePrimary == key,
+                            enabled = isEnabled || activePrimary == key,
                             onClick = {
                                 val prev = snapshot
-                                // Optimistic update immediately
                                 if (prev != null) {
                                     snapshot = prev.copy(primaryProvider = key, nextOfflineProvider = key)
                                 }
@@ -1742,129 +1997,201 @@ fun CloudServicesScreen(
                                     }
                                 }
                             },
-                            label = { Text(label, maxLines = 1) },
+                            label = { Text(label, maxLines = 1, overflow = TextOverflow.Ellipsis) },
                             modifier = Modifier.weight(1f),
                         )
                     }
                 }
-                Spacer(Modifier.height(6.dp))
-                Row(
-                    modifier = Modifier.fillMaxWidth(),
-                    horizontalArrangement = Arrangement.spacedBy(8.dp),
-                ) {
-                    CloudoraButton(
-                        text = "Cleanup",
-                        variant = ButtonVariant.Secondary,
-                        height = 38.dp,
-                        modifier = Modifier.weight(1f),
-                        onClick = {
-                            scope.launch {
-                                val r = withContext(Dispatchers.IO) { client.runCloudCleanup(purgeFailed = false) }
-                                actionMsg = r.getOrElse { it.message ?: "Cleanup failed" }
-                                refresh(silent = true)
-                            }
-                        },
-                    )
-                    CloudoraButton(
-                        text = "Clear Failed",
-                        variant = ButtonVariant.Secondary,
-                        height = 38.dp,
-                        modifier = Modifier.weight(1f),
-                        onClick = {
-                            val prev = snapshot
-                            if (prev != null) {
-                                val failedSet = setOf("FAILED_PERMANENT", "FAILED_RETRYABLE", "WAITING_FOR_STORAGE", "UPLOADING_TO_STAGING", "EXPIRED")
-                                snapshot = prev.copy(jobs = prev.jobs.filterNot { it.status in failedSet })
-                            }
-                            scope.launch {
-                                val r = withContext(Dispatchers.IO) { client.runCloudCleanup(purgeFailed = true) }
-                                if (r.isSuccess) {
-                                    actionMsg = r.getOrNull()
-                                    refresh(silent = true)
-                                } else {
-                                    snapshot = prev
-                                    actionMsg = r.exceptionOrNull()?.message ?: "Clear failed"
-                                }
-                            }
-                        },
-                    )
-                }
             }
         }
 
-        // Compact 2-column Provider Capacity Cards
-        val providers = snapshot?.providers.orEmpty()
-        if (providers.isNotEmpty()) {
-            items(providers.chunked(2)) { pair ->
-                Row(
-                    modifier = Modifier.fillMaxWidth(),
-                    horizontalArrangement = Arrangement.spacedBy(CloudoraSpacing.xs),
-                ) {
-                    pair.forEach { p ->
-                        val ratio = if (p.budgetBytes > 0L) (p.activeBytes.toFloat() / p.budgetBytes.toFloat()).coerceIn(0f, 1f) else 0f
-                        val isTarget = snapshot?.nextOfflineProvider == p.key
-                        CloudoraCard(modifier = Modifier.weight(1f)) {
-                            Row(
-                                modifier = Modifier.fillMaxWidth(),
-                                horizontalArrangement = Arrangement.SpaceBetween,
-                                verticalAlignment = Alignment.CenterVertically,
-                            ) {
-                                Text(p.label, style = MaterialTheme.typography.labelLarge, color = palette.text, maxLines = 1, overflow = TextOverflow.Ellipsis)
+        // Clean 3-Tab Strip
+        item {
+            val gdCount = snapshot?.gdrive?.accountCount ?: 0
+            val actCount = (snapshot?.jobs?.size ?: 0) + (snapshot?.fbItems?.size ?: 0)
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.spacedBy(6.dp),
+            ) {
+                FilterChip(
+                    selected = activeTab == 0,
+                    onClick = { activeTab = 0 },
+                    label = { Text("Clouds") },
+                )
+                FilterChip(
+                    selected = activeTab == 1,
+                    onClick = { activeTab = 1 },
+                    label = { Text("Drive ($gdCount)") },
+                )
+                FilterChip(
+                    selected = activeTab == 2,
+                    onClick = { activeTab = 2 },
+                    label = { Text("Activity ($actCount)") },
+                )
+            }
+        }
+
+        if (activeTab == 0) {
+            // Google Drive Pool Summary Card
+            item {
+                val gd = snapshot?.gdrive
+                val gdUsed = (gd?.totalPinnedBytes ?: 0L) + (gd?.totalLruBytes ?: 0L)
+                val gdRatio = if ((gd?.totalLimitBytes ?: 0L) > 0L) {
+                    (gdUsed.toFloat() / gd!!.totalLimitBytes.toFloat()).coerceIn(0f, 1f)
+                } else 0f
+                CloudoraCard {
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                        verticalAlignment = Alignment.CenterVertically,
+                    ) {
+                        Column(modifier = Modifier.weight(1f)) {
+                            Text("Google Drive Pool", style = MaterialTheme.typography.titleSmall, color = palette.text)
+                            Text(
+                                "${gd?.activeAccountCount ?: 0}/${gd?.accountCount ?: 0} active · ${formatBytes(gd?.totalFreeBytes ?: 0L)} free",
+                                style = MaterialTheme.typography.bodySmall.merge(TabularStyle),
+                                color = palette.muted,
+                            )
+                        }
+                        Row(horizontalArrangement = Arrangement.spacedBy(6.dp), verticalAlignment = Alignment.CenterVertically) {
+                            StatusPill(
+                                text = if ((gd?.activeAccountCount ?: 0) > 0) {
+                                    if (snapshot?.primaryProvider == "gdrive") "Primary" else "Active"
+                                } else "Unlinked",
+                                tone = if ((gd?.activeAccountCount ?: 0) > 0) StatusTone.Ok else StatusTone.Warn,
+                            )
+                            TextButton(onClick = { activeTab = 1 }) { Text("Accounts") }
+                        }
+                    }
+                    Spacer(Modifier.height(6.dp))
+                    LinearProgressIndicator(
+                        progress = { gdRatio },
+                        modifier = Modifier.fillMaxWidth().height(5.dp).clip(RoundedCornerShape(3.dp)),
+                        color = if (gdRatio > 0.85f) palette.danger else palette.accent,
+                        trackColor = palette.border,
+                    )
+                    Spacer(Modifier.height(4.dp))
+                    Text(
+                        "Pinned Important: ${formatBytes(gd?.totalPinnedBytes ?: 0L)} · Auto-LRU: ${formatBytes(gd?.totalLruBytes ?: 0L)}",
+                        style = MaterialTheme.typography.labelSmall.merge(TabularStyle),
+                        color = palette.muted,
+                    )
+                }
+            }
+
+            // Full-width Clean Cards for S3 Clouds
+            val providers = snapshot?.providers.orEmpty()
+            items(providers, key = { it.key }) { p ->
+                val ratio = if (p.budgetBytes > 0L) (p.activeBytes.toFloat() / p.budgetBytes.toFloat()).coerceIn(0f, 1f) else 0f
+                val isTarget = snapshot?.nextOfflineProvider == p.key
+                CloudoraCard {
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                        verticalAlignment = Alignment.CenterVertically,
+                    ) {
+                        Column(modifier = Modifier.weight(1f)) {
+                            Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                                Text(p.label, style = MaterialTheme.typography.titleSmall, color = palette.text)
                                 StatusPill(
-                                    text = if (!p.configured) "Off" else if (isTarget) "Active" else "Ready",
-                                    tone = if (!p.configured) StatusTone.Danger else if (isTarget) StatusTone.Accent else StatusTone.Ok,
+                                    text = if (!p.enabled) "Paused" else if (!p.configured) "Off" else if (isTarget) "Active" else "Ready",
+                                    tone = if (!p.configured || !p.enabled) StatusTone.Danger else if (isTarget) StatusTone.Accent else StatusTone.Ok,
                                 )
                             }
-                            Spacer(Modifier.height(4.dp))
                             Text(
-                                "${formatBytes(p.remainingBytes)} left",
+                                "${formatBytes(p.remainingBytes)} left of ${formatBytes(p.budgetBytes)} · ${modeShort(p.mode)}",
                                 style = MaterialTheme.typography.bodySmall.merge(TabularStyle),
-                                fontWeight = FontWeight.SemiBold,
-                                color = palette.text,
+                                color = palette.muted,
                             )
-                            Spacer(Modifier.height(4.dp))
-                            LinearProgressIndicator(
-                                progress = { ratio },
-                                modifier = Modifier.fillMaxWidth().height(5.dp).clip(RoundedCornerShape(3.dp)),
-                                color = if (ratio > 0.85f) palette.danger else palette.accent,
-                                trackColor = palette.border,
-                            )
-                            Spacer(Modifier.height(4.dp))
-                            val reqText = if (p.classALimit > 0L) {
-                                "A:${p.classARequests}/${p.classALimit} · B:${p.classBRequests}"
-                            } else if (p.key == "filebase") {
-                                "${p.cachedObjects} LRU · ${p.activeJobs} job"
-                            } else {
-                                "Used: ${formatBytes(p.activeBytes)}"
-                            }
-                            Text(reqText, style = MaterialTheme.typography.labelSmall.merge(TabularStyle), color = palette.muted, maxLines = 1, overflow = TextOverflow.Ellipsis)
                         }
+                        TextButton(onClick = { managingProvider = p }) { Text("Manage") }
+                    }
+                    Spacer(Modifier.height(6.dp))
+                    LinearProgressIndicator(
+                        progress = { ratio },
+                        modifier = Modifier.fillMaxWidth().height(5.dp).clip(RoundedCornerShape(3.dp)),
+                        color = if (ratio > 0.85f) palette.danger else palette.accent,
+                        trackColor = palette.border,
+                    )
+                    Spacer(Modifier.height(4.dp))
+                    val reqText = if (p.classALimit > 0L) {
+                        "Used ${formatBytes(p.activeBytes)} · A: ${p.classARequests}/${p.classALimit} · B: ${p.classBRequests}"
+                    } else if (p.key == "filebase") {
+                        "Used ${formatBytes(p.activeBytes)} · ${p.cachedObjects} cached · ${p.activeJobs} active job(s)"
+                    } else {
+                        "Used ${formatBytes(p.activeBytes)} · Priority #${p.priority}"
+                    }
+                    Text(reqText, style = MaterialTheme.typography.labelSmall.merge(TabularStyle), color = palette.muted, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                }
+            }
+        } else if (activeTab == 1) {
+            val gd = snapshot?.gdrive
+            val accounts = gd?.accounts.orEmpty()
+            if (accounts.isEmpty()) {
+                item {
+                    CloudoraCard {
+                        Text(
+                            "No Google Drive accounts connected yet. Open Cloudora Web → Cloud Services → Google Drive to sign in with any Google account (15 GB free, no card).",
+                            style = MaterialTheme.typography.bodySmall,
+                            color = palette.muted,
+                        )
+                    }
+                }
+            } else {
+                items(accounts, key = { it.id }) { acc ->
+                    val accUsed = acc.pinnedBytes + acc.lruBytes
+                    val accRatio = if (acc.limitBytes > 0L) (accUsed.toFloat() / acc.limitBytes.toFloat()).coerceIn(0f, 1f) else 0f
+                    CloudoraCard {
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            horizontalArrangement = Arrangement.SpaceBetween,
+                            verticalAlignment = Alignment.CenterVertically,
+                        ) {
+                            Column(modifier = Modifier.weight(1f)) {
+                                Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                                    Text(
+                                        acc.label.ifBlank { acc.email },
+                                        style = MaterialTheme.typography.titleSmall,
+                                        color = palette.text,
+                                        maxLines = 1,
+                                        overflow = TextOverflow.Ellipsis,
+                                    )
+                                    StatusPill(
+                                        text = if (!acc.enabled) "Paused" else acc.status,
+                                        tone = if (acc.enabled && acc.status == "connected") StatusTone.Ok else StatusTone.Warn,
+                                    )
+                                }
+                                Text(
+                                    "${acc.email} · ${modeShort(acc.mode)}",
+                                    style = MaterialTheme.typography.bodySmall,
+                                    color = palette.muted,
+                                    maxLines = 1,
+                                    overflow = TextOverflow.Ellipsis,
+                                )
+                            }
+                            TextButton(onClick = { managingDrive = acc }) { Text("Manage") }
+                        }
+                        Spacer(Modifier.height(6.dp))
+                        LinearProgressIndicator(
+                            progress = { accRatio },
+                            modifier = Modifier.fillMaxWidth().height(5.dp).clip(RoundedCornerShape(3.dp)),
+                            color = if (accRatio > 0.85f) palette.danger else palette.accent,
+                            trackColor = palette.border,
+                        )
+                        Spacer(Modifier.height(4.dp))
+                        Text(
+                            "${formatBytes(acc.freeUsableBytes)} free / ${formatBytes(acc.limitBytes)} · Pinned ${acc.pinnedCount} · LRU ${acc.lruCount}",
+                            style = MaterialTheme.typography.labelSmall.merge(TabularStyle),
+                            color = palette.muted,
+                        )
                     }
                 }
             }
-        }
-
-        // Sub-tab switcher: Jobs vs Filebase LRU
-        item {
-            Row(
-                modifier = Modifier.fillMaxWidth(),
-                horizontalArrangement = Arrangement.spacedBy(8.dp),
-            ) {
-                FilterChip(
-                    selected = subTab == 0,
-                    onClick = { subTab = 0 },
-                    label = { Text("Jobs (${snapshot?.jobs?.size ?: 0})") },
-                )
-                FilterChip(
-                    selected = subTab == 1,
-                    onClick = { subTab = 1 },
-                    label = { Text("Filebase LRU (${snapshot?.fbItems?.size ?: 0})") },
-                )
-            }
-        }
-
-        if (subTab == 0) {
+        } else {
             val jobs = snapshot?.jobs.orEmpty()
+            item {
+                Text("Recent Staging Jobs (${jobs.size})", style = MaterialTheme.typography.labelLarge, color = palette.text)
+            }
             if (jobs.isEmpty()) {
                 item {
                     CloudoraCard {
@@ -1908,12 +2235,16 @@ fun CloudServicesScreen(
                     }
                 }
             }
-        } else {
+
             val fbItems = snapshot?.fbItems.orEmpty()
+            item {
+                Spacer(Modifier.height(4.dp))
+                Text("Filebase LRU & Pinned (${fbItems.size})", style = MaterialTheme.typography.labelLarge, color = palette.text)
+            }
             if (fbItems.isEmpty()) {
                 item {
                     CloudoraCard {
-                        Text("No files pinned or cached in Filebase yet.", style = MaterialTheme.typography.bodySmall, color = palette.muted)
+                        Text("No files cached in Filebase yet.", style = MaterialTheme.typography.bodySmall, color = palette.muted)
                     }
                 }
             } else {
@@ -1927,7 +2258,7 @@ fun CloudServicesScreen(
                             Column(modifier = Modifier.weight(1f)) {
                                 Text(item.name, style = MaterialTheme.typography.labelLarge, color = palette.text, maxLines = 1, overflow = TextOverflow.Ellipsis)
                                 Text(
-                                    "${formatBytes(item.size)} · ${if (item.objectKey.isNotBlank()) "Verified in Filebase" else "Pending Sync"}",
+                                    "${formatBytes(item.size)} · ${if (item.objectKey.isNotBlank()) "Verified" else "Pending"}",
                                     style = MaterialTheme.typography.bodySmall,
                                     color = if (item.objectKey.isNotBlank()) palette.ok else palette.warn,
                                 )
@@ -1935,7 +2266,6 @@ fun CloudServicesScreen(
                             TextButton(
                                 onClick = {
                                     val prev = snapshot
-                                    // Optimistic remove
                                     if (prev != null) {
                                         snapshot = prev.copy(fbItems = prev.fbItems.filterNot { it.id == item.id })
                                     }

@@ -2216,8 +2216,12 @@ object CloudApiClient {
 
     data class CloudProviderUsage(
         val key: String,
+        val controlKey: String,
         val label: String,
         val configured: Boolean,
+        val enabled: Boolean,
+        val mode: String,
+        val priority: Int,
         val activeBytes: Long,
         val budgetBytes: Long,
         val remainingBytes: Long,
@@ -2227,6 +2231,31 @@ object CloudApiClient {
         val classALimit: Long,
         val classBRequests: Long,
         val classBLimit: Long,
+    )
+
+    data class GoogleDriveAccountItem(
+        val id: String,
+        val email: String,
+        val label: String,
+        val enabled: Boolean,
+        val mode: String,
+        val status: String,
+        val limitBytes: Long,
+        val pinnedBytes: Long,
+        val pinnedCount: Int,
+        val lruBytes: Long,
+        val lruCount: Int,
+        val freeUsableBytes: Long,
+    )
+
+    data class GoogleDrivePoolSummary(
+        val accountCount: Int,
+        val activeAccountCount: Int,
+        val totalLimitBytes: Long,
+        val totalPinnedBytes: Long,
+        val totalLruBytes: Long,
+        val totalFreeBytes: Long,
+        val accounts: List<GoogleDriveAccountItem>,
     )
 
     data class CloudJobItem(
@@ -2254,6 +2283,7 @@ object CloudApiClient {
         val primaryProvider: String,
         val nextOfflineProvider: String,
         val totalIndexedFiles: Int,
+        val gdrive: GoogleDrivePoolSummary,
         val providers: List<CloudProviderUsage>,
         val jobs: List<CloudJobItem>,
         val fbItems: List<FilebasePinItem>,
@@ -2270,7 +2300,7 @@ object CloudApiClient {
                 j
             }
         }
-        val usageJson = getJson("/api/delivery/usage")
+        val usageJson = getJson("/api/cloud/overview")
         val jobsJson = getJson("/api/delivery/jobs")
         val fbJson = getJson("/api/delivery/filebase/cached")
 
@@ -2278,13 +2308,19 @@ object CloudApiClient {
         val primaryProvider = routing.optString("primaryProvider", "tigris")
         val nextOffline = routing.optString("nextOfflineProvider", "")
         val totalIndexed = routing.optInt("totalIndexedFiles", 0)
+        val controls = usageJson.optJSONObject("providerControls") ?: JSONObject()
 
-        fun parseProv(key: String, label: String, obj: JSONObject?): CloudProviderUsage {
+        fun parseProv(key: String, controlKey: String, label: String, obj: JSONObject?): CloudProviderUsage {
             val o = obj ?: JSONObject()
+            val ctrl = controls.optJSONObject(controlKey) ?: JSONObject()
             return CloudProviderUsage(
                 key = key,
+                controlKey = controlKey,
                 label = label,
                 configured = o.optBoolean("configured", false),
+                enabled = ctrl.optBoolean("enabled", o.optBoolean("configured", false)),
+                mode = ctrl.optString("mode", if (key == "filebase") "lru_cache" else if (key == "b2") "emergency" else "staging"),
+                priority = ctrl.optInt("priority", 9),
                 activeBytes = o.optLong("activeBytes", 0L),
                 budgetBytes = o.optLong("budgetBytes", 0L),
                 remainingBytes = o.optLong("remainingBytes", 0L),
@@ -2298,10 +2334,39 @@ object CloudApiClient {
         }
 
         val providers = listOf(
-            parseProv("tigris", "Tigris", usageJson.optJSONObject("tigris")),
-            parseProv("dbbyte", "DBByte", usageJson.optJSONObject("dbbyte")),
-            parseProv("filebase", "Filebase", usageJson.optJSONObject("filebase")),
-            parseProv("b2", "Backblaze B2", usageJson.optJSONObject("b2")),
+            parseProv("tigris", "tigris", "Tigris", usageJson.optJSONObject("tigris")),
+            parseProv("dbbyte", "dbbyte", "DBByte", usageJson.optJSONObject("dbbyte")),
+            parseProv("filebase", "filebase", "Filebase", usageJson.optJSONObject("filebase")),
+            parseProv("b2", "b2_emergency", "Backblaze B2", usageJson.optJSONObject("b2")),
+        )
+
+        val gdJson = usageJson.optJSONObject("gdrive") ?: JSONObject()
+        val gdAccountsArr = gdJson.optJSONArray("accounts") ?: JSONArray()
+        val gdAccounts = (0 until gdAccountsArr.length()).map { idx ->
+            val o = gdAccountsArr.getJSONObject(idx)
+            GoogleDriveAccountItem(
+                id = o.optString("id", ""),
+                email = o.optString("email", ""),
+                label = o.optString("label", ""),
+                enabled = o.optBoolean("enabled", true),
+                mode = o.optString("mode", "lru_cache"),
+                status = o.optString("status", "connected"),
+                limitBytes = o.optLong("limitBytes", 0L),
+                pinnedBytes = o.optLong("pinnedBytes", 0L),
+                pinnedCount = o.optInt("pinnedCount", 0),
+                lruBytes = o.optLong("lruBytes", 0L),
+                lruCount = o.optInt("lruCount", 0),
+                freeUsableBytes = o.optLong("freeUsableBytes", 0L),
+            )
+        }
+        val gdrive = GoogleDrivePoolSummary(
+            accountCount = gdJson.optInt("accountCount", gdAccounts.size),
+            activeAccountCount = gdJson.optInt("activeAccountCount", gdAccounts.count { it.enabled }),
+            totalLimitBytes = gdJson.optLong("totalLimitBytes", 0L),
+            totalPinnedBytes = gdJson.optLong("totalPinnedBytes", 0L),
+            totalLruBytes = gdJson.optLong("totalLruBytes", 0L),
+            totalFreeBytes = gdJson.optLong("totalFreeBytes", 0L),
+            accounts = gdAccounts,
         )
 
         val jobsArr = jobsJson.optJSONArray("jobs") ?: JSONArray()
@@ -2342,11 +2407,101 @@ object CloudApiClient {
             primaryProvider = primaryProvider,
             nextOfflineProvider = nextOffline,
             totalIndexedFiles = totalIndexed,
+            gdrive = gdrive,
             providers = providers,
             jobs = jobs,
             fbItems = fbItems,
             warnings = warnings,
         )
+    }
+
+    fun fetchGoogleDriveAuthUrl(serverUrl: String, cookie: String): Result<String> = runCatching {
+        val base = serverUrl.trim().trimEnd('/')
+        val req = Request.Builder()
+            .url("$base/api/cloud/google-drive/auth-url?origin=${enc(base)}")
+            .header("Cookie", cookie)
+            .get()
+            .build()
+        http.newCall(req).execute().use { resp ->
+            val j = JSONObject(resp.body?.string() ?: "{}")
+            if (!resp.isSuccessful) throw IllegalStateException(j.optString("error", "OAuth URL failed (${resp.code})"))
+            j.optString("authUrl", "")
+        }
+    }
+
+    fun updateProviderControl(serverUrl: String, cookie: String, controlKey: String, mode: String? = null, enabled: Boolean? = null): Result<Unit> = runCatching {
+        val base = serverUrl.trim().trimEnd('/')
+        val payload = JSONObject().apply {
+            if (mode != null) put("mode", mode)
+            if (enabled != null) put("enabled", enabled)
+        }.toString().toRequestBody("application/json".toMediaType())
+        val req = Request.Builder().url("$base/api/cloud/providers/${enc(controlKey)}").header("Cookie", cookie).patch(payload).build()
+        http.newCall(req).execute().use { resp ->
+            if (!resp.isSuccessful) {
+                val j = JSONObject(resp.body?.string() ?: "{}")
+                throw IllegalStateException(j.optString("error", "Update failed (${resp.code})"))
+            }
+        }
+    }
+
+    fun testProviderConnection(serverUrl: String, cookie: String, controlKey: String): Result<String> = runCatching {
+        val base = serverUrl.trim().trimEnd('/')
+        val empty = "{}".toRequestBody("application/json".toMediaType())
+        val req = Request.Builder().url("$base/api/cloud/providers/${enc(controlKey)}/test").header("Cookie", cookie).post(empty).build()
+        http.newCall(req).execute().use { resp ->
+            val j = JSONObject(resp.body?.string() ?: "{}")
+            if (!resp.isSuccessful) throw IllegalStateException(j.optString("error", "Probe failed (${resp.code})"))
+            "$controlKey reachable & verified"
+        }
+    }
+
+    fun updateDriveAccount(serverUrl: String, cookie: String, accountId: String, mode: String? = null, enabled: Boolean? = null): Result<Unit> = runCatching {
+        val base = serverUrl.trim().trimEnd('/')
+        val payload = JSONObject().apply {
+            if (mode != null) put("mode", mode)
+            if (enabled != null) put("enabled", enabled)
+        }.toString().toRequestBody("application/json".toMediaType())
+        val req = Request.Builder().url("$base/api/cloud/google-drive/accounts/${enc(accountId)}").header("Cookie", cookie).patch(payload).build()
+        http.newCall(req).execute().use { resp ->
+            if (!resp.isSuccessful) {
+                val j = JSONObject(resp.body?.string() ?: "{}")
+                throw IllegalStateException(j.optString("error", "Update failed (${resp.code})"))
+            }
+        }
+    }
+
+    fun refreshDriveQuota(serverUrl: String, cookie: String, accountId: String): Result<Unit> = runCatching {
+        val base = serverUrl.trim().trimEnd('/')
+        val empty = "{}".toRequestBody("application/json".toMediaType())
+        val req = Request.Builder().url("$base/api/cloud/google-drive/accounts/${enc(accountId)}/refresh-quota").header("Cookie", cookie).post(empty).build()
+        http.newCall(req).execute().use { resp ->
+            if (!resp.isSuccessful) {
+                val j = JSONObject(resp.body?.string() ?: "{}")
+                throw IllegalStateException(j.optString("error", "Quota refresh failed (${resp.code})"))
+            }
+        }
+    }
+
+    fun evictDriveLru(serverUrl: String, cookie: String, accountId: String, bytesToFree: Long = 512L * 1024L * 1024L): Result<String> = runCatching {
+        val base = serverUrl.trim().trimEnd('/')
+        val body = JSONObject().put("bytesToFree", bytesToFree).toString().toRequestBody("application/json".toMediaType())
+        val req = Request.Builder().url("$base/api/cloud/google-drive/accounts/${enc(accountId)}/evict").header("Cookie", cookie).post(body).build()
+        http.newCall(req).execute().use { resp ->
+            val j = JSONObject(resp.body?.string() ?: "{}")
+            if (!resp.isSuccessful) throw IllegalStateException(j.optString("error", "Evict failed (${resp.code})"))
+            "LRU evicted ${j.optInt("evictedCount", 0)} file(s)"
+        }
+    }
+
+    fun disconnectDriveAccount(serverUrl: String, cookie: String, accountId: String): Result<Unit> = runCatching {
+        val base = serverUrl.trim().trimEnd('/')
+        val req = Request.Builder().url("$base/api/cloud/google-drive/accounts/${enc(accountId)}").header("Cookie", cookie).delete().build()
+        http.newCall(req).execute().use { resp ->
+            if (!resp.isSuccessful) {
+                val j = JSONObject(resp.body?.string() ?: "{}")
+                throw IllegalStateException(j.optString("error", "Disconnect failed (${resp.code})"))
+            }
+        }
     }
 
     fun switchPrimaryCloudProvider(serverUrl: String, cookie: String, primaryProvider: String): Result<String> = runCatching {

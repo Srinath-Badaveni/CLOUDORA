@@ -883,8 +883,12 @@ class PocketCloudClient(
 
     data class CloudProviderUsage(
         val key: String,
+        val controlKey: String,
         val label: String,
         val configured: Boolean,
+        val enabled: Boolean,
+        val mode: String,
+        val priority: Int,
         val activeBytes: Long,
         val budgetBytes: Long,
         val remainingBytes: Long,
@@ -894,6 +898,31 @@ class PocketCloudClient(
         val classALimit: Long,
         val classBRequests: Long,
         val classBLimit: Long,
+    )
+
+    data class GoogleDriveAccountItem(
+        val id: String,
+        val email: String,
+        val label: String,
+        val enabled: Boolean,
+        val mode: String,
+        val status: String,
+        val limitBytes: Long,
+        val pinnedBytes: Long,
+        val pinnedCount: Int,
+        val lruBytes: Long,
+        val lruCount: Int,
+        val freeUsableBytes: Long,
+    )
+
+    data class GoogleDrivePoolSummary(
+        val accountCount: Int,
+        val activeAccountCount: Int,
+        val totalLimitBytes: Long,
+        val totalPinnedBytes: Long,
+        val totalLruBytes: Long,
+        val totalFreeBytes: Long,
+        val accounts: List<GoogleDriveAccountItem>,
     )
 
     data class CloudJobItem(
@@ -921,6 +950,7 @@ class PocketCloudClient(
         val primaryProvider: String,
         val nextOfflineProvider: String,
         val totalIndexedFiles: Int,
+        val gdrive: GoogleDrivePoolSummary,
         val providers: List<CloudProviderUsage>,
         val jobs: List<CloudJobItem>,
         val fbItems: List<FilebasePinItem>,
@@ -941,10 +971,10 @@ class PocketCloudClient(
     }
 
     fun fetchCloudServicesState(): Result<CloudServicesSnapshot> = runCatching {
-        val usageJson = httpClient.newCall(agentRequest("/api/delivery/usage").get().build()).execute().use { resp ->
+        val usageJson = httpClient.newCall(agentRequest("/api/cloud/overview").get().build()).execute().use { resp ->
             val raw = resp.body?.string() ?: "{}"
             val j = JSONObject(raw)
-            if (!resp.isSuccessful) throw IllegalStateException(j.optString("error", "Usage failed (${resp.code})"))
+            if (!resp.isSuccessful) throw IllegalStateException(j.optString("error", "Cloud overview failed (${resp.code})"))
             j
         }
         val jobsJson = httpClient.newCall(agentRequest("/api/delivery/jobs").get().build()).execute().use { resp ->
@@ -964,13 +994,19 @@ class PocketCloudClient(
         val primaryProvider = routing.optString("primaryProvider", "tigris")
         val nextOffline = routing.optString("nextOfflineProvider", "")
         val totalIndexed = routing.optInt("totalIndexedFiles", 0)
+        val controls = usageJson.optJSONObject("providerControls") ?: JSONObject()
 
-        fun parseProv(key: String, label: String, obj: JSONObject?): CloudProviderUsage {
+        fun parseProv(key: String, controlKey: String, label: String, obj: JSONObject?): CloudProviderUsage {
             val o = obj ?: JSONObject()
+            val ctrl = controls.optJSONObject(controlKey) ?: JSONObject()
             return CloudProviderUsage(
                 key = key,
+                controlKey = controlKey,
                 label = label,
                 configured = o.optBoolean("configured", false),
+                enabled = ctrl.optBoolean("enabled", o.optBoolean("configured", false)),
+                mode = ctrl.optString("mode", if (key == "filebase") "lru_cache" else if (key == "b2") "emergency" else "staging"),
+                priority = ctrl.optInt("priority", 9),
                 activeBytes = o.optLong("activeBytes", 0L),
                 budgetBytes = o.optLong("budgetBytes", 0L),
                 remainingBytes = o.optLong("remainingBytes", 0L),
@@ -984,10 +1020,39 @@ class PocketCloudClient(
         }
 
         val providers = listOf(
-            parseProv("tigris", "Tigris", usageJson.optJSONObject("tigris")),
-            parseProv("dbbyte", "DBByte", usageJson.optJSONObject("dbbyte")),
-            parseProv("filebase", "Filebase", usageJson.optJSONObject("filebase")),
-            parseProv("b2", "Backblaze B2", usageJson.optJSONObject("b2")),
+            parseProv("tigris", "tigris", "Tigris", usageJson.optJSONObject("tigris")),
+            parseProv("dbbyte", "dbbyte", "DBByte", usageJson.optJSONObject("dbbyte")),
+            parseProv("filebase", "filebase", "Filebase", usageJson.optJSONObject("filebase")),
+            parseProv("b2", "b2_emergency", "Backblaze B2", usageJson.optJSONObject("b2")),
+        )
+
+        val gdJson = usageJson.optJSONObject("gdrive") ?: JSONObject()
+        val gdAccountsArr = gdJson.optJSONArray("accounts") ?: JSONArray()
+        val gdAccounts = (0 until gdAccountsArr.length()).map { idx ->
+            val o = gdAccountsArr.getJSONObject(idx)
+            GoogleDriveAccountItem(
+                id = o.optString("id", ""),
+                email = o.optString("email", ""),
+                label = o.optString("label", ""),
+                enabled = o.optBoolean("enabled", true),
+                mode = o.optString("mode", "lru_cache"),
+                status = o.optString("status", "connected"),
+                limitBytes = o.optLong("limitBytes", 0L),
+                pinnedBytes = o.optLong("pinnedBytes", 0L),
+                pinnedCount = o.optInt("pinnedCount", 0),
+                lruBytes = o.optLong("lruBytes", 0L),
+                lruCount = o.optInt("lruCount", 0),
+                freeUsableBytes = o.optLong("freeUsableBytes", 0L),
+            )
+        }
+        val gdrive = GoogleDrivePoolSummary(
+            accountCount = gdJson.optInt("accountCount", gdAccounts.size),
+            activeAccountCount = gdJson.optInt("activeAccountCount", gdAccounts.count { it.enabled }),
+            totalLimitBytes = gdJson.optLong("totalLimitBytes", 0L),
+            totalPinnedBytes = gdJson.optLong("totalPinnedBytes", 0L),
+            totalLruBytes = gdJson.optLong("totalLruBytes", 0L),
+            totalFreeBytes = gdJson.optLong("totalFreeBytes", 0L),
+            accounts = gdAccounts,
         )
 
         val jobsArr = jobsJson.optJSONArray("jobs") ?: JSONArray()
@@ -1028,6 +1093,7 @@ class PocketCloudClient(
             primaryProvider = primaryProvider,
             nextOfflineProvider = nextOffline,
             totalIndexedFiles = totalIndexed,
+            gdrive = gdrive,
             providers = providers,
             jobs = jobs,
             fbItems = fbItems,
@@ -1073,6 +1139,75 @@ class PocketCloudClient(
                 val raw = resp.body?.string() ?: "{}"
                 val j = JSONObject(raw)
                 throw IllegalStateException(j.optString("error", "Evict failed (${resp.code})"))
+            }
+        }
+    }
+
+    fun updateProviderControl(controlKey: String, mode: String? = null, enabled: Boolean? = null): Result<Unit> = runCatching {
+        val payload = JSONObject().apply {
+            if (mode != null) put("mode", mode)
+            if (enabled != null) put("enabled", enabled)
+        }.toString().toRequestBody("application/json".toMediaType())
+        val enc = URLEncoder.encode(controlKey, "UTF-8")
+        httpClient.newCall(agentRequest("/api/cloud/providers/$enc").patch(payload).build()).execute().use { resp ->
+            if (!resp.isSuccessful) {
+                val j = JSONObject(resp.body?.string() ?: "{}")
+                throw IllegalStateException(j.optString("error", "Update failed (${resp.code})"))
+            }
+        }
+    }
+
+    fun testProviderConnection(controlKey: String): Result<String> = runCatching {
+        val enc = URLEncoder.encode(controlKey, "UTF-8")
+        val empty = "{}".toRequestBody("application/json".toMediaType())
+        httpClient.newCall(agentRequest("/api/cloud/providers/$enc/test").post(empty).build()).execute().use { resp ->
+            val j = JSONObject(resp.body?.string() ?: "{}")
+            if (!resp.isSuccessful) throw IllegalStateException(j.optString("error", "Probe failed (${resp.code})"))
+            "$controlKey reachable & verified"
+        }
+    }
+
+    fun updateDriveAccount(accountId: String, mode: String? = null, enabled: Boolean? = null): Result<Unit> = runCatching {
+        val payload = JSONObject().apply {
+            if (mode != null) put("mode", mode)
+            if (enabled != null) put("enabled", enabled)
+        }.toString().toRequestBody("application/json".toMediaType())
+        val enc = URLEncoder.encode(accountId, "UTF-8")
+        httpClient.newCall(agentRequest("/api/cloud/google-drive/accounts/$enc").patch(payload).build()).execute().use { resp ->
+            if (!resp.isSuccessful) {
+                val j = JSONObject(resp.body?.string() ?: "{}")
+                throw IllegalStateException(j.optString("error", "Update failed (${resp.code})"))
+            }
+        }
+    }
+
+    fun refreshDriveQuota(accountId: String): Result<Unit> = runCatching {
+        val enc = URLEncoder.encode(accountId, "UTF-8")
+        val empty = "{}".toRequestBody("application/json".toMediaType())
+        httpClient.newCall(agentRequest("/api/cloud/google-drive/accounts/$enc/refresh-quota").post(empty).build()).execute().use { resp ->
+            if (!resp.isSuccessful) {
+                val j = JSONObject(resp.body?.string() ?: "{}")
+                throw IllegalStateException(j.optString("error", "Quota refresh failed (${resp.code})"))
+            }
+        }
+    }
+
+    fun evictDriveLru(accountId: String, bytesToFree: Long = 512L * 1024L * 1024L): Result<String> = runCatching {
+        val enc = URLEncoder.encode(accountId, "UTF-8")
+        val body = JSONObject().put("bytesToFree", bytesToFree).toString().toRequestBody("application/json".toMediaType())
+        httpClient.newCall(agentRequest("/api/cloud/google-drive/accounts/$enc/evict").post(body).build()).execute().use { resp ->
+            val j = JSONObject(resp.body?.string() ?: "{}")
+            if (!resp.isSuccessful) throw IllegalStateException(j.optString("error", "Evict failed (${resp.code})"))
+            "LRU evicted ${j.optInt("evictedCount", 0)} file(s)"
+        }
+    }
+
+    fun disconnectDriveAccount(accountId: String): Result<Unit> = runCatching {
+        val enc = URLEncoder.encode(accountId, "UTF-8")
+        httpClient.newCall(agentRequest("/api/cloud/google-drive/accounts/$enc").delete().build()).execute().use { resp ->
+            if (!resp.isSuccessful) {
+                val j = JSONObject(resp.body?.string() ?: "{}")
+                throw IllegalStateException(j.optString("error", "Disconnect failed (${resp.code})"))
             }
         }
     }

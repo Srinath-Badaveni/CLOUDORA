@@ -1,11 +1,14 @@
 import React, { useCallback, useEffect, useState } from 'react';
 import {
-  Activity, AlertTriangle, ArrowRight, CheckCircle2, Cloud, Database, Download,
-  HardDrive, KeyRound, Layers, Pause, Play, Plus, RefreshCw, Server, ShieldCheck, Sliders, Trash2, Unplug, Wifi, WifiOff,
+  Activity, AlertTriangle, CheckCircle2, Cloud, Copy, Database, Download,
+  HardDrive, KeyRound, Layers, Pause, Play, Plus, RefreshCw, Server, ShieldCheck,
+  Sliders, Trash2, Unplug, Wifi, WifiOff,
 } from 'lucide-react';
 import { apiFetch, formatBytes, formatTime } from '../api/client';
+import { BottomSheet } from '../components/BottomSheet';
 import { Button } from '../components/Button';
 import { Card, StatusPill } from '../components/Card';
+import { Chip, SegmentedControl } from '../components/Chip';
 import { ProgressBar } from '../components/StorageRing';
 import { useToast } from '../components/Toast';
 import { Device } from '../types';
@@ -141,21 +144,46 @@ interface UsageSummary {
   warnings: string[];
 }
 
+interface FilebaseCachedItem {
+  id: string;
+  deviceId: string;
+  volumeKey: string;
+  fileId: string;
+  name: string;
+  size: number;
+  objectKey: string | null;
+  lastAccessedAt: string | null;
+  pinRequested: boolean;
+  pinRequestedAt: string | null;
+}
+
+type S3ProviderKey = 'tigris' | 'dbbyte' | 'filebase' | 'b2_emergency';
+type PageTab = 'clouds' | 'gdrive' | 'activity';
+type DriveConnectMode = 'oauth' | 'setup' | 'token';
+
 const PROVIDER_LABELS: Record<string, string> = {
   gdrive: 'Google Drive Pool',
-  tigris: 'Tigris (Staging)',
-  dbbyte: 'DBByte (Overflow)',
-  filebase: 'Filebase (LRU)',
-  b2_emergency: 'Backblaze B2 (Emergency)',
-  b2: 'Backblaze B2 (Video Cache)',
+  tigris: 'Tigris',
+  dbbyte: 'DBByte',
+  filebase: 'Filebase',
+  b2_emergency: 'Backblaze B2',
+  b2: 'Backblaze B2',
 };
 
 const MODE_LABELS: Record<string, string> = {
-  staging: 'Staging (Auto-Delete on ACK)',
-  lru_cache: 'Auto LRU Cache (Protect Important)',
-  important_only: 'Important / Pinned Only',
-  emergency: 'Emergency Fallback Only',
-  disabled: 'Disabled / Paused',
+  staging: 'Staging (Auto-Delete)',
+  lru_cache: 'Auto LRU (Important Safe)',
+  important_only: 'Important Only',
+  emergency: 'Emergency Fallback',
+  disabled: 'Paused / Disabled',
+};
+
+const MODE_SHORT: Record<string, string> = {
+  staging: 'Staging',
+  lru_cache: 'Auto LRU',
+  important_only: 'Pinned Only',
+  emergency: 'Emergency',
+  disabled: 'Paused',
 };
 
 function pct(used: number, budget: number): number {
@@ -176,19 +204,6 @@ function jobTone(status: string): 'ok' | 'warn' | 'danger' | 'accent' {
   return 'accent';
 }
 
-interface FilebaseCachedItem {
-  id: string;
-  deviceId: string;
-  volumeKey: string;
-  fileId: string;
-  name: string;
-  size: number;
-  objectKey: string | null;
-  lastAccessedAt: string | null;
-  pinRequested: boolean;
-  pinRequestedAt: string | null;
-}
-
 export const CloudServicesPage: React.FC<Props> = ({ devices, onReload }) => {
   const { showToast } = useToast();
   const [usage, setUsage] = useState<UsageSummary | null>(null);
@@ -200,8 +215,14 @@ export const CloudServicesPage: React.FC<Props> = ({ devices, onReload }) => {
   const [switchingPrimary, setSwitchingPrimary] = useState(false);
   const [livePolling, setLivePolling] = useState(true);
   const [lastUpdated, setLastUpdated] = useState<Date | null>(null);
-  const [showDriveTokenForm, setShowDriveTokenForm] = useState(false);
-  const [showDriveOAuthSetup, setShowDriveOAuthSetup] = useState(false);
+
+  const [activeTab, setActiveTab] = useState<PageTab>('clouds');
+  const [managingS3, setManagingS3] = useState<S3ProviderKey | null>(null);
+  const [managingDriveId, setManagingDriveId] = useState<string | null>(null);
+  const [driveConnectOpen, setDriveConnectOpen] = useState(false);
+  const [driveConnectTab, setDriveConnectTab] = useState<DriveConnectMode>('oauth');
+  const [showS3CredInputs, setShowS3CredInputs] = useState(false);
+
   const [driveOAuthForm, setDriveOAuthForm] = useState({
     clientId: '',
     clientSecret: '',
@@ -215,7 +236,6 @@ export const CloudServicesPage: React.FC<Props> = ({ devices, onReload }) => {
     clientSecret: '',
     mode: 'lru_cache',
   });
-  const [editingProvider, setEditingProvider] = useState<string | null>(null);
   const [s3CredForm, setS3CredForm] = useState({
     endpoint: '',
     region: '',
@@ -240,7 +260,7 @@ export const CloudServicesPage: React.FC<Props> = ({ devices, onReload }) => {
       setFbItems(fbRes.items || []);
       setLastUpdated(new Date());
     } catch (err: any) {
-      if (!silent) showToast(err?.message || 'Failed to load cloud service telemetry', 'danger');
+      if (!silent) showToast(err?.message || 'Failed to load cloud telemetry', 'danger');
     } finally {
       if (!silent) setLoading(false);
     }
@@ -263,16 +283,13 @@ export const CloudServicesPage: React.FC<Props> = ({ devices, onReload }) => {
     try {
       const res = await apiFetch<{ cleanedDelivered?: number; cleanedExpired?: number; purgedFailed?: number }>(
         '/api/delivery/cleanup',
-        {
-          method: 'POST',
-          body: JSON.stringify({ purgeFailed }),
-        }
+        { method: 'POST', body: JSON.stringify({ purgeFailed }) }
       );
       if (purgeFailed) {
         showToast(`Cleared ${res.purgedFailed || 0} failed/stuck job(s)`, 'ok');
       } else {
         const total = (res.cleanedDelivered || 0) + (res.cleanedExpired || 0);
-        showToast(`Cleaned ${total} expired/delivered staging object(s)`, 'ok');
+        showToast(`Cleaned ${total} expired/delivered object(s)`, 'ok');
       }
       await loadCloudState(true);
       onReload?.();
@@ -294,7 +311,7 @@ export const CloudServicesPage: React.FC<Props> = ({ devices, onReload }) => {
         }),
       });
       window.open(res.downloadUrl, '_blank', 'noopener,noreferrer');
-      showToast(`Opened "${item.name}" from Filebase (LRU timestamp refreshed)`, 'ok');
+      showToast(`Opened "${item.name}" from Filebase`, 'ok');
       await loadCloudState(true);
     } catch (err: any) {
       showToast(err?.message || 'Failed to download from Filebase', 'danger');
@@ -307,7 +324,7 @@ export const CloudServicesPage: React.FC<Props> = ({ devices, onReload }) => {
         `/api/delivery/filebase/cached/${encodeURIComponent(item.deviceId)}/${encodeURIComponent(item.volumeKey)}/${encodeURIComponent(item.fileId)}`,
         { method: 'DELETE' }
       );
-      showToast(`Removed "${item.name}" from Filebase cache`, 'ok');
+      showToast(`Removed "${item.name}" from Filebase`, 'ok');
       await loadCloudState(true);
     } catch (err: any) {
       showToast(err?.message || 'Failed to remove from Filebase', 'danger');
@@ -319,9 +336,7 @@ export const CloudServicesPage: React.FC<Props> = ({ devices, onReload }) => {
       `/api/transfers/download?deviceId=${encodeURIComponent(item.deviceId)}&volumeKey=${encodeURIComponent(item.volumeKey)}&fileId=${encodeURIComponent(item.fileId)}`,
       { credentials: 'include' }
     );
-    if (!dlResp.ok) {
-      return false;
-    }
+    if (!dlResp.ok) return false;
     const cipherBuf = await dlResp.arrayBuffer();
     const cipherBlob = new Blob([cipherBuf], { type: 'text/plain' });
     const initRes = await apiFetch<{ objectKey: string; uploadUrl: string }>('/api/delivery/filebase/cache-init', {
@@ -374,11 +389,10 @@ export const CloudServicesPage: React.FC<Props> = ({ devices, onReload }) => {
     setSyncingPinId(item.id);
     try {
       const ok = await syncSingleToFilebase(item);
-      if (ok) {
-        showToast(`Synced "${item.name}" to Filebase LRU cache`, 'ok');
-      } else {
-        showToast(`"${item.name}" cannot be fetched yet (Agent offline and not staged)`, 'danger');
-      }
+      showToast(
+        ok ? `Synced "${item.name}" to Filebase` : `"${item.name}" unavailable (Agent offline)`,
+        ok ? 'ok' : 'danger'
+      );
       await loadCloudState(true);
     } catch (err: any) {
       showToast(err?.message || 'Filebase sync failed', 'danger');
@@ -398,9 +412,7 @@ export const CloudServicesPage: React.FC<Props> = ({ devices, onReload }) => {
         if (ok) synced += 1;
       }
       showToast(
-        synced > 0
-          ? `Synced ${synced} of ${pending.length} pending file(s) to Filebase`
-          : 'No pending files available to sync right now (Agent offline)',
+        synced > 0 ? `Synced ${synced}/${pending.length} pending file(s)` : 'Agent offline — cannot sync yet',
         synced > 0 ? 'ok' : 'danger'
       );
       await loadCloudState(true);
@@ -416,15 +428,7 @@ export const CloudServicesPage: React.FC<Props> = ({ devices, onReload }) => {
         method: 'POST',
         body: JSON.stringify({ primaryProvider }),
       });
-      const label =
-        primaryProvider === 'gdrive'
-          ? 'Google Drive Pool'
-          : primaryProvider === 'dbbyte'
-            ? 'DBByte'
-            : primaryProvider === 'filebase'
-              ? 'Filebase'
-              : 'Tigris';
-      showToast(`Switched Primary (Tier 1) routing to ${label}`, 'ok');
+      showToast(`Primary routing set to ${PROVIDER_LABELS[primaryProvider] || primaryProvider}`, 'ok');
       await loadCloudState(true);
     } catch (err: any) {
       showToast(err?.message || 'Failed to switch primary provider', 'danger');
@@ -450,6 +454,7 @@ export const CloudServicesPage: React.FC<Props> = ({ devices, onReload }) => {
     try {
       await apiFetch(`/api/cloud/providers/${encodeURIComponent(provider)}`, { method: 'DELETE' });
       showToast(`Disconnected ${PROVIDER_LABELS[provider] || provider}`, 'ok');
+      setManagingS3(null);
       await loadCloudState(true);
     } catch (err: any) {
       showToast(err?.message || 'Failed to disconnect provider', 'danger');
@@ -459,7 +464,7 @@ export const CloudServicesPage: React.FC<Props> = ({ devices, onReload }) => {
   const handleTestS3 = async (provider: string) => {
     try {
       await apiFetch(`/api/cloud/providers/${encodeURIComponent(provider)}/test`, { method: 'POST' });
-      showToast(`${PROVIDER_LABELS[provider] || provider} reachable & credentials verified`, 'ok');
+      showToast(`${PROVIDER_LABELS[provider] || provider} reachable & verified`, 'ok');
     } catch (err: any) {
       showToast(err?.message || 'Connection test failed', 'danger');
     }
@@ -489,10 +494,11 @@ export const CloudServicesPage: React.FC<Props> = ({ devices, onReload }) => {
         }),
       });
       showToast(`Connected ${PROVIDER_LABELS[provider] || provider}`, 'ok');
-      setEditingProvider(null);
+      setShowS3CredInputs(false);
+      setManagingS3(null);
       await loadCloudState(true);
     } catch (err: any) {
-      showToast(err?.message || 'Failed to connect provider credentials', 'danger');
+      showToast(err?.message || 'Failed to save provider credentials', 'danger');
     }
   };
 
@@ -503,9 +509,10 @@ export const CloudServicesPage: React.FC<Props> = ({ devices, onReload }) => {
         `/api/cloud/google-drive/auth-url?origin=${encodeURIComponent(origin)}`
       );
       window.location.href = res.authUrl;
-    } catch (err: any) {
-      showToast('Paste your free Google OAuth Client ID & Secret once to login directly with Google', 'info');
-      setShowDriveOAuthSetup(true);
+    } catch {
+      showToast('Paste your free Google OAuth Client ID & Secret once to enable Google Sign-In', 'info');
+      setDriveConnectTab('setup');
+      setDriveConnectOpen(true);
     }
   };
 
@@ -516,8 +523,8 @@ export const CloudServicesPage: React.FC<Props> = ({ devices, onReload }) => {
         method: 'POST',
         body: JSON.stringify(driveOAuthForm),
       });
-      showToast('OAuth App saved! Redirecting to Google Sign-In...', 'ok');
-      setShowDriveOAuthSetup(false);
+      showToast('OAuth App saved — opening Google Sign-In...', 'ok');
+      setDriveConnectOpen(false);
       await handleStartGoogleOAuth();
     } catch (err: any) {
       showToast(err?.message || 'Failed to save Google OAuth App', 'danger');
@@ -531,8 +538,8 @@ export const CloudServicesPage: React.FC<Props> = ({ devices, onReload }) => {
         method: 'POST',
         body: JSON.stringify(driveTokenForm),
       });
-      showToast('Google Drive account connected to pool!', 'ok');
-      setShowDriveTokenForm(false);
+      showToast('Google Drive account added to pool', 'ok');
+      setDriveConnectOpen(false);
       setDriveTokenForm({ email: '', label: '', refreshToken: '', clientId: '', clientSecret: '', mode: 'lru_cache' });
       await loadCloudState(true);
     } catch (err: any) {
@@ -546,7 +553,7 @@ export const CloudServicesPage: React.FC<Props> = ({ devices, onReload }) => {
         method: 'PATCH',
         body: JSON.stringify(patch),
       });
-      showToast(msg || 'Updated Google Drive account settings', 'ok');
+      showToast(msg || 'Updated Google Drive account', 'ok');
       await loadCloudState(true);
     } catch (err: any) {
       showToast(err?.message || 'Failed to update Google Drive account', 'danger');
@@ -556,7 +563,7 @@ export const CloudServicesPage: React.FC<Props> = ({ devices, onReload }) => {
   const handleRefreshDriveQuota = async (id: string) => {
     try {
       await apiFetch(`/api/cloud/google-drive/accounts/${encodeURIComponent(id)}/refresh-quota`, { method: 'POST' });
-      showToast('Refreshed Google Drive storage quota', 'ok');
+      showToast('Refreshed Google Drive quota', 'ok');
       await loadCloudState(true);
     } catch (err: any) {
       showToast(err?.message || 'Failed to refresh Drive quota', 'danger');
@@ -569,7 +576,7 @@ export const CloudServicesPage: React.FC<Props> = ({ devices, onReload }) => {
         `/api/cloud/google-drive/accounts/${encodeURIComponent(id)}/evict`,
         { method: 'POST', body: JSON.stringify({ bytesToFree: 512 * 1024 * 1024 }) }
       );
-      showToast(`LRU Evicted ${res.evictedCount} non-important file(s) (${formatBytes(res.freedBytes)})`, 'ok');
+      showToast(`LRU evicted ${res.evictedCount} file(s) (${formatBytes(res.freedBytes)})`, 'ok');
       await loadCloudState(true);
     } catch (err: any) {
       showToast(err?.message || 'LRU eviction failed', 'danger');
@@ -579,190 +586,28 @@ export const CloudServicesPage: React.FC<Props> = ({ devices, onReload }) => {
   const handleDisconnectDrive = async (id: string) => {
     try {
       await apiFetch(`/api/cloud/google-drive/accounts/${encodeURIComponent(id)}`, { method: 'DELETE' });
-      showToast('Disconnected Google Drive account (files remain safely on Agent phone)', 'ok');
+      showToast('Disconnected Google Drive account', 'ok');
+      setManagingDriveId(null);
       await loadCloudState(true);
     } catch (err: any) {
       showToast(err?.message || 'Failed to disconnect Google Drive', 'danger');
     }
   };
 
-  const renderS3Controls = (providerKey: 'tigris' | 'dbbyte' | 'filebase' | 'b2_emergency') => {
+  const openS3Manage = (providerKey: S3ProviderKey, withCreds = false) => {
     const ctrl = usage?.providerControls?.[providerKey];
-    const isEditing = editingProvider === providerKey;
-    return (
-      <div
-        style={{
-          marginTop: 12,
-          paddingTop: 10,
-          borderTop: '1px solid var(--border)',
-          display: 'flex',
-          flexDirection: 'column',
-          gap: 8,
-          fontSize: 'var(--text-xs)',
-        }}
-      >
-        <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', gap: 6, flexWrap: 'wrap' }}>
-          <span style={{ color: 'var(--muted)' }}>Behavior Role</span>
-          <select
-            className="c-input"
-            style={{ padding: '4px 8px', fontSize: 'var(--text-xs)', minHeight: 28, width: 'auto' }}
-            value={ctrl?.disconnected ? 'disabled' : (ctrl?.mode || 'staging')}
-            onChange={(e) => handleUpdateS3Control(providerKey, { mode: e.target.value })}
-          >
-            <option value="staging">{MODE_LABELS.staging}</option>
-            <option value="lru_cache">{MODE_LABELS.lru_cache}</option>
-            <option value="important_only">{MODE_LABELS.important_only}</option>
-            <option value="emergency">{MODE_LABELS.emergency}</option>
-            <option value="disabled">{MODE_LABELS.disabled}</option>
-          </select>
-        </div>
-
-        <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', gap: 6, flexWrap: 'wrap' }}>
-          <span style={{ color: 'var(--muted)' }}>
-            Priority #{ctrl?.priority ?? '-'} · {ctrl?.hasCustomCredentials ? 'Custom Keys' : ctrl?.systemConfigured ? 'Env Keys' : 'Unconfigured'}
-          </span>
-          <div style={{ display: 'flex', gap: 6, flexWrap: 'wrap' }}>
-            <Button
-              variant="secondary"
-              size="sm"
-              onClick={() => {
-                if (isEditing) {
-                  setEditingProvider(null);
-                } else {
-                  setEditingProvider(providerKey);
-                  setS3CredForm({
-                    endpoint: ctrl?.customMeta?.endpoint || '',
-                    region: ctrl?.customMeta?.region || 'auto',
-                    bucket: ctrl?.customMeta?.bucket || '',
-                    accessKeyId: '',
-                    secretAccessKey: '',
-                    budgetGb: ctrl?.budgetBytes ? String(Math.round((ctrl.budgetBytes / (1024 ** 3)) * 10) / 10) : '',
-                    mode: ctrl?.mode || 'staging',
-                    priority: String(ctrl?.priority ?? 2),
-                  });
-                }
-              }}
-            >
-              <Sliders size={12} />
-              <span>{isEditing ? 'Close' : ctrl?.configured ? 'Configure' : 'Connect'}</span>
-            </Button>
-            {ctrl?.configured && (
-              <Button variant="secondary" size="sm" onClick={() => handleTestS3(providerKey)}>
-                <CheckCircle2 size={12} />
-                <span>Test</span>
-              </Button>
-            )}
-            {ctrl?.enabled ? (
-              <Button variant="secondary" size="sm" onClick={() => handleDisconnectS3(providerKey)}>
-                <Unplug size={12} />
-                <span>Disconnect</span>
-              </Button>
-            ) : (
-              ctrl?.systemConfigured && (
-                <Button
-                  variant="secondary"
-                  size="sm"
-                  onClick={(e) => handleSaveS3Credentials(e, providerKey, true)}
-                >
-                  <Play size={12} />
-                  <span>Reconnect Env</span>
-                </Button>
-              )
-            )}
-          </div>
-        </div>
-
-        {isEditing && (
-          <form
-            onSubmit={(e) => handleSaveS3Credentials(e, providerKey, false)}
-            style={{
-              display: 'flex',
-              flexDirection: 'column',
-              gap: 6,
-              padding: 10,
-              borderRadius: 8,
-              border: '1px solid var(--border)',
-              background: 'var(--bg-subtle, rgba(128,128,128,0.06))',
-            }}
-          >
-            <input
-              className="c-input"
-              placeholder="S3 Endpoint (e.g. https://fly.storage.tigris.dev)"
-              value={s3CredForm.endpoint}
-              onChange={(e) => setS3CredForm((f) => ({ ...f, endpoint: e.target.value }))}
-              required
-            />
-            <div style={{ display: 'grid', gridTemplateColumns: '1fr 1fr', gap: 6 }}>
-              <input
-                className="c-input"
-                placeholder="Region (e.g. auto)"
-                value={s3CredForm.region}
-                onChange={(e) => setS3CredForm((f) => ({ ...f, region: e.target.value }))}
-              />
-              <input
-                className="c-input"
-                placeholder="Bucket name"
-                value={s3CredForm.bucket}
-                onChange={(e) => setS3CredForm((f) => ({ ...f, bucket: e.target.value }))}
-                required
-              />
-            </div>
-            <div style={{ display: 'grid', gridTemplateColumns: '1fr 1fr', gap: 6 }}>
-              <input
-                className="c-input"
-                placeholder={providerKey === 'b2_emergency' ? 'B2 Key ID' : 'Access Key ID'}
-                value={s3CredForm.accessKeyId}
-                onChange={(e) => setS3CredForm((f) => ({ ...f, accessKeyId: e.target.value }))}
-                required
-              />
-              <input
-                className="c-input"
-                type="password"
-                placeholder={providerKey === 'b2_emergency' ? 'B2 Application Key' : 'Secret Access Key'}
-                value={s3CredForm.secretAccessKey}
-                onChange={(e) => setS3CredForm((f) => ({ ...f, secretAccessKey: e.target.value }))}
-                required
-              />
-            </div>
-            <div style={{ display: 'grid', gridTemplateColumns: '1fr 1fr', gap: 6 }}>
-              <input
-                className="c-input"
-                type="number"
-                step="0.5"
-                min="0.5"
-                placeholder="Max Quota (GB)"
-                value={s3CredForm.budgetGb}
-                onChange={(e) => setS3CredForm((f) => ({ ...f, budgetGb: e.target.value }))}
-              />
-              <input
-                className="c-input"
-                type="number"
-                min="1"
-                max="100"
-                placeholder="Priority (1=first)"
-                value={s3CredForm.priority}
-                onChange={(e) => setS3CredForm((f) => ({ ...f, priority: e.target.value }))}
-              />
-            </div>
-            <div style={{ display: 'flex', justifyContent: 'flex-end', gap: 6 }}>
-              {ctrl?.systemConfigured && (
-                <Button
-                  type="button"
-                  variant="secondary"
-                  size="sm"
-                  onClick={(e) => handleSaveS3Credentials(e, providerKey, true)}
-                >
-                  Use Server Env
-                </Button>
-              )}
-              <Button type="submit" variant="primary" size="sm">
-                Save &amp; Connect
-              </Button>
-            </div>
-          </form>
-        )}
-      </div>
-    );
+    setS3CredForm({
+      endpoint: ctrl?.customMeta?.endpoint || '',
+      region: ctrl?.customMeta?.region || 'auto',
+      bucket: ctrl?.customMeta?.bucket || '',
+      accessKeyId: '',
+      secretAccessKey: '',
+      budgetGb: ctrl?.budgetBytes ? String(Math.round((ctrl.budgetBytes / (1024 ** 3)) * 10) / 10) : '',
+      mode: ctrl?.mode || 'staging',
+      priority: String(ctrl?.priority ?? 2),
+    });
+    setShowS3CredInputs(withCreds || !ctrl?.configured);
+    setManagingS3(providerKey);
   };
 
   const onlineDevices = devices.filter((d) => d.status === 'online');
@@ -777,107 +622,135 @@ export const CloudServicesPage: React.FC<Props> = ({ devices, onReload }) => {
         : usage?.routing?.primaryProvider === 'filebase'
           ? 'filebase'
           : 'tigris';
-  const tierOrder: ('gdrive' | 'tigris' | 'dbbyte' | 'filebase')[] =
-    primaryProvider === 'gdrive'
-      ? ['gdrive', 'tigris', 'dbbyte', 'filebase']
-      : primaryProvider === 'dbbyte'
-        ? ['dbbyte', 'tigris', 'filebase']
-        : primaryProvider === 'filebase'
-          ? ['filebase', 'tigris', 'dbbyte']
-          : ['tigris', 'dbbyte', 'filebase'];
   const nextProviderKey = usage?.routing?.nextOfflineProvider || null;
-  const nextProviderLabel = nextProviderKey ? PROVIDER_LABELS[nextProviderKey] || nextProviderKey : 'None available';
+  const nextProviderLabel = nextProviderKey ? PROVIDER_LABELS[nextProviderKey] || nextProviderKey : 'None';
 
+  const gdriveUsed = (usage?.gdrive?.totalPinnedBytes || 0) + (usage?.gdrive?.totalLruBytes || 0);
+  const gdriveLimit = usage?.gdrive?.totalLimitBytes || 0;
   const totalCloudBudget =
-    (usage?.gdrive?.totalLimitBytes || 0) +
+    gdriveLimit +
     (usage?.tigris.configured ? usage.tigris.budgetBytes : 0) +
     (usage?.dbbyte.configured ? usage.dbbyte.budgetBytes : 0) +
     (usage?.filebase.configured ? usage.filebase.budgetBytes : 0) +
     (usage?.b2?.configured ? usage.b2.budgetBytes : 0);
-
   const totalCloudUsed =
-    (usage?.gdrive?.totalPinnedBytes || 0) +
-    (usage?.gdrive?.totalLruBytes || 0) +
+    gdriveUsed +
     (usage?.tigris.activeBytes || 0) +
     (usage?.dbbyte.activeBytes || 0) +
     (usage?.filebase.activeBytes || 0) +
     (usage?.b2?.activeBytes || 0);
-
   const totalCloudRemaining = Math.max(0, totalCloudBudget - totalCloudUsed);
+
+  const managingDriveAcc = usage?.gdrive?.accounts.find((a) => a.id === managingDriveId) || null;
+  const managingS3Ctrl = managingS3 ? usage?.providerControls?.[managingS3] : undefined;
+  const redirectUri = usage?.gdrive?.redirectUri || (typeof window !== 'undefined' ? `${window.location.origin}/api/cloud/google-drive/callback` : '');
+
+  const s3Cards: Array<{
+    key: S3ProviderKey;
+    title: string;
+    icon: React.ReactNode;
+    configured: boolean;
+    activeBytes: number;
+    budgetBytes: number;
+    remainingBytes: number;
+    subline: string;
+    statusLabel: string;
+  }> = [
+    {
+      key: 'tigris',
+      title: 'Tigris',
+      icon: <Database size={16} />,
+      configured: Boolean(usage?.tigris.configured),
+      activeBytes: usage?.tigris.activeBytes || 0,
+      budgetBytes: usage?.tigris.budgetBytes || 0,
+      remainingBytes: usage?.tigris.remainingBytes || 0,
+      subline: `A: ${(usage?.tigris.classARequests || 0).toLocaleString()} / ${(usage?.tigris.classALimit || 0).toLocaleString()} · B: ${(usage?.tigris.classBRequests || 0).toLocaleString()}`,
+      statusLabel: primaryProvider === 'tigris' ? 'Primary' : 'Ready',
+    },
+    {
+      key: 'dbbyte',
+      title: 'DBByte',
+      icon: <Server size={16} />,
+      configured: Boolean(usage?.dbbyte.configured),
+      activeBytes: usage?.dbbyte.activeBytes || 0,
+      budgetBytes: usage?.dbbyte.budgetBytes || 0,
+      remainingBytes: usage?.dbbyte.remainingBytes || 0,
+      subline: `A: ${(usage?.dbbyte.classARequests || 0).toLocaleString()} / ${(usage?.dbbyte.classALimit || 0).toLocaleString()} · B: ${(usage?.dbbyte.classBRequests || 0).toLocaleString()}`,
+      statusLabel: primaryProvider === 'dbbyte' ? 'Primary' : 'Ready',
+    },
+    {
+      key: 'filebase',
+      title: 'Filebase',
+      icon: <Layers size={16} />,
+      configured: Boolean(usage?.filebase.configured),
+      activeBytes: usage?.filebase.activeBytes || 0,
+      budgetBytes: usage?.filebase.budgetBytes || 0,
+      remainingBytes: usage?.filebase.remainingBytes || 0,
+      subline: `${usage?.filebase.cachedObjects || 0} cached · ${usage?.filebase.activeJobs || 0} active job`,
+      statusLabel: primaryProvider === 'filebase' ? 'Primary' : 'LRU Cache',
+    },
+    {
+      key: 'b2_emergency',
+      title: 'Backblaze B2',
+      icon: <HardDrive size={16} />,
+      configured: Boolean(usage?.b2?.configured),
+      activeBytes: usage?.b2?.activeBytes || 0,
+      budgetBytes: usage?.b2?.budgetBytes || 0,
+      remainingBytes: usage?.b2?.remainingBytes || 0,
+      subline: `${usage?.b2?.headTailCount || 0} fast-start · ${usage?.b2?.fullObjectCount || 0} full video`,
+      statusLabel: usage?.b2EmergencyFallback.enabled ? 'Emergency On' : 'Video Cache',
+    },
+  ];
 
   return (
     <div style={{ display: 'flex', flexDirection: 'column', gap: 16 }}>
-      {/* Header / Controls */}
-      <Card>
-        <div
-          style={{
-            display: 'flex',
-            flexWrap: 'wrap',
-            alignItems: 'center',
-            justifyContent: 'space-between',
-            gap: 12,
-          }}
-        >
-          <div>
-            <div style={{ display: 'flex', alignItems: 'center', gap: 8 }}>
-              <Cloud size={20} />
-              <span style={{ fontWeight: 700, fontSize: 'var(--text-lg)' }}>
-                Cloud Services &amp; Live Routing
-              </span>
-              <StatusPill tone={livePolling ? 'ok' : 'warn'}>
-                {livePolling ? 'Live 5s' : 'Paused'}
-              </StatusPill>
-            </div>
-            <div style={{ color: 'var(--muted)', fontSize: 'var(--text-sm)', marginTop: 4 }}>
-              Real-time storage capacity, Class A/B request budgets, and automatic multi-cloud routing telemetry.
-              {lastUpdated ? ` Updated ${lastUpdated.toLocaleTimeString()}.` : ''}
-            </div>
+      {/* Slim Header Bar */}
+      <div
+        style={{
+          display: 'flex',
+          flexWrap: 'wrap',
+          alignItems: 'center',
+          justifyContent: 'space-between',
+          gap: 12,
+        }}
+      >
+        <div>
+          <div style={{ display: 'flex', alignItems: 'center', gap: 8 }}>
+            <Cloud size={20} />
+            <h1 style={{ margin: 0, fontSize: 'var(--text-xl)', fontWeight: 700 }}>Cloud Services</h1>
+            <StatusPill tone={livePolling ? 'ok' : 'warn'} dot>
+              {livePolling ? 'Live' : 'Paused'}
+            </StatusPill>
           </div>
-
-          <div style={{ display: 'flex', flexWrap: 'wrap', gap: 8 }}>
-            <Button
-              variant="secondary"
-              size="sm"
-              onClick={() => setLivePolling((p) => !p)}
-            >
-              {livePolling ? <Pause size={14} /> : <Play size={14} />}
-              <span>{livePolling ? 'Pause Live' : 'Resume Live'}</span>
-            </Button>
-            <Button
-              variant="secondary"
-              size="sm"
-              onClick={() => loadCloudState(false)}
-              disabled={loading}
-            >
-              <RefreshCw size={14} />
-              <span>Refresh</span>
-            </Button>
-            <Button
-              variant="secondary"
-              size="sm"
-              onClick={() => handleCleanup(false)}
-              disabled={cleaning}
-            >
-              <Trash2 size={14} />
-              <span>{cleaning ? 'Cleaning...' : 'Run Staging Cleanup'}</span>
-            </Button>
-            <Button
-              variant="secondary"
-              size="sm"
-              onClick={() => handleCleanup(true)}
-              disabled={cleaning}
-            >
-              <Trash2 size={14} />
-              <span>Clear Failed Jobs</span>
-            </Button>
+          <div style={{ color: 'var(--muted)', fontSize: 'var(--text-xs)', marginTop: 2 }}>
+            Zero-knowledge multi-cloud routing &amp; Drive pool
+            {lastUpdated ? ` · Synced ${lastUpdated.toLocaleTimeString()}` : ''}
           </div>
         </div>
-      </Card>
 
-      {/* Warnings */}
+        <div style={{ display: 'flex', flexWrap: 'wrap', gap: 6 }}>
+          <Button variant="secondary" size="sm" onClick={() => setLivePolling((p) => !p)}>
+            {livePolling ? <Pause size={13} /> : <Play size={13} />}
+            <span>{livePolling ? 'Pause' : 'Live'}</span>
+          </Button>
+          <Button variant="secondary" size="sm" onClick={() => loadCloudState(false)} disabled={loading}>
+            <RefreshCw size={13} />
+            <span>Refresh</span>
+          </Button>
+          <Button variant="secondary" size="sm" onClick={() => handleCleanup(false)} disabled={cleaning}>
+            <Trash2 size={13} />
+            <span>{cleaning ? 'Cleaning...' : 'Cleanup'}</span>
+          </Button>
+          <Button variant="secondary" size="sm" onClick={() => handleCleanup(true)} disabled={cleaning}>
+            <span>Clear Failed</span>
+          </Button>
+        </div>
+      </div>
+
+      {/* Warnings (only when non-empty) */}
       {usage?.warnings && usage.warnings.length > 0 && (
-        <Card>
-          <div style={{ display: 'flex', flexDirection: 'column', gap: 8 }}>
+        <Card variant="compact">
+          <div style={{ display: 'flex', flexDirection: 'column', gap: 6 }}>
             {usage.warnings.map((w, idx) => (
               <div
                 key={idx}
@@ -886,11 +759,11 @@ export const CloudServicesPage: React.FC<Props> = ({ devices, onReload }) => {
                   alignItems: 'center',
                   gap: 8,
                   color: 'var(--warn)',
-                  fontSize: 'var(--text-sm)',
+                  fontSize: 'var(--text-xs)',
                   fontWeight: 500,
                 }}
               >
-                <AlertTriangle size={16} />
+                <AlertTriangle size={14} />
                 <span>{w}</span>
               </div>
             ))}
@@ -898,263 +771,715 @@ export const CloudServicesPage: React.FC<Props> = ({ devices, onReload }) => {
         </Card>
       )}
 
-      {/* Live Data Routing Pipeline Banner */}
-      <Card title="Live Data Flow &amp; Routing Target">
+      {/* Clean 3-Stat Overview Strip */}
+      <div
+        style={{
+          display: 'grid',
+          gridTemplateColumns: 'repeat(auto-fit, minmax(240px, 1fr))',
+          gap: 12,
+        }}
+      >
+        <Card variant="compact">
+          <div style={{ fontSize: 'var(--text-xs)', color: 'var(--muted)', marginBottom: 6 }}>
+            Direct Path (Agent)
+          </div>
+          <div style={{ display: 'flex', alignItems: 'center', gap: 8, fontWeight: 600 }}>
+            {onlineDevices.length > 0 ? <Wifi size={16} color="var(--ok)" /> : <WifiOff size={16} color="var(--warn)" />}
+            <span>
+              {onlineDevices.length > 0
+                ? `${onlineDevices.length} Online · Zero Cloud Staging`
+                : 'Offline · Cloud Staging Active'}
+            </span>
+          </div>
+          <div style={{ fontSize: 'var(--text-xs)', color: 'var(--muted)', marginTop: 6 }}>
+            {usage?.routing?.totalIndexedFiles ?? 0} indexed files · {activeJobs.length} active transfer(s)
+          </div>
+        </Card>
+
+        <Card variant="compact">
+          <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginBottom: 6 }}>
+            <span style={{ fontSize: 'var(--text-xs)', color: 'var(--muted)' }}>Primary Target</span>
+            <span style={{ fontSize: 'var(--text-xs)', fontWeight: 600, color: 'var(--accent)' }}>
+              Next: {nextProviderLabel}
+            </span>
+          </div>
+          <div style={{ display: 'flex', flexWrap: 'wrap', gap: 6 }}>
+            {(
+              [
+                ['gdrive', 'GDrive', Boolean(usage?.gdrive?.activeAccountCount)],
+                ['tigris', 'Tigris', Boolean(usage?.tigris.configured)],
+                ['dbbyte', 'DBByte', Boolean(usage?.dbbyte.configured)],
+                ['filebase', 'Filebase', Boolean(usage?.filebase.configured)],
+              ] as const
+            ).map(([key, label, enabled]) => (
+              <Chip
+                key={key}
+                active={primaryProvider === key}
+                disabled={switchingPrimary || !enabled}
+                onClick={() => handleSwitchPrimary(key)}
+              >
+                {label}
+              </Chip>
+            ))}
+          </div>
+        </Card>
+
+        <Card variant="compact">
+          <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'baseline', marginBottom: 6 }}>
+            <span style={{ fontSize: 'var(--text-xs)', color: 'var(--muted)' }}>Combined Cloud Capacity</span>
+            <span style={{ fontSize: 'var(--text-xs)', fontWeight: 600 }}>
+              {formatBytes(totalCloudRemaining)} free
+            </span>
+          </div>
+          <ProgressBar percent={pct(totalCloudUsed, totalCloudBudget || 1)} />
+          <div style={{ fontSize: 'var(--text-xs)', color: 'var(--muted)', marginTop: 6 }}>
+            {formatBytes(totalCloudUsed)} used of {formatBytes(totalCloudBudget)}
+          </div>
+        </Card>
+      </div>
+
+      {/* Primary Section Navigation */}
+      <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', flexWrap: 'wrap', gap: 10 }}>
+        <SegmentedControl<PageTab>
+          ariaLabel="Cloud services sections"
+          value={activeTab}
+          onChange={setActiveTab}
+          options={[
+            { value: 'clouds', label: 'Storage Clouds' },
+            { value: 'gdrive', label: `Google Drive (${usage?.gdrive?.accountCount || 0})` },
+            { value: 'activity', label: `Jobs & Cache (${jobs.length + fbItems.length})` },
+          ]}
+        />
+        {activeTab === 'gdrive' && (
+          <Button
+            variant="primary"
+            size="sm"
+            onClick={() => {
+              setDriveConnectTab('oauth');
+              setDriveConnectOpen(true);
+            }}
+          >
+            <Plus size={14} />
+            <span>Connect Google Drive</span>
+          </Button>
+        )}
+      </div>
+
+      {/* TAB 1: STORAGE CLOUDS */}
+      {activeTab === 'clouds' && (
         <div
           style={{
             display: 'grid',
-            gridTemplateColumns: 'repeat(auto-fit, minmax(220px, 1fr))',
+            gridTemplateColumns: 'repeat(auto-fit, minmax(300px, 1fr))',
             gap: 12,
-            marginBottom: 14,
           }}
         >
-          <div
-            style={{
-              padding: 12,
-              borderRadius: 10,
-              border: '1px solid var(--border)',
-              background: 'var(--bg-subtle, rgba(128,128,128,0.06))',
-            }}
-          >
-            <div style={{ fontSize: 'var(--text-xs)', color: 'var(--muted)', marginBottom: 4 }}>
-              Agent Direct Path
-            </div>
-            <div style={{ display: 'flex', alignItems: 'center', gap: 6, fontWeight: 600 }}>
-              {onlineDevices.length > 0 ? <Wifi size={16} /> : <WifiOff size={16} />}
-              <span>
-                {onlineDevices.length > 0
-                  ? `${onlineDevices.length} Agent(s) Online (Zero Cloud Staging)`
-                  : 'Destination Offline -> Cloud Staging Active'}
-              </span>
-            </div>
-          </div>
-
-          <div
-            style={{
-              padding: 12,
-              borderRadius: 10,
-              border: '1px solid var(--border)',
-              background: 'var(--bg-subtle, rgba(128,128,128,0.06))',
-            }}
-          >
-            <div style={{ fontSize: 'var(--text-xs)', color: 'var(--muted)', marginBottom: 4 }}>
-              Next Offline Staging Target
-            </div>
-            <div style={{ display: 'flex', alignItems: 'center', gap: 6, fontWeight: 600 }}>
-              <Activity size={16} />
-              <span>{nextProviderLabel}</span>
-            </div>
-            <div style={{ display: 'flex', flexWrap: 'wrap', gap: 6, marginTop: 8 }}>
-              <Button
-                variant={primaryProvider === 'gdrive' ? 'primary' : 'secondary'}
-                size="sm"
-                disabled={switchingPrimary || !(usage?.gdrive?.activeAccountCount)}
-                onClick={() => handleSwitchPrimary('gdrive')}
-              >
-                Google Drive Primary
-              </Button>
-              <Button
-                variant={primaryProvider === 'tigris' ? 'primary' : 'secondary'}
-                size="sm"
-                disabled={switchingPrimary || !usage?.tigris.configured}
-                onClick={() => handleSwitchPrimary('tigris')}
-              >
-                Tigris Primary
-              </Button>
-              <Button
-                variant={primaryProvider === 'dbbyte' ? 'primary' : 'secondary'}
-                size="sm"
-                disabled={switchingPrimary || !usage?.dbbyte.configured}
-                onClick={() => handleSwitchPrimary('dbbyte')}
-              >
-                DBByte Primary
-              </Button>
-              <Button
-                variant={primaryProvider === 'filebase' ? 'primary' : 'secondary'}
-                size="sm"
-                disabled={switchingPrimary || !usage?.filebase.configured}
-                onClick={() => handleSwitchPrimary('filebase')}
-              >
-                Filebase Primary
-              </Button>
-            </div>
-          </div>
-
-          <div
-            style={{
-              padding: 12,
-              borderRadius: 10,
-              border: '1px solid var(--border)',
-              background: 'var(--bg-subtle, rgba(128,128,128,0.06))',
-            }}
-          >
-            <div style={{ fontSize: 'var(--text-xs)', color: 'var(--muted)', marginBottom: 4 }}>
-              Combined Cloud Headroom
-            </div>
-            <div style={{ fontWeight: 600 }}>
-              {formatBytes(totalCloudRemaining)} left of {formatBytes(totalCloudBudget)}
-            </div>
-            <div style={{ fontSize: 'var(--text-xs)', color: 'var(--muted)', marginTop: 2 }}>
-              {formatBytes(totalCloudUsed)} used · {activeJobs.length} active transfer(s) ·{' '}
-              {usage?.routing?.totalIndexedFiles ?? 0} indexed files
-            </div>
-          </div>
-        </div>
-
-        {/* Tier Waterfall Visual */}
-        <div
-          style={{
-            display: 'flex',
-            flexWrap: 'wrap',
-            alignItems: 'center',
-            gap: 8,
-            fontSize: 'var(--text-xs)',
-          }}
-        >
-          <StatusPill tone={onlineDevices.length > 0 ? 'ok' : 'accent'}>
-            1. Online Agent Direct
-          </StatusPill>
-          {tierOrder.map((tier, idx) => {
-            const label =
-              tier === 'gdrive'
-                ? 'Google Drive Pool'
-                : tier === 'tigris'
-                  ? 'Tigris'
-                  : tier === 'dbbyte'
-                    ? 'DBByte'
-                    : 'Filebase LRU';
-            const role = idx === 0 ? 'Primary' : idx === 1 ? 'Overflow' : 'Tier 3';
-            const remBytes =
-              tier === 'gdrive'
-                ? usage?.gdrive?.totalFreeBytes || 0
-                : usage?.[tier]?.remainingBytes || 0;
-            const isConf =
-              tier === 'gdrive'
-                ? Boolean(usage?.gdrive?.activeAccountCount)
-                : Boolean(usage?.[tier]?.configured);
-            return (
-              <React.Fragment key={tier}>
-                <ArrowRight size={14} style={{ color: 'var(--muted)' }} />
-                <StatusPill
-                  tone={
-                    nextProviderKey === tier
-                      ? 'accent'
-                      : isConf
-                        ? 'ok'
-                        : 'warn'
-                  }
-                >
-                  {idx + 2}. {label} ({role}: {formatBytes(remBytes)} left)
-                </StatusPill>
-              </React.Fragment>
-            );
-          })}
-          <ArrowRight size={14} style={{ color: 'var(--muted)' }} />
-          <StatusPill
-            tone={usage?.b2EmergencyFallback.enabled ? 'warn' : 'ok'}
-          >
-            5. B2 Emergency ({usage?.b2EmergencyFallback.enabled ? 'Enabled' : 'Standby'})
-          </StatusPill>
-        </div>
-      </Card>
-
-      {/* Multi-Google-Drive Pool (Important-Protected + Auto-LRU) */}
-      <Card>
-        <div
-          style={{
-            display: 'flex',
-            flexWrap: 'wrap',
-            alignItems: 'center',
-            justifyContent: 'space-between',
-            gap: 10,
-            marginBottom: 12,
-          }}
-        >
-          <div>
-            <div style={{ display: 'flex', alignItems: 'center', gap: 8, fontWeight: 700 }}>
-              <ShieldCheck size={18} />
-              <span>Google Drive Pool (No Card · Important-Protected LRU)</span>
+          {/* Google Drive Pool Summary Card */}
+          <Card>
+            <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginBottom: 10 }}>
+              <div style={{ display: 'flex', alignItems: 'center', gap: 8, fontWeight: 700 }}>
+                <ShieldCheck size={17} />
+                <span>Google Drive Pool</span>
+              </div>
               <StatusPill tone={(usage?.gdrive?.activeAccountCount || 0) > 0 ? 'ok' : 'warn'}>
-                {usage?.gdrive?.activeAccountCount || 0} / {usage?.gdrive?.accountCount || 0} Active
+                {(usage?.gdrive?.activeAccountCount || 0) > 0
+                  ? primaryProvider === 'gdrive'
+                    ? 'Primary'
+                    : `${usage?.gdrive?.activeAccountCount} Active`
+                  : 'Not Linked'}
               </StatusPill>
             </div>
-            <div style={{ fontSize: 'var(--text-xs)', color: 'var(--muted)', marginTop: 4 }}>
-              Stores thumbnails, Important files (never LRU-evicted), auto-LRU cache, and a reserved scratch relay slot (0 file bytes on Render).
+
+            <div style={{ fontSize: 'var(--text-sm)', marginBottom: 6 }}>
+              <strong>{formatBytes(usage?.gdrive?.totalFreeBytes || 0)}</strong> free of{' '}
+              {formatBytes(gdriveLimit)}
             </div>
-            {(usage?.gdrive?.redirectUri || typeof window !== 'undefined') && (
-              <div style={{ display: 'flex', alignItems: 'center', gap: 6, flexWrap: 'wrap', fontSize: 'var(--text-xs)', color: 'var(--muted)', marginTop: 4 }}>
-                <span>Google OAuth Redirect URI:</span>
-                <code>{usage?.gdrive?.redirectUri || `${window.location.origin}/api/cloud/google-drive/callback`}</code>
+            <ProgressBar percent={pct(gdriveUsed, gdriveLimit || 1)} />
+            <div style={{ fontSize: 'var(--text-xs)', color: 'var(--muted)', marginTop: 6 }}>
+              Pinned: {formatBytes(usage?.gdrive?.totalPinnedBytes || 0)} · Auto-LRU:{' '}
+              {formatBytes(usage?.gdrive?.totalLruBytes || 0)}
+            </div>
+
+            <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginTop: 12, paddingTop: 10, borderTop: '1px solid var(--border)' }}>
+              <span style={{ fontSize: 'var(--text-xs)', color: 'var(--muted)' }}>
+                {usage?.gdrive?.accountCount || 0} account(s) · Zero card
+              </span>
+              <div style={{ display: 'flex', gap: 6 }}>
+                <Button
+                  variant="primary"
+                  size="sm"
+                  onClick={() => {
+                    setDriveConnectTab('oauth');
+                    setDriveConnectOpen(true);
+                  }}
+                >
+                  <Plus size={12} />
+                  <span>Add Drive</span>
+                </Button>
+                <Button variant="secondary" size="sm" onClick={() => setActiveTab('gdrive')}>
+                  <span>Manage</span>
+                </Button>
+              </div>
+            </div>
+          </Card>
+
+          {/* S3 Provider Cards */}
+          {s3Cards.map((card) => {
+            const ctrl = usage?.providerControls?.[card.key];
+            const ratio = pct(card.activeBytes, card.budgetBytes || 1);
+            const isPaused = ctrl?.disconnected || ctrl?.enabled === false || ctrl?.mode === 'disabled';
+            return (
+              <Card key={card.key}>
+                <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginBottom: 10 }}>
+                  <div style={{ display: 'flex', alignItems: 'center', gap: 8, fontWeight: 700 }}>
+                    {card.icon}
+                    <span>{card.title}</span>
+                  </div>
+                  <StatusPill
+                    tone={
+                      !card.configured || isPaused
+                        ? 'danger'
+                        : primaryProvider === card.key
+                          ? 'accent'
+                          : usageTone(ratio)
+                    }
+                  >
+                    {!card.configured ? (isPaused ? 'Paused' : 'Off') : card.statusLabel}
+                  </StatusPill>
+                </div>
+
+                <div style={{ fontSize: 'var(--text-sm)', marginBottom: 6 }}>
+                  <strong>{formatBytes(card.remainingBytes)}</strong> left of {formatBytes(card.budgetBytes)}
+                </div>
+                <ProgressBar percent={ratio} />
+                <div style={{ fontSize: 'var(--text-xs)', color: 'var(--muted)', marginTop: 6 }}>
+                  Used {formatBytes(card.activeBytes)} · {card.subline}
+                </div>
+
+                <div
+                  style={{
+                    display: 'flex',
+                    justifyContent: 'space-between',
+                    alignItems: 'center',
+                    marginTop: 12,
+                    paddingTop: 10,
+                    borderTop: '1px solid var(--border)',
+                    gap: 8,
+                  }}
+                >
+                  <span style={{ fontSize: 'var(--text-xs)', color: 'var(--muted)' }}>
+                    {MODE_SHORT[ctrl?.mode || 'staging'] || 'Staging'} · #{ctrl?.priority ?? '-'}
+                  </span>
+                  <div style={{ display: 'flex', gap: 6 }}>
+                    {ctrl && (
+                      <Button
+                        variant="secondary"
+                        size="sm"
+                        onClick={() =>
+                          handleUpdateS3Control(
+                            card.key,
+                            { enabled: !ctrl.enabled },
+                            ctrl.enabled ? `Paused ${card.title}` : `Resumed ${card.title}`
+                          )
+                        }
+                      >
+                        {ctrl.enabled ? <Pause size={12} /> : <Play size={12} />}
+                        <span>{ctrl.enabled ? 'Pause' : 'Resume'}</span>
+                      </Button>
+                    )}
+                    <Button variant="secondary" size="sm" onClick={() => openS3Manage(card.key)}>
+                      <Sliders size={12} />
+                      <span>Manage</span>
+                    </Button>
+                  </div>
+                </div>
+              </Card>
+            );
+          })}
+        </div>
+      )}
+
+      {/* TAB 2: GOOGLE DRIVE POOL */}
+      {activeTab === 'gdrive' && (
+        <div style={{ display: 'flex', flexDirection: 'column', gap: 12 }}>
+          {(usage?.gdrive?.accountCount || 0) > 0 && (
+            <Card variant="compact">
+              <div style={{ display: 'flex', justifyContent: 'space-between', fontSize: 'var(--text-xs)', marginBottom: 6 }}>
+                <span>
+                  Pinned Important: <strong>{formatBytes(usage?.gdrive?.totalPinnedBytes || 0)}</strong> · Auto-LRU:{' '}
+                  <strong>{formatBytes(usage?.gdrive?.totalLruBytes || 0)}</strong>
+                </span>
+                <span>
+                  <strong>{formatBytes(usage?.gdrive?.totalFreeBytes || 0)}</strong> free of{' '}
+                  {formatBytes(gdriveLimit)}
+                </span>
+              </div>
+              <ProgressBar percent={pct(gdriveUsed, gdriveLimit || 1)} />
+            </Card>
+          )}
+
+          {(usage?.gdrive?.accounts?.length || 0) === 0 ? (
+            <Card>
+              <div style={{ display: 'flex', flexDirection: 'column', alignItems: 'flex-start', gap: 10 }}>
+                <div style={{ fontWeight: 600 }}>No Google Drive accounts linked yet</div>
+                <div style={{ fontSize: 'var(--text-sm)', color: 'var(--muted)' }}>
+                  Connect 1 or more free 15 GB Google accounts to store Important pins (never LRU-evicted), fast thumbnails, and zero-Render direct transfers.
+                </div>
+                <Button
+                  variant="primary"
+                  size="sm"
+                  onClick={() => {
+                    setDriveConnectTab('oauth');
+                    setDriveConnectOpen(true);
+                  }}
+                >
+                  <Plus size={14} />
+                  <span>Connect Google Drive</span>
+                </Button>
+              </div>
+            </Card>
+          ) : (
+            <div style={{ display: 'flex', flexDirection: 'column', gap: 10 }}>
+              {usage?.gdrive?.accounts.map((acc) => {
+                const usedAcc = acc.pinnedBytes + acc.lruBytes;
+                return (
+                  <Card key={acc.id} variant="compact">
+                    <div
+                      style={{
+                        display: 'flex',
+                        flexWrap: 'wrap',
+                        alignItems: 'center',
+                        justifyContent: 'space-between',
+                        gap: 10,
+                      }}
+                    >
+                      <div style={{ flex: '1 1 240px', minWidth: 0 }}>
+                        <div style={{ display: 'flex', alignItems: 'center', gap: 8, fontWeight: 600 }}>
+                          <span style={{ overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}>
+                            {acc.label || acc.email}
+                          </span>
+                          <StatusPill tone={acc.enabled && acc.status === 'connected' ? 'ok' : 'warn'}>
+                            {!acc.enabled ? 'Paused' : acc.status}
+                          </StatusPill>
+                          <StatusPill tone="muted">
+                            {MODE_SHORT[acc.mode] || acc.mode}
+                          </StatusPill>
+                        </div>
+                        <div style={{ fontSize: 'var(--text-xs)', color: 'var(--muted)', marginTop: 3 }}>
+                          {acc.email} · {formatBytes(acc.freeUsableBytes)} free / {formatBytes(acc.limitBytes)} · Pinned{' '}
+                          {acc.pinnedCount} ({formatBytes(acc.pinnedBytes)}) · LRU {acc.lruCount} ({formatBytes(acc.lruBytes)})
+                        </div>
+                        <div style={{ marginTop: 6, maxWidth: 420 }}>
+                          <ProgressBar percent={pct(usedAcc, acc.limitBytes || 1)} />
+                        </div>
+                      </div>
+
+                      <div style={{ display: 'flex', gap: 6, alignItems: 'center' }}>
+                        <Button
+                          variant="secondary"
+                          size="sm"
+                          onClick={() => handleUpdateDriveAccount(acc.id, { enabled: !acc.enabled })}
+                        >
+                          {acc.enabled ? <Pause size={12} /> : <Play size={12} />}
+                          <span>{acc.enabled ? 'Pause' : 'Resume'}</span>
+                        </Button>
+                        <Button variant="secondary" size="sm" onClick={() => setManagingDriveId(acc.id)}>
+                          <Sliders size={12} />
+                          <span>Manage</span>
+                        </Button>
+                      </div>
+                    </div>
+                  </Card>
+                );
+              })}
+            </div>
+          )}
+        </div>
+      )}
+
+      {/* TAB 3: JOBS & FILEBASE CACHE */}
+      {activeTab === 'activity' && (
+        <div style={{ display: 'flex', flexDirection: 'column', gap: 16 }}>
+          <Card title={`Staging & Routing Jobs (${jobs.length})`}>
+            {jobs.length === 0 ? (
+              <div style={{ display: 'flex', alignItems: 'center', gap: 8, color: 'var(--muted)', fontSize: 'var(--text-sm)' }}>
+                <CheckCircle2 size={15} />
+                <span>No staging jobs recorded. Direct P2P transfers bypass staging completely.</span>
+              </div>
+            ) : (
+              <div style={{ overflowX: 'auto' }}>
+                <table style={{ width: '100%', borderCollapse: 'collapse', fontSize: 'var(--text-sm)' }}>
+                  <thead>
+                    <tr style={{ textAlign: 'left', color: 'var(--muted)', borderBottom: '1px solid var(--border)' }}>
+                      <th style={{ padding: '6px 8px' }}>Cloud</th>
+                      <th style={{ padding: '6px 8px' }}>Status</th>
+                      <th style={{ padding: '6px 8px' }}>Size</th>
+                      <th style={{ padding: '6px 8px' }}>Destination</th>
+                      <th style={{ padding: '6px 8px' }}>Updated</th>
+                    </tr>
+                  </thead>
+                  <tbody>
+                    {jobs.slice(0, 25).map((job) => (
+                      <tr key={job.id} style={{ borderBottom: '1px solid var(--border)' }}>
+                        <td style={{ padding: '8px', fontWeight: 600 }}>
+                          {job.provider ? PROVIDER_LABELS[job.provider] || job.provider : 'Direct'}
+                        </td>
+                        <td style={{ padding: '8px' }}>
+                          <StatusPill tone={jobTone(job.status)}>{job.status}</StatusPill>
+                          {job.last_error && (
+                            <div style={{ color: 'var(--danger)', fontSize: 'var(--text-xs)', marginTop: 2 }}>
+                              {job.last_error}
+                            </div>
+                          )}
+                        </td>
+                        <td style={{ padding: '8px' }}>{formatBytes(job.encrypted_size || 0)}</td>
+                        <td style={{ padding: '8px', fontFamily: 'monospace', fontSize: 'var(--text-xs)' }}>
+                          {job.dest_device_id}
+                        </td>
+                        <td style={{ padding: '8px', color: 'var(--muted)', fontSize: 'var(--text-xs)' }}>
+                          {job.updated_at ? formatTime(job.updated_at) : job.created_at ? formatTime(job.created_at) : '—'}
+                        </td>
+                      </tr>
+                    ))}
+                  </tbody>
+                </table>
+              </div>
+            )}
+          </Card>
+
+          <Card title={`Filebase Pinned & LRU Cache (${fbItems.length})`}>
+            {fbItems.some((i) => !i.objectKey) && (
+              <div style={{ display: 'flex', justifyContent: 'flex-end', marginBottom: 10 }}>
+                <Button
+                  variant="secondary"
+                  size="sm"
+                  disabled={syncingPinId !== null}
+                  onClick={handleSyncAllPending}
+                >
+                  <RefreshCw size={13} />
+                  <span>{syncingPinId === 'ALL' ? 'Syncing...' : 'Sync All Pending'}</span>
+                </Button>
+              </div>
+            )}
+            {fbItems.length === 0 ? (
+              <div style={{ color: 'var(--muted)', fontSize: 'var(--text-sm)' }}>
+                No files cached in Filebase yet.
+              </div>
+            ) : (
+              <div style={{ overflowX: 'auto' }}>
+                <table style={{ width: '100%', borderCollapse: 'collapse', fontSize: 'var(--text-sm)' }}>
+                  <thead>
+                    <tr style={{ textAlign: 'left', color: 'var(--muted)', borderBottom: '1px solid var(--border)' }}>
+                      <th style={{ padding: '6px 8px' }}>File</th>
+                      <th style={{ padding: '6px 8px' }}>State</th>
+                      <th style={{ padding: '6px 8px' }}>Size</th>
+                      <th style={{ padding: '6px 8px' }}>Actions</th>
+                    </tr>
+                  </thead>
+                  <tbody>
+                    {fbItems.map((item) => (
+                      <tr key={item.id} style={{ borderBottom: '1px solid var(--border)' }}>
+                        <td style={{ padding: '8px', fontWeight: 600 }}>{item.name}</td>
+                        <td style={{ padding: '8px' }}>
+                          <StatusPill tone={item.objectKey ? 'ok' : 'warn'}>
+                            {item.objectKey ? 'Cached' : 'Pending'}
+                          </StatusPill>
+                        </td>
+                        <td style={{ padding: '8px' }}>{formatBytes(item.size || 0)}</td>
+                        <td style={{ padding: '8px' }}>
+                          <div style={{ display: 'flex', gap: 6 }}>
+                            {!item.objectKey ? (
+                              <Button
+                                variant="secondary"
+                                size="sm"
+                                disabled={syncingPinId !== null}
+                                onClick={() => handleSyncPendingItem(item)}
+                              >
+                                <RefreshCw size={12} />
+                                <span>{syncingPinId === item.id ? '...' : 'Sync'}</span>
+                              </Button>
+                            ) : (
+                              <Button variant="secondary" size="sm" onClick={() => handleFilebaseDownload(item)}>
+                                <Download size={12} />
+                                <span>Fetch</span>
+                              </Button>
+                            )}
+                            <Button variant="secondary" size="sm" onClick={() => handleFilebaseEvict(item)}>
+                              <Trash2 size={12} />
+                              <span>{item.objectKey ? 'Evict' : 'Unpin'}</span>
+                            </Button>
+                          </div>
+                        </td>
+                      </tr>
+                    ))}
+                  </tbody>
+                </table>
+              </div>
+            )}
+          </Card>
+        </div>
+      )}
+
+      {/* MODAL: Manage S3 Provider */}
+      <BottomSheet
+        open={managingS3 !== null}
+        onClose={() => setManagingS3(null)}
+        title={managingS3 ? `Manage ${PROVIDER_LABELS[managingS3] || managingS3}` : 'Manage Provider'}
+      >
+        {managingS3 && (
+          <div style={{ display: 'flex', flexDirection: 'column', gap: 14 }}>
+            <div>
+              <label style={{ display: 'block', fontSize: 'var(--text-xs)', color: 'var(--muted)', marginBottom: 4 }}>
+                Behavior Role
+              </label>
+              <select
+                className="c-input"
+                value={managingS3Ctrl?.disconnected ? 'disabled' : (managingS3Ctrl?.mode || 'staging')}
+                onChange={(e) => handleUpdateS3Control(managingS3, { mode: e.target.value })}
+              >
+                <option value="staging">{MODE_LABELS.staging}</option>
+                <option value="lru_cache">{MODE_LABELS.lru_cache}</option>
+                <option value="important_only">{MODE_LABELS.important_only}</option>
+                <option value="emergency">{MODE_LABELS.emergency}</option>
+                <option value="disabled">{MODE_LABELS.disabled}</option>
+              </select>
+            </div>
+
+            <div style={{ display: 'flex', flexWrap: 'wrap', gap: 8 }}>
+              {managingS3Ctrl?.configured && (
+                <Button variant="secondary" size="sm" onClick={() => handleTestS3(managingS3)}>
+                  <CheckCircle2 size={13} />
+                  <span>Test Connection</span>
+                </Button>
+              )}
+              <Button variant="secondary" size="sm" onClick={() => setShowS3CredInputs((v) => !v)}>
+                <KeyRound size={13} />
+                <span>{showS3CredInputs ? 'Hide Credentials' : 'Edit Credentials'}</span>
+              </Button>
+              {!managingS3Ctrl?.enabled && managingS3Ctrl?.systemConfigured && (
+                <Button variant="secondary" size="sm" onClick={(e) => handleSaveS3Credentials(e, managingS3, true)}>
+                  <Play size={13} />
+                  <span>Use Server Env</span>
+                </Button>
+              )}
+              {managingS3Ctrl?.enabled && (
+                <Button variant="danger" size="sm" onClick={() => handleDisconnectS3(managingS3)}>
+                  <Unplug size={13} />
+                  <span>Disconnect</span>
+                </Button>
+              )}
+            </div>
+
+            {showS3CredInputs && (
+              <form
+                onSubmit={(e) => handleSaveS3Credentials(e, managingS3, false)}
+                style={{
+                  display: 'flex',
+                  flexDirection: 'column',
+                  gap: 8,
+                  padding: 12,
+                  borderRadius: 10,
+                  border: '1px solid var(--border)',
+                  background: 'var(--bg-subtle, rgba(128,128,128,0.06))',
+                }}
+              >
+                <input
+                  className="c-input"
+                  placeholder="S3 Endpoint (e.g. https://fly.storage.tigris.dev)"
+                  value={s3CredForm.endpoint}
+                  onChange={(e) => setS3CredForm((f) => ({ ...f, endpoint: e.target.value }))}
+                  required
+                />
+                <div style={{ display: 'grid', gridTemplateColumns: '1fr 1fr', gap: 8 }}>
+                  <input
+                    className="c-input"
+                    placeholder="Region (e.g. auto)"
+                    value={s3CredForm.region}
+                    onChange={(e) => setS3CredForm((f) => ({ ...f, region: e.target.value }))}
+                  />
+                  <input
+                    className="c-input"
+                    placeholder="Bucket Name"
+                    value={s3CredForm.bucket}
+                    onChange={(e) => setS3CredForm((f) => ({ ...f, bucket: e.target.value }))}
+                    required
+                  />
+                </div>
+                <div style={{ display: 'grid', gridTemplateColumns: '1fr 1fr', gap: 8 }}>
+                  <input
+                    className="c-input"
+                    placeholder={managingS3 === 'b2_emergency' ? 'B2 Key ID' : 'Access Key ID'}
+                    value={s3CredForm.accessKeyId}
+                    onChange={(e) => setS3CredForm((f) => ({ ...f, accessKeyId: e.target.value }))}
+                    required
+                  />
+                  <input
+                    className="c-input"
+                    type="password"
+                    placeholder={managingS3 === 'b2_emergency' ? 'B2 Application Key' : 'Secret Access Key'}
+                    value={s3CredForm.secretAccessKey}
+                    onChange={(e) => setS3CredForm((f) => ({ ...f, secretAccessKey: e.target.value }))}
+                    required
+                  />
+                </div>
+                <div style={{ display: 'grid', gridTemplateColumns: '1fr 1fr', gap: 8 }}>
+                  <input
+                    className="c-input"
+                    type="number"
+                    step="0.5"
+                    min="0.5"
+                    placeholder="Max Quota (GB)"
+                    value={s3CredForm.budgetGb}
+                    onChange={(e) => setS3CredForm((f) => ({ ...f, budgetGb: e.target.value }))}
+                  />
+                  <input
+                    className="c-input"
+                    type="number"
+                    min="1"
+                    max="100"
+                    placeholder="Priority (1=first)"
+                    value={s3CredForm.priority}
+                    onChange={(e) => setS3CredForm((f) => ({ ...f, priority: e.target.value }))}
+                  />
+                </div>
+                <div style={{ display: 'flex', justifyContent: 'flex-end', gap: 8 }}>
+                  <Button type="submit" variant="primary" size="sm">
+                    Save &amp; Connect
+                  </Button>
+                </div>
+              </form>
+            )}
+          </div>
+        )}
+      </BottomSheet>
+
+      {/* MODAL: Manage Google Drive Account */}
+      <BottomSheet
+        open={managingDriveAcc !== null}
+        onClose={() => setManagingDriveId(null)}
+        title={managingDriveAcc ? managingDriveAcc.label || managingDriveAcc.email : 'Manage Drive Account'}
+      >
+        {managingDriveAcc && (
+          <div style={{ display: 'flex', flexDirection: 'column', gap: 14 }}>
+            <div style={{ fontSize: 'var(--text-xs)', color: 'var(--muted)' }}>
+              {managingDriveAcc.email} · {formatBytes(managingDriveAcc.freeUsableBytes)} free of{' '}
+              {formatBytes(managingDriveAcc.limitBytes)} (Reserved scratch: {formatBytes(managingDriveAcc.reservedScratchBytes)})
+            </div>
+
+            <div>
+              <label style={{ display: 'block', fontSize: 'var(--text-xs)', color: 'var(--muted)', marginBottom: 4 }}>
+                Account Role
+              </label>
+              <select
+                className="c-input"
+                value={managingDriveAcc.mode}
+                onChange={(e) => handleUpdateDriveAccount(managingDriveAcc.id, { mode: e.target.value })}
+              >
+                <option value="lru_cache">{MODE_LABELS.lru_cache}</option>
+                <option value="staging">{MODE_LABELS.staging}</option>
+                <option value="important_only">{MODE_LABELS.important_only}</option>
+                <option value="emergency">{MODE_LABELS.emergency}</option>
+                <option value="disabled">{MODE_LABELS.disabled}</option>
+              </select>
+            </div>
+
+            <div style={{ display: 'flex', flexWrap: 'wrap', gap: 8 }}>
+              <Button
+                variant="secondary"
+                size="sm"
+                onClick={() => handleUpdateDriveAccount(managingDriveAcc.id, { enabled: !managingDriveAcc.enabled })}
+              >
+                {managingDriveAcc.enabled ? <Pause size={13} /> : <Play size={13} />}
+                <span>{managingDriveAcc.enabled ? 'Pause Account' : 'Resume Account'}</span>
+              </Button>
+              <Button variant="secondary" size="sm" onClick={() => handleRefreshDriveQuota(managingDriveAcc.id)}>
+                <RefreshCw size={13} />
+                <span>Refresh Quota</span>
+              </Button>
+              <Button variant="secondary" size="sm" onClick={() => handleEvictDriveLru(managingDriveAcc.id)}>
+                <Trash2 size={13} />
+                <span>Evict 512 MB LRU</span>
+              </Button>
+              <Button variant="danger" size="sm" onClick={() => handleDisconnectDrive(managingDriveAcc.id)}>
+                <Unplug size={13} />
+                <span>Disconnect</span>
+              </Button>
+            </div>
+          </div>
+        )}
+      </BottomSheet>
+
+      {/* MODAL: Connect Google Drive */}
+      <BottomSheet
+        open={driveConnectOpen}
+        onClose={() => setDriveConnectOpen(false)}
+        title="Connect Google Drive"
+      >
+        <div style={{ display: 'flex', flexDirection: 'column', gap: 14 }}>
+          <SegmentedControl<DriveConnectMode>
+            ariaLabel="Google Drive connection method"
+            value={driveConnectTab}
+            onChange={setDriveConnectTab}
+            options={[
+              { value: 'oauth', label: 'Google Sign-In' },
+              { value: 'setup', label: 'OAuth Setup' },
+              { value: 'token', label: 'Refresh Token' },
+            ]}
+          />
+
+          {driveConnectTab === 'oauth' && (
+            <div style={{ display: 'flex', flexDirection: 'column', gap: 12 }}>
+              <div style={{ fontSize: 'var(--text-sm)', color: 'var(--muted)' }}>
+                Sign in directly with any Google account (15 GB free, no card). You will be asked to choose which account to add.
+              </div>
+              {redirectUri && (
+                <div style={{ display: 'flex', alignItems: 'center', gap: 6, fontSize: 'var(--text-xs)', color: 'var(--muted)' }}>
+                  <code style={{ flex: 1, overflow: 'hidden', textOverflow: 'ellipsis' }}>{redirectUri}</code>
+                  <Button
+                    variant="secondary"
+                    size="sm"
+                    onClick={() => {
+                      navigator.clipboard?.writeText(redirectUri);
+                      showToast('Copied Redirect URI', 'ok');
+                    }}
+                  >
+                    <Copy size={12} />
+                    <span>Copy URI</span>
+                  </Button>
+                </div>
+              )}
+              <Button variant="primary" onClick={handleStartGoogleOAuth}>
+                <Plus size={15} />
+                <span>Continue with Google Sign-In</span>
+              </Button>
+            </div>
+          )}
+
+          {driveConnectTab === 'setup' && (
+            <form onSubmit={handleSaveOAuthAndLogin} style={{ display: 'flex', flexDirection: 'column', gap: 10 }}>
+              <div style={{ fontSize: 'var(--text-xs)', color: 'var(--muted)' }}>
+                Paste your Google Cloud Console Web OAuth Client ID &amp; Secret once (Enable Drive API &amp; add the Redirect URI below).
+              </div>
+              <div style={{ display: 'flex', gap: 6 }}>
+                <input
+                  className="c-input"
+                  value={driveOAuthForm.redirectUri}
+                  onChange={(e) => setDriveOAuthForm((f) => ({ ...f, redirectUri: e.target.value }))}
+                  placeholder="Authorized Redirect URI"
+                  required
+                />
                 <Button
                   type="button"
                   variant="secondary"
                   size="sm"
                   onClick={() => {
-                    const uri = usage?.gdrive?.redirectUri || `${window.location.origin}/api/cloud/google-drive/callback`;
-                    navigator.clipboard?.writeText(uri);
-                    showToast('Copied Google OAuth Redirect URI', 'ok');
+                    navigator.clipboard?.writeText(driveOAuthForm.redirectUri);
+                    showToast('Copied Redirect URI', 'ok');
                   }}
                 >
                   Copy
                 </Button>
               </div>
-            )}
-          </div>
-
-          <div style={{ display: 'flex', gap: 8, flexWrap: 'wrap' }}>
-            <Button variant="primary" size="sm" onClick={handleStartGoogleOAuth}>
-              <Plus size={14} />
-              <span>Login with Google Drive</span>
-            </Button>
-            <Button variant="secondary" size="sm" onClick={() => setShowDriveOAuthSetup((v) => !v)}>
-              <Sliders size={14} />
-              <span>{showDriveOAuthSetup ? 'Hide OAuth Setup' : 'OAuth Setup'}</span>
-            </Button>
-            <Button variant="secondary" size="sm" onClick={() => setShowDriveTokenForm((v) => !v)}>
-              <KeyRound size={14} />
-              <span>{showDriveTokenForm ? 'Hide Token Form' : 'Paste Token'}</span>
-            </Button>
-          </div>
-        </div>
-
-        {showDriveOAuthSetup && (
-          <form
-            onSubmit={handleSaveOAuthAndLogin}
-            style={{
-              display: 'flex',
-              flexDirection: 'column',
-              gap: 8,
-              padding: 12,
-              marginBottom: 12,
-              borderRadius: 10,
-              border: '1px solid var(--border)',
-              background: 'var(--bg-subtle, rgba(128,128,128,0.06))',
-            }}
-          >
-            <div style={{ fontSize: 'var(--text-xs)', color: 'var(--muted)' }}>
-              One-time setup (free, no card): In Google Cloud Console (External → Publish App "In Production"), add this Authorized Redirect URI, paste Client ID + Secret, and click <strong>Save &amp; Login with Google</strong>:
-            </div>
-            <div style={{ display: 'flex', gap: 6, alignItems: 'center' }}>
-              <input
-                className="c-input"
-                value={driveOAuthForm.redirectUri}
-                onChange={(e) => setDriveOAuthForm((f) => ({ ...f, redirectUri: e.target.value }))}
-                placeholder="Authorized Redirect URI"
-                required
-              />
-              <Button
-                type="button"
-                variant="secondary"
-                size="sm"
-                onClick={() => {
-                  navigator.clipboard?.writeText(driveOAuthForm.redirectUri);
-                  showToast('Copied Redirect URI', 'ok');
-                }}
-              >
-                Copy URI
-              </Button>
-            </div>
-            <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fit, minmax(200px, 1fr))', gap: 8 }}>
               <input
                 className="c-input"
                 required
@@ -1170,66 +1495,28 @@ export const CloudServicesPage: React.FC<Props> = ({ devices, onReload }) => {
                 value={driveOAuthForm.clientSecret}
                 onChange={(e) => setDriveOAuthForm((f) => ({ ...f, clientSecret: e.target.value }))}
               />
-            </div>
-            <div style={{ display: 'flex', justifyContent: 'flex-end', gap: 8 }}>
-              <Button type="submit" variant="primary" size="sm">
+              <Button type="submit" variant="primary">
                 Save &amp; Login with Google
               </Button>
-            </div>
-          </form>
-        )}
+            </form>
+          )}
 
-        {(usage?.gdrive?.accountCount || 0) > 0 && (
-          <div style={{ marginBottom: 12 }}>
-            <div style={{ display: 'flex', justifyContent: 'space-between', fontSize: 'var(--text-xs)', marginBottom: 4 }}>
-              <span>
-                Important Pinned: <strong>{formatBytes(usage?.gdrive?.totalPinnedBytes || 0)}</strong> · Auto-LRU:{' '}
-                <strong>{formatBytes(usage?.gdrive?.totalLruBytes || 0)}</strong>
-              </span>
-              <span>
-                <strong>{formatBytes(usage?.gdrive?.totalFreeBytes || 0)}</strong> usable free of{' '}
-                {formatBytes(usage?.gdrive?.totalLimitBytes || 0)}
-              </span>
-            </div>
-            <ProgressBar
-              percent={pct(
-                (usage?.gdrive?.totalPinnedBytes || 0) + (usage?.gdrive?.totalLruBytes || 0),
-                usage?.gdrive?.totalLimitBytes || 1
-              )}
-            />
-          </div>
-        )}
-
-        {showDriveTokenForm && (
-          <form
-            onSubmit={handleConnectDriveToken}
-            style={{
-              display: 'flex',
-              flexDirection: 'column',
-              gap: 8,
-              padding: 12,
-              marginBottom: 12,
-              borderRadius: 10,
-              border: '1px solid var(--border)',
-              background: 'var(--bg-subtle, rgba(128,128,128,0.06))',
-            }}
-          >
-            <div style={{ fontSize: 'var(--text-xs)', color: 'var(--muted)' }}>
-              Connect any Google account directly with your OAuth Refresh Token (scope: <code>drive.file</code>).
-            </div>
-            <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fit, minmax(180px, 1fr))', gap: 8 }}>
-              <input
-                className="c-input"
-                placeholder="Google Email (e.g. drive1@gmail.com)"
-                value={driveTokenForm.email}
-                onChange={(e) => setDriveTokenForm((f) => ({ ...f, email: e.target.value }))}
-              />
-              <input
-                className="c-input"
-                placeholder="Label (e.g. Primary 15GB)"
-                value={driveTokenForm.label}
-                onChange={(e) => setDriveTokenForm((f) => ({ ...f, label: e.target.value }))}
-              />
+          {driveConnectTab === 'token' && (
+            <form onSubmit={handleConnectDriveToken} style={{ display: 'flex', flexDirection: 'column', gap: 10 }}>
+              <div style={{ display: 'grid', gridTemplateColumns: '1fr 1fr', gap: 8 }}>
+                <input
+                  className="c-input"
+                  placeholder="Email (optional)"
+                  value={driveTokenForm.email}
+                  onChange={(e) => setDriveTokenForm((f) => ({ ...f, email: e.target.value }))}
+                />
+                <input
+                  className="c-input"
+                  placeholder="Label (e.g. Work 15GB)"
+                  value={driveTokenForm.label}
+                  onChange={(e) => setDriveTokenForm((f) => ({ ...f, label: e.target.value }))}
+                />
+              </div>
               <select
                 className="c-input"
                 value={driveTokenForm.mode}
@@ -1239,567 +1526,36 @@ export const CloudServicesPage: React.FC<Props> = ({ devices, onReload }) => {
                 <option value="staging">{MODE_LABELS.staging}</option>
                 <option value="important_only">{MODE_LABELS.important_only}</option>
               </select>
-            </div>
-            <input
-              className="c-input"
-              type="password"
-              required
-              placeholder="Google OAuth2 Refresh Token"
-              value={driveTokenForm.refreshToken}
-              onChange={(e) => setDriveTokenForm((f) => ({ ...f, refreshToken: e.target.value }))}
-            />
-            <div style={{ display: 'grid', gridTemplateColumns: '1fr 1fr', gap: 8 }}>
-              <input
-                className="c-input"
-                placeholder="Custom Client ID (optional if set on server)"
-                value={driveTokenForm.clientId}
-                onChange={(e) => setDriveTokenForm((f) => ({ ...f, clientId: e.target.value }))}
-              />
               <input
                 className="c-input"
                 type="password"
-                placeholder="Custom Client Secret (optional if set on server)"
-                value={driveTokenForm.clientSecret}
-                onChange={(e) => setDriveTokenForm((f) => ({ ...f, clientSecret: e.target.value }))}
+                required
+                placeholder="Google OAuth2 Refresh Token"
+                value={driveTokenForm.refreshToken}
+                onChange={(e) => setDriveTokenForm((f) => ({ ...f, refreshToken: e.target.value }))}
               />
-            </div>
-            <div style={{ display: 'flex', justifyContent: 'flex-end', gap: 8 }}>
-              <Button type="submit" variant="primary" size="sm">
+              <div style={{ display: 'grid', gridTemplateColumns: '1fr 1fr', gap: 8 }}>
+                <input
+                  className="c-input"
+                  placeholder="Custom Client ID (optional)"
+                  value={driveTokenForm.clientId}
+                  onChange={(e) => setDriveTokenForm((f) => ({ ...f, clientId: e.target.value }))}
+                />
+                <input
+                  className="c-input"
+                  type="password"
+                  placeholder="Custom Client Secret (optional)"
+                  value={driveTokenForm.clientSecret}
+                  onChange={(e) => setDriveTokenForm((f) => ({ ...f, clientSecret: e.target.value }))}
+                />
+              </div>
+              <Button type="submit" variant="primary">
                 Save &amp; Connect Drive Account
               </Button>
-            </div>
-          </form>
-        )}
-
-        {(usage?.gdrive?.accounts?.length || 0) === 0 ? (
-          <div style={{ fontSize: 'var(--text-sm)', color: 'var(--muted)' }}>
-            No Google Drive accounts connected yet. Connect 1+ Google accounts (15 GB free each, zero card) for thumbnails, Important pins, and zero-Render direct transfers.
-          </div>
-        ) : (
-          <div style={{ display: 'flex', flexDirection: 'column', gap: 8 }}>
-            {usage?.gdrive?.accounts.map((acc) => (
-              <div
-                key={acc.id}
-                style={{
-                  display: 'flex',
-                  flexWrap: 'wrap',
-                  alignItems: 'center',
-                  justifyContent: 'space-between',
-                  gap: 10,
-                  padding: 10,
-                  borderRadius: 10,
-                  border: '1px solid var(--border)',
-                }}
-              >
-                <div style={{ minWidth: 220 }}>
-                  <div style={{ display: 'flex', alignItems: 'center', gap: 6, fontWeight: 600 }}>
-                    <span>{acc.label || acc.email}</span>
-                    <StatusPill tone={acc.enabled && acc.status === 'connected' ? 'ok' : 'warn'}>
-                      {!acc.enabled ? 'Paused' : acc.status}
-                    </StatusPill>
-                  </div>
-                  <div style={{ fontSize: 'var(--text-xs)', color: 'var(--muted)', marginTop: 2 }}>
-                    {acc.email} · {formatBytes(acc.freeUsableBytes)} free / {formatBytes(acc.limitBytes)} (Reserved scratch: {formatBytes(acc.reservedScratchBytes)})
-                  </div>
-                  <div style={{ fontSize: 'var(--text-xs)', color: 'var(--muted)' }}>
-                    Pinned Important: {acc.pinnedCount} ({formatBytes(acc.pinnedBytes)}) · Auto-LRU: {acc.lruCount} ({formatBytes(acc.lruBytes)})
-                  </div>
-                </div>
-
-                <div style={{ display: 'flex', alignItems: 'center', gap: 6, flexWrap: 'wrap' }}>
-                  <select
-                    className="c-input"
-                    style={{ padding: '4px 8px', fontSize: 'var(--text-xs)', minHeight: 28, width: 'auto' }}
-                    value={acc.mode}
-                    onChange={(e) => handleUpdateDriveAccount(acc.id, { mode: e.target.value })}
-                  >
-                    <option value="lru_cache">{MODE_LABELS.lru_cache}</option>
-                    <option value="staging">{MODE_LABELS.staging}</option>
-                    <option value="important_only">{MODE_LABELS.important_only}</option>
-                    <option value="emergency">{MODE_LABELS.emergency}</option>
-                    <option value="disabled">{MODE_LABELS.disabled}</option>
-                  </select>
-                  <Button
-                    variant="secondary"
-                    size="sm"
-                    onClick={() => handleUpdateDriveAccount(acc.id, { enabled: !acc.enabled })}
-                  >
-                    {acc.enabled ? <Pause size={12} /> : <Play size={12} />}
-                    <span>{acc.enabled ? 'Pause' : 'Resume'}</span>
-                  </Button>
-                  <Button variant="secondary" size="sm" onClick={() => handleRefreshDriveQuota(acc.id)}>
-                    <RefreshCw size={12} />
-                    <span>Quota</span>
-                  </Button>
-                  <Button variant="secondary" size="sm" onClick={() => handleEvictDriveLru(acc.id)}>
-                    <Trash2 size={12} />
-                    <span>Evict LRU</span>
-                  </Button>
-                  <Button variant="danger" size="sm" onClick={() => handleDisconnectDrive(acc.id)}>
-                    <Unplug size={12} />
-                    <span>Disconnect</span>
-                  </Button>
-                </div>
-              </div>
-            ))}
-          </div>
-        )}
-      </Card>
-
-      {/* 4 Existing S3 Provider Cards with Full Connect/Disconnect/Behavior Control */}
-      <div
-        style={{
-          display: 'grid',
-          gridTemplateColumns: 'repeat(auto-fit, minmax(280px, 1fr))',
-          gap: 16,
-        }}
-      >
-        {/* Tigris */}
-        <Card>
-          <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginBottom: 10 }}>
-            <div style={{ display: 'flex', alignItems: 'center', gap: 8, fontWeight: 700 }}>
-              <Database size={18} />
-              <span>Tigris ({primaryProvider === 'tigris' ? 'Tier 1 Primary' : 'Tier 2 Overflow'})</span>
-            </div>
-            <StatusPill
-              tone={
-                !usage?.tigris.configured
-                  ? 'danger'
-                  : nextProviderKey === 'tigris'
-                    ? 'accent'
-                    : usageTone(pct(usage?.tigris.activeBytes || 0, usage?.tigris.budgetBytes || 1))
-              }
-            >
-              {!usage?.tigris.configured
-                ? 'Not Configured'
-                : nextProviderKey === 'tigris'
-                  ? 'Active Target'
-                  : primaryProvider === 'tigris'
-                    ? 'Overflowed'
-                    : 'Standby'}
-            </StatusPill>
-          </div>
-
-          <div style={{ fontSize: 'var(--text-sm)', marginBottom: 6 }}>
-            <strong>{formatBytes(usage?.tigris.remainingBytes || 0)}</strong> left of{' '}
-            {formatBytes(usage?.tigris.budgetBytes || 0)}
-          </div>
-          <ProgressBar
-            percent={pct(usage?.tigris.activeBytes || 0, usage?.tigris.budgetBytes || 1)}
-          />
-          <div
-            style={{
-              display: 'flex',
-              justifyContent: 'space-between',
-              fontSize: 'var(--text-xs)',
-              color: 'var(--muted)',
-              marginTop: 6,
-            }}
-          >
-            <span>Used: {formatBytes(usage?.tigris.activeBytes || 0)}</span>
-            <span>Active jobs: {usage?.tigris.activeJobs || 0}</span>
-          </div>
-
-          <div
-            style={{
-              marginTop: 12,
-              paddingTop: 10,
-              borderTop: '1px solid var(--border)',
-              display: 'flex',
-              flexDirection: 'column',
-              gap: 4,
-              fontSize: 'var(--text-xs)',
-            }}
-          >
-            <div style={{ display: 'flex', justifyContent: 'space-between' }}>
-              <span style={{ color: 'var(--muted)' }}>Class A (Writes/Lists)</span>
-              <span>
-                {(usage?.tigris.classARequests || 0).toLocaleString()} /{' '}
-                {(usage?.tigris.classALimit || 0).toLocaleString()}
-              </span>
-            </div>
-            <div style={{ display: 'flex', justifyContent: 'space-between' }}>
-              <span style={{ color: 'var(--muted)' }}>Class B (Reads)</span>
-              <span>
-                {(usage?.tigris.classBRequests || 0).toLocaleString()} /{' '}
-                {(usage?.tigris.classBLimit || 0).toLocaleString()}
-              </span>
-            </div>
-          </div>
-          {renderS3Controls('tigris')}
-        </Card>
-
-        {/* DBByte */}
-        <Card>
-          <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginBottom: 10 }}>
-            <div style={{ display: 'flex', alignItems: 'center', gap: 8, fontWeight: 700 }}>
-              <Server size={18} />
-              <span>DBByte ({primaryProvider === 'dbbyte' ? 'Tier 1 Primary' : 'Tier 2 Overflow'})</span>
-            </div>
-            <StatusPill
-              tone={
-                !usage?.dbbyte.configured
-                  ? 'danger'
-                  : nextProviderKey === 'dbbyte'
-                    ? 'accent'
-                    : usageTone(pct(usage?.dbbyte.activeBytes || 0, usage?.dbbyte.budgetBytes || 1))
-              }
-            >
-              {!usage?.dbbyte.configured
-                ? 'Not Configured'
-                : nextProviderKey === 'dbbyte'
-                  ? 'Active Target'
-                  : primaryProvider === 'dbbyte'
-                    ? 'Overflowed'
-                    : 'Standby'}
-            </StatusPill>
-          </div>
-
-          <div style={{ fontSize: 'var(--text-sm)', marginBottom: 6 }}>
-            <strong>{formatBytes(usage?.dbbyte.remainingBytes || 0)}</strong> left of{' '}
-            {formatBytes(usage?.dbbyte.budgetBytes || 0)}
-          </div>
-          <ProgressBar
-            percent={pct(usage?.dbbyte.activeBytes || 0, usage?.dbbyte.budgetBytes || 1)}
-          />
-          <div
-            style={{
-              display: 'flex',
-              justifyContent: 'space-between',
-              fontSize: 'var(--text-xs)',
-              color: 'var(--muted)',
-              marginTop: 6,
-            }}
-          >
-            <span>Used: {formatBytes(usage?.dbbyte.activeBytes || 0)}</span>
-            <span>Active jobs: {usage?.dbbyte.activeJobs || 0}</span>
-          </div>
-
-          <div
-            style={{
-              marginTop: 12,
-              paddingTop: 10,
-              borderTop: '1px solid var(--border)',
-              display: 'flex',
-              flexDirection: 'column',
-              gap: 4,
-              fontSize: 'var(--text-xs)',
-            }}
-          >
-            <div style={{ display: 'flex', justifyContent: 'space-between' }}>
-              <span style={{ color: 'var(--muted)' }}>Class A (Writes/Lists)</span>
-              <span>
-                {(usage?.dbbyte.classARequests || 0).toLocaleString()} /{' '}
-                {(usage?.dbbyte.classALimit || 0).toLocaleString()}
-              </span>
-            </div>
-            <div style={{ display: 'flex', justifyContent: 'space-between' }}>
-              <span style={{ color: 'var(--muted)' }}>Class B (Reads)</span>
-              <span>
-                {(usage?.dbbyte.classBRequests || 0).toLocaleString()} /{' '}
-                {(usage?.dbbyte.classBLimit || 0).toLocaleString()}
-              </span>
-            </div>
-          </div>
-          {renderS3Controls('dbbyte')}
-        </Card>
-
-        {/* Filebase */}
-        <Card>
-          <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginBottom: 10 }}>
-            <div style={{ display: 'flex', alignItems: 'center', gap: 8, fontWeight: 700 }}>
-              <Layers size={18} />
-              <span>Filebase ({primaryProvider === 'filebase' ? 'Tier 1 Primary' : 'Tier 3 LRU'})</span>
-            </div>
-            <StatusPill
-              tone={
-                !usage?.filebase.configured
-                  ? 'danger'
-                  : nextProviderKey === 'filebase'
-                    ? 'accent'
-                    : 'ok'
-              }
-            >
-              {!usage?.filebase.configured
-                ? 'Not Configured'
-                : nextProviderKey === 'filebase'
-                  ? 'Active Target'
-                  : 'LRU Cache'}
-            </StatusPill>
-          </div>
-
-          <div style={{ fontSize: 'var(--text-sm)', marginBottom: 6 }}>
-            <strong>{formatBytes(usage?.filebase.remainingBytes || 0)}</strong> left of{' '}
-            {formatBytes(usage?.filebase.budgetBytes || 0)}
-          </div>
-          <ProgressBar
-            percent={pct(usage?.filebase.activeBytes || 0, usage?.filebase.budgetBytes || 1)}
-          />
-          <div
-            style={{
-              display: 'flex',
-              justifyContent: 'space-between',
-              fontSize: 'var(--text-xs)',
-              color: 'var(--muted)',
-              marginTop: 6,
-            }}
-          >
-            <span>Used: {formatBytes(usage?.filebase.activeBytes || 0)}</span>
-            <span>
-              {usage?.filebase.cachedObjects || 0} LRU obj · {usage?.filebase.activeJobs || 0} job(s)
-            </span>
-          </div>
-
-          <div
-            style={{
-              marginTop: 12,
-              paddingTop: 10,
-              borderTop: '1px solid var(--border)',
-              display: 'flex',
-              flexDirection: 'column',
-              gap: 4,
-              fontSize: 'var(--text-xs)',
-            }}
-          >
-            <div style={{ display: 'flex', justifyContent: 'space-between' }}>
-              <span style={{ color: 'var(--muted)' }}>LRU Cache / Staging</span>
-              <span>
-                {formatBytes(usage?.filebase.lruBytes || 0)} / {formatBytes(usage?.filebase.stagingBytes || 0)}
-              </span>
-            </div>
-            <div style={{ display: 'flex', justifyContent: 'space-between' }}>
-              <span style={{ color: 'var(--muted)' }}>Class A Requests</span>
-              <span>{(usage?.filebase.classARequests || 0).toLocaleString()}</span>
-            </div>
-            <div style={{ display: 'flex', justifyContent: 'space-between' }}>
-              <span style={{ color: 'var(--muted)' }}>Class B Requests</span>
-              <span>{(usage?.filebase.classBRequests || 0).toLocaleString()}</span>
-            </div>
-          </div>
-          {renderS3Controls('filebase')}
-        </Card>
-
-        {/* Backblaze B2 */}
-        <Card>
-          <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginBottom: 10 }}>
-            <div style={{ display: 'flex', alignItems: 'center', gap: 8, fontWeight: 700 }}>
-              <HardDrive size={18} />
-              <span>Backblaze B2 (Video + Fallback)</span>
-            </div>
-            <StatusPill
-              tone={
-                !usage?.b2?.configured
-                  ? 'danger'
-                  : usageTone(pct(usage?.b2?.activeBytes || 0, usage?.b2?.budgetBytes || 1))
-              }
-            >
-              {!usage?.b2?.configured ? 'Not Configured' : 'Video Cache'}
-            </StatusPill>
-          </div>
-
-          <div style={{ fontSize: 'var(--text-sm)', marginBottom: 6 }}>
-            <strong>{formatBytes(usage?.b2?.remainingBytes || 0)}</strong> left of{' '}
-            {formatBytes(usage?.b2?.budgetBytes || 0)}
-          </div>
-          <ProgressBar
-            percent={pct(usage?.b2?.activeBytes || 0, usage?.b2?.budgetBytes || 1)}
-          />
-          <div
-            style={{
-              display: 'flex',
-              justifyContent: 'space-between',
-              fontSize: 'var(--text-xs)',
-              color: 'var(--muted)',
-              marginTop: 6,
-            }}
-          >
-            <span>Used: {formatBytes(usage?.b2?.activeBytes || 0)}</span>
-            <span>
-              {usage?.b2?.headTailCount || 0} Head+Tail · {usage?.b2?.fullObjectCount || 0} Full
-            </span>
-          </div>
-
-          <div
-            style={{
-              marginTop: 12,
-              paddingTop: 10,
-              borderTop: '1px solid var(--border)',
-              display: 'flex',
-              flexDirection: 'column',
-              gap: 4,
-              fontSize: 'var(--text-xs)',
-            }}
-          >
-            <div style={{ display: 'flex', justifyContent: 'space-between' }}>
-              <span style={{ color: 'var(--muted)' }}>Emergency Fallback</span>
-              <span>
-                {usage?.b2EmergencyFallback.enabled ? 'Enabled' : 'Disabled'} (
-                {usage?.b2EmergencyFallback.activeJobs || 0} job(s))
-              </span>
-            </div>
-            <div style={{ display: 'flex', justifyContent: 'space-between' }}>
-              <span style={{ color: 'var(--muted)' }}>Emergency Daily Egress Cap</span>
-              <span>{formatBytes(usage?.b2EmergencyFallback.dailyEgressBudgetBytes || 0)}</span>
-            </div>
-          </div>
-          {renderS3Controls('b2_emergency')}
-        </Card>
-      </div>
-
-      {/* Live Staging & Routing Feed */}
-      <Card title={`Recent Cloud Routing & Staging Jobs (${jobs.length})`}>
-        {jobs.length === 0 ? (
-          <div
-            style={{
-              display: 'flex',
-              alignItems: 'center',
-              gap: 8,
-              color: 'var(--muted)',
-              fontSize: 'var(--text-sm)',
-              padding: '8px 0',
-            }}
-          >
-            <CheckCircle2 size={16} />
-            <span>No staging jobs recorded yet. Direct Agent transfers bypass cloud staging completely.</span>
-          </div>
-        ) : (
-          <div style={{ overflowX: 'auto' }}>
-            <table style={{ width: '100%', borderCollapse: 'collapse', fontSize: 'var(--text-sm)' }}>
-              <thead>
-                <tr style={{ textAlign: 'left', color: 'var(--muted)', borderBottom: '1px solid var(--border)' }}>
-                  <th style={{ padding: '8px 10px' }}>Target Cloud</th>
-                  <th style={{ padding: '8px 10px' }}>Status</th>
-                  <th style={{ padding: '8px 10px' }}>Encrypted Size</th>
-                  <th style={{ padding: '8px 10px' }}>Destination Device</th>
-                  <th style={{ padding: '8px 10px' }}>Updated / Expires</th>
-                </tr>
-              </thead>
-              <tbody>
-                {jobs.slice(0, 25).map((job) => (
-                  <tr key={job.id} style={{ borderBottom: '1px solid var(--border)' }}>
-                    <td style={{ padding: '8px 10px', fontWeight: 600 }}>
-                      {job.provider ? PROVIDER_LABELS[job.provider] || job.provider : 'Direct / Unassigned'}
-                    </td>
-                    <td style={{ padding: '8px 10px' }}>
-                      <StatusPill tone={jobTone(job.status)}>{job.status}</StatusPill>
-                      {job.last_error && (
-                        <div style={{ color: 'var(--danger)', fontSize: 'var(--text-xs)', marginTop: 2 }}>
-                          {job.last_error}
-                        </div>
-                      )}
-                    </td>
-                    <td style={{ padding: '8px 10px' }}>{formatBytes(job.encrypted_size || 0)}</td>
-                    <td style={{ padding: '8px 10px', fontFamily: 'monospace', fontSize: 'var(--text-xs)' }}>
-                      {job.dest_device_id}
-                    </td>
-                    <td style={{ padding: '8px 10px', color: 'var(--muted)', fontSize: 'var(--text-xs)' }}>
-                      {job.updated_at ? formatTime(job.updated_at) : job.created_at ? formatTime(job.created_at) : '—'}
-                      {job.expires_at ? ` · exp ${formatTime(job.expires_at)}` : ''}
-                    </td>
-                  </tr>
-                ))}
-              </tbody>
-            </table>
-          </div>
-        )}
-      </Card>
-
-      {/* Filebase LRU Cache & Pinned Files */}
-      <Card title={`Filebase LRU Cache & Pinned Files (${fbItems.length})`}>
-        {fbItems.some((i) => !i.objectKey) && (
-          <div style={{ display: 'flex', justifyContent: 'flex-end', marginBottom: 10 }}>
-            <Button
-              variant="secondary"
-              size="sm"
-              disabled={syncingPinId !== null}
-              onClick={handleSyncAllPending}
-            >
-              <RefreshCw size={13} />
-              <span>{syncingPinId === 'ALL' ? 'Syncing...' : 'Sync All Pending to Filebase'}</span>
-            </Button>
-          </div>
-        )}
-        {fbItems.length === 0 ? (
-          <div style={{ color: 'var(--muted)', fontSize: 'var(--text-sm)', padding: '6px 0' }}>
-            No files pinned to Filebase yet. Select files in <strong>My Files</strong> and click{' '}
-            <strong>Store in Filebase</strong> to cache them (oldest unused files auto-evict when full).
-          </div>
-        ) : (
-          <div style={{ overflowX: 'auto' }}>
-            <table style={{ width: '100%', borderCollapse: 'collapse', fontSize: 'var(--text-sm)' }}>
-              <thead>
-                <tr style={{ textAlign: 'left', color: 'var(--muted)', borderBottom: '1px solid var(--border)' }}>
-                  <th style={{ padding: '8px 10px' }}>File</th>
-                  <th style={{ padding: '8px 10px' }}>State</th>
-                  <th style={{ padding: '8px 10px' }}>Size</th>
-                  <th style={{ padding: '8px 10px' }}>Last Accessed (LRU)</th>
-                  <th style={{ padding: '8px 10px' }}>Actions</th>
-                </tr>
-              </thead>
-              <tbody>
-                {fbItems.map((item) => (
-                  <tr key={item.id} style={{ borderBottom: '1px solid var(--border)' }}>
-                    <td style={{ padding: '8px 10px', fontWeight: 600 }}>
-                      <div>{item.name}</div>
-                      {item.objectKey && (
-                        <div style={{ fontFamily: 'monospace', fontSize: 'var(--text-xs)', color: 'var(--muted)' }}>
-                          {item.objectKey}
-                        </div>
-                      )}
-                    </td>
-                    <td style={{ padding: '8px 10px' }}>
-                      <StatusPill tone={item.objectKey ? 'ok' : 'warn'}>
-                        {item.objectKey ? 'Verified in Filebase' : 'Pending Agent Sync'}
-                      </StatusPill>
-                    </td>
-                    <td style={{ padding: '8px 10px' }}>{formatBytes(item.size || 0)}</td>
-                    <td style={{ padding: '8px 10px', color: 'var(--muted)', fontSize: 'var(--text-xs)' }}>
-                      {item.lastAccessedAt
-                        ? formatTime(item.lastAccessedAt)
-                        : item.pinRequestedAt
-                          ? `Requested ${formatTime(item.pinRequestedAt)}`
-                          : '—'}
-                    </td>
-                    <td style={{ padding: '8px 10px' }}>
-                      <div style={{ display: 'flex', gap: 6 }}>
-                        {!item.objectKey && (
-                          <Button
-                            variant="secondary"
-                            size="sm"
-                            disabled={syncingPinId !== null}
-                            onClick={() => handleSyncPendingItem(item)}
-                          >
-                            <RefreshCw size={13} />
-                            <span>{syncingPinId === item.id ? 'Syncing...' : 'Sync Now'}</span>
-                          </Button>
-                        )}
-                        {item.objectKey && (
-                          <Button
-                            variant="secondary"
-                            size="sm"
-                            onClick={() => handleFilebaseDownload(item)}
-                          >
-                            <Download size={13} />
-                            <span>Fetch</span>
-                          </Button>
-                        )}
-                        <Button
-                          variant="secondary"
-                          size="sm"
-                          onClick={() => handleFilebaseEvict(item)}
-                        >
-                          <Trash2 size={13} />
-                          <span>{item.objectKey ? 'Evict' : 'Unpin'}</span>
-                        </Button>
-                      </div>
-                    </td>
-                  </tr>
-                ))}
-              </tbody>
-            </table>
-          </div>
-        )}
-      </Card>
+            </form>
+          )}
+        </div>
+      </BottomSheet>
     </div>
   );
 };

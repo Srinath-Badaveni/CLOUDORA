@@ -177,16 +177,48 @@ export const FileCard: React.FC<FileCardProps> = React.memo(
             isImage &&
             entry.size <= 12 * 1024 * 1024 &&
             entry.wrappedFek &&
-            (entry.encryptionVersion === 'e2ee-v2' || entry.streamHeader)
+            (entry.encryptionVersion === 'e2ee-v2' || entry.encryptionVersion === 'e2ee-v3' || entry.streamHeader)
           ) {
-            const dlQs = new URLSearchParams({
-              deviceId,
-              volumeKey: entry.volumeKey,
-              fileId: entry.entryId!,
-            });
-            const dlResp = await fetch(`/api/transfers/download?${dlQs.toString()}`, { credentials: 'include' });
-            if (!dlResp.ok) throw new Error('no image');
-            const cipherBytes = new Uint8Array(await dlResp.arrayBuffer());
+            let cipherBytes: Uint8Array | null = null;
+            let serverE2ee: string | null = null;
+            let resolvedStreamHdr = '';
+            const resolveRes = await fetch('/api/transfers/resolve-source', {
+              method: 'POST',
+              credentials: 'include',
+              headers: { 'Content-Type': 'application/json' },
+              body: JSON.stringify({
+                deviceId,
+                volumeKey: entry.volumeKey,
+                fileId: entry.entryId!,
+              }),
+            }).catch(() => null);
+            if (resolveRes && resolveRes.ok) {
+              const src = await resolveRes.json().catch(() => null);
+              if (src?.mode === 'gdrive_direct' && src.downloadUrl && src.accessToken) {
+                cipherBytes = await downloadFromDriveDirect(src.downloadUrl, src.accessToken).catch(() => null);
+                serverE2ee = src.encryptionVersion || entry.encryptionVersion || null;
+                resolvedStreamHdr = src.streamHeader || '';
+              } else if (src?.mode === 's3_direct' && src.presignedUrl) {
+                const s3Resp = await fetch(src.presignedUrl).catch(() => null);
+                if (s3Resp && s3Resp.ok) {
+                  cipherBytes = new Uint8Array(await s3Resp.arrayBuffer());
+                  serverE2ee = src.encryptionVersion || entry.encryptionVersion || null;
+                  resolvedStreamHdr = src.streamHeader || '';
+                }
+              }
+            }
+            if (!cipherBytes) {
+              const dlQs = new URLSearchParams({
+                deviceId,
+                volumeKey: entry.volumeKey,
+                fileId: entry.entryId!,
+              });
+              const dlResp = await fetch(`/api/transfers/download?${dlQs.toString()}`, { credentials: 'include' });
+              if (!dlResp.ok) throw new Error('no image');
+              cipherBytes = new Uint8Array(await dlResp.arrayBuffer());
+              serverE2ee = dlResp.headers.get('X-Cloudora-E2EE');
+              resolvedStreamHdr = dlResp.headers.get('X-Cloudora-Stream-Header') || '';
+            }
             const keyVer = entry.keyVersion || 1;
             let fek: Uint8Array;
             if (entry.vaultId && entry.keyWrapNonce && userId) {
@@ -211,7 +243,6 @@ export const FileCard: React.FC<FileCardProps> = React.memo(
               fek = await unwrapFileKey(vrk, entry.wrappedFek, entry.entryId!, keyVer);
             }
             const parts: BlobPart[] = [];
-            const serverE2ee = dlResp.headers.get('X-Cloudora-E2EE');
             if (serverE2ee === 'e2ee-v2' || (entry.encryptionVersion === 'e2ee-v2' && serverE2ee !== 'e2ee-v3')) {
               const maxV2 = V2_PLAIN_CHUNK_SIZE + V2_OVERHEAD_BYTES;
               for (let off = 0, idx = 0; off < cipherBytes.length; off += maxV2, idx++) {
@@ -219,7 +250,7 @@ export const FileCard: React.FC<FileCardProps> = React.memo(
                 parts.push(new Uint8Array(pt));
               }
             } else {
-              const sHdr = entry.streamHeader || dlResp.headers.get('X-Cloudora-Stream-Header') || '';
+              const sHdr = entry.streamHeader || resolvedStreamHdr || '';
               const stream = await createDecryptStream(fek, sHdr, entry.entryId!, keyVer);
               const maxC = PLAIN_CHUNK_SIZE + SECRETSTREAM_ABYTES;
               for (let off = 0, idx = 0; off < cipherBytes.length; off += maxC, idx++) {

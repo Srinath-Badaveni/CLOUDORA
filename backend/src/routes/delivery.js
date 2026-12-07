@@ -519,6 +519,14 @@ router.post('/jobs/:id/staged', requireAuth, async (req, res) => {
     );
 
     if (job.file_id && job.encrypted_meta) {
+      let drivePersistentInCache = false;
+      if (job.provider === 'gdrive' && job.drive_account_id && driveFileId) {
+        const drivesCol = await col('google_drive_accounts');
+        const gAcc = await drivesCol.findOne({ id: job.drive_account_id, user_id: req.session.userId });
+        drivePersistentInCache = Boolean(
+          job.pinned_important || gAcc?.mode === 'lru_cache' || gAcc?.mode === 'important_only'
+        );
+      }
       const cacheCol = await col('file_metadata_cache');
       await cacheCol.updateOne(
         { id: `${job.dest_device_id}:${job.volume_key}:${job.file_id}` },
@@ -536,7 +544,7 @@ router.post('/jobs/:id/staged', requireAuth, async (req, res) => {
             ...(job.frame_size ? { frame_size: job.frame_size } : {}),
             ...(job.integrity_hash ? { integrity_hash: job.integrity_hash } : {}),
             ...(job.pinned_important ? { pinned_important: true } : {}),
-            ...(job.provider === 'gdrive' && driveFileId
+            ...(drivePersistentInCache
               ? {
                   drive_account_id: job.drive_account_id,
                   drive_file_id: driveFileId,
@@ -847,6 +855,16 @@ router.post('/jobs/:id/ack', requireAuthOrAgentDevice, async (req, res) => {
             encrypted_meta: job.encrypted_meta,
             cached_at: now,
           },
+          ...(!keptInDriveCache
+            ? {
+                $unset: {
+                  drive_account_id: '',
+                  drive_file_id: '',
+                  drive_size: '',
+                  drive_last_accessed_at: '',
+                },
+              }
+            : {}),
         },
         { upsert: true }
       );

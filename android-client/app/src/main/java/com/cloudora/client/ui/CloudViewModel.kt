@@ -159,9 +159,30 @@ fun buildCloudoraImageLoader(context: Context, cookieProvider: () -> String?): I
                 val entryId = req.url.queryParameter("entryId")
                 if (cType.contains("application/json", ignoreCase = true) && !entryId.isNullOrBlank() && vrk != null) {
                     val raw = resp.peekBody(2L * 1024L * 1024L).string()
-                    val encThumb = runCatching {
-                        org.json.JSONObject(raw).optString("encryptedThumb", "")
-                    }.getOrNull().orEmpty()
+                    val jsonObj = runCatching { org.json.JSONObject(raw) }.getOrNull()
+                    var encThumb = jsonObj?.optString("encryptedThumb", "").orEmpty()
+                    if (encThumb.isBlank() && jsonObj?.optString("provider") == "gdrive") {
+                        val dlUrl = jsonObj.optString("downloadUrl", "")
+                        val token = jsonObj.optString("accessToken", "")
+                        val offset = jsonObj.optLong("byteOffset", 0L)
+                        val length = jsonObj.optLong("byteLength", 0L)
+                        if (dlUrl.isNotBlank() && token.isNotBlank()) {
+                            val gdReq = okhttp3.Request.Builder()
+                                .url(dlUrl)
+                                .header("Authorization", "Bearer $token")
+                                .apply {
+                                    if (length > 0L) {
+                                        header("Range", "bytes=$offset-${offset + length - 1L}")
+                                    }
+                                }
+                                .build()
+                            encThumb = runCatching {
+                                CloudApiClient.http.newCall(gdReq).execute().use { gdResp ->
+                                    if (gdResp.isSuccessful) gdResp.body?.string().orEmpty().trim() else ""
+                                }
+                            }.getOrDefault("")
+                        }
+                    }
                     if (encThumb.isNotBlank()) {
                         val plainBytes = runCatching {
                             com.cloudora.client.crypto.E2eeCrypto.decryptThumbnail(vrk, encThumb, entryId)

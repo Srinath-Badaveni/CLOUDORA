@@ -369,6 +369,50 @@ export const FilesPage: React.FC<Props> = ({
     setUploadJobs((prev) => prev.map((j) => (j.id === jobId ? { ...j, ...patch } : j)));
   };
 
+  const uploadEncryptedThumbBytes = async (thumbPlainBytes: Uint8Array, fileId: string) => {
+    if (!vrk) return;
+    const encryptedThumb = await encryptThumbnail(vrk, thumbPlainBytes, fileId);
+    const encBytes = new TextEncoder().encode(encryptedThumb);
+    try {
+      const ticketRes = await apiFetch<{
+        provider: string;
+        accountId?: string;
+        sessionUri?: string;
+      }>('/api/files/thumbnail/ticket', {
+        method: 'POST',
+        body: JSON.stringify({
+          deviceId,
+          volumeKey,
+          fileName: `${fileId}.cldt`,
+          encryptedSize: encBytes.length,
+        }),
+      }).catch(() => null);
+
+      if (ticketRes?.provider === 'gdrive' && ticketRes.sessionUri && ticketRes.accountId) {
+        const up = await uploadToDriveResumable(ticketRes.sessionUri, encBytes);
+        await apiFetch('/api/files/thumbnail', {
+          method: 'POST',
+          body: JSON.stringify({
+            deviceId,
+            volumeKey,
+            entryId: fileId,
+            driveAccountId: ticketRes.accountId,
+            driveThumbId: up.id,
+            encryptedThumb,
+          }),
+        });
+        return;
+      }
+    } catch {
+      // Fall back to Mongo thumbnail cache if Drive upload fails
+    }
+
+    await apiFetch('/api/files/thumbnail', {
+      method: 'POST',
+      body: JSON.stringify({ deviceId, volumeKey, entryId: fileId, encryptedThumb }),
+    });
+  };
+
   const createEncryptedThumbIfImage = async (file: File, fileId: string) => {
     if (!vrk || !file.type.startsWith('image/')) return;
     try {
@@ -387,42 +431,7 @@ export const FilesPage: React.FC<Props> = ({
       const blob = await new Promise<Blob | null>((r) => canvas.toBlob(r, 'image/jpeg', 0.72));
       if (!blob) return;
       const bytes = new Uint8Array(await blob.arrayBuffer());
-      const encryptedThumb = await encryptThumbnail(vrk, bytes, fileId);
-      const ticketRes = await apiFetch<{
-        provider: string;
-        accountId?: string;
-        sessionUri?: string;
-      }>('/api/files/thumbnail/ticket', {
-        method: 'POST',
-        body: JSON.stringify({
-          deviceId,
-          volumeKey,
-          fileName: `${fileId}.cldt`,
-          encryptedSize: encryptedThumb.length,
-        }),
-      }).catch(() => null);
-
-      if (ticketRes?.provider === 'gdrive' && ticketRes.sessionUri && ticketRes.accountId) {
-        const up = await uploadToDriveResumable(
-          ticketRes.sessionUri,
-          new TextEncoder().encode(encryptedThumb)
-        );
-        await apiFetch('/api/files/thumbnail', {
-          method: 'POST',
-          body: JSON.stringify({
-            deviceId,
-            volumeKey,
-            entryId: fileId,
-            driveAccountId: ticketRes.accountId,
-            driveThumbId: up.id,
-          }),
-        });
-      } else {
-        await apiFetch('/api/files/thumbnail', {
-          method: 'POST',
-          body: JSON.stringify({ deviceId, volumeKey, entryId: fileId, encryptedThumb }),
-        });
-      }
+      await uploadEncryptedThumbBytes(bytes, fileId);
     } catch {
       // ignore non-critical thumbnail failure
     }
@@ -581,11 +590,7 @@ export const FilesPage: React.FC<Props> = ({
 
         if (probe.thumbnailBytes) {
           try {
-            const encryptedThumb = await encryptThumbnail(vrk, probe.thumbnailBytes, fId);
-            await apiFetch('/api/files/thumbnail', {
-              method: 'POST',
-              body: JSON.stringify({ deviceId, volumeKey, entryId: fId, encryptedThumb }),
-            });
+            await uploadEncryptedThumbBytes(probe.thumbnailBytes, fId);
           } catch {
             // non-critical thumbnail failure
           }

@@ -70,8 +70,8 @@ function mapCacheRowToDto(r, online) {
     encryptedMeta: r.encrypted_meta || null,
     pinnedImportant: Boolean(r.pinned_important),
     onAgent: r.on_agent !== undefined ? Boolean(r.on_agent) : r.storage_backend !== "staged",
-    inDrive: Boolean(r.drive_file_id),
-    inCloudCache: Boolean(r.drive_file_id || r.cloud_cache_key || r.filebase_object_key),
+    inDrive: Boolean(r.drive_file_id && r.storage_backend !== "staged"),
+    inCloudCache: Boolean((r.drive_file_id && r.storage_backend !== "staged") || r.cloud_cache_key || r.filebase_object_key),
     cloudCacheProvider: r.cloud_cache_provider || (r.filebase_object_key ? "filebase" : null),
     driveFileId: r.drive_file_id || null,
     driveAccountId: r.drive_account_id || null,
@@ -203,6 +203,7 @@ router.post("/thumbnail/ticket", requireAuthOrAgentDevice, async (req, res) => {
       sizeBytes: Number(encryptedSize || 0),
       mimeType: "application/octet-stream",
       origin: String(req.headers.origin || ""),
+      folderType: "thumbnails",
     });
     return res.status(201).json({
       provider: "gdrive",
@@ -297,7 +298,7 @@ router.post("/thumbnail", requireAuthOrAgentDevice, async (req, res) => {
     // 2. Single Drive thumbnail pointer
     if (entryId && driveAccountId && (driveThumbId || thumbPackDriveId)) {
       const cacheCol = await col("file_metadata_cache");
-      await cacheCol.updateOne(
+      const upd = await cacheCol.updateOne(
         { id: `${deviceId}:${volumeKey}:${entryId}` },
         {
           $set: {
@@ -310,7 +311,9 @@ router.post("/thumbnail", requireAuthOrAgentDevice, async (req, res) => {
           },
         }
       );
-      return res.status(201).json({ ok: true, provider: "gdrive" });
+      if (upd.matchedCount > 0 || !encryptedThumb) {
+        return res.status(201).json({ ok: true, provider: "gdrive" });
+      }
     }
 
     // 3. Fallback Mongo storage when Google Drive isn't linked
@@ -402,19 +405,23 @@ router.get("/thumbnail", requireAuth, async (req, res) => {
     const driveAccId = entryDoc?.drive_thumb_account_id || entryDoc?.drive_account_id;
     const driveThumbFileId = entryDoc?.thumb_pack_drive_id || entryDoc?.drive_thumb_id;
     if (driveAccId && driveThumbFileId) {
-      const drivesCol = await col("google_drive_accounts");
-      const acc = await drivesCol.findOne({ id: driveAccId, user_id: req.session.userId });
-      if (acc && acc.enabled !== false) {
-        const ticket = await mintDriveDownloadTicket(acc, driveThumbFileId);
-        return res.json({
-          provider: "gdrive",
-          driveFileId: ticket.driveFileId,
-          downloadUrl: ticket.downloadUrl,
-          accessToken: ticket.accessToken,
-          byteOffset: Number(entryDoc?.thumb_offset || 0),
-          byteLength: Number(entryDoc?.thumb_length || 0),
-          encryptionVersion: "e2ee-v2",
-        });
+      try {
+        const drivesCol = await col("google_drive_accounts");
+        const acc = await drivesCol.findOne({ id: driveAccId, user_id: req.session.userId });
+        if (acc && acc.enabled !== false) {
+          const ticket = await mintDriveDownloadTicket(acc, driveThumbFileId);
+          return res.json({
+            provider: "gdrive",
+            driveFileId: ticket.driveFileId,
+            downloadUrl: ticket.downloadUrl,
+            accessToken: ticket.accessToken,
+            byteOffset: Number(entryDoc?.thumb_offset || 0),
+            byteLength: Number(entryDoc?.thumb_length || 0),
+            encryptionVersion: "e2ee-v2",
+          });
+        }
+      } catch {
+        // Fall through seamlessly to Mongo thumbnail fallback if Drive token/account fails
       }
     }
 

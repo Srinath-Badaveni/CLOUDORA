@@ -145,6 +145,8 @@ try {
   const ticketJson = await ticketRes.json();
   assert.equal(ticketJson.provider, 'gdrive');
   assert.ok(ticketJson.sessionUri);
+  assert.equal(ticketJson.folderId, 'mock-thumb_folder_id');
+  assert.notEqual(ticketJson.folderId, 'mock-root_folder_id');
 
   const batchRes = await fetch(`${baseUrl}/api/files/e2ee/batch`, {
     method: 'POST',
@@ -416,7 +418,59 @@ try {
   const b2EmergStatus = await (await fetch(`${baseUrl}/api/transfers/b2/status`, { headers: { Cookie: cookie } })).json();
   assert.equal(b2EmergStatus.videoCacheAllowed, false);
 
-  console.log('All Multi-Cloud Permission, Drive Pool, Important+LRU, Save-to-Cloud-LRU, and Strict Block tests PASSED.');
+  // Temporary Drive staging mode must NOT mark files as stored in Drive during or after ACK
+  await fetch(`${baseUrl}/api/cloud/google-drive/accounts/${drive1Id}`, {
+    method: 'PATCH',
+    headers: { 'Content-Type': 'application/json', Cookie: cookie },
+    body: JSON.stringify({ enabled: true, mode: 'staging' }),
+  });
+  const stagedJobRes = await fetch(`${baseUrl}/api/delivery/jobs`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json', Cookie: cookie },
+    body: JSON.stringify({
+      destDeviceId: deviceId,
+      volumeKey: 'internal',
+      fileId: 'staged_temp_only_1',
+      wrappedFek: 'wf_temp_1',
+      encryptedMeta: 'em_temp_1',
+      plainSize: 1000,
+      encryptedSize: 1024,
+      encryptionVersion: 'e2ee-v3',
+    }),
+  });
+  assert.equal(stagedJobRes.status, 201);
+  const stagedJobJson = await stagedJobRes.json();
+  assert.equal(stagedJobJson.provider, 'gdrive');
+
+  const markStagedRes = await fetch(`${baseUrl}/api/delivery/jobs/${stagedJobJson.job.id}/staged`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json', Cookie: cookie },
+    body: JSON.stringify({ driveFileId: 'gd_temp_staging_only' }),
+  });
+  assert.equal(markStagedRes.status, 200);
+
+  const listDuringStaging = await (
+    await fetch(`${baseUrl}/api/files/list?deviceId=${deviceId}&volumeKey=internal`, { headers: { Cookie: cookie } })
+  ).json();
+  const stagedDtoBeforeAck = listDuringStaging.entries.find((e) => e.entryId === 'staged_temp_only_1');
+  assert.ok(stagedDtoBeforeAck);
+  assert.equal(stagedDtoBeforeAck.inDrive, false);
+
+  const ackRes = await fetch(`${baseUrl}/api/delivery/jobs/${stagedJobJson.job.id}/ack`, {
+    method: 'POST',
+    headers: {
+      'Content-Type': 'application/json',
+      'x-device-id': deviceId,
+      'x-device-token': deviceToken,
+    },
+    body: JSON.stringify({ localPath: '/storage/emulated/0/Download/temp.bin' }),
+  });
+  assert.equal(ackRes.status, 200);
+  const stagedDocAfterAck = await cacheCol.findOne({ id: `${deviceId}:internal:staged_temp_only_1` });
+  assert.equal(stagedDocAfterAck.drive_file_id, undefined);
+  assert.equal(stagedDocAfterAck.on_agent, true);
+
+  console.log('All Multi-Cloud Permission, Drive Pool, Important+LRU, Save-to-Cloud-LRU, Staging Badge, Thumb Folder, and Strict Block tests PASSED.');
 } finally {
   await new Promise((resolve) => server.close(resolve));
   process.exit(0);

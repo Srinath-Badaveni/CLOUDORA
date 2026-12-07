@@ -233,9 +233,9 @@ export async function mintAccessTokenForAccount(accountDoc) {
   return json.access_token;
 }
 
-export async function ensureDriveVaultFolder(accountDoc, folderName = 'cloudora-vault') {
-  if (accountDoc.root_folder_id) return accountDoc.root_folder_id;
-  if (accountDoc.mock_access_token) return 'mock-vault-folder-id';
+async function ensureDriveFolder(accountDoc, fieldName, folderName) {
+  if (accountDoc[fieldName]) return accountDoc[fieldName];
+  if (accountDoc.mock_access_token) return `mock-${fieldName}`;
   const accessToken = await mintAccessTokenForAccount(accountDoc);
 
   // Check if folder already exists inside app-created scope
@@ -262,7 +262,7 @@ export async function ensureDriveVaultFolder(accountDoc, folderName = 'cloudora-
     });
     const createJson = await createResp.json().catch(() => ({}));
     if (!createResp.ok || !createJson.id) {
-      throw new Error(createJson?.error?.message || 'Failed to create cloudora-vault folder in Google Drive');
+      throw new Error(createJson?.error?.message || `Failed to create ${folderName} folder in Google Drive`);
     }
     folderId = createJson.id;
   }
@@ -270,9 +270,17 @@ export async function ensureDriveVaultFolder(accountDoc, folderName = 'cloudora-
   const drivesCol = await col('google_drive_accounts');
   await drivesCol.updateOne(
     { id: accountDoc.id },
-    { $set: { root_folder_id: folderId, updated_at: new Date() } }
+    { $set: { [fieldName]: folderId, updated_at: new Date() } }
   );
   return folderId;
+}
+
+export async function ensureDriveVaultFolder(accountDoc, folderName = 'cloudora-vault') {
+  return ensureDriveFolder(accountDoc, 'root_folder_id', folderName);
+}
+
+export async function ensureDriveThumbFolder(accountDoc, folderName = 'cloudora-thumbnails') {
+  return ensureDriveFolder(accountDoc, 'thumb_folder_id', folderName);
 }
 
 export async function refreshDriveAccountQuota(accountDoc) {
@@ -333,8 +341,12 @@ export async function initiateDriveResumableUpload({
   mimeType = 'application/octet-stream',
   origin = '',
   preGeneratedId = '',
+  folderType = 'vault',
 }) {
-  const folderId = await ensureDriveVaultFolder(accountDoc);
+  const folderId =
+    folderType === 'thumbnails'
+      ? await ensureDriveThumbFolder(accountDoc)
+      : await ensureDriveVaultFolder(accountDoc);
   const accessToken = await mintAccessTokenForAccount(accountDoc);
   if (accountDoc.mock_access_token) {
     const mockId = preGeneratedId || `mock_${crypto.randomBytes(8).toString('hex')}`;

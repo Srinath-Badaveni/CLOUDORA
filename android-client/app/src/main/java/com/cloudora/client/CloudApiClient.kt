@@ -1998,11 +1998,56 @@ object CloudApiClient {
         scaled.compress(android.graphics.Bitmap.CompressFormat.JPEG, 70, baos)
         scaled.recycle()
         val encThumb = com.cloudora.client.crypto.E2eeCrypto.encryptThumbnail(vrk, baos.toByteArray(), fileId)
+        val encBytes = encThumb.toByteArray(Charsets.UTF_8)
+
+        var driveAccountId = ""
+        var driveThumbId = ""
+        runCatching {
+            val ticketBody = JSONObject().apply {
+                put("deviceId", deviceId)
+                put("volumeKey", volumeKey)
+                put("fileName", "$fileId.cldt")
+                put("encryptedSize", encBytes.size)
+            }
+            val ticketReq = Request.Builder()
+                .url("$base/api/files/thumbnail/ticket")
+                .header("Cookie", cookie)
+                .post(ticketBody.toString().toRequestBody("application/json".toMediaType()))
+                .build()
+            val ticketJson = http.newCall(ticketReq).execute().use { tResp ->
+                if (!tResp.isSuccessful) return@use null
+                JSONObject(tResp.body?.string().orEmpty().ifBlank { "{}" })
+            }
+            if (ticketJson != null && ticketJson.optString("provider") == "gdrive") {
+                val sessionUri = ticketJson.optString("sessionUri", "")
+                val accountId = ticketJson.optString("accountId", "")
+                if (sessionUri.isNotBlank() && accountId.isNotBlank() && encBytes.isNotEmpty()) {
+                    val putReq = Request.Builder()
+                        .url(sessionUri)
+                        .put(encBytes.toRequestBody("application/octet-stream".toMediaType()))
+                        .header("Content-Range", "bytes 0-${encBytes.size - 1}/${encBytes.size}")
+                        .build()
+                    val uploadedId = http.newCall(putReq).execute().use { upResp ->
+                        if (!upResp.isSuccessful) return@use ""
+                        JSONObject(upResp.body?.string().orEmpty().ifBlank { "{}" }).optString("id", "")
+                    }
+                    if (uploadedId.isNotBlank()) {
+                        driveAccountId = accountId
+                        driveThumbId = uploadedId
+                    }
+                }
+            }
+        }
+
         val body = JSONObject().apply {
             put("deviceId", deviceId)
             put("volumeKey", volumeKey)
             put("entryId", fileId)
             put("encryptedThumb", encThumb)
+            if (driveAccountId.isNotBlank() && driveThumbId.isNotBlank()) {
+                put("driveAccountId", driveAccountId)
+                put("driveThumbId", driveThumbId)
+            }
         }
         val req = Request.Builder()
             .url("$base/api/files/thumbnail")

@@ -579,10 +579,10 @@ export async function pickDriveAccountForWrite(
   const eligible = pool.accounts.filter((acc) => {
     if (!acc.enabled || acc.mode === 'disabled') return false;
     if (acc.status === 'reauth_required') return false;
-    if (purpose === 'important') return ['lru_cache', 'important_only', 'staging'].includes(acc.mode);
+    if (purpose === 'important') return ['lru_cache', 'important_only'].includes(acc.mode);
     if (purpose === 'cache') return acc.mode === 'lru_cache';
     if (purpose === 'staging') return ['staging', 'lru_cache'].includes(acc.mode);
-    if (purpose === 'scratch') return acc.mode !== 'emergency';
+    if (purpose === 'scratch') return ['lru_cache', 'staging', 'important_only'].includes(acc.mode);
     return acc.mode !== 'emergency';
   });
 

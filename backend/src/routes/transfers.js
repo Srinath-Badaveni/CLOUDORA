@@ -1291,6 +1291,7 @@ router.get('/b2/status', requireAuth, async (req, res) => {
     const usedBytes = b2Cfg.enabled ? await getUserB2UsedBytes(req.session.userId) : 0;
     return res.json({
       enabled: b2Cfg.enabled,
+      videoCacheAllowed: b2Cfg.videoCacheAllowed,
       usedBytes,
       quotaBytes: b2Cfg.maxQuotaBytes,
     });
@@ -1812,16 +1813,28 @@ router.post('/resolve-source', requireAuth, async (req, res) => {
       }
     }
 
-    // Tier 1B: Cached in Filebase (presigned direct download — only when enabled)
-    if (cached.filebase_object_key) {
-      const fb = await getEnabledProviderForUser(req.session.userId, 'filebase');
-      if (fb) {
-        const downloadUrl = await fb.presignDownload({ objectKey: cached.filebase_object_key, expiresSec: 900 });
-        await cacheCol.updateOne({ id: cached.id }, { $set: { filebase_last_accessed_at: new Date() } }).catch(() => {});
+    // Tier 1B: Cached in any user-permitted S3 cloud (Tigris / DBByte / Filebase / B2)
+    const cacheS3ProvName = cached.cloud_cache_provider || (cached.filebase_object_key ? 'filebase' : '');
+    const cacheS3Key = cached.cloud_cache_key || cached.filebase_object_key || '';
+    if (cacheS3ProvName && cacheS3Key) {
+      const s3Prov = await getEnabledProviderForUser(req.session.userId, cacheS3ProvName);
+      if (s3Prov) {
+        const downloadUrl = await s3Prov.presignDownload({ objectKey: cacheS3Key, expiresSec: 900 });
+        await cacheCol
+          .updateOne(
+            { id: cached.id },
+            {
+              $set: {
+                cloud_cache_last_accessed_at: new Date(),
+                ...(cacheS3ProvName === 'filebase' ? { filebase_last_accessed_at: new Date() } : {}),
+              },
+            }
+          )
+          .catch(() => {});
         return res.json({
           ...baseEnvelope,
           mode: 's3_direct',
-          provider: 'filebase',
+          provider: cacheS3ProvName,
           downloadUrl,
         });
       }
@@ -1884,6 +1897,7 @@ router.post('/on-demand-stage', requireAuth, async (req, res) => {
       fileId,
       offset = 0,
       length = 0,
+      purpose = 'cache',
     } = req.body || {};
     if (!deviceId || !fileId) {
       return res.status(400).json({ error: 'deviceId and fileId are required' });
@@ -1901,9 +1915,10 @@ router.post('/on-demand-stage', requireAuth, async (req, res) => {
     const segmentSize = Number(length || 0);
     const neededBytes = segmentSize > 0 ? segmentSize : totalSize;
 
-    // Try fitting whole file first (LRU evicting oldest non-pinned files if needed)
+    // Try fitting whole file first (honors 'important' role if file is pinned Important or requested as important)
+    const effectivePurpose = purpose === 'important' || cached.pinned_important ? 'important' : 'cache';
     let pick = await pickDriveAccountForWrite(req.session.userId, neededBytes, {
-      purpose: 'cache',
+      purpose: effectivePurpose,
       allowScratchZone: true,
     });
 

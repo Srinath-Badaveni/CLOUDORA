@@ -19,6 +19,7 @@ import {
 import {
   getProviderInstanceForUser,
   getStagingUsageSummary,
+  setPrimaryStagingProvider,
   VALID_PROVIDER_MODES,
 } from '../services/storage/StorageProviderRouter.js';
 import { logAudit } from '../utils/audit.js';
@@ -26,6 +27,15 @@ import { sealSecret, unsealSecret } from '../utils/secretSeal.js';
 
 const router = Router();
 const VALID_S3_PROVIDERS = new Set(['tigris', 'dbbyte', 'filebase', 'b2_emergency']);
+
+async function maybeAutoSelectGDrivePrimary(mode) {
+  if (!['lru_cache', 'staging'].includes(String(mode || 'lru_cache'))) return;
+  const usageCol = await col('storage_provider_usage');
+  const existing = await usageCol.findOne({ id: 'routing:config' });
+  if (!existing?.primary_staging_provider) {
+    await setPrimaryStagingProvider('gdrive').catch(() => {});
+  }
+}
 
 function sanitizeProviderControls(controls = {}) {
   const safe = {};
@@ -171,6 +181,8 @@ router.post('/providers/:provider/connect', requireAuth, async (req, res) => {
 
     await cfgCol.updateOne({ id }, updateDoc, { upsert: true });
 
+    await maybeAutoSelectGDrivePrimary(acc.mode);
+
     await logAudit({
       userId: req.session.userId,
       eventType: 'CLOUD_PROVIDER_CONNECTED',
@@ -271,6 +283,8 @@ router.delete('/providers/:provider', requireAuthOrAgentDevice, async (req, res)
       },
       { upsert: true }
     );
+    await maybeAutoSelectGDrivePrimary(acc.mode);
+
     await logAudit({
       userId,
       eventType: 'CLOUD_PROVIDER_DISCONNECTED',
@@ -378,6 +392,7 @@ router.get('/google-drive/callback', async (req, res) => {
     });
     await ensureDriveVaultFolder(acc).catch(() => {});
     await refreshDriveAccountQuota(acc).catch(() => {});
+    await maybeAutoSelectGDrivePrimary(acc.mode);
 
     const targetOrigin = parsedState.returnOrigin || '/';
     const redirectTarget = `${String(targetOrigin).replace(/\/+$/, '')}/?gdrive=connected`;
@@ -424,6 +439,8 @@ router.post('/google-drive/connect-token', requireAuth, async (req, res) => {
       await ensureDriveVaultFolder(acc);
       await refreshDriveAccountQuota(acc).catch(() => {});
     }
+
+    await maybeAutoSelectGDrivePrimary(acc.mode);
 
     await logAudit({
       userId: req.session.userId,
@@ -528,6 +545,8 @@ router.delete('/google-drive/accounts/:id', requireAuthOrAgentDevice, async (req
         $set: { storage_backend: 'agent' },
       }
     );
+
+    await maybeAutoSelectGDrivePrimary(acc.mode);
 
     await logAudit({
       userId,

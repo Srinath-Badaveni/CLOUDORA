@@ -9,8 +9,12 @@ import {
   mintDriveDownloadTicket,
   pickDriveAccountForWrite,
 } from "../services/storage/GoogleDrivePoolProvider.js";
+import {
+  evictOldestS3CacheObjects,
+  selectCloudTargetForPurpose,
+} from "../services/storage/StorageProviderRouter.js";
 import { logAudit } from "../utils/audit.js";
-import { isDeviceConnected, sendDeviceRpc } from "../ws/agentHub.js";
+import { isDeviceConnected, sendDeviceNotification, sendDeviceRpc } from "../ws/agentHub.js";
 import { broadcastToUser } from "../ws/clientHub.js";
 import { MSG } from "../ws/protocol.js";
 
@@ -67,6 +71,8 @@ function mapCacheRowToDto(r, online) {
     pinnedImportant: Boolean(r.pinned_important),
     onAgent: r.on_agent !== undefined ? Boolean(r.on_agent) : r.storage_backend !== "staged",
     inDrive: Boolean(r.drive_file_id),
+    inCloudCache: Boolean(r.drive_file_id || r.cloud_cache_key || r.filebase_object_key),
+    cloudCacheProvider: r.cloud_cache_provider || (r.filebase_object_key ? "filebase" : null),
     driveFileId: r.drive_file_id || null,
     driveAccountId: r.drive_account_id || null,
     driveHeadId: r.drive_head_id || null,
@@ -80,7 +86,7 @@ function mapCacheRowToDto(r, online) {
       r.storage_backend === "staged" ||
       r.storage_backend === "b2" ||
       r.storage_backend === "hybrid" ||
-      Boolean(r.drive_file_id || r.drive_head_id || r.filebase_object_key || r.b2_head_key),
+      Boolean(r.drive_file_id || r.drive_head_id || r.cloud_cache_key || r.filebase_object_key || r.b2_head_key),
   };
 }
 
@@ -640,7 +646,188 @@ router.post("/e2ee/batch", requireAuthOrAgentDevice, async (req, res) => {
   }
 });
 
-// Mark/unmark a file as Important (protected from Google Drive LRU eviction)
+async function pushDocToPermittedCloud({ userId, deviceId, volumeKey, doc, purpose, origin = "" }) {
+  const docSize = Number(doc.size || 0);
+  const target = await selectCloudTargetForPurpose({ userId, encryptedSize: docSize, purpose });
+  if (!target.ok) {
+    return { ok: false, reason: target.reason };
+  }
+
+  const cacheCol = await col("file_metadata_cache");
+  const entryId = String(doc.entry_id || doc.id);
+  const vol = String(doc.volume_key || volumeKey || "internal");
+
+  if (target.providerName === "gdrive" && target.driveAccount) {
+    if (!isDeviceConnected(String(deviceId))) {
+      await cacheCol.updateOne(
+        { id: doc.id },
+        { $set: purpose === "important" ? { pin_pending_stage: true } : { fetch_when_online: true } }
+      );
+      return { ok: true, status: "queued_for_agent", provider: "gdrive" };
+    }
+    const reqId = crypto.randomUUID();
+    const session = await initiateDriveResumableUpload({
+      accountDoc: target.driveAccount._doc,
+      fileName: `${entryId}.clde3`,
+      sizeBytes: docSize,
+      origin,
+    });
+    const sent = sendDeviceNotification(String(deviceId), {
+      type: MSG.STAGE_TO_DRIVE_ON_DEMAND,
+      requestId: reqId,
+      volumeKey: vol,
+      fileId: entryId,
+      relativePath: doc.relative_path || `.cloudora-vault/${entryId}.clde3`,
+      driveAccountId: session.accountId,
+      sessionUri: session.sessionUri,
+      accessToken: session.accessToken,
+      offset: 0,
+      length: 0,
+      isSegmentedWindow: false,
+    });
+    if (!sent) {
+      return { ok: false, reason: "Agent disconnected" };
+    }
+    return {
+      ok: true,
+      status: "syncing_to_cloud",
+      provider: "gdrive",
+      driveStageSession: {
+        accountId: session.accountId,
+        sessionUri: session.sessionUri,
+        accessToken: session.accessToken,
+        driveFileId: session.driveFileId,
+      },
+    };
+  }
+
+  // S3 provider permitted by user (Tigris / DBByte / Filebase / B2)
+  const provName = target.providerName;
+  const inst = target.provider;
+  await evictOldestS3CacheObjects(userId, provName, docSize);
+  const objectKey = `cache/${userId}/${deviceId}/${entryId.replace(/[^A-Za-z0-9_-]/g, "")}.clde`;
+
+  if (!isDeviceConnected(String(deviceId))) {
+    await cacheCol.updateOne(
+      { id: doc.id },
+      { $set: purpose === "important" ? { pin_pending_stage: true } : { fetch_when_online: true } }
+    );
+    return { ok: true, status: "queued_for_agent", provider: provName };
+  }
+
+  const uploadUrl = await inst.presignUpload({ objectKey, expiresSec: 900, contentLength: docSize });
+  await sendDeviceRpc(
+    String(deviceId),
+    {
+      type: MSG.STAGE_TO_B2,
+      volumeKey: vol,
+      path: doc.relative_path || `.cloudora-vault/${entryId}.clde2`,
+      fileId: entryId,
+      encryptionVersion: doc.encryption_version || "",
+      wrappedFek: doc.wrapped_fek || "",
+      keyVersion: doc.key_version || 1,
+      vaultId: doc.vault_id || "",
+      vaultKeyVersion: doc.vault_key_version || doc.key_version || 1,
+      keyWrapNonce: doc.key_wrap_nonce || "",
+      userId: String(userId),
+      uploadUrl,
+      startByte: 0,
+      endByte: -1,
+    },
+    120000
+  );
+
+  const now = new Date();
+  await cacheCol.updateOne(
+    { id: doc.id },
+    {
+      $set: {
+        cloud_cache_provider: provName,
+        cloud_cache_key: objectKey,
+        cloud_cache_size: docSize,
+        cloud_cache_last_accessed_at: now,
+        ...(provName === "filebase"
+          ? {
+              filebase_object_key: objectKey,
+              filebase_size: docSize,
+              filebase_last_accessed_at: now,
+            }
+          : {}),
+        storage_backend: "hybrid",
+        pin_pending_stage: false,
+        fetch_when_online: false,
+      },
+    }
+  );
+  return { ok: true, status: "stored_in_cloud", provider: provName };
+}
+
+// Explicit Operation 1: Save selected file(s) to Cloud LRU (STRICTLY uses providers with 'lru_cache' role)
+router.post("/save-cloud-lru", requireAuth, async (req, res) => {
+  try {
+    const { deviceId, volumeKey = "internal", entryId = "", items = null } = req.body || {};
+    if (!deviceId) {
+      return res.status(400).json({ error: "deviceId is required" });
+    }
+    await assertDeviceOwnership(String(deviceId), req.session.userId);
+
+    const targets = Array.isArray(items) && items.length > 0
+      ? items
+      : entryId
+      ? [{ entryId, volumeKey }]
+      : [];
+    if (targets.length === 0) {
+      return res.status(400).json({ error: "entryId or items is required" });
+    }
+
+    const cacheCol = await col("file_metadata_cache");
+    const results = [];
+    for (const item of targets.slice(0, 50)) {
+      const eid = String(item?.entryId || "").trim();
+      const vol = String(item?.volumeKey || volumeKey || "internal");
+      if (!eid) continue;
+      const doc =
+        (await cacheCol.findOne({ id: `${deviceId}:${vol}:${eid}` })) ||
+        (await cacheCol.findOne({ user_id: req.session.userId, device_id: String(deviceId), entry_id: eid }));
+      if (!doc || doc.is_dir) continue;
+
+      if (doc.drive_file_id || doc.cloud_cache_key || doc.filebase_object_key) {
+        await cacheCol.updateOne(
+          { id: doc.id },
+          {
+            $set: {
+              ...(doc.drive_file_id ? { drive_last_accessed_at: new Date() } : {}),
+              ...(doc.cloud_cache_key || doc.filebase_object_key ? { cloud_cache_last_accessed_at: new Date() } : {}),
+            },
+          }
+        );
+        results.push({ entryId: eid, status: "already_in_cloud", provider: doc.cloud_cache_provider || (doc.drive_file_id ? "gdrive" : "filebase") });
+        continue;
+      }
+
+      const pushRes = await pushDocToPermittedCloud({
+        userId: req.session.userId,
+        deviceId: String(deviceId),
+        volumeKey: vol,
+        doc,
+        purpose: "cache",
+        origin: String(req.headers.origin || ""),
+      });
+      if (!pushRes.ok) {
+        return res.status(400).json({ error: pushRes.reason });
+      }
+      results.push({ entryId: eid, status: pushRes.status, provider: pushRes.provider });
+    }
+
+    const devicesCol = await col("devices");
+    await devicesCol.updateOne({ id: String(deviceId) }, { $inc: { catalog_version: 1 } });
+    return res.json({ ok: true, results });
+  } catch (err) {
+    return res.status(err.status || 500).json({ error: err.message || "Failed to save to Cloud LRU" });
+  }
+});
+
+// Explicit Operation 2: Mark/unmark a file as Important (protected from Cloud LRU eviction; obeys 'important_only' & 'lru_cache')
 router.patch("/:entryId/pin", requireAuth, async (req, res) => {
   try {
     const entryId = String(req.params.entryId || "").trim();
@@ -657,24 +844,26 @@ router.patch("/:entryId/pin", requireAuth, async (req, res) => {
     }
 
     const wantPinned = Boolean(pinnedImportant);
+    const alreadyInCloud = Boolean(doc.drive_file_id || doc.cloud_cache_key || doc.filebase_object_key);
     let driveStageSession = null;
-    if (wantPinned && !doc.drive_file_id) {
-      const pick = await pickDriveAccountForWrite(req.session.userId, Number(doc.size || 0), {
+    let pushedProvider = doc.cloud_cache_provider || (doc.drive_file_id ? "gdrive" : null);
+    let pushStatus = alreadyInCloud ? "already_in_cloud" : "unpinned";
+
+    if (wantPinned && !alreadyInCloud) {
+      const pushRes = await pushDocToPermittedCloud({
+        userId: req.session.userId,
+        deviceId: String(deviceId),
+        volumeKey: String(volumeKey),
+        doc,
         purpose: "important",
+        origin: String(req.headers.origin || ""),
       });
-      if (pick.ok && isDeviceConnected(String(deviceId))) {
-        const session = await initiateDriveResumableUpload({
-          accountDoc: pick.account._doc,
-          fileName: `${entryId}.clde3`,
-          sizeBytes: Number(doc.size || 0),
-        });
-        driveStageSession = {
-          accountId: session.accountId,
-          sessionUri: session.sessionUri,
-          accessToken: session.accessToken,
-          driveFileId: session.driveFileId,
-        };
+      if (!pushRes.ok) {
+        return res.status(400).json({ error: pushRes.reason });
       }
+      driveStageSession = pushRes.driveStageSession || null;
+      pushedProvider = pushRes.provider || null;
+      pushStatus = pushRes.status || "syncing_to_cloud";
     }
 
     await cacheCol.updateOne(
@@ -682,8 +871,9 @@ router.patch("/:entryId/pin", requireAuth, async (req, res) => {
       {
         $set: {
           pinned_important: wantPinned,
-          ...(wantPinned && !doc.drive_file_id ? { pin_pending_stage: true } : { pin_pending_stage: false }),
+          ...(wantPinned && !alreadyInCloud && pushStatus === "queued_for_agent" ? { pin_pending_stage: true } : { pin_pending_stage: false }),
           ...(doc.drive_file_id ? { drive_last_accessed_at: new Date() } : {}),
+          ...(doc.cloud_cache_key || doc.filebase_object_key ? { cloud_cache_last_accessed_at: new Date() } : {}),
         },
       }
     );
@@ -696,7 +886,10 @@ router.patch("/:entryId/pin", requireAuth, async (req, res) => {
       entryId,
       pinnedImportant: wantPinned,
       inDrive: Boolean(doc.drive_file_id),
-      needsAgentSync: wantPinned && !doc.drive_file_id,
+      inCloudCache: alreadyInCloud || pushStatus === "stored_in_cloud",
+      provider: pushedProvider,
+      status: pushStatus,
+      needsAgentSync: wantPinned && !alreadyInCloud && pushStatus === "queued_for_agent",
       driveStageSession,
     });
   } catch (err) {

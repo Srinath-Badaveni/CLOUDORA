@@ -834,11 +834,48 @@ fun NativeCloudBrowserScreen(
                             }
                             val selectedFiles = filtered.filter { it.relativePath in selectedPaths && !it.isDir }
                             if (selectedFiles.isNotEmpty() && cookie.isNotBlank() && activeDevice != null) {
+                                val pinnableFiles = selectedFiles.filter { it.entryId.isNotBlank() }
+                                if (pinnableFiles.isNotEmpty()) {
+                                    IconButton(onClick = {
+                                        selectedPaths = emptySet()
+                                        val wantPin = pinnableFiles.any { !it.pinnedImportant }
+                                        filebasePinMsg = if (wantPin) {
+                                            "Pinning ${pinnableFiles.size} Important file(s) to Drive..."
+                                        } else {
+                                            "Unpinning ${pinnableFiles.size} file(s)..."
+                                        }
+                                        pinScope.launch(Dispatchers.IO) {
+                                            var done = 0
+                                            var lastErr: String? = null
+                                            for (f in pinnableFiles) {
+                                                val r = CloudApiClient.toggleImportantPinAndSync(
+                                                    serverUrl = serverUrl,
+                                                    cookie = cookie,
+                                                    deviceId = activeDevice.id,
+                                                    volumeKey = f.volumeKey.ifBlank { volumeKey },
+                                                    entryId = f.entryId,
+                                                    pinnedImportant = wantPin,
+                                                )
+                                                if (r.isSuccess) done++ else lastErr = r.exceptionOrNull()?.message
+                                            }
+                                            withContext(Dispatchers.Main) {
+                                                filebasePinMsg = if (done > 0) {
+                                                    if (wantPin) "Pinned $done file(s) Important (Protected in Drive)" else "Unpinned $done file(s)"
+                                                } else {
+                                                    lastErr ?: "Pin Important failed"
+                                                }
+                                                onRefresh()
+                                            }
+                                        }
+                                    }) {
+                                        Icon(Icons.Rounded.Star, contentDescription = "Pin Important", tint = palette.ok)
+                                    }
+                                }
                                 IconButton(onClick = {
                                     selectedPaths = emptySet()
-                                    filebasePinMsg = "Moving ${selectedFiles.size} file(s) to Filebase..."
+                                    filebasePinMsg = "Saving ${selectedFiles.size} file(s) to Cloud LRU..."
                                     pinScope.launch(Dispatchers.IO) {
-                                        val res = CloudApiClient.pinAndSyncFilesToFilebase(
+                                        val res = CloudApiClient.saveFilesToCloudLru(
                                             serverUrl = serverUrl,
                                             cookie = cookie,
                                             deviceId = activeDevice.id,
@@ -846,20 +883,12 @@ fun NativeCloudBrowserScreen(
                                             items = selectedFiles,
                                         )
                                         withContext(Dispatchers.Main) {
-                                            filebasePinMsg = res.fold(
-                                                onSuccess = { (synced, total) ->
-                                                    when {
-                                                        synced == total -> "Stored $synced file(s) in Filebase LRU"
-                                                        synced > 0 -> "Stored $synced in Filebase; ${total - synced} queued for Agent"
-                                                        else -> "Pinned $total file(s) for Filebase (Pending Agent Sync)"
-                                                    }
-                                                },
-                                                onFailure = { err -> err.message ?: "Filebase move failed" },
-                                            )
+                                            filebasePinMsg = res.getOrElse { it.message ?: "Save to Cloud LRU failed" }
+                                            onRefresh()
                                         }
                                     }
                                 }) {
-                                    Icon(Icons.Rounded.Cloud, contentDescription = "Store in Filebase", tint = palette.accent)
+                                    Icon(Icons.Rounded.Cloud, contentDescription = "Save to Cloud LRU", tint = palette.accent)
                                 }
                             }
                             IconButton(
@@ -1227,6 +1256,47 @@ fun NativeCloudBrowserScreen(
                 SheetActionRow(icon = Icons.Rounded.Share, label = "Encrypted Share") {
                     sheetTarget = null
                     onShare(target)
+                }
+                if (target.entryId.isNotBlank() && cookie.isNotBlank() && activeDevice != null) {
+                    SheetActionRow(
+                        icon = Icons.Rounded.Star,
+                        label = if (target.pinnedImportant) "Unpin Important" else "Pin Important (Keep Protected)",
+                    ) {
+                        sheetTarget = null
+                        val wantPin = !target.pinnedImportant
+                        filebasePinMsg = if (wantPin) "Pinning ${target.name} to Cloud..." else "Updating pin..."
+                        pinScope.launch(Dispatchers.IO) {
+                            val r = CloudApiClient.toggleImportantPinAndSync(
+                                serverUrl = serverUrl,
+                                cookie = cookie,
+                                deviceId = activeDevice.id,
+                                volumeKey = target.volumeKey.ifBlank { volumeKey },
+                                entryId = target.entryId,
+                                pinnedImportant = wantPin,
+                            )
+                            withContext(Dispatchers.Main) {
+                                filebasePinMsg = r.getOrElse { it.message ?: "Pin update failed" }
+                                onRefresh()
+                            }
+                        }
+                    }
+                    SheetActionRow(icon = Icons.Rounded.Cloud, label = "Save to Cloud LRU") {
+                        sheetTarget = null
+                        filebasePinMsg = "Saving ${target.name} to Cloud LRU..."
+                        pinScope.launch(Dispatchers.IO) {
+                            val res = CloudApiClient.saveFilesToCloudLru(
+                                serverUrl = serverUrl,
+                                cookie = cookie,
+                                deviceId = activeDevice.id,
+                                volumeKey = volumeKey,
+                                items = listOf(target),
+                            )
+                            withContext(Dispatchers.Main) {
+                                filebasePinMsg = res.getOrElse { it.message ?: "Save to Cloud LRU failed" }
+                                onRefresh()
+                            }
+                        }
+                    }
                 }
             }
             SheetActionRow(icon = Icons.Rounded.Edit, label = "Rename") {

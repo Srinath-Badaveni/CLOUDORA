@@ -47,6 +47,10 @@ data class RemoteEntryDto(
     val entryId: String = "",
     val encryptionVersion: String = "legacy",
     val storageBackend: String = "agent",
+    val pinnedImportant: Boolean = false,
+    val inDrive: Boolean = false,
+    val inCloudCache: Boolean = false,
+    val cloudCacheProvider: String = "",
 )
 
 object CloudApiClient {
@@ -428,6 +432,10 @@ object CloudApiClient {
                                         entryId = entryId,
                                         encryptionVersion = encVer,
                                         storageBackend = e.optString("storageBackend", "agent"),
+                                        pinnedImportant = e.optBoolean("pinnedImportant", false),
+                                        inDrive = e.optBoolean("inDrive", false),
+                                        inCloudCache = e.optBoolean("inCloudCache", false),
+                                        cloudCacheProvider = if (e.isNull("cloudCacheProvider")) "" else e.optString("cloudCacheProvider", ""),
                                     )
                                 )
                             } else if (e.has("name")) {
@@ -750,7 +758,11 @@ object CloudApiClient {
         return runCatching {
             http.newCall(req).execute().use { resp ->
                 val j = JSONObject(resp.body?.string() ?: "{}")
-                Triple(j.optBoolean("enabled", false), j.optLong("usedBytes", 0L), j.optLong("quotaBytes", 0L))
+                Triple(
+                    j.optBoolean("enabled", false) && j.optBoolean("videoCacheAllowed", false),
+                    j.optLong("usedBytes", 0L),
+                    j.optLong("quotaBytes", 0L)
+                )
             }
         }.getOrElse { Triple(false, 0L, 0L) }
     }
@@ -1377,7 +1389,7 @@ object CloudApiClient {
                     uploadEncryptedMediaThumbnail(context, base, cookie, deviceId, cleanVolume, fileId, sourceUri, vrk, isVideo = mimeCat == "video")
                 }
             }
-            if (mimeCat == "video" && headChunks.isNotEmpty()) {
+            if (mimeCat == "video" && headChunks.isNotEmpty() && getB2Status(base, cookie).first) {
                 runCatching {
                     val items = mutableListOf<Pair<Int, ByteArray>>().apply {
                         addAll(headChunks)
@@ -2187,6 +2199,101 @@ object CloudApiClient {
             val j = JSONObject(resp.body?.string() ?: "{}")
             if (!resp.isSuccessful) throw IllegalStateException(j.optString("error", "Pin update failed"))
             j.optBoolean("pinnedImportant", pinnedImportant)
+        }
+    }
+
+    fun toggleImportantPinAndSync(
+        serverUrl: String,
+        cookie: String,
+        deviceId: String,
+        volumeKey: String,
+        entryId: String,
+        pinnedImportant: Boolean,
+    ): Result<String> = runCatching {
+        val base = serverUrl.trim().trimEnd('/')
+        val body = JSONObject().apply {
+            put("deviceId", deviceId)
+            put("volumeKey", volumeKey)
+            put("pinnedImportant", pinnedImportant)
+        }.toString().toRequestBody("application/json".toMediaType())
+        val req = Request.Builder()
+            .url("$base/api/files/${enc(entryId)}/pin")
+            .header("Cookie", cookie)
+            .patch(body)
+            .build()
+        val (nowPinned, status, provider) = http.newCall(req).execute().use { resp ->
+            val j = JSONObject(resp.body?.string() ?: "{}")
+            if (!resp.isSuccessful) throw IllegalStateException(j.optString("error", "Pin update failed"))
+            Triple(
+                j.optBoolean("pinnedImportant", pinnedImportant),
+                j.optString("status", ""),
+                j.optString("provider", ""),
+            )
+        }
+        val provLabel = provider.ifBlank { "cloud" }
+        when {
+            !nowPinned -> "Unpinned Important (LRU-eligible)"
+            status == "syncing_to_cloud" -> "Pinned Important — syncing to $provLabel"
+            status == "stored_in_cloud" || status == "already_in_cloud" -> "Pinned Important (Protected in $provLabel)"
+            status == "queued_for_agent" -> "Pinned Important — queued for $provLabel on reconnect"
+            else -> "Pinned Important"
+        }
+    }
+
+    fun saveFilesToCloudLru(
+        serverUrl: String,
+        cookie: String,
+        deviceId: String,
+        volumeKey: String,
+        items: List<RemoteEntryDto>,
+    ): Result<String> = runCatching {
+        val base = serverUrl.trim().trimEnd('/')
+        val files = items.filter { !it.isDir && it.entryId.isNotBlank() }
+        if (files.isEmpty()) throw IllegalStateException("No saveable files selected")
+        val arr = org.json.JSONArray()
+        for (f in files) {
+            arr.put(
+                JSONObject().apply {
+                    put("entryId", f.entryId)
+                    put("volumeKey", f.volumeKey.ifBlank { volumeKey })
+                }
+            )
+        }
+        val body = JSONObject().apply {
+            put("deviceId", deviceId)
+            put("volumeKey", volumeKey)
+            put("items", arr)
+        }.toString().toRequestBody("application/json".toMediaType())
+        val req = Request.Builder()
+            .url("$base/api/files/save-cloud-lru")
+            .header("Cookie", cookie)
+            .post(body)
+            .build()
+        http.newCall(req).execute().use { resp ->
+            val j = JSONObject(resp.body?.string() ?: "{}")
+            if (!resp.isSuccessful) throw IllegalStateException(j.optString("error", "Save to Cloud LRU failed (${resp.code})"))
+            val results = j.optJSONArray("results") ?: org.json.JSONArray()
+            var syncing = 0
+            var stored = 0
+            var queued = 0
+            var prov = ""
+            for (i in 0 until results.length()) {
+                val r = results.getJSONObject(i)
+                val st = r.optString("status", "")
+                if (prov.isBlank()) prov = r.optString("provider", "")
+                when (st) {
+                    "syncing_to_cloud" -> syncing++
+                    "stored_in_cloud", "already_in_cloud" -> stored++
+                    "queued_for_agent" -> queued++
+                }
+            }
+            val label = prov.ifBlank { "Cloud LRU" }
+            when {
+                syncing > 0 -> "Syncing $syncing file(s) to $label LRU (0 Render)"
+                stored > 0 -> "Saved $stored file(s) to $label LRU"
+                queued > 0 -> "Queued $queued file(s) for $label LRU on reconnect"
+                else -> "Saved to $label LRU"
+            }
         }
     }
 

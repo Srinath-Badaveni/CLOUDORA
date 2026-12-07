@@ -517,8 +517,8 @@ export const FilesPage: React.FC<Props> = ({
       ) => {
         const probe = await probeVideoAndThumb(file);
         try {
-          const b2Stat = await apiFetch<{ enabled: boolean }>('/api/transfers/b2/status');
-          if (b2Stat.enabled && headChunks.length > 0) {
+          const b2Stat = await apiFetch<{ enabled: boolean; videoCacheAllowed?: boolean }>('/api/transfers/b2/status');
+          if (b2Stat.enabled && b2Stat.videoCacheAllowed && headChunks.length > 0) {
             const isSmall360 =
               probe.height > 0 &&
               probe.height <= 360 &&
@@ -1874,6 +1874,82 @@ export const FilesPage: React.FC<Props> = ({
     }
   }, [deviceId, volumeKey, showToast]);
 
+  const handleSaveToCloudLru = useCallback(async (files: FileEntry[]) => {
+    const cacheable = files.filter((f) => Boolean(f.entryId) && !f.isDir);
+    if (!cacheable.length || !deviceId) return;
+    try {
+      const res = await apiFetch<{
+        ok: boolean;
+        results: Array<{ entryId: string; status: string; provider?: string }>;
+      }>('/api/files/save-cloud-lru', {
+        method: 'POST',
+        body: JSON.stringify({
+          deviceId,
+          volumeKey,
+          items: cacheable.map((f) => ({
+            entryId: f.entryId!,
+            volumeKey: f.volumeKey || volumeKey || 'internal',
+          })),
+        }),
+      });
+      const firstProv = res.results?.find((r) => r.provider)?.provider || 'Cloud LRU';
+      const synced = res.results?.filter((r) => ['already_in_cloud', 'stored_in_cloud'].includes(r.status)).length || 0;
+      const syncing = res.results?.filter((r) => r.status === 'syncing_to_cloud').length || 0;
+      const queued = res.results?.filter((r) => r.status === 'queued_for_agent').length || 0;
+      if (syncing > 0) {
+        showToast(`Syncing ${syncing} file(s) to ${firstProv} Cloud LRU (0 Render bytes)`, 'ok');
+      } else if (synced > 0 && queued === 0) {
+        showToast(`Saved ${synced} file(s) to ${firstProv} Cloud LRU`, 'ok');
+      } else {
+        showToast(`Queued ${queued || cacheable.length} file(s) for ${firstProv} Cloud LRU on Agent reconnect`, 'info');
+      }
+      loadFiles(true);
+    } catch (err: any) {
+      showToast(err?.message || 'Save to Cloud LRU failed', 'danger');
+    }
+  }, [deviceId, volumeKey, showToast, loadFiles]);
+
+  const handleBulkPinImportant = useCallback(async (files: FileEntry[]) => {
+    const pinnable = files.filter((f) => Boolean(f.entryId));
+    if (!pinnable.length || !deviceId) return;
+    const wantPin = pinnable.some((f) => !f.pinnedImportant);
+    try {
+      let okCount = 0;
+      let lastStatus = '';
+      let lastProvider = '';
+      for (const f of pinnable) {
+        const res = await apiFetch<{
+          needsAgentSync?: boolean;
+          status?: string;
+          provider?: string | null;
+        }>(
+          `/api/files/${encodeURIComponent(f.entryId!)}/pin`,
+          {
+            method: 'PATCH',
+            body: JSON.stringify({ deviceId, volumeKey: f.volumeKey || volumeKey, pinnedImportant: wantPin }),
+          }
+        );
+        okCount += 1;
+        lastStatus = res.status || '';
+        lastProvider = res.provider || lastProvider;
+        if (wantPin && res.needsAgentSync && isOnline) {
+          triggerOnDemandDrivePull(deviceId, f.volumeKey || volumeKey, f.entryId!).catch(() => {});
+        }
+      }
+      showToast(
+        wantPin
+          ? lastStatus === 'syncing_to_cloud'
+            ? `Pinning ${okCount} Important file(s) — syncing to ${lastProvider || 'cloud'}`
+            : `Pinned ${okCount} file(s) Important${lastProvider ? ` in ${lastProvider}` : ''}`
+          : `Unpinned Important on ${okCount} file(s)`,
+        'ok'
+      );
+      loadFiles(true);
+    } catch (err: any) {
+      showToast(err?.message || 'Failed to update Important status', 'danger');
+    }
+  }, [deviceId, volumeKey, isOnline, showToast, loadFiles]);
+
   const handleRenameEntry = useCallback((entry: FileEntry) => {
     setRenameValue(entry.name);
     setRenameTarget(entry);
@@ -1988,10 +2064,18 @@ export const FilesPage: React.FC<Props> = ({
                 <Button
                   variant="secondary"
                   size="sm"
-                  onClick={() => handlePinToFilebase(selectedFiles)}
+                  onClick={() => handleSaveToCloudLru(selectedFiles)}
                 >
                   <Cloud size={14} strokeWidth={1.75} />
-                  Store in Filebase ({selectedFiles.length})
+                  Save to Cloud LRU ({selectedFiles.length})
+                </Button>
+                <Button
+                  variant="secondary"
+                  size="sm"
+                  onClick={() => handleBulkPinImportant(selectedFiles)}
+                >
+                  <ShieldCheck size={14} strokeWidth={1.75} />
+                  Pin Important ({selectedFiles.length})
                 </Button>
               </>
             )}
@@ -2931,39 +3015,55 @@ export const FilesPage: React.FC<Props> = ({
                   Encrypted Share
                 </Button>
                 {sheetEntry.entryId && (
-                  <Button
-                    variant="secondary"
-                    onClick={async () => {
-                      const e = sheetEntry;
-                      setSheetEntry(null);
-                      try {
-                        const nextPin = !e.pinnedImportant;
-                        const pinRes = await apiFetch<{ inDrive?: boolean; needsAgentSync?: boolean }>(
-                          `/api/files/${encodeURIComponent(e.entryId!)}/pin`,
-                          {
-                            method: 'PATCH',
-                            body: JSON.stringify({ deviceId, volumeKey, pinnedImportant: nextPin }),
+                  <>
+                    <Button
+                      variant="secondary"
+                      onClick={async () => {
+                        const e = sheetEntry;
+                        setSheetEntry(null);
+                        try {
+                          const nextPin = !e.pinnedImportant;
+                          const pinRes = await apiFetch<{ status?: string; provider?: string | null; needsAgentSync?: boolean }>(
+                            `/api/files/${encodeURIComponent(e.entryId!)}/pin`,
+                            {
+                              method: 'PATCH',
+                              body: JSON.stringify({ deviceId, volumeKey, pinnedImportant: nextPin }),
+                            }
+                          );
+                          if (nextPin && pinRes.needsAgentSync && isOnline) {
+                            triggerOnDemandDrivePull(deviceId, volumeKey, e.entryId!).catch(() => {});
                           }
-                        );
-                        if (nextPin && pinRes.needsAgentSync && isOnline) {
-                          triggerOnDemandDrivePull(deviceId, volumeKey, e.entryId!).catch(() => {});
+                          showToast(
+                            nextPin
+                              ? pinRes.status === 'syncing_to_cloud'
+                                ? `Marked Important — syncing to ${pinRes.provider || 'cloud'}`
+                                : `Marked Important (protected in ${pinRes.provider || 'cloud'})`
+                              : 'Removed Important protection',
+                            'ok'
+                          );
+                          loadFiles(true);
+                        } catch (err: any) {
+                          showToast(err?.message || 'Failed to update Important status', 'danger');
                         }
-                        showToast(
-                          nextPin
-                            ? 'Marked Important (protected from Google Drive LRU eviction)'
-                            : 'Removed Important protection (LRU-eligible)',
-                          'ok'
-                        );
-                        loadFiles(true);
-                      } catch (err: any) {
-                        showToast(err?.message || 'Failed to update Important status', 'danger');
-                      }
-                    }}
-                    style={{ justifyContent: 'flex-start' }}
-                  >
-                    <ShieldCheck size={16} strokeWidth={1.75} />
-                    {sheetEntry.pinnedImportant ? 'Unpin Important' : 'Pin Important (Keep in Drive)'}
-                  </Button>
+                      }}
+                      style={{ justifyContent: 'flex-start' }}
+                    >
+                      <ShieldCheck size={16} strokeWidth={1.75} />
+                      {sheetEntry.pinnedImportant ? 'Unpin Important' : 'Pin Important (Keep Protected)'}
+                    </Button>
+                    <Button
+                      variant="secondary"
+                      onClick={() => {
+                        const e = sheetEntry;
+                        setSheetEntry(null);
+                        handleSaveToCloudLru([e]);
+                      }}
+                      style={{ justifyContent: 'flex-start' }}
+                    >
+                      <Cloud size={16} strokeWidth={1.75} />
+                      Save to Cloud LRU
+                    </Button>
+                  </>
                 )}
               </>
             )}

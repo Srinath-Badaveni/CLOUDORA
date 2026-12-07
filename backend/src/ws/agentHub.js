@@ -5,6 +5,8 @@ import { col } from '../db/mongo.js';
 import { config } from '../config.js';
 import { logAudit } from '../utils/audit.js';
 import { redisCoordinator } from '../services/redisCoordinator.js';
+import { initiateDriveResumableUpload } from '../services/storage/GoogleDrivePoolProvider.js';
+import { evictOldestS3CacheObjects, selectCloudTargetForPurpose } from '../services/storage/StorageProviderRouter.js';
 import { MSG, validateStorageVolumes } from './protocol.js';
 import { broadcastToUser } from './clientHub.js';
 
@@ -489,6 +491,96 @@ export function createAgentWss() {
                   },
                   15000
                 ).catch(() => {});
+              }
+
+              // Reconcile pending Pin Important or Save-to-Cloud-LRU files queued while Agent was offline
+              const cacheCol = await col('file_metadata_cache');
+              const queuedCloudDocs = await cacheCol
+                .find({
+                  device_id: deviceId,
+                  drive_file_id: { $exists: false },
+                  cloud_cache_key: { $exists: false },
+                  $or: [{ pin_pending_stage: true }, { fetch_when_online: true }],
+                })
+                .limit(20)
+                .toArray();
+              for (const qDoc of queuedCloudDocs) {
+                if (!isDeviceConnected(deviceId)) break;
+                const purpose = qDoc.pin_pending_stage || qDoc.pinned_important ? 'important' : 'cache';
+                const tgt = await selectCloudTargetForPurpose({
+                  userId: device.user_id,
+                  encryptedSize: Number(qDoc.size || 0),
+                  purpose,
+                }).catch(() => ({ ok: false }));
+                if (!tgt.ok) continue;
+                const eid = String(qDoc.entry_id || qDoc.id);
+                const vol = String(qDoc.volume_key || 'internal');
+                if (tgt.providerName === 'gdrive' && tgt.driveAccount) {
+                  try {
+                    const sess = await initiateDriveResumableUpload({
+                      accountDoc: tgt.driveAccount._doc,
+                      fileName: `${eid}.clde3`,
+                      sizeBytes: Number(qDoc.size || 0),
+                    });
+                    sendDeviceNotification(deviceId, {
+                      type: MSG.STAGE_TO_DRIVE_ON_DEMAND,
+                      requestId: crypto.randomUUID(),
+                      volumeKey: vol,
+                      fileId: eid,
+                      relativePath: qDoc.relative_path || `.cloudora-vault/${eid}.clde3`,
+                      driveAccountId: sess.accountId,
+                      sessionUri: sess.sessionUri,
+                      accessToken: sess.accessToken,
+                      offset: 0,
+                      length: 0,
+                      isSegmentedWindow: false,
+                    });
+                  } catch { /* ignore */ }
+                } else if (tgt.provider) {
+                  try {
+                    await evictOldestS3CacheObjects(device.user_id, tgt.providerName, Number(qDoc.size || 0));
+                    const objectKey = `cache/${device.user_id}/${deviceId}/${eid.replace(/[^A-Za-z0-9_-]/g, '')}.clde`;
+                    const uploadUrl = await tgt.provider.presignUpload({
+                      objectKey,
+                      expiresSec: 900,
+                      contentLength: Number(qDoc.size || 0),
+                    });
+                    await sendDeviceRpc(
+                      deviceId,
+                      {
+                        type: MSG.STAGE_TO_B2,
+                        volumeKey: vol,
+                        path: qDoc.relative_path || `.cloudora-vault/${eid}.clde2`,
+                        fileId: eid,
+                        encryptionVersion: qDoc.encryption_version || '',
+                        wrappedFek: qDoc.wrapped_fek || '',
+                        keyVersion: qDoc.key_version || 1,
+                        vaultId: qDoc.vault_id || '',
+                        vaultKeyVersion: qDoc.vault_key_version || qDoc.key_version || 1,
+                        keyWrapNonce: qDoc.key_wrap_nonce || '',
+                        userId: String(device.user_id),
+                        uploadUrl,
+                        startByte: 0,
+                        endByte: -1,
+                      },
+                      120000
+                    );
+                    await cacheCol.updateOne(
+                      { id: qDoc.id },
+                      {
+                        $set: {
+                          cloud_cache_provider: tgt.providerName,
+                          cloud_cache_key: objectKey,
+                          cloud_cache_size: Number(qDoc.size || 0),
+                          cloud_cache_last_accessed_at: new Date(),
+                          storage_backend: 'hybrid',
+                          pin_pending_stage: false,
+                          fetch_when_online: false,
+                        },
+                      }
+                    );
+                  } catch { /* ignore */ }
+                }
               }
             } catch { /* ignore */ }
           });

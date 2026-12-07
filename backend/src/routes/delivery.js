@@ -736,7 +736,8 @@ router.post('/jobs/:id/ack', requireAuthOrAgentDevice, async (req, res) => {
     let keptInDriveCache = false;
     const driveFileId = String(job.drive_file_id || '');
 
-    let keptInFilebaseCache = false;
+    let keptInS3Cache = false;
+    let keptS3Provider = '';
     if (job.provider === 'gdrive' && job.drive_account_id && driveFileId) {
       const drivesCol = await col('google_drive_accounts');
       const acc = await drivesCol.findOne({ id: job.drive_account_id, user_id: req.authUserId });
@@ -748,10 +749,12 @@ router.post('/jobs/:id/ack', requireAuthOrAgentDevice, async (req, res) => {
       }
     } else {
       const controls = await getUserProviderControlMap(req.authUserId);
-      const shouldClean = immediateCleanup && (controls[job.provider]?.autoDeleteAfterAck ?? true);
+      const ctrl = controls[job.provider];
+      const shouldClean = immediateCleanup && (ctrl?.autoDeleteAfterAck ?? true);
       const provider = (await getProviderInstanceForUser(req.authUserId, job.provider)) || getProvider(job.provider);
-      if (job.provider === 'filebase' && !shouldClean && job.object_key) {
-        keptInFilebaseCache = true;
+      if (!shouldClean && job.object_key && ['lru_cache', 'important_only'].includes(ctrl?.mode)) {
+        keptInS3Cache = true;
+        keptS3Provider = job.provider;
       } else if (shouldClean && provider && job.object_key) {
         stagingCleaned = await provider.deleteObject(job.object_key);
       }
@@ -794,13 +797,21 @@ router.post('/jobs/:id/ack', requireAuthOrAgentDevice, async (req, res) => {
             entry_id: job.file_id,
             parent_id: job.parent_id || 'root',
             relative_path: String(localPath || ''),
-            storage_backend: keptInDriveCache || keptInFilebaseCache || existingCache?.b2_head_key ? 'hybrid' : 'agent',
+            storage_backend: keptInDriveCache || keptInS3Cache || existingCache?.b2_head_key ? 'hybrid' : 'agent',
             on_agent: true,
-            ...(keptInFilebaseCache
+            ...(keptInS3Cache
               ? {
-                  filebase_object_key: job.object_key,
-                  filebase_size: Number(job.encrypted_size || 0),
-                  filebase_last_accessed_at: now,
+                  cloud_cache_provider: keptS3Provider,
+                  cloud_cache_key: job.object_key,
+                  cloud_cache_size: Number(job.encrypted_size || 0),
+                  cloud_cache_last_accessed_at: now,
+                  ...(keptS3Provider === 'filebase'
+                    ? {
+                        filebase_object_key: job.object_key,
+                        filebase_size: Number(job.encrypted_size || 0),
+                        filebase_last_accessed_at: now,
+                      }
+                    : {}),
                 }
               : {}),
             ...(keptInDriveCache

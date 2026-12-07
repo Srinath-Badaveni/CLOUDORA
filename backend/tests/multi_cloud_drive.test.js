@@ -370,7 +370,53 @@ try {
   const tigLruJson = await tigLru.json();
   assert.equal(tigLruJson.providerControls.tigris.autoDeleteAfterAck, false);
 
-  console.log('Multi-Cloud Provider Control, Google Drive Pool, Important+LRU Eviction, Zero-Mongo Thumbnails, Resolve Waterfall, Batch Bundle, Zero-Render Online Upload, and Strict Block tests PASSED.');
+  // 10. Save to Cloud LRU strictly obeys 'lru_cache' role & targets permitted cloud
+  const saveLruRes = await fetch(`${baseUrl}/api/files/save-cloud-lru`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json', Cookie: cookie },
+    body: JSON.stringify({
+      deviceId,
+      volumeKey: 'internal',
+      items: [{ entryId: 'lru_old_file_2' }],
+    }),
+  });
+  assert.equal(saveLruRes.status, 200);
+  const saveLruJson = await saveLruRes.json();
+  assert.equal(saveLruJson.ok, true);
+  assert.equal(saveLruJson.results[0].status, 'queued_for_agent');
+
+  // If user disables all lru_cache clouds, Save to Cloud LRU rejects cleanly
+  await fetch(`${baseUrl}/api/cloud/google-drive/accounts/${drive1Id}`, {
+    method: 'PATCH',
+    headers: { 'Content-Type': 'application/json', Cookie: cookie },
+    body: JSON.stringify({ enabled: false }),
+  });
+  await fetch(`${baseUrl}/api/cloud/providers/tigris`, {
+    method: 'PATCH',
+    headers: { 'Content-Type': 'application/json', Cookie: cookie },
+    body: JSON.stringify({ enabled: false }),
+  });
+  const saveLruDenied = await fetch(`${baseUrl}/api/files/save-cloud-lru`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json', Cookie: cookie },
+    body: JSON.stringify({
+      deviceId,
+      volumeKey: 'internal',
+      items: [{ entryId: 'lru_old_file_2' }],
+    }),
+  });
+  assert.equal(saveLruDenied.status, 400);
+
+  // Emergency role B2 must NOT enable automatic video head/tail cache unless explicitly set to cache/staging
+  await fetch(`${baseUrl}/api/cloud/providers/b2_emergency`, {
+    method: 'PATCH',
+    headers: { 'Content-Type': 'application/json', Cookie: cookie },
+    body: JSON.stringify({ enabled: true, mode: 'emergency' }),
+  });
+  const b2EmergStatus = await (await fetch(`${baseUrl}/api/transfers/b2/status`, { headers: { Cookie: cookie } })).json();
+  assert.equal(b2EmergStatus.videoCacheAllowed, false);
+
+  console.log('All Multi-Cloud Permission, Drive Pool, Important+LRU, Save-to-Cloud-LRU, and Strict Block tests PASSED.');
 } finally {
   await new Promise((resolve) => server.close(resolve));
   process.exit(0);

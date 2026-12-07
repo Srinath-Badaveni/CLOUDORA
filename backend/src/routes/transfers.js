@@ -2,24 +2,34 @@ import crypto from 'crypto';
 import { Router } from 'express';
 import { config } from '../config.js';
 import { col } from '../db/mongo.js';
-import { requireAuth } from '../middleware/auth.js';
+import { requireAuth, requireAuthOrAgentDevice } from '../middleware/auth.js';
 import { deleteB2Object, isB2Configured, presignB2Url } from '../services/b2Storage.js';
 import { BackblazeB2EmergencyProvider } from '../services/storage/BackblazeB2EmergencyProvider.js';
 import { DbbyteStorageProvider } from '../services/storage/DbbyteStorageProvider.js';
 import { FilebaseStorageProvider } from '../services/storage/FilebaseStorageProvider.js';
+import {
+  getUserDrivePoolStats,
+  initiateDriveResumableUpload,
+  mintDriveDownloadTicket,
+  pickDriveAccountForWrite,
+} from '../services/storage/GoogleDrivePoolProvider.js';
+import { getProviderInstanceForUser } from '../services/storage/StorageProviderRouter.js';
 import { TigrisStorageProvider } from '../services/storage/TigrisStorageProvider.js';
 import { logAudit } from '../utils/audit.js';
 import {
   encodeBinaryFrame,
   getActiveDownloadCount,
   getDeviceAgentPubKey,
+  getDeviceDirectEndpoints,
   getDevicePresence,
   isDeviceConnected,
   registerDownloadStream,
   sendBinaryToDevice,
+  sendDeviceNotification,
   sendDeviceRpc,
   unregisterDownloadStream,
 } from '../ws/agentHub.js';
+import { broadcastToUser } from '../ws/clientHub.js';
 import { MSG } from '../ws/protocol.js';
 
 const router = Router();
@@ -1728,6 +1738,311 @@ router.post('/b2/stage-done', requireAuth, async (req, res) => {
     return res.json({ ok: true });
   } catch (err) {
     return res.status(500).json({ error: err.message || 'Failed to clean stage object' });
+  }
+});
+
+/**
+ * 4-Tier Instant Source Waterfall (Zero Render File Bytes):
+ *   1. Direct Google Drive (`gdrive_direct`) when cached or pinned
+ *   2. Direct S3 cache (`s3_direct`) if stored in Filebase/B2
+ *   3. Direct Device P2P (`agent_online`: WebRTC STUN / Tailscale) when NOT in Drive
+ *   4. On-Demand Agent -> Google Drive Push (`on-demand-stage`) when P2P is blocked by CGNAT
+ */
+router.post('/resolve-source', requireAuth, async (req, res) => {
+  try {
+    const { deviceId, volumeKey = 'internal', fileId, queueIfOffline = false } = req.body || {};
+    if (!deviceId || !fileId) {
+      return res.status(400).json({ error: 'deviceId and fileId are required' });
+    }
+    const devicesCol = await col('devices');
+    const dev = await devicesCol.findOne({ id: String(deviceId), user_id: req.session.userId });
+    if (!dev) return res.status(404).json({ error: 'Device not found' });
+
+    const cacheCol = await col('file_metadata_cache');
+    const cached =
+      (await cacheCol.findOne({ id: `${deviceId}:${volumeKey}:${fileId}` })) ||
+      (await cacheCol.findOne({ device_id: String(deviceId), entry_id: String(fileId) }));
+    if (!cached) {
+      return res.status(404).json({ error: 'File metadata not found' });
+    }
+
+    const baseEnvelope = {
+      fileId: cached.entry_id,
+      volumeKey: cached.volume_key || volumeKey,
+      encryptionVersion: cached.encryption_version || 'e2ee-v3',
+      wrappedFek: cached.wrapped_fek || '',
+      keyVersion: Number(cached.key_version || 1),
+      vaultKeyVersion: Number(cached.vault_key_version || cached.key_version || 1),
+      keyWrapNonce: cached.key_wrap_nonce || '',
+      vaultId: cached.vault_id || '',
+      frameSize: Number(cached.frame_size || 0),
+      integrityHash: cached.integrity_hash || '',
+      streamHeader: cached.stream_header || '',
+      encryptedMeta: cached.encrypted_meta || '',
+      size: Number(cached.size || 0),
+      plainSize: Number(cached.plain_size || cached.size || 0),
+      pinnedImportant: Boolean(cached.pinned_important),
+    };
+
+    // Tier 1: Directly in Google Drive Pool (Important or LRU-cached)
+    if (cached.drive_account_id && cached.drive_file_id) {
+      const drivesCol = await col('google_drive_accounts');
+      const acc = await drivesCol.findOne({ id: cached.drive_account_id, user_id: req.session.userId });
+      if (acc && acc.enabled !== false) {
+        const ticket = await mintDriveDownloadTicket(acc, cached.drive_file_id);
+        await cacheCol.updateOne(
+          { id: cached.id },
+          { $set: { drive_last_accessed_at: new Date() } }
+        ).catch(() => {});
+        return res.json({
+          ...baseEnvelope,
+          mode: 'gdrive_direct',
+          provider: 'gdrive',
+          driveAccountId: ticket.accountId,
+          driveFileId: ticket.driveFileId,
+          downloadUrl: ticket.downloadUrl,
+          accessToken: ticket.accessToken,
+        });
+      }
+    }
+
+    // Tier 1B: Cached in Filebase (presigned direct download)
+    if (cached.filebase_object_key) {
+      const fb = (await getProviderInstanceForUser(req.session.userId, 'filebase')) || new FilebaseStorageProvider();
+      if (fb.isConfigured()) {
+        const downloadUrl = await fb.presignDownload({ objectKey: cached.filebase_object_key, expiresSec: 900 });
+        await cacheCol.updateOne({ id: cached.id }, { $set: { filebase_last_accessed_at: new Date() } }).catch(() => {});
+        return res.json({
+          ...baseEnvelope,
+          mode: 's3_direct',
+          provider: 'filebase',
+          downloadUrl,
+        });
+      }
+    }
+
+    // Optional instant video head+tail ticket in Drive while Agent prepares full stream
+    let headTicket = null;
+    if (cached.drive_account_id && cached.drive_head_id) {
+      const drivesCol = await col('google_drive_accounts');
+      const acc = await drivesCol.findOne({ id: cached.drive_account_id, user_id: req.session.userId });
+      if (acc && acc.enabled !== false) {
+        headTicket = await mintDriveDownloadTicket(acc, cached.drive_head_id).catch(() => null);
+      }
+    }
+
+    // Tier 2: File was evicted from Drive / only on Agent Phone -> Check Online Agent P2P & On-Demand Drive
+    const online = isDeviceConnected(String(deviceId));
+    if (online) {
+      const endpoints = getDeviceDirectEndpoints(String(deviceId));
+      const pool = await getUserDrivePoolStats(req.session.userId);
+      const canStageToDrive = pool.accounts.some((a) => a.enabled && a.status !== 'reauth_required');
+      return res.json({
+        ...baseEnvelope,
+        mode: 'agent_online',
+        tailscaleIp: endpoints.tailscaleIp,
+        directUrl: endpoints.directUrl,
+        webrtcCapable: true,
+        canStageToDrive,
+        headTicket,
+        fallbackDownloadUrl: `/api/transfers/download?deviceId=${encodeURIComponent(String(deviceId))}&volumeKey=${encodeURIComponent(cached.volume_key || volumeKey)}&fileId=${encodeURIComponent(cached.entry_id)}`,
+      });
+    }
+
+    // Agent offline & not cached in Drive
+    if (queueIfOffline) {
+      await cacheCol.updateOne({ id: cached.id }, { $set: { fetch_when_online: true } });
+    }
+    return res.status(200).json({
+      ...baseEnvelope,
+      mode: 'offline_unavail',
+      queuedForReconnect: Boolean(queueIfOffline),
+      headTicket,
+      message: 'Device is offline and this file was evicted from Google Drive cache.',
+    });
+  } catch (err) {
+    return res.status(err.status || 500).json({ error: err.message || 'Failed to resolve source' });
+  }
+});
+
+/**
+ * Triggers Agent to upload an evicted/phone-only E2EE file directly to Google Drive scratch/cache
+ * so Browser/Client downloads directly from googleapis.com (0 file bytes through Render).
+ * Supports Sliding-Window segmented push when fileSize > remaining Drive free headroom.
+ */
+router.post('/on-demand-stage', requireAuth, async (req, res) => {
+  try {
+    const {
+      deviceId,
+      volumeKey = 'internal',
+      fileId,
+      offset = 0,
+      length = 0,
+    } = req.body || {};
+    if (!deviceId || !fileId) {
+      return res.status(400).json({ error: 'deviceId and fileId are required' });
+    }
+    if (!isDeviceConnected(String(deviceId))) {
+      return res.status(503).json({ error: 'Agent phone is offline' });
+    }
+    const cacheCol = await col('file_metadata_cache');
+    const cached =
+      (await cacheCol.findOne({ id: `${deviceId}:${volumeKey}:${fileId}` })) ||
+      (await cacheCol.findOne({ user_id: req.session.userId, device_id: String(deviceId), entry_id: String(fileId) }));
+    if (!cached) return res.status(404).json({ error: 'File metadata not found' });
+
+    const totalSize = Number(cached.size || 0);
+    const segmentSize = Number(length || 0);
+    const neededBytes = segmentSize > 0 ? segmentSize : totalSize;
+
+    // Try fitting whole file first (LRU evicting oldest non-pinned files if needed)
+    let pick = await pickDriveAccountForWrite(req.session.userId, neededBytes, {
+      purpose: 'cache',
+      allowScratchZone: true,
+    });
+
+    // Sliding-Window Fallback for 1 Google Account: if whole file > free + scratch space, allocate 64 MiB window
+    let isSegmentedWindow = false;
+    let effectiveLength = segmentSize;
+    if (!pick.ok && segmentSize === 0 && totalSize > 64 * 1024 * 1024) {
+      const windowBytes = 64 * 1024 * 1024;
+      pick = await pickDriveAccountForWrite(req.session.userId, windowBytes, {
+        purpose: 'scratch',
+        allowScratchZone: true,
+      });
+      if (pick.ok) {
+        isSegmentedWindow = true;
+        effectiveLength = windowBytes;
+      }
+    }
+
+    if (!pick.ok) {
+      return res.status(507).json({ error: pick.reason });
+    }
+
+    const reqId = crypto.randomUUID();
+    const targetName = isSegmentedWindow
+      ? `${cached.entry_id}_seg_${Number(offset)}.part`
+      : `${cached.entry_id}.clde3`;
+    const session = await initiateDriveResumableUpload({
+      accountDoc: pick.account._doc,
+      fileName: targetName,
+      sizeBytes: effectiveLength > 0 ? effectiveLength : totalSize,
+      origin: String(req.headers.origin || ''),
+    });
+
+    const sent = sendDeviceNotification(String(deviceId), {
+      type: MSG.STAGE_TO_DRIVE_ON_DEMAND,
+      requestId: reqId,
+      volumeKey: cached.volume_key || volumeKey,
+      fileId: cached.entry_id,
+      relativePath: cached.relative_path || `.cloudora-vault/${cached.entry_id}.clde3`,
+      driveAccountId: session.accountId,
+      sessionUri: session.sessionUri,
+      accessToken: session.accessToken,
+      offset: Number(offset || 0),
+      length: effectiveLength,
+      isSegmentedWindow,
+    });
+    if (!sent) return res.status(503).json({ error: 'Failed to contact Agent socket' });
+
+    return res.status(202).json({
+      ok: true,
+      requestId: reqId,
+      driveAccountId: session.accountId,
+      isSegmentedWindow,
+      offset: Number(offset || 0),
+      length: effectiveLength,
+      totalSize,
+    });
+  } catch (err) {
+    return res.status(err.status || 500).json({ error: err.message || 'Failed to trigger on-demand Drive push' });
+  }
+});
+
+// Called by Agent after direct resumable upload to Google Drive finishes for on-demand/pin pull
+router.post('/on-demand-complete', requireAuthOrAgentDevice, async (req, res) => {
+  try {
+    const {
+      deviceId,
+      volumeKey = 'internal',
+      fileId,
+      requestId = '',
+      driveAccountId,
+      driveFileId,
+      size = 0,
+      isSegmentedWindow = false,
+      offset = 0,
+    } = req.body || {};
+
+    if (!deviceId || !fileId || !driveAccountId || !driveFileId) {
+      return res.status(400).json({ error: 'deviceId, fileId, driveAccountId, and driveFileId are required' });
+    }
+    const drivesCol = await col('google_drive_accounts');
+    const acc = await drivesCol.findOne({ id: String(driveAccountId), user_id: req.authUserId });
+    if (!acc) return res.status(404).json({ error: 'Google Drive account not found' });
+
+    const ticket = await mintDriveDownloadTicket(acc, driveFileId);
+
+    if (!isSegmentedWindow) {
+      const cacheCol = await col('file_metadata_cache');
+      await cacheCol.updateOne(
+        { id: `${deviceId}:${volumeKey}:${fileId}` },
+        {
+          $set: {
+            drive_account_id: String(driveAccountId),
+            drive_file_id: String(driveFileId),
+            drive_size: Number(size || 0),
+            drive_last_accessed_at: new Date(),
+            pin_pending_stage: false,
+            fetch_when_online: false,
+            storage_backend: 'hybrid',
+          },
+        }
+      );
+    }
+
+    broadcastToUser(req.authUserId, {
+      type: MSG.STAGE_TO_DRIVE_READY,
+      requestId,
+      deviceId: String(deviceId),
+      volumeKey: String(volumeKey),
+      fileId: String(fileId),
+      isSegmentedWindow: Boolean(isSegmentedWindow),
+      offset: Number(offset || 0),
+      driveAccountId: ticket.accountId,
+      driveFileId: ticket.driveFileId,
+      downloadUrl: ticket.downloadUrl,
+      accessToken: ticket.accessToken,
+    });
+
+    return res.json({ ok: true, downloadUrl: ticket.downloadUrl, driveFileId: ticket.driveFileId });
+  } catch (err) {
+    return res.status(err.status || 500).json({ error: err.message || 'Failed to finalize on-demand Drive upload' });
+  }
+});
+
+// Relay WebRTC SDP Offer / ICE Candidates between Browser/Client and Agent Phone (0 file bytes on Render)
+router.post('/p2p-signal', requireAuth, async (req, res) => {
+  try {
+    const { deviceId, type, transferId, sdp = null, candidate = null } = req.body || {};
+    if (!deviceId || ![MSG.P2P_OFFER, MSG.P2P_ICE_CANDIDATE].includes(type)) {
+      return res.status(400).json({ error: 'Valid deviceId and P2P signal type are required' });
+    }
+    const devicesCol = await col('devices');
+    const dev = await devicesCol.findOne({ id: String(deviceId), user_id: req.session.userId });
+    if (!dev) return res.status(404).json({ error: 'Device not found' });
+
+    const ok = sendDeviceNotification(String(deviceId), {
+      type,
+      transferId: String(transferId || ''),
+      ...(sdp ? { sdp } : {}),
+      ...(candidate ? { candidate } : {}),
+    });
+    if (!ok) return res.status(503).json({ error: 'Agent device is offline' });
+    return res.json({ ok: true });
+  } catch (err) {
+    return res.status(500).json({ error: err.message || 'P2P signaling relay failed' });
   }
 });
 

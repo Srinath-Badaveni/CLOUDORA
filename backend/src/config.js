@@ -81,6 +81,20 @@ export const config = {
   redis: {
     url: process.env.REDIS_URL || '',
   },
+  cloudCredSecret: process.env.CLOUD_CREDENTIALS_SECRET || '',
+  googleDrive: {
+    clientId: process.env.GOOGLE_CLIENT_ID || '',
+    clientSecret: process.env.GOOGLE_CLIENT_SECRET || '',
+    redirectUri: process.env.GOOGLE_REDIRECT_URI || '',
+    defaultLimitBytes: parseInt(
+      process.env.GOOGLE_DRIVE_LIMIT_BYTES || String(15 * 1024 * 1024 * 1024),
+      10
+    ),
+    defaultReservedScratchBytes: parseInt(
+      process.env.GOOGLE_DRIVE_SCRATCH_BYTES || String(Math.floor(1.5 * 1024 * 1024 * 1024)),
+      10
+    ),
+  },
 };
 
 if (config.isProd && !config.sessionSecret) {

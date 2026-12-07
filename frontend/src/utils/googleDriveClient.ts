@@ -1,0 +1,185 @@
+const DRIVE_CHUNK_SIZE = 4 * 1024 * 1024; // Exact multiple of 256 KiB required by Google Drive resumable API
+
+/**
+ * Uploads an encrypted payload directly from Browser -> Google Drive (0 bytes through Render)
+ * using 256 KiB-aligned resumable chunks.
+ */
+export async function uploadToDriveResumable(
+  sessionUri: string,
+  payload: Blob | Uint8Array,
+  onProgress?: (uploadedBytes: number, totalBytes: number) => void
+): Promise<{ id: string; size?: string }> {
+  const bytes =
+    payload instanceof Uint8Array
+      ? payload
+      : new Uint8Array(await payload.arrayBuffer());
+  const total = bytes.byteLength;
+
+  if (total === 0) {
+    const resp = await fetch(sessionUri, {
+      method: 'PUT',
+      headers: {
+        'Content-Type': 'application/octet-stream',
+        'Content-Length': '0',
+      },
+      body: new Uint8Array(0),
+    });
+    if (!resp.ok) throw new Error(`Google Drive empty upload failed (${resp.status})`);
+    return await resp.json();
+  }
+
+  let offset = 0;
+  while (offset < total) {
+    const end = Math.min(total, offset + DRIVE_CHUNK_SIZE);
+    const slice = bytes.slice(offset, end);
+    const resp = await fetch(sessionUri, {
+      method: 'PUT',
+      headers: {
+        'Content-Type': 'application/octet-stream',
+        'Content-Range': `bytes ${offset}-${end - 1}/${total}`,
+      },
+      body: slice,
+    });
+
+    if (resp.status === 308) {
+      offset = end;
+      onProgress?.(offset, total);
+      continue;
+    }
+    if (resp.ok || resp.status === 200 || resp.status === 201) {
+      onProgress?.(total, total);
+      return await resp.json();
+    }
+    const errText = await resp.text().catch(() => '');
+    throw new Error(`Google Drive upload failed (${resp.status}): ${errText.slice(0, 180)}`);
+  }
+
+  throw new Error('Google Drive upload ended without confirmation');
+}
+
+/**
+ * Fetches encrypted bytes (or a packed byte-range slice) directly from Google Drive.
+ */
+export async function downloadFromDriveDirect(
+  downloadUrl: string,
+  accessToken: string,
+  byteOffset = 0,
+  byteLength = 0
+): Promise<Uint8Array> {
+  const headers: Record<string, string> = {
+    Authorization: `Bearer ${accessToken}`,
+  };
+  if (byteLength > 0) {
+    headers.Range = `bytes=${byteOffset}-${byteOffset + byteLength - 1}`;
+  }
+  const resp = await fetch(downloadUrl, { method: 'GET', headers });
+  if (!resp.ok && resp.status !== 206) {
+    throw new Error(`Google Drive direct fetch failed (${resp.status})`);
+  }
+  return new Uint8Array(await resp.arrayBuffer());
+}
+
+/**
+ * Triggers On-Demand Agent -> Google Drive push when a file is evicted from Drive and WebRTC/direct fails,
+ * resolving as soon as STAGE_TO_DRIVE_READY arrives or polling returns download credentials.
+ */
+export async function triggerOnDemandDrivePull(
+  deviceId: string,
+  volumeKey: string,
+  fileId: string,
+  offset = 0,
+  length = 0
+): Promise<{
+  downloadUrl: string;
+  accessToken: string;
+  driveFileId: string;
+  isSegmentedWindow: boolean;
+}> {
+  const initResp = await fetch('/api/transfers/on-demand-stage', {
+    method: 'POST',
+    credentials: 'include',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ deviceId, volumeKey, fileId, offset, length }),
+  });
+  if (!initResp.ok) {
+    const err = await initResp.json().catch(() => ({}));
+    throw new Error(err.error || `On-demand Drive pull failed (${initResp.status})`);
+  }
+  const initJson = await initResp.json();
+  const targetRequestId = String(initJson.requestId || '');
+
+  // Wait up to 45s for the WebSocket STAGE_TO_DRIVE_READY event, with resolve-source fallback polling
+  return await new Promise((resolve, reject) => {
+    let settled = false;
+    const proto = window.location.protocol === 'https:' ? 'wss:' : 'ws:';
+    const ws = new WebSocket(`${proto}//${window.location.host}/ws/client`);
+
+    const cleanup = () => {
+      try {
+        ws.close();
+      } catch {
+        // ignore
+      }
+      window.clearTimeout(timer);
+      window.clearInterval(pollTimer);
+    };
+
+    const timer = window.setTimeout(() => {
+      if (!settled) {
+        settled = true;
+        cleanup();
+        reject(new Error('Timed out waiting for Agent on-demand Drive upload'));
+      }
+    }, 45_000);
+
+    const pollTimer = window.setInterval(async () => {
+      if (settled) return;
+      try {
+        const res = await fetch('/api/transfers/resolve-source', {
+          method: 'POST',
+          credentials: 'include',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ deviceId, volumeKey, fileId }),
+        });
+        if (res.ok) {
+          const data = await res.json();
+          if (data.mode === 'gdrive_direct' && data.downloadUrl && data.accessToken) {
+            settled = true;
+            cleanup();
+            resolve({
+              downloadUrl: data.downloadUrl,
+              accessToken: data.accessToken,
+              driveFileId: data.driveFileId,
+              isSegmentedWindow: false,
+            });
+          }
+        }
+      } catch {
+        // ignore poll error
+      }
+    }, 3000);
+
+    ws.onmessage = (evt) => {
+      if (settled) return;
+      try {
+        const msg = JSON.parse(String(evt.data || '{}'));
+        if (
+          msg.type === 'STAGE_TO_DRIVE_READY' &&
+          msg.fileId === fileId &&
+          (!targetRequestId || !msg.requestId || msg.requestId === targetRequestId)
+        ) {
+          settled = true;
+          cleanup();
+          resolve({
+            downloadUrl: msg.downloadUrl,
+            accessToken: msg.accessToken,
+            driveFileId: msg.driveFileId,
+            isSegmentedWindow: Boolean(msg.isSegmentedWindow),
+          });
+        }
+      } catch {
+        // ignore parse
+      }
+    };
+  });
+}

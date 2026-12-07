@@ -1,10 +1,12 @@
 import React, { useEffect, useState } from 'react';
 import {
-  Archive, Download, Eye, File, FileText, Image as ImageIcon,
-  MoreHorizontal, Move, Music, Pencil, Play, Share2, Trash2, Video,
+  Archive, Cloud, Download, Eye, File, FileText, Image as ImageIcon,
+  MoreHorizontal, Move, Music, Pencil, Play, Share2, ShieldCheck, Trash2, Video,
 } from 'lucide-react';
 import { Lock } from 'lucide-react';
 import { formatBytes } from '../api/client';
+import { downloadFromDriveDirect } from '../utils/googleDriveClient';
+import { getCachedThumbnail, putCachedThumbnail } from '../utils/localMediaCache';
 import {
   createDecryptStream,
   decryptThumbnail,
@@ -134,18 +136,36 @@ export const FileCard: React.FC<FileCardProps> = React.memo(
       }
 
       setImgStage('thumb');
-      const qs = new URLSearchParams({
-        deviceId,
-        volumeKey: entry.volumeKey,
-        entryId: entry.entryId,
-      });
-      fetch(`/api/files/thumbnail?${qs.toString()}`, { credentials: 'include' })
-        .then(async (r) => {
+      const thumbCacheKey = `${deviceId}:${entry.volumeKey}:${entry.entryId}:${entry.modifiedAt || ''}`;
+      getCachedThumbnail(thumbCacheKey)
+        .then(async (cachedBlob) => {
+          if (cachedBlob) {
+            createdUrl = URL.createObjectURL(cachedBlob);
+            if (!cancelled) setThumbObjUrl(createdUrl);
+            return;
+          }
+          const qs = new URLSearchParams({
+            deviceId,
+            volumeKey: entry.volumeKey,
+            entryId: entry.entryId!,
+          });
+          const r = await fetch(`/api/files/thumbnail?${qs.toString()}`, { credentials: 'include' });
           if (r.ok) {
             const d = await r.json();
-            if (!d.encryptedThumb) throw new Error('empty');
-            const bytes = await decryptThumbnail(vrk, d.encryptedThumb, entry.entryId!);
+            let encryptedThumbStr = d.encryptedThumb || '';
+            if (d.provider === 'gdrive' && d.downloadUrl && d.accessToken) {
+              const rawBytes = await downloadFromDriveDirect(
+                d.downloadUrl,
+                d.accessToken,
+                Number(d.byteOffset || 0),
+                Number(d.byteLength || 0)
+              );
+              encryptedThumbStr = new TextDecoder().decode(rawBytes);
+            }
+            if (!encryptedThumbStr) throw new Error('empty');
+            const bytes = await decryptThumbnail(vrk, encryptedThumbStr, entry.entryId!);
             const blob = new Blob([new Uint8Array(bytes)], { type: 'image/jpeg' });
+            await putCachedThumbnail(thumbCacheKey, blob);
             createdUrl = URL.createObjectURL(blob);
             if (!cancelled) setThumbObjUrl(createdUrl);
             return;
@@ -221,6 +241,7 @@ export const FileCard: React.FC<FileCardProps> = React.memo(
             bmp.close();
             const thumbBlob = await new Promise<Blob | null>((res) => canvas.toBlob(res, 'image/jpeg', 0.72));
             if (!thumbBlob) throw new Error('no blob');
+            await putCachedThumbnail(thumbCacheKey, thumbBlob);
             createdUrl = URL.createObjectURL(thumbBlob);
             if (!cancelled) setThumbObjUrl(createdUrl);
 
@@ -368,7 +389,31 @@ export const FileCard: React.FC<FileCardProps> = React.memo(
             </>
           )}
 
-          {isOnline && (
+          {(entry.pinnedImportant || entry.inDrive) && !entry.isDir && (
+            <span
+              title={entry.pinnedImportant ? 'Pinned Important (Protected in Google Drive)' : 'Cached in Google Drive'}
+              style={{
+                position: 'absolute',
+                top: 10,
+                left: 10,
+                zIndex: 5,
+                background: entry.pinnedImportant ? 'rgba(16, 185, 129, 0.88)' : 'rgba(59, 130, 246, 0.85)',
+                color: '#fff',
+                borderRadius: 6,
+                padding: '3px 6px',
+                fontSize: '10px',
+                fontWeight: 700,
+                display: 'inline-flex',
+                alignItems: 'center',
+                gap: 4,
+              }}
+            >
+              {entry.pinnedImportant ? <ShieldCheck size={11} /> : <Cloud size={11} />}
+              <span>{entry.pinnedImportant ? 'Important' : 'Drive'}</span>
+            </span>
+          )}
+
+          {(isOnline || entry.available) && (
             <div
               className="c-file-card__hover-actions"
               onClick={(ev) => ev.stopPropagation()}
@@ -457,7 +502,31 @@ export const FileCard: React.FC<FileCardProps> = React.memo(
             </div>
           </div>
 
-          {isOnline && (
+          {(entry.pinnedImportant || entry.inDrive) && !entry.isDir && (
+            <span
+              title={entry.pinnedImportant ? 'Pinned Important (Protected in Google Drive)' : 'Cached in Google Drive'}
+              style={{
+                position: 'absolute',
+                top: 10,
+                left: 10,
+                zIndex: 5,
+                background: entry.pinnedImportant ? 'rgba(16, 185, 129, 0.88)' : 'rgba(59, 130, 246, 0.85)',
+                color: '#fff',
+                borderRadius: 6,
+                padding: '3px 6px',
+                fontSize: '10px',
+                fontWeight: 700,
+                display: 'inline-flex',
+                alignItems: 'center',
+                gap: 4,
+              }}
+            >
+              {entry.pinnedImportant ? <ShieldCheck size={11} /> : <Cloud size={11} />}
+              <span>{entry.pinnedImportant ? 'Important' : 'Drive'}</span>
+            </span>
+          )}
+
+          {(isOnline || entry.available) && (
             <button
               type="button"
               aria-label={`Actions for ${entry.name}`}

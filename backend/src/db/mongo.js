@@ -145,6 +145,46 @@ function createInMemoryDb() {
           }
           return { deletedCount: deleted };
         },
+        bulkWrite: async (ops = []) => {
+          let upsertedCount = 0;
+          let modifiedCount = 0;
+          let insertedCount = 0;
+          let deletedCount = 0;
+          for (const op of ops) {
+            if (op.updateOne) {
+              const { filter, update, upsert } = op.updateOne;
+              const idx = arr.findIndex((d) => matchComplex(d, filter));
+              if (idx === -1) {
+                if (upsert) {
+                  const created = { ...(update.$setOnInsert || {}), ...(update.$set || {}) };
+                  arr.push(structuredClone(created));
+                  upsertedCount++;
+                }
+              } else {
+                if (update.$set) Object.assign(arr[idx], structuredClone(update.$set));
+                if (update.$inc) {
+                  for (const [k, delta] of Object.entries(update.$inc)) {
+                    arr[idx][k] = Number(arr[idx][k] || 0) + Number(delta || 0);
+                  }
+                }
+                if (update.$unset) {
+                  for (const k of Object.keys(update.$unset)) delete arr[idx][k];
+                }
+                modifiedCount++;
+              }
+            } else if (op.insertOne) {
+              arr.push(structuredClone(op.insertOne.document));
+              insertedCount++;
+            } else if (op.deleteOne) {
+              const idx = arr.findIndex((d) => matchComplex(d, op.deleteOne.filter));
+              if (idx !== -1) {
+                arr.splice(idx, 1);
+                deletedCount++;
+              }
+            }
+          }
+          return { upsertedCount, modifiedCount, insertedCount, deletedCount };
+        },
       };
     },
   };
@@ -201,6 +241,14 @@ export async function initSchema() {
 
   await db.collection('file_metadata_cache').createIndex({ id: 1 }, { unique: true });
   await db.collection('file_metadata_cache').createIndex({ device_id: 1, volume_key: 1, parent_path: 1 });
+  await db.collection('file_metadata_cache').createIndex({ user_id: 1, drive_account_id: 1, drive_last_accessed_at: 1 });
+  await db.collection('file_metadata_cache').createIndex({ user_id: 1, pinned_important: 1 });
+  await db.collection('file_metadata_cache').createIndex({ user_id: 1, on_agent: 1 });
+
+  await db.collection('google_drive_accounts').createIndex({ id: 1 }, { unique: true });
+  await db.collection('google_drive_accounts').createIndex({ user_id: 1 });
+  await db.collection('cloud_provider_configs').createIndex({ id: 1 }, { unique: true });
+  await db.collection('cloud_provider_configs').createIndex({ user_id: 1, provider: 1 }, { unique: true });
 
   await db.collection('transfers').createIndex({ id: 1 }, { unique: true });
   await db.collection('transfers').createIndex({ user_id: 1, created_at: -1 });

@@ -4,6 +4,11 @@ import { col } from "../db/mongo.js";
 import { requireAuth, requireAuthOrAgentDevice } from "../middleware/auth.js";
 import { deleteB2Object } from "../services/b2Storage.js";
 import { FilebaseStorageProvider } from "../services/storage/FilebaseStorageProvider.js";
+import {
+  initiateDriveResumableUpload,
+  mintDriveDownloadTicket,
+  pickDriveAccountForWrite,
+} from "../services/storage/GoogleDrivePoolProvider.js";
 import { logAudit } from "../utils/audit.js";
 import { isDeviceConnected, sendDeviceRpc } from "../ws/agentHub.js";
 import { broadcastToUser } from "../ws/clientHub.js";
@@ -59,6 +64,13 @@ function mapCacheRowToDto(r, online) {
     integrityHash: r.integrity_hash || null,
     streamHeader: r.stream_header || null,
     encryptedMeta: r.encrypted_meta || null,
+    pinnedImportant: Boolean(r.pinned_important),
+    onAgent: r.on_agent !== undefined ? Boolean(r.on_agent) : r.storage_backend !== "staged",
+    inDrive: Boolean(r.drive_file_id),
+    driveFileId: r.drive_file_id || null,
+    driveAccountId: r.drive_account_id || null,
+    driveHeadId: r.drive_head_id || null,
+    thumbInDrive: Boolean(r.drive_thumb_id || r.thumb_pack_drive_id),
     // Legacy read-only fallback fields (never populated for e2ee-v1 entries)
     name: r.encryption_version === "e2ee-v1" ? undefined : r.name,
     relativePath: r.encryption_version === "e2ee-v1" ? undefined : r.relative_path,
@@ -68,7 +80,7 @@ function mapCacheRowToDto(r, online) {
       r.storage_backend === "staged" ||
       r.storage_backend === "b2" ||
       r.storage_backend === "hybrid" ||
-      Boolean(r.filebase_object_key || r.b2_head_key),
+      Boolean(r.drive_file_id || r.drive_head_id || r.filebase_object_key || r.b2_head_key),
   };
 }
 
@@ -84,6 +96,7 @@ router.get("/list", requireAuth, async (req, res) => {
       page = "1",
       pageSize = "200",
       forceRefresh = "false",
+      sinceCatalogVersion = "",
     } = req.query;
 
     if (!deviceId || !["internal", "microsd"].includes(String(volumeKey))) {
@@ -98,6 +111,15 @@ router.get("/list", requireAuth, async (req, res) => {
     const pageNum = Math.max(1, Number(page) || 1);
     const limitNum = Math.min(500, Math.max(1, Number(pageSize) || 200));
     const catalogVersion = Number(dev.catalog_version || 1);
+    if (sinceCatalogVersion && Number(sinceCatalogVersion) === catalogVersion) {
+      return res.json({
+        unchanged: true,
+        catalogVersion,
+        stale: !online,
+        deviceOnline: online,
+        entries: [],
+      });
+    }
     const etag = `W/"${deviceId}:${volumeKey}:${parentId}:${legacyPath}:${isRecursive}:${pageNum}:${limitNum}:${catalogVersion}"`;
 
     if (String(forceRefresh) !== "true" && req.headers["if-none-match"] === etag) {
@@ -130,6 +152,7 @@ router.get("/list", requireAuth, async (req, res) => {
       stale: !online,
       fromCache: true,
       deviceOnline: online,
+      catalogVersion,
       volumeKey: String(volumeKey),
       parentId: String(parentId),
       recursive: isRecursive,
@@ -143,17 +166,151 @@ router.get("/list", requireAuth, async (req, res) => {
   }
 });
 
-// Upload encrypted thumbnail (opaque ciphertext; backend never receives plaintext image)
-router.post("/thumbnail", requireAuthOrAgentDevice, async (req, res) => {
+// Mint direct Google Drive upload session for encrypted thumbnails or thumbnail packs (keeps MongoDB zero-blob)
+router.post("/thumbnail/ticket", requireAuthOrAgentDevice, async (req, res) => {
   try {
-    const { deviceId, volumeKey = "internal", entryId, encryptedThumb } = req.body || {};
-    if (!deviceId || !entryId || !encryptedThumb) {
-      return res.status(400).json({ error: "deviceId, entryId, and encryptedThumb are required" });
+    const {
+      deviceId,
+      volumeKey = "internal",
+      fileName = `thumb_pack_${Date.now()}.cldt`,
+      encryptedSize = 256 * 1024,
+    } = req.body || {};
+    if (!deviceId) {
+      return res.status(400).json({ error: "deviceId is required" });
     }
     if (req.authDeviceId && req.authDeviceId !== String(deviceId)) {
       return res.status(403).json({ error: "Device mismatch" });
     }
     await assertDeviceOwnership(String(deviceId), req.authUserId);
+
+    const pick = await pickDriveAccountForWrite(req.authUserId, Number(encryptedSize || 256 * 1024), {
+      purpose: "scratch",
+      allowScratchZone: true,
+    });
+    if (!pick.ok) {
+      return res.json({ provider: "mongo", reason: pick.reason || "No Google Drive connected" });
+    }
+
+    const session = await initiateDriveResumableUpload({
+      accountDoc: pick.account._doc,
+      fileName: String(fileName),
+      sizeBytes: Number(encryptedSize || 0),
+      mimeType: "application/octet-stream",
+      origin: String(req.headers.origin || ""),
+    });
+    return res.status(201).json({
+      provider: "gdrive",
+      volumeKey: String(volumeKey),
+      accountId: session.accountId,
+      driveFileId: session.driveFileId,
+      sessionUri: session.sessionUri,
+      accessToken: session.accessToken,
+      folderId: session.folderId,
+    });
+  } catch (err) {
+    return res.status(err.status || 500).json({ error: err.message || "Failed to mint thumbnail upload ticket" });
+  }
+});
+
+// Upload encrypted thumbnail pointer (Google Drive) OR fallback ciphertext (Mongo when Drive unconfigured)
+router.post("/thumbnail", requireAuthOrAgentDevice, async (req, res) => {
+  try {
+    const {
+      deviceId,
+      volumeKey = "internal",
+      entryId = "",
+      encryptedThumb = "",
+      driveAccountId = "",
+      driveThumbId = "",
+      thumbPackDriveId = "",
+      thumbOffset = 0,
+      thumbLength = 0,
+      packSize = 0,
+      packItems = null,
+    } = req.body || {};
+    if (!deviceId) {
+      return res.status(400).json({ error: "deviceId is required" });
+    }
+    if (req.authDeviceId && req.authDeviceId !== String(deviceId)) {
+      return res.status(403).json({ error: "Device mismatch" });
+    }
+    await assertDeviceOwnership(String(deviceId), req.authUserId);
+
+    // 1. Packed Google Drive thumbnail sprite commit (100k-file scale; 0 blob bytes in MongoDB)
+    if (Array.isArray(packItems) && driveAccountId && thumbPackDriveId) {
+      const cacheCol = await col("file_metadata_cache");
+      const now = new Date();
+      const ops = [];
+      for (const item of packItems.slice(0, 1000)) {
+        const eid = String(item?.entryId || "").trim();
+        if (!eid) continue;
+        ops.push({
+          updateOne: {
+            filter: { id: `${deviceId}:${volumeKey}:${eid}` },
+            update: {
+              $set: {
+                drive_thumb_account_id: String(driveAccountId),
+                thumb_pack_drive_id: String(thumbPackDriveId),
+                thumb_offset: Number(item.offset || 0),
+                thumb_length: Number(item.length || 0),
+                thumb_updated_at: now,
+              },
+            },
+          },
+        });
+      }
+      if (ops.length > 0) {
+        await cacheCol.bulkWrite(ops, { ordered: false });
+      }
+      if (Number(packSize) > 0) {
+        await cacheCol.updateOne(
+          { id: `${deviceId}:${volumeKey}:__thumbpack:${thumbPackDriveId}` },
+          {
+            $set: {
+              id: `${deviceId}:${volumeKey}:__thumbpack:${thumbPackDriveId}`,
+              user_id: req.authUserId,
+              device_id: String(deviceId),
+              volume_key: String(volumeKey),
+              entry_id: `__thumbpack:${thumbPackDriveId}`,
+              parent_id: "__system",
+              is_dir: false,
+              is_thumb_pack: true,
+              drive_account_id: String(driveAccountId),
+              drive_file_id: String(thumbPackDriveId),
+              drive_size: Number(packSize),
+              pinned_important: true,
+              cached_at: now,
+            },
+          },
+          { upsert: true }
+        );
+      }
+      return res.status(201).json({ ok: true, provider: "gdrive", count: ops.length });
+    }
+
+    // 2. Single Drive thumbnail pointer
+    if (entryId && driveAccountId && (driveThumbId || thumbPackDriveId)) {
+      const cacheCol = await col("file_metadata_cache");
+      await cacheCol.updateOne(
+        { id: `${deviceId}:${volumeKey}:${entryId}` },
+        {
+          $set: {
+            drive_thumb_account_id: String(driveAccountId),
+            ...(driveThumbId ? { drive_thumb_id: String(driveThumbId) } : {}),
+            ...(thumbPackDriveId ? { thumb_pack_drive_id: String(thumbPackDriveId) } : {}),
+            thumb_offset: Number(thumbOffset || 0),
+            thumb_length: Number(thumbLength || 0),
+            thumb_updated_at: new Date(),
+          },
+        }
+      );
+      return res.status(201).json({ ok: true, provider: "gdrive" });
+    }
+
+    // 3. Fallback Mongo storage when Google Drive isn't linked
+    if (!entryId || !encryptedThumb) {
+      return res.status(400).json({ error: "entryId and encryptedThumb (or Drive thumbnail coordinates) are required" });
+    }
     const cacheKey = `${deviceId}:${volumeKey}:${entryId}`;
     putThumbCache(cacheKey, String(encryptedThumb));
 
@@ -173,7 +330,7 @@ router.post("/thumbnail", requireAuthOrAgentDevice, async (req, res) => {
       },
       { upsert: true }
     );
-    return res.status(201).json({ ok: true });
+    return res.status(201).json({ ok: true, provider: "mongo" });
   } catch (err) {
     return res.status(err.status || 500).json({ error: err.message || "Failed to store encrypted thumbnail" });
   }
@@ -232,6 +389,29 @@ router.get("/thumbnail", requireAuth, async (req, res) => {
     }
 
     const cacheKey = `${deviceId}:${volumeKey}:${entryId}`;
+
+    // Prefer direct Google Drive thumbnail (0 MB MongoDB + 0 MB Render transfer)
+    const cacheCol = await col("file_metadata_cache");
+    const entryDoc = await cacheCol.findOne({ id: cacheKey });
+    const driveAccId = entryDoc?.drive_thumb_account_id || entryDoc?.drive_account_id;
+    const driveThumbFileId = entryDoc?.thumb_pack_drive_id || entryDoc?.drive_thumb_id;
+    if (driveAccId && driveThumbFileId) {
+      const drivesCol = await col("google_drive_accounts");
+      const acc = await drivesCol.findOne({ id: driveAccId, user_id: req.session.userId });
+      if (acc && acc.enabled !== false) {
+        const ticket = await mintDriveDownloadTicket(acc, driveThumbFileId);
+        return res.json({
+          provider: "gdrive",
+          driveFileId: ticket.driveFileId,
+          downloadUrl: ticket.downloadUrl,
+          accessToken: ticket.accessToken,
+          byteOffset: Number(entryDoc?.thumb_offset || 0),
+          byteLength: Number(entryDoc?.thumb_length || 0),
+          encryptionVersion: "e2ee-v2",
+        });
+      }
+    }
+
     const cached = thumbCache.get(cacheKey);
     if (typeof cached === "string") {
       res.set("Cache-Control", "private, max-age=86400");
@@ -338,9 +518,9 @@ router.post("/e2ee/batch", requireAuthOrAgentDevice, async (req, res) => {
 
     const now = new Date();
     const cacheCol = await col("file_metadata_cache");
-    let registered = 0;
+    const ops = [];
 
-    for (const item of items.slice(0, 200)) {
+    for (const item of items.slice(0, 1000)) {
       const entryId = String(item?.entryId || "").trim();
       const parentId = String(item?.parentId || "root").trim() || "root";
       const encryptedMeta = String(item?.encryptedMeta || "").trim();
@@ -352,27 +532,28 @@ router.post("/e2ee/batch", requireAuthOrAgentDevice, async (req, res) => {
       const safeMod = Number.isNaN(modDate.getTime()) ? now : modDate;
 
       if (isDir) {
-        await cacheCol.updateOne(
-          { id },
-          {
-            $set: {
-              id,
-              user_id: req.authUserId,
-              device_id: String(deviceId),
-              volume_key: String(volumeKey),
-              entry_id: entryId,
-              parent_id: parentId,
-              is_dir: true,
-              size: 0,
-              modified_at: safeMod,
-              encryption_version: "e2ee-v2",
-              encrypted_meta: encryptedMeta,
-              cached_at: now,
+        ops.push({
+          updateOne: {
+            filter: { id },
+            update: {
+              $set: {
+                id,
+                user_id: req.authUserId,
+                device_id: String(deviceId),
+                volume_key: String(volumeKey),
+                entry_id: entryId,
+                parent_id: parentId,
+                is_dir: true,
+                size: 0,
+                modified_at: safeMod,
+                encryption_version: "e2ee-v2",
+                encrypted_meta: encryptedMeta,
+                cached_at: now,
+              },
             },
+            upsert: true,
           },
-          { upsert: true }
-        );
-        registered += 1;
+        });
         continue;
       }
 
@@ -384,43 +565,66 @@ router.post("/e2ee/batch", requireAuthOrAgentDevice, async (req, res) => {
         return res.status(400).json({ error: "All Agent E2EE file paths must reside inside .cloudora-vault/" });
       }
 
-      await cacheCol.updateOne(
-        { id },
-        {
-          $set: {
-            id,
-            user_id: req.authUserId,
-            device_id: String(deviceId),
-            volume_key: String(volumeKey),
-            entry_id: entryId,
-            parent_id: parentId,
-            relative_path: relPath,
-            storage_backend: "agent",
-            is_dir: false,
-            size: Number(item?.size || 0),
-            plain_size: Number(item?.plainSize || item?.size || 0),
-            chunk_size: Number(item?.chunkSize || 4 * 1024 * 1024),
-            modified_at: safeMod,
-            encryption_version: encVer,
-            key_version: Number(item?.keyVersion || 1),
-            vault_key_version: Number(item?.vaultKeyVersion || item?.keyVersion || 1),
-            wrapped_fek: wrappedFek,
-            ...(item?.keyWrapNonce ? { key_wrap_nonce: String(item.keyWrapNonce) } : {}),
-            ...(item?.vaultId ? { vault_id: String(item.vaultId) } : {}),
-            ...(item?.frameSize ? { frame_size: Number(item.frameSize) } : {}),
-            ...(item?.integrityHash ? { integrity_hash: String(item.integrityHash) } : {}),
-            stream_header: String(item?.streamHeader || ""),
-            encrypted_meta: encryptedMeta,
-            cached_at: now,
+      ops.push({
+        updateOne: {
+          filter: { id },
+          update: {
+            $set: {
+              id,
+              user_id: req.authUserId,
+              device_id: String(deviceId),
+              volume_key: String(volumeKey),
+              entry_id: entryId,
+              parent_id: parentId,
+              relative_path: relPath,
+              storage_backend: item?.driveFileId ? "hybrid" : "agent",
+              on_agent: item?.onAgent !== undefined ? Boolean(item.onAgent) : true,
+              is_dir: false,
+              size: Number(item?.size || 0),
+              plain_size: Number(item?.plainSize || item?.size || 0),
+              chunk_size: Number(item?.chunkSize || 4 * 1024 * 1024),
+              modified_at: safeMod,
+              encryption_version: encVer,
+              key_version: Number(item?.keyVersion || 1),
+              vault_key_version: Number(item?.vaultKeyVersion || item?.keyVersion || 1),
+              wrapped_fek: wrappedFek,
+              ...(item?.keyWrapNonce ? { key_wrap_nonce: String(item.keyWrapNonce) } : {}),
+              ...(item?.vaultId ? { vault_id: String(item.vaultId) } : {}),
+              ...(item?.frameSize ? { frame_size: Number(item.frameSize) } : {}),
+              ...(item?.integrityHash ? { integrity_hash: String(item.integrityHash) } : {}),
+              ...(item?.pinnedImportant ? { pinned_important: true } : {}),
+              ...(item?.driveAccountId ? { drive_account_id: String(item.driveAccountId) } : {}),
+              ...(item?.driveFileId
+                ? {
+                    drive_file_id: String(item.driveFileId),
+                    drive_size: Number(item?.size || 0),
+                    drive_last_accessed_at: now,
+                  }
+                : {}),
+              ...(item?.driveHeadId ? { drive_head_id: String(item.driveHeadId) } : {}),
+              ...(item?.thumbPackDriveId
+                ? {
+                    drive_thumb_account_id: String(item?.driveAccountId || ""),
+                    thumb_pack_drive_id: String(item.thumbPackDriveId),
+                    thumb_offset: Number(item?.thumbOffset || 0),
+                    thumb_length: Number(item?.thumbLength || 0),
+                  }
+                : {}),
+              ...(item?.packId ? { pack_id: String(item.packId) } : {}),
+              stream_header: String(item?.streamHeader || ""),
+              encrypted_meta: encryptedMeta,
+              cached_at: now,
+            },
+            $unset: { name: "", parent_path: "", mime_category: "" },
           },
-          $unset: { name: "", parent_path: "", mime_category: "" },
+          upsert: true,
         },
-        { upsert: true }
-      );
-      registered += 1;
+      });
     }
 
+    const registered = ops.length;
     if (registered > 0) {
+      await cacheCol.bulkWrite(ops, { ordered: false });
       const devicesCol = await col("devices");
       await devicesCol.updateOne({ id: String(deviceId) }, { $inc: { catalog_version: 1 } });
       broadcastToUser(req.authUserId, {
@@ -433,6 +637,70 @@ router.post("/e2ee/batch", requireAuthOrAgentDevice, async (req, res) => {
     return res.status(201).json({ ok: true, registered });
   } catch (err) {
     return res.status(err.status || 500).json({ error: err.message || "Failed to register E2EE batch" });
+  }
+});
+
+// Mark/unmark a file as Important (protected from Google Drive LRU eviction)
+router.patch("/:entryId/pin", requireAuth, async (req, res) => {
+  try {
+    const entryId = String(req.params.entryId || "").trim();
+    const { deviceId, volumeKey = "internal", pinnedImportant = true } = req.body || {};
+    if (!deviceId || !entryId) {
+      return res.status(400).json({ error: "deviceId and entryId are required" });
+    }
+    await assertDeviceOwnership(String(deviceId), req.session.userId);
+    const cacheCol = await col("file_metadata_cache");
+    const id = `${deviceId}:${volumeKey}:${entryId}`;
+    const doc = await cacheCol.findOne({ id });
+    if (!doc) {
+      return res.status(404).json({ error: "File not found" });
+    }
+
+    const wantPinned = Boolean(pinnedImportant);
+    let driveStageSession = null;
+    if (wantPinned && !doc.drive_file_id) {
+      const pick = await pickDriveAccountForWrite(req.session.userId, Number(doc.size || 0), {
+        purpose: "important",
+      });
+      if (pick.ok && isDeviceConnected(String(deviceId))) {
+        const session = await initiateDriveResumableUpload({
+          accountDoc: pick.account._doc,
+          fileName: `${entryId}.clde3`,
+          sizeBytes: Number(doc.size || 0),
+        });
+        driveStageSession = {
+          accountId: session.accountId,
+          sessionUri: session.sessionUri,
+          accessToken: session.accessToken,
+          driveFileId: session.driveFileId,
+        };
+      }
+    }
+
+    await cacheCol.updateOne(
+      { id },
+      {
+        $set: {
+          pinned_important: wantPinned,
+          ...(wantPinned && !doc.drive_file_id ? { pin_pending_stage: true } : { pin_pending_stage: false }),
+          ...(doc.drive_file_id ? { drive_last_accessed_at: new Date() } : {}),
+        },
+      }
+    );
+
+    const devicesCol = await col("devices");
+    await devicesCol.updateOne({ id: String(deviceId) }, { $inc: { catalog_version: 1 } });
+
+    return res.json({
+      ok: true,
+      entryId,
+      pinnedImportant: wantPinned,
+      inDrive: Boolean(doc.drive_file_id),
+      needsAgentSync: wantPinned && !doc.drive_file_id,
+      driveStageSession,
+    });
+  } catch (err) {
+    return res.status(err.status || 500).json({ error: err.message || "Failed to update Important pin status" });
   }
 });
 

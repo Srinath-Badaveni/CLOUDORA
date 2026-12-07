@@ -783,6 +783,142 @@ object CloudApiClient {
         encryptionVersion: String = "legacy",
     ): Result<ByteArray> {
         val base = serverUrl.trim().trimEnd('/')
+        if (encryptionVersion in setOf("e2ee-v1", "e2ee-v2", "e2ee-v3") && entryId.isNotBlank()) {
+            val resolvedPlan = runCatching {
+                val resReq = Request.Builder()
+                    .url("$base/api/transfers/resolve-source")
+                    .header("Cookie", cookie)
+                    .post(
+                        JSONObject().apply {
+                            put("deviceId", deviceId)
+                            put("volumeKey", volumeKey)
+                            put("fileId", entryId)
+                        }.toString().toRequestBody("application/json".toMediaType())
+                    )
+                    .build()
+                http.newCall(resReq).execute().use { r ->
+                    if (r.isSuccessful) JSONObject(r.body?.string() ?: "{}") else null
+                }
+            }.getOrNull()
+
+            val resolvedMode = resolvedPlan?.optString("mode", "").orEmpty()
+            var directDownloadUrl = ""
+            var directBearerToken = ""
+            if (resolvedMode == "gdrive_direct") {
+                directDownloadUrl = resolvedPlan?.optString("downloadUrl", "").orEmpty()
+                directBearerToken = resolvedPlan?.optString("accessToken", "").orEmpty()
+            } else if (resolvedMode == "agent_online" && resolvedPlan?.optBoolean("canStageToDrive", false) == true) {
+                val stageInitReq = Request.Builder()
+                    .url("$base/api/transfers/on-demand-stage")
+                    .header("Cookie", cookie)
+                    .post(
+                        JSONObject().apply {
+                            put("deviceId", deviceId)
+                            put("volumeKey", volumeKey)
+                            put("fileId", entryId)
+                        }.toString().toRequestBody("application/json".toMediaType())
+                    )
+                    .build()
+                val stagedTriggered = runCatching {
+                    http.newCall(stageInitReq).execute().use { it.isSuccessful }
+                }.getOrDefault(false)
+                if (stagedTriggered) {
+                    for (attempt in 0 until 15) {
+                        Thread.sleep(2000L)
+                        val pollReq = Request.Builder()
+                            .url("$base/api/transfers/resolve-source")
+                            .header("Cookie", cookie)
+                            .post(
+                                JSONObject().apply {
+                                    put("deviceId", deviceId)
+                                    put("volumeKey", volumeKey)
+                                    put("fileId", entryId)
+                                }.toString().toRequestBody("application/json".toMediaType())
+                            )
+                            .build()
+                        val pollJson = runCatching {
+                            http.newCall(pollReq).execute().use { r ->
+                                if (r.isSuccessful) JSONObject(r.body?.string() ?: "{}") else null
+                            }
+                        }.getOrNull()
+                        if (pollJson?.optString("mode") == "gdrive_direct") {
+                            directDownloadUrl = pollJson.optString("downloadUrl", "")
+                            directBearerToken = pollJson.optString("accessToken", "")
+                            break
+                        }
+                    }
+                }
+            }
+
+            if (directDownloadUrl.isNotBlank() && directBearerToken.isNotBlank() && resolvedPlan != null) {
+                return runCatching {
+                    val dReq = Request.Builder()
+                        .url(directDownloadUrl)
+                        .header("Authorization", "Bearer $directBearerToken")
+                        .get()
+                        .build()
+                    streamHttp.newCall(dReq).execute().use { resp ->
+                        if (!resp.isSuccessful) throw IllegalStateException("Google Drive download failed (${resp.code})")
+                        val body = resp.body ?: throw IllegalStateException("Empty Google Drive body")
+                        val encVer = resolvedPlan.optString("encryptionVersion", encryptionVersion)
+                        val wFek = resolvedPlan.optString("wrappedFek", "")
+                        val kVer = resolvedPlan.optInt("keyVersion", 1)
+                        val vkVer = resolvedPlan.optInt("vaultKeyVersion", kVer)
+                        val vId = resolvedPlan.optString("vaultId", "")
+                        val wrapNonce = resolvedPlan.optString("keyWrapNonce", "")
+                        val sHdr = resolvedPlan.optString("streamHeader", "")
+                        val fek = com.cloudora.client.crypto.E2eeCrypto.resolveEntryFek(wFek, entryId, kVer, encVer, vId, wrapNonce, vkVer)
+                        try {
+                            var totalPlain = 0L
+                            context.contentResolver.openOutputStream(destUri)?.use { out ->
+                                if (encVer == "e2ee-v2") {
+                                    val buf = ByteArray(com.cloudora.client.crypto.E2eeCrypto.V2_CIPHER_CHUNK_SIZE)
+                                    var cIdx = 0
+                                    body.byteStream().use { input ->
+                                        while (true) {
+                                            var rTot = 0
+                                            while (rTot < buf.size) {
+                                                val n = input.read(buf, rTot, buf.size - rTot)
+                                                if (n < 0) break
+                                                rTot += n
+                                            }
+                                            if (rTot <= 0) break
+                                            val plain = com.cloudora.client.crypto.E2eeCrypto.decryptV2Chunk(fek, entryId, kVer, cIdx, buf, rTot)
+                                            out.write(plain)
+                                            totalPlain += plain.size
+                                            cIdx++
+                                        }
+                                    }
+                                } else {
+                                    val decStream = com.cloudora.client.crypto.E2eeCrypto.DecryptStream.fromFek(fek, sHdr, entryId, kVer)
+                                    val buf = ByteArray(com.cloudora.client.crypto.E2eeCrypto.PLAIN_CHUNK_SIZE + com.cloudora.client.crypto.E2eeCrypto.SECRETSTREAM_ABYTES)
+                                    var cIdx = 0
+                                    body.byteStream().use { input ->
+                                        while (true) {
+                                            var rTot = 0
+                                            while (rTot < buf.size) {
+                                                val n = input.read(buf, rTot, buf.size - rTot)
+                                                if (n < 0) break
+                                                rTot += n
+                                            }
+                                            if (rTot <= 0) break
+                                            val plain = decStream.decryptChunk(buf, rTot, cIdx)
+                                            out.write(plain)
+                                            totalPlain += plain.size
+                                            cIdx++
+                                        }
+                                    }
+                                    check(decStream.finalized) { "Truncated $encVer stream: missing TAG_FINAL" }
+                                }
+                            } ?: throw IllegalStateException("Cannot write destination file")
+                            totalPlain
+                        } finally {
+                            fek.fill(0)
+                        }
+                    }
+                }
+            }
+        }
         val url = if (encryptionVersion in setOf("e2ee-v1", "e2ee-v2", "e2ee-v3") && entryId.isNotBlank()) {
             "$base/api/transfers/download?deviceId=${enc(deviceId)}&volumeKey=${enc(volumeKey)}&fileId=${enc(entryId)}"
         } else {
@@ -960,6 +1096,142 @@ object CloudApiClient {
             }
         }
         val base = serverUrl.trim().trimEnd('/')
+        if (encryptionVersion in setOf("e2ee-v1", "e2ee-v2", "e2ee-v3") && entryId.isNotBlank()) {
+            val resolvedPlan = runCatching {
+                val resReq = Request.Builder()
+                    .url("$base/api/transfers/resolve-source")
+                    .header("Cookie", cookie)
+                    .post(
+                        JSONObject().apply {
+                            put("deviceId", deviceId)
+                            put("volumeKey", volumeKey)
+                            put("fileId", entryId)
+                        }.toString().toRequestBody("application/json".toMediaType())
+                    )
+                    .build()
+                http.newCall(resReq).execute().use { r ->
+                    if (r.isSuccessful) JSONObject(r.body?.string() ?: "{}") else null
+                }
+            }.getOrNull()
+
+            val resolvedMode = resolvedPlan?.optString("mode", "").orEmpty()
+            var directDownloadUrl = ""
+            var directBearerToken = ""
+            if (resolvedMode == "gdrive_direct") {
+                directDownloadUrl = resolvedPlan?.optString("downloadUrl", "").orEmpty()
+                directBearerToken = resolvedPlan?.optString("accessToken", "").orEmpty()
+            } else if (resolvedMode == "agent_online" && resolvedPlan?.optBoolean("canStageToDrive", false) == true) {
+                val stageInitReq = Request.Builder()
+                    .url("$base/api/transfers/on-demand-stage")
+                    .header("Cookie", cookie)
+                    .post(
+                        JSONObject().apply {
+                            put("deviceId", deviceId)
+                            put("volumeKey", volumeKey)
+                            put("fileId", entryId)
+                        }.toString().toRequestBody("application/json".toMediaType())
+                    )
+                    .build()
+                val stagedTriggered = runCatching {
+                    http.newCall(stageInitReq).execute().use { it.isSuccessful }
+                }.getOrDefault(false)
+                if (stagedTriggered) {
+                    for (attempt in 0 until 15) {
+                        Thread.sleep(2000L)
+                        val pollReq = Request.Builder()
+                            .url("$base/api/transfers/resolve-source")
+                            .header("Cookie", cookie)
+                            .post(
+                                JSONObject().apply {
+                                    put("deviceId", deviceId)
+                                    put("volumeKey", volumeKey)
+                                    put("fileId", entryId)
+                                }.toString().toRequestBody("application/json".toMediaType())
+                            )
+                            .build()
+                        val pollJson = runCatching {
+                            http.newCall(pollReq).execute().use { r ->
+                                if (r.isSuccessful) JSONObject(r.body?.string() ?: "{}") else null
+                            }
+                        }.getOrNull()
+                        if (pollJson?.optString("mode") == "gdrive_direct") {
+                            directDownloadUrl = pollJson.optString("downloadUrl", "")
+                            directBearerToken = pollJson.optString("accessToken", "")
+                            break
+                        }
+                    }
+                }
+            }
+
+            if (directDownloadUrl.isNotBlank() && directBearerToken.isNotBlank() && resolvedPlan != null) {
+                return runCatching {
+                    val dReq = Request.Builder()
+                        .url(directDownloadUrl)
+                        .header("Authorization", "Bearer $directBearerToken")
+                        .get()
+                        .build()
+                    streamHttp.newCall(dReq).execute().use { resp ->
+                        if (!resp.isSuccessful) throw IllegalStateException("Google Drive download failed (${resp.code})")
+                        val body = resp.body ?: throw IllegalStateException("Empty Google Drive body")
+                        val encVer = resolvedPlan.optString("encryptionVersion", encryptionVersion)
+                        val wFek = resolvedPlan.optString("wrappedFek", "")
+                        val kVer = resolvedPlan.optInt("keyVersion", 1)
+                        val vkVer = resolvedPlan.optInt("vaultKeyVersion", kVer)
+                        val vId = resolvedPlan.optString("vaultId", "")
+                        val wrapNonce = resolvedPlan.optString("keyWrapNonce", "")
+                        val sHdr = resolvedPlan.optString("streamHeader", "")
+                        val fek = com.cloudora.client.crypto.E2eeCrypto.resolveEntryFek(wFek, entryId, kVer, encVer, vId, wrapNonce, vkVer)
+                        try {
+                            var totalPlain = 0L
+                            context.contentResolver.openOutputStream(destUri)?.use { out ->
+                                if (encVer == "e2ee-v2") {
+                                    val buf = ByteArray(com.cloudora.client.crypto.E2eeCrypto.V2_CIPHER_CHUNK_SIZE)
+                                    var cIdx = 0
+                                    body.byteStream().use { input ->
+                                        while (true) {
+                                            var rTot = 0
+                                            while (rTot < buf.size) {
+                                                val n = input.read(buf, rTot, buf.size - rTot)
+                                                if (n < 0) break
+                                                rTot += n
+                                            }
+                                            if (rTot <= 0) break
+                                            val plain = com.cloudora.client.crypto.E2eeCrypto.decryptV2Chunk(fek, entryId, kVer, cIdx, buf, rTot)
+                                            out.write(plain)
+                                            totalPlain += plain.size
+                                            cIdx++
+                                        }
+                                    }
+                                } else {
+                                    val decStream = com.cloudora.client.crypto.E2eeCrypto.DecryptStream.fromFek(fek, sHdr, entryId, kVer)
+                                    val buf = ByteArray(com.cloudora.client.crypto.E2eeCrypto.PLAIN_CHUNK_SIZE + com.cloudora.client.crypto.E2eeCrypto.SECRETSTREAM_ABYTES)
+                                    var cIdx = 0
+                                    body.byteStream().use { input ->
+                                        while (true) {
+                                            var rTot = 0
+                                            while (rTot < buf.size) {
+                                                val n = input.read(buf, rTot, buf.size - rTot)
+                                                if (n < 0) break
+                                                rTot += n
+                                            }
+                                            if (rTot <= 0) break
+                                            val plain = decStream.decryptChunk(buf, rTot, cIdx)
+                                            out.write(plain)
+                                            totalPlain += plain.size
+                                            cIdx++
+                                        }
+                                    }
+                                    check(decStream.finalized) { "Truncated $encVer stream: missing TAG_FINAL" }
+                                }
+                            } ?: throw IllegalStateException("Cannot write destination file")
+                            totalPlain
+                        } finally {
+                            fek.fill(0)
+                        }
+                    }
+                }
+            }
+        }
         val url = if (encryptionVersion in setOf("e2ee-v1", "e2ee-v2", "e2ee-v3") && entryId.isNotBlank()) {
             "$base/api/transfers/download?deviceId=${enc(deviceId)}&volumeKey=${enc(volumeKey)}&fileId=${enc(entryId)}"
         } else {
@@ -1890,7 +2162,7 @@ object CloudApiClient {
             .header("Cookie", cookie)
             .post(createJson.toString().toRequestBody("application/json".toMediaType()))
             .build()
-        val (jobId, uploadUrl, waitingReason, jobStatus) = http.newCall(createReq).execute().use { resp ->
+        val (jobId, uploadUrl, waitingReason, jobStatus, chosenProvider) = http.newCall(createReq).execute().use { resp ->
             val j = JSONObject(resp.body?.string() ?: "{}")
             if (!resp.isSuccessful) throw IllegalStateException(j.optString("error", "Delivery init failed (${resp.code})"))
             val jobObj = j.optJSONObject("job") ?: JSONObject()
@@ -1899,6 +2171,7 @@ object CloudApiClient {
                 j.optString("uploadUrl", ""),
                 j.optString("reason", ""),
                 jobObj.optString("status", ""),
+                j.optString("provider", ""),
             )
         }
         if (uploadUrl.isBlank()) {
@@ -1907,46 +2180,118 @@ object CloudApiClient {
             }
             throw IllegalStateException(waitingReason.ifBlank { "Staging storage unavailable; queued waiting for storage" })
         }
-        val putBody = cipherBytes.toRequestBody(null)
-        val putReq = Request.Builder()
-            .url(uploadUrl)
-            .header("Connection", "close")
-            .header("Content-Type", "text/plain")
-            .put(putBody)
-            .build()
-        val directOk = runCatching {
-            withNetworkRetry(maxAttempts = 2) {
-                streamHttp.newCall(putReq).execute().use { resp ->
-                    if (!resp.isSuccessful) throw IllegalStateException("Direct PUT failed (${resp.code})")
+
+        var uploadedDriveFileId = ""
+        if (chosenProvider == "gdrive") {
+            val chunkSize = 4 * 1024 * 1024 // Exact 256 KiB multiple required by Google Drive resumable upload
+            val tot = cipherBytes.size
+            if (tot == 0) {
+                val emptyReq = Request.Builder()
+                    .url(uploadUrl)
+                    .header("Content-Type", "application/octet-stream")
+                    .header("Content-Length", "0")
+                    .put(ByteArray(0).toRequestBody("application/octet-stream".toMediaType()))
+                    .build()
+                streamHttp.newCall(emptyReq).execute().use { resp ->
+                    val raw = resp.body?.string() ?: "{}"
+                    if (!resp.isSuccessful) throw IllegalStateException("Google Drive empty PUT failed (${resp.code})")
+                    uploadedDriveFileId = JSONObject(raw).optString("id", "")
+                }
+            } else {
+                var off = 0
+                while (off < tot) {
+                    val end = minOf(tot, off + chunkSize)
+                    val slice = cipherBytes.copyOfRange(off, end)
+                    val rangeReq = Request.Builder()
+                        .url(uploadUrl)
+                        .header("Content-Type", "application/octet-stream")
+                        .header("Content-Range", "bytes $off-${end - 1}/$tot")
+                        .put(slice.toRequestBody("application/octet-stream".toMediaType()))
+                        .build()
+                    streamHttp.newCall(rangeReq).execute().use { resp ->
+                        val raw = resp.body?.string() ?: "{}"
+                        if (resp.code == 308) {
+                            off = end
+                        } else if (resp.isSuccessful) {
+                            uploadedDriveFileId = JSONObject(raw).optString("id", "")
+                            off = tot
+                        } else {
+                            throw IllegalStateException("Google Drive upload failed (${resp.code}): ${raw.take(140)}")
+                        }
+                    }
                 }
             }
-        }.isSuccess
-        if (!directOk) {
-            val proxyReq = Request.Builder()
-                .url("$base/api/delivery/jobs/$jobId/proxy-upload")
-                .header("Cookie", cookie)
+        } else {
+            val putBody = cipherBytes.toRequestBody(null)
+            val putReq = Request.Builder()
+                .url(uploadUrl)
                 .header("Connection", "close")
                 .header("Content-Type", "text/plain")
-                .put(cipherBytes.toRequestBody(null))
+                .put(putBody)
                 .build()
-            withNetworkRetry(maxAttempts = 2) {
-                streamHttp.newCall(proxyReq).execute().use { resp ->
-                    if (!resp.isSuccessful) {
-                        val errTxt = runCatching { resp.body?.string() }.getOrNull().orEmpty()
-                        throw IllegalStateException("Staging upload failed (${resp.code}): $errTxt")
+            val directOk = runCatching {
+                withNetworkRetry(maxAttempts = 2) {
+                    streamHttp.newCall(putReq).execute().use { resp ->
+                        if (!resp.isSuccessful) throw IllegalStateException("Direct PUT failed (${resp.code})")
+                    }
+                }
+            }.isSuccess
+            if (!directOk) {
+                val proxyReq = Request.Builder()
+                    .url("$base/api/delivery/jobs/$jobId/proxy-upload")
+                    .header("Cookie", cookie)
+                    .header("Connection", "close")
+                    .header("Content-Type", "text/plain")
+                    .put(cipherBytes.toRequestBody(null))
+                    .build()
+                withNetworkRetry(maxAttempts = 2) {
+                    streamHttp.newCall(proxyReq).execute().use { resp ->
+                        if (!resp.isSuccessful) {
+                            val errTxt = runCatching { resp.body?.string() }.getOrNull().orEmpty()
+                            throw IllegalStateException("Staging upload failed (${resp.code}): $errTxt")
+                        }
                     }
                 }
             }
         }
+        val stagedBody = JSONObject().apply {
+            if (uploadedDriveFileId.isNotBlank()) put("driveFileId", uploadedDriveFileId)
+        }.toString().toRequestBody("application/json".toMediaType())
         val stagedReq = Request.Builder()
             .url("$base/api/delivery/jobs/$jobId/staged")
             .header("Cookie", cookie)
-            .post("{}".toRequestBody("application/json".toMediaType()))
+            .post(stagedBody)
             .build()
         http.newCall(stagedReq).execute().use { resp ->
             if (!resp.isSuccessful) throw IllegalStateException("Mark staged failed (${resp.code})")
         }
         jobId
+    }
+
+    fun toggleImportantPin(
+        serverUrl: String,
+        cookie: String,
+        deviceId: String,
+        volumeKey: String,
+        entryId: String,
+        pinnedImportant: Boolean,
+    ): Result<Boolean> = runCatching {
+        val base = serverUrl.trim().trimEnd('/')
+        val body = JSONObject().apply {
+            put("deviceId", deviceId)
+            put("volumeKey", volumeKey)
+            put("pinnedImportant", pinnedImportant)
+        }.toString().toRequestBody("application/json".toMediaType())
+        val req = Request.Builder()
+            .url("$base/api/files/${enc(entryId)}/pin")
+            .header("Cookie", cookie)
+            .patch(body)
+            .build()
+        http.newCall(req).execute().use { resp ->
+            val j = JSONObject(resp.body?.string() ?: "{}")
+            if (!resp.isSuccessful) throw IllegalStateException(j.optString("error", "Pin update failed"))
+            j.optBoolean("pinnedImportant", pinnedImportant)
+        }
     }
 
     private fun uploadToFilebaseLruCache(

@@ -4,6 +4,7 @@ import android.content.Context
 import android.util.Base64
 import android.util.Log
 import androidx.documentfile.provider.DocumentFile
+import com.pocketcloud.agent.network.GoogleDriveTransferHelper
 import com.pocketcloud.agent.storage.SafStorageAdapter
 import com.pocketcloud.agent.ui.AgentVaultSession
 import okhttp3.MediaType.Companion.toMediaType
@@ -484,9 +485,29 @@ object UsbVaultEncryptor {
     ): Pair<Int, Int> {
         return try {
             postE2eeBatch(httpClient, baseUrl, creds, volumeKey, batch.map { it.payload })
+
+            // Prefer uploading batch thumbnails as 1 encrypted pack to Google Drive (0 Mongo blob bytes)
+            val thumbPairs = batch.mapNotNull { item ->
+                val encThumb = item.encryptedThumb
+                if (!encThumb.isNullOrBlank()) item.entryId to encThumb else null
+            }
+            val uploadedViaDrive = if (thumbPairs.isNotEmpty()) {
+                runCatching {
+                    GoogleDriveTransferHelper.uploadEncryptedThumbPackToDrive(
+                        httpClient = httpClient,
+                        baseUrl = baseUrl,
+                        creds = creds,
+                        volumeKey = volumeKey,
+                        items = thumbPairs,
+                    )
+                }.getOrDefault(false)
+            } else {
+                true
+            }
+
             var ok = 0
             for (item in batch) {
-                if (!item.encryptedThumb.isNullOrBlank()) {
+                if (!uploadedViaDrive && !item.encryptedThumb.isNullOrBlank()) {
                     runCatching {
                         postEncryptedThumbnail(httpClient, baseUrl, creds, volumeKey, item.entryId, item.encryptedThumb)
                     }

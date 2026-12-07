@@ -10,10 +10,17 @@ import { DbbyteStorageProvider } from '../services/storage/DbbyteStorageProvider
 import { FilebaseStorageProvider } from '../services/storage/FilebaseStorageProvider.js';
 import {
   evictOldestFilebaseObjects,
+  getProviderInstanceForUser,
   getStagingUsageSummary,
+  getUserProviderControlMap,
   selectStagingProvider,
   setPrimaryStagingProvider,
 } from '../services/storage/StorageProviderRouter.js';
+import {
+  deleteDriveFile,
+  initiateDriveResumableUpload,
+  mintDriveDownloadTicket,
+} from '../services/storage/GoogleDrivePoolProvider.js';
 import { TigrisStorageProvider } from '../services/storage/TigrisStorageProvider.js';
 import { logAudit } from '../utils/audit.js';
 import { isDeviceConnected, sendDeviceRpc } from '../ws/agentHub.js';
@@ -63,9 +70,9 @@ async function assertUserOwnsDevice(userId, deviceId) {
 }
 
 // Provider storage & request budget monitor
-router.get('/usage', requireAuthOrAgentDevice, async (_req, res) => {
+router.get('/usage', requireAuthOrAgentDevice, async (req, res) => {
   try {
-    const summary = await getStagingUsageSummary();
+    const summary = await getStagingUsageSummary(req.authUserId);
     return res.json({
       ...summary,
       redis: redisCoordinator.status(),
@@ -76,15 +83,15 @@ router.get('/usage', requireAuthOrAgentDevice, async (_req, res) => {
   }
 });
 
-// Switch Primary Tier 1 staging provider between Tigris, DBByte, and Filebase anytime
+// Switch Primary Tier 1 staging provider between Google Drive Pool, Tigris, DBByte, and Filebase anytime
 router.post('/routing/primary', requireAuthOrAgentDevice, async (req, res) => {
   try {
     const { primaryProvider } = req.body || {};
-    if (primaryProvider !== 'tigris' && primaryProvider !== 'dbbyte' && primaryProvider !== 'filebase') {
-      return res.status(400).json({ error: 'primaryProvider must be "tigris", "dbbyte", or "filebase"' });
+    if (!['gdrive', 'tigris', 'dbbyte', 'filebase'].includes(String(primaryProvider))) {
+      return res.status(400).json({ error: 'primaryProvider must be "gdrive", "tigris", "dbbyte", or "filebase"' });
     }
     const active = await setPrimaryStagingProvider(primaryProvider);
-    const summary = await getStagingUsageSummary();
+    const summary = await getStagingUsageSummary(req.authUserId);
     return res.json({ ok: true, primaryProvider: active, routing: summary.routing });
   } catch (err) {
     return res.status(500).json({ error: err.message || 'Failed to switch primary provider' });
@@ -157,6 +164,7 @@ router.post('/jobs', requireAuth, async (req, res) => {
       mimeCategory = 'file',
       multipartParts = 1,
       allowEmergencyFallback = false,
+      pinnedImportant = false,
     } = req.body || {};
 
     if (!destDeviceId || !fileId || !wrappedFek || !encryptedMeta) {
@@ -233,9 +241,11 @@ router.post('/jobs', requireAuth, async (req, res) => {
 
     const destOnline = isDeviceConnected(String(destDeviceId));
     const selection = await selectStagingProvider({
+      userId: req.session.userId,
       encryptedSize: Number(encryptedSize),
       destOnline,
       allowEmergencyFallback: Boolean(allowEmergencyFallback),
+      purpose: pinnedImportant ? 'important' : 'staging',
     });
     if (selection.ok && selection.providerName === 'filebase') {
       await evictOldestFilebaseObjects(req.session.userId, Number(encryptedSize || 0));
@@ -291,8 +301,22 @@ router.post('/jobs', requireAuth, async (req, res) => {
     let uploadUrl = '';
     let multipartUploadId = null;
     let partUrls = [];
+    let driveAccountId = '';
+    let driveAccessToken = '';
+    let driveFileId = '';
 
-    if (Number(multipartParts) > 1 && selection.providerName === 'tigris') {
+    if (selection.providerName === 'gdrive' && selection.driveAccount) {
+      const gSession = await initiateDriveResumableUpload({
+        accountDoc: selection.driveAccount._doc,
+        fileName: `${String(fileId).replace(/[^a-zA-Z0-9_-]/g, '')}.clde3`,
+        sizeBytes: Number(encryptedSize || 0),
+        origin: String(req.headers.origin || ''),
+      });
+      uploadUrl = gSession.sessionUri;
+      driveAccountId = gSession.accountId;
+      driveAccessToken = gSession.accessToken;
+      driveFileId = gSession.driveFileId;
+    } else if (Number(multipartParts) > 1 && selection.providerName === 'tigris') {
       const mp = await selection.provider.initMultipart({ objectKey });
       multipartUploadId = mp.uploadId;
       const partCount = Math.min(1000, Math.max(2, Number(multipartParts)));
@@ -324,6 +348,9 @@ router.post('/jobs', requireAuth, async (req, res) => {
       idempotency_key: idemKey,
       provider: selection.providerName,
       object_key: objectKey,
+      ...(driveAccountId ? { drive_account_id: driveAccountId } : {}),
+      ...(driveFileId ? { drive_file_id: driveFileId } : {}),
+      pinned_important: Boolean(pinnedImportant),
       multipart_upload_id: multipartUploadId,
       encryption_version: String(encryptionVersion),
       key_version: Number(keyVersion || 1),
@@ -363,6 +390,7 @@ router.post('/jobs', requireAuth, async (req, res) => {
       uploadUrl,
       multipartUploadId,
       partUrls,
+      ...(driveAccountId ? { driveAccountId, accessToken: driveAccessToken, driveFileId } : {}),
     });
   } catch (err) {
     return res.status(err.status || 500).json({ error: err.message || 'Failed to create delivery job' });
@@ -440,12 +468,20 @@ router.post('/jobs/:id/staged', requireAuth, async (req, res) => {
       return res.status(409).json({ error: `Invalid transition from ${job.status}` });
     }
 
+    const driveFileId = String(req.body?.driveFileId || job.drive_file_id || '').trim();
     const destOnline = isDeviceConnected(job.dest_device_id);
     const nextStatus = destOnline ? 'AGENT_CONNECTED' : 'WAITING_FOR_AGENT';
     const now = new Date();
     await jobsCol.updateOne(
       { id: job.id },
-      { $set: { status: nextStatus, staged_at: now, updated_at: now } }
+      {
+        $set: {
+          status: nextStatus,
+          ...(driveFileId ? { drive_file_id: driveFileId } : {}),
+          staged_at: now,
+          updated_at: now,
+        },
+      }
     );
 
     if (job.file_id && job.encrypted_meta) {
@@ -465,6 +501,15 @@ router.post('/jobs/:id/staged', requireAuth, async (req, res) => {
             ...(job.vault_id ? { vault_id: job.vault_id } : {}),
             ...(job.frame_size ? { frame_size: job.frame_size } : {}),
             ...(job.integrity_hash ? { integrity_hash: job.integrity_hash } : {}),
+            ...(job.pinned_important ? { pinned_important: true } : {}),
+            ...(job.provider === 'gdrive' && driveFileId
+              ? {
+                  drive_account_id: job.drive_account_id,
+                  drive_file_id: driveFileId,
+                  drive_size: Number(job.encrypted_size || 0),
+                  drive_last_accessed_at: now,
+                }
+              : {}),
             stream_header: job.stream_header || '',
             encrypted_meta: job.encrypted_meta,
             cached_at: now,
@@ -478,6 +523,7 @@ router.post('/jobs/:id/staged', requireAuth, async (req, res) => {
             parent_id: job.parent_id || 'root',
             relative_path: '',
             storage_backend: 'staged',
+            on_agent: false,
             is_dir: false,
           },
         },
@@ -514,7 +560,7 @@ router.post('/jobs/:id/staged', requireAuth, async (req, res) => {
   }
 });
 
-// Issue short-lived presigned download URL for destination Agent
+// Issue short-lived presigned download URL (or direct Google Drive ticket) for destination Agent
 router.post('/jobs/:id/download-url', requireAuthOrAgentDevice, async (req, res) => {
   try {
     const jobsCol = await col('delivery_jobs');
@@ -522,17 +568,31 @@ router.post('/jobs/:id/download-url', requireAuthOrAgentDevice, async (req, res)
     if (req.authDeviceId) query.dest_device_id = req.authDeviceId;
     const job = await jobsCol.findOne(query);
     if (!job) return res.status(404).json({ error: 'Delivery job not found' });
-    const provider = getProvider(job.provider);
-    if (!provider || !job.object_key) {
-      return res.status(503).json({ error: 'Staging provider unavailable' });
-    }
 
-    const downloadUrl = await provider.presignDownload({ objectKey: job.object_key, expiresSec: 900 });
+    let downloadUrl = '';
+    let driveAccessToken = '';
+    if (job.provider === 'gdrive' && job.drive_account_id && job.drive_file_id) {
+      const drivesCol = await col('google_drive_accounts');
+      const acc = await drivesCol.findOne({ id: job.drive_account_id, user_id: req.authUserId });
+      if (!acc) return res.status(503).json({ error: 'Google Drive account unavailable' });
+      const ticket = await mintDriveDownloadTicket(acc, job.drive_file_id);
+      downloadUrl = ticket.downloadUrl;
+      driveAccessToken = ticket.accessToken;
+    } else {
+      const provider = (await getProviderInstanceForUser(req.authUserId, job.provider)) || getProvider(job.provider);
+      if (!provider || !job.object_key) {
+        return res.status(503).json({ error: 'Staging provider unavailable' });
+      }
+      downloadUrl = await provider.presignDownload({ objectKey: job.object_key, expiresSec: 900 });
+    }
     await jobsCol.updateOne({ id: job.id }, { $set: { status: 'DELIVERING', updated_at: new Date() } });
 
     return res.json({
       downloadUrl,
+      ...(driveAccessToken ? { accessToken: driveAccessToken, driveFileId: job.drive_file_id, driveAccountId: job.drive_account_id } : {}),
       provider: job.provider,
+      isBundle: Boolean(job.is_bundle),
+      bundleItems: job.bundle_items || [],
       objectKey: job.object_key,
       encryptionVersion: job.encryption_version,
       keyVersion: job.key_version,
@@ -580,10 +640,26 @@ router.post('/jobs/:id/ack', requireAuthOrAgentDevice, async (req, res) => {
     }
 
     const now = new Date();
-    const provider = getProvider(job.provider);
     let stagingCleaned = false;
-    if (immediateCleanup && provider && job.object_key) {
-      stagingCleaned = await provider.deleteObject(job.object_key);
+    let keptInDriveCache = false;
+    const driveFileId = String(job.drive_file_id || '');
+
+    if (job.provider === 'gdrive' && job.drive_account_id && driveFileId) {
+      const drivesCol = await col('google_drive_accounts');
+      const acc = await drivesCol.findOne({ id: job.drive_account_id, user_id: req.authUserId });
+      const keepInCache = Boolean(job.pinned_important) || acc?.mode === 'lru_cache' || acc?.mode === 'important_only';
+      if (keepInCache && acc && acc.enabled !== false) {
+        keptInDriveCache = true;
+      } else if (immediateCleanup && acc) {
+        stagingCleaned = await deleteDriveFile(acc, driveFileId);
+      }
+    } else {
+      const controls = await getUserProviderControlMap(req.authUserId);
+      const shouldClean = immediateCleanup && (controls[job.provider]?.autoDeleteAfterAck ?? true);
+      const provider = (await getProviderInstanceForUser(req.authUserId, job.provider)) || getProvider(job.provider);
+      if (shouldClean && provider && job.object_key) {
+        stagingCleaned = await provider.deleteObject(job.object_key);
+      }
     }
 
     await jobsCol.updateOne(
@@ -623,7 +699,17 @@ router.post('/jobs/:id/ack', requireAuthOrAgentDevice, async (req, res) => {
             entry_id: job.file_id,
             parent_id: job.parent_id || 'root',
             relative_path: String(localPath || ''),
-            storage_backend: existingCache?.b2_head_key ? 'hybrid' : 'agent',
+            storage_backend: keptInDriveCache || existingCache?.b2_head_key ? 'hybrid' : 'agent',
+            on_agent: true,
+            ...(keptInDriveCache
+              ? {
+                  drive_account_id: job.drive_account_id,
+                  drive_file_id: driveFileId,
+                  drive_size: Number(job.encrypted_size || 0),
+                  drive_last_accessed_at: now,
+                }
+              : {}),
+            ...(job.pinned_important ? { pinned_important: true } : {}),
             is_dir: false,
             size: Number(job.encrypted_size || job.plain_size || 0),
             plain_size: Number(job.plain_size || 0),
@@ -970,6 +1056,209 @@ router.delete('/filebase/cached/:deviceId/:volumeKey/:fileId', requireAuthOrAgen
   }
 });
 
+// Initiate a single packed .cldp bundle delivery covering up to 500 small E2EE files (1L-file scale)
+router.post('/jobs/initiate-batch', requireAuth, async (req, res) => {
+  try {
+    const {
+      destDeviceId,
+      volumeKey = 'internal',
+      packId,
+      totalEncryptedSize = 0,
+      items = [],
+      pinnedImportant = false,
+      allowEmergencyFallback = false,
+    } = req.body || {};
+
+    if (!destDeviceId || !Array.isArray(items) || items.length === 0) {
+      return res.status(400).json({ error: 'destDeviceId and non-empty items array are required' });
+    }
+    await assertUserOwnsDevice(req.session.userId, destDeviceId);
+    const destOnline = isDeviceConnected(String(destDeviceId));
+    const selection = await selectStagingProvider({
+      userId: req.session.userId,
+      encryptedSize: Number(totalEncryptedSize || 0),
+      destOnline,
+      allowEmergencyFallback: Boolean(allowEmergencyFallback),
+      purpose: pinnedImportant ? 'important' : 'staging',
+    });
+    if (!selection.ok) {
+      return res.status(202).json({ waiting: true, reason: selection.reason });
+    }
+
+    const bundlePackId = String(packId || `pack_${crypto.randomBytes(8).toString('hex')}`);
+    const jobId = crypto.randomUUID();
+    const now = new Date();
+    const expiresAt = new Date(now.getTime() + config.staging.retentionDays * 24 * 60 * 60 * 1000);
+    const objectKey = `staging/${req.session.userId}/${jobId}/${bundlePackId}.cldp`;
+
+    let uploadUrl = '';
+    let driveAccountId = '';
+    let driveAccessToken = '';
+    let driveFileId = '';
+
+    if (selection.providerName === 'gdrive' && selection.driveAccount) {
+      const gSession = await initiateDriveResumableUpload({
+        accountDoc: selection.driveAccount._doc,
+        fileName: `${bundlePackId}.cldp`,
+        sizeBytes: Number(totalEncryptedSize || 0),
+        origin: String(req.headers.origin || ''),
+      });
+      uploadUrl = gSession.sessionUri;
+      driveAccountId = gSession.accountId;
+      driveAccessToken = gSession.accessToken;
+      driveFileId = gSession.driveFileId;
+    } else {
+      uploadUrl = await selection.provider.presignUpload({
+        objectKey,
+        expiresSec: 1800,
+        contentLength: Number(totalEncryptedSize || 0),
+      });
+    }
+
+    const sanitizedItems = items.slice(0, 500).map((it) => ({
+      fileId: String(it.fileId || ''),
+      parentId: String(it.parentId || 'root'),
+      encryptionVersion: String(it.encryptionVersion || 'e2ee-v3'),
+      keyVersion: Number(it.keyVersion || 1),
+      vaultKeyVersion: Number(it.vaultKeyVersion || it.keyVersion || 1),
+      wrappedFek: String(it.wrappedFek || ''),
+      keyWrapNonce: String(it.keyWrapNonce || ''),
+      vaultId: String(it.vaultId || ''),
+      frameSize: Number(it.frameSize || 0),
+      integrityHash: String(it.integrityHash || ''),
+      streamHeader: String(it.streamHeader || ''),
+      encryptedMeta: String(it.encryptedMeta || ''),
+      plainSize: Number(it.plainSize || 0),
+      encryptedSize: Number(it.encryptedSize || 0),
+      offset: Number(it.offset || 0),
+      length: Number(it.length || 0),
+    }));
+
+    const jobsCol = await col('delivery_jobs');
+    const jobDoc = {
+      id: jobId,
+      user_id: req.session.userId,
+      source_device_id: 'web',
+      dest_device_id: String(destDeviceId),
+      volume_key: String(volumeKey),
+      file_id: bundlePackId,
+      parent_id: 'root',
+      idempotency_key: `${destDeviceId}:${volumeKey}:${bundlePackId}`,
+      is_bundle: true,
+      pack_id: bundlePackId,
+      bundle_items: sanitizedItems,
+      provider: selection.providerName,
+      object_key: objectKey,
+      ...(driveAccountId ? { drive_account_id: driveAccountId } : {}),
+      ...(driveFileId ? { drive_file_id: driveFileId } : {}),
+      pinned_important: Boolean(pinnedImportant),
+      encrypted_size: Number(totalEncryptedSize || 0),
+      status: 'UPLOADING_TO_STAGING',
+      staging_cleaned: false,
+      created_at: now,
+      updated_at: now,
+      expires_at: expiresAt,
+    };
+    await jobsCol.insertOne(jobDoc);
+
+    return res.status(201).json({
+      job: jobDoc,
+      provider: selection.providerName,
+      packId: bundlePackId,
+      uploadUrl,
+      ...(driveAccountId ? { driveAccountId, accessToken: driveAccessToken, driveFileId } : {}),
+    });
+  } catch (err) {
+    return res.status(err.status || 500).json({ error: err.message || 'Failed to initiate batch bundle' });
+  }
+});
+
+// Commit packed bundle ACK from Agent in one bulkWrite and clean staging immediately
+router.post('/jobs/:id/ack-batch', requireAuthOrAgentDevice, async (req, res) => {
+  try {
+    const jobsCol = await col('delivery_jobs');
+    const query = { id: req.params.id, user_id: req.authUserId };
+    if (req.authDeviceId) query.dest_device_id = req.authDeviceId;
+    const job = await jobsCol.findOne(query);
+    if (!job || !job.is_bundle) return res.status(404).json({ error: 'Bundle delivery job not found' });
+
+    const now = new Date();
+    let stagingCleaned = false;
+    if (job.provider === 'gdrive' && job.drive_account_id && job.drive_file_id && !job.pinned_important) {
+      const drivesCol = await col('google_drive_accounts');
+      const acc = await drivesCol.findOne({ id: job.drive_account_id, user_id: req.authUserId });
+      if (acc) stagingCleaned = await deleteDriveFile(acc, job.drive_file_id);
+    } else {
+      const provider = (await getProviderInstanceForUser(req.authUserId, job.provider)) || getProvider(job.provider);
+      if (provider && job.object_key) stagingCleaned = await provider.deleteObject(job.object_key);
+    }
+
+    await jobsCol.updateOne(
+      { id: job.id },
+      {
+        $set: {
+          status: 'DELIVERED',
+          delivered_at: now,
+          staging_cleaned: stagingCleaned,
+          cleaned_at: stagingCleaned ? now : null,
+          updated_at: now,
+        },
+      }
+    );
+
+    const cacheCol = await col('file_metadata_cache');
+    const ops = [];
+    for (const it of job.bundle_items || []) {
+      if (!it.fileId || !it.encryptedMeta) continue;
+      const ext = it.encryptionVersion === 'e2ee-v2' ? 'clde2' : 'clde3';
+      ops.push({
+        updateOne: {
+          filter: { id: `${job.dest_device_id}:${job.volume_key}:${it.fileId}` },
+          update: {
+            $set: {
+              id: `${job.dest_device_id}:${job.volume_key}:${it.fileId}`,
+              user_id: req.authUserId,
+              device_id: job.dest_device_id,
+              volume_key: job.volume_key,
+              entry_id: it.fileId,
+              parent_id: it.parentId || 'root',
+              relative_path: `.cloudora-vault/${it.fileId}.${ext}`,
+              storage_backend: 'agent',
+              on_agent: true,
+              ...(job.pinned_important ? { pinned_important: true } : {}),
+              is_dir: false,
+              size: Number(it.encryptedSize || it.plainSize || 0),
+              plain_size: Number(it.plainSize || 0),
+              modified_at: now,
+              encryption_version: it.encryptionVersion || 'e2ee-v3',
+              key_version: Number(it.keyVersion || 1),
+              vault_key_version: Number(it.vaultKeyVersion || it.keyVersion || 1),
+              wrapped_fek: it.wrappedFek || '',
+              ...(it.keyWrapNonce ? { key_wrap_nonce: it.keyWrapNonce } : {}),
+              ...(it.vaultId ? { vault_id: it.vaultId } : {}),
+              ...(it.frameSize ? { frame_size: it.frameSize } : {}),
+              ...(it.integrityHash ? { integrity_hash: it.integrityHash } : {}),
+              stream_header: it.streamHeader || '',
+              encrypted_meta: it.encryptedMeta,
+              cached_at: now,
+            },
+          },
+          upsert: true,
+        },
+      });
+    }
+    if (ops.length > 0) {
+      await cacheCol.bulkWrite(ops, { ordered: false });
+      const devicesCol = await col('devices');
+      await devicesCol.updateOne({ id: job.dest_device_id }, { $inc: { catalog_version: 1 } });
+    }
+
+    return res.json({ ok: true, status: 'DELIVERED', unpacked: ops.length, stagingCleaned });
+  } catch (err) {
+    return res.status(500).json({ error: err.message || 'Failed to acknowledge bundle delivery' });
+  }
+});
+
 // Manual cleanup trigger (also invoked on periodic interval)
 router.post('/cleanup', requireAuthOrAgentDevice, async (req, res) => {
   try {
@@ -983,9 +1272,15 @@ router.post('/cleanup', requireAuthOrAgentDevice, async (req, res) => {
         .find({ user_id: req.authUserId, status: { $in: staleStatuses } })
         .toArray();
       for (const job of staleJobs) {
-        const provider = getProvider(job.provider);
-        if (provider && job.object_key) {
-          await provider.deleteObject(job.object_key).catch(() => {});
+        if (job.provider === 'gdrive' && job.drive_account_id && job.drive_file_id) {
+          const drivesCol = await col('google_drive_accounts');
+          const acc = await drivesCol.findOne({ id: job.drive_account_id, user_id: req.authUserId });
+          if (acc) await deleteDriveFile(acc, job.drive_file_id).catch(() => {});
+        } else {
+          const provider = (await getProviderInstanceForUser(req.authUserId, job.provider)) || getProvider(job.provider);
+          if (provider && job.object_key) {
+            await provider.deleteObject(job.object_key).catch(() => {});
+          }
         }
         if (job.file_id) {
           await cacheCol.deleteOne({

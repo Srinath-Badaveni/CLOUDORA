@@ -3,14 +3,20 @@ package com.pocketcloud.agent.transfer
 import android.content.Context
 import android.webkit.MimeTypeMap
 import androidx.documentfile.provider.DocumentFile
+import com.pocketcloud.agent.network.GoogleDriveTransferHelper
 import com.pocketcloud.agent.protocol.Protocol
 import com.pocketcloud.agent.security.LocalVaultCrypto
+import com.pocketcloud.agent.security.PairedCredentials
 import com.pocketcloud.agent.security.PathSanitizer
 import com.pocketcloud.agent.storage.SafStorageAdapter
 import com.pocketcloud.agent.ui.AgentVaultSession
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
+import okhttp3.MediaType.Companion.toMediaType
+import okhttp3.OkHttpClient
+import okhttp3.Request
+import okhttp3.RequestBody.Companion.toRequestBody
 import okhttp3.WebSocket
 import okio.ByteString.Companion.toByteString
 import org.json.JSONObject
@@ -1159,6 +1165,7 @@ class TransferEngine(
         encryptedMeta: String = "",
         plainSha256: String = "",
         expectedCipherSize: Long = 0L,
+        bearerAccessToken: String = "",
     ): String {
         val adapter = adapters[volumeKey] ?: throw IllegalArgumentException("Unknown volume: $volumeKey")
         val status = adapter.probeStatus()
@@ -1192,11 +1199,14 @@ class TransferEngine(
         )
 
         try {
-            val req = okhttp3.Request.Builder()
+            val reqBuilder = okhttp3.Request.Builder()
                 .url(downloadUrl)
                 .header("Connection", "close")
                 .get()
-                .build()
+            if (bearerAccessToken.isNotBlank()) {
+                reqBuilder.header("Authorization", "Bearer $bearerAccessToken")
+            }
+            val req = reqBuilder.build()
             var lastIoErr: java.io.IOException? = null
             var downloaded = false
             for (attempt in 0..2) {
@@ -1371,6 +1381,64 @@ class TransferEngine(
                 )
             )
             throw t
+        }
+    }
+
+    fun stageCipherFileToDriveOnDemand(
+        creds: PairedCredentials,
+        httpClient: OkHttpClient,
+        volumeKey: String,
+        fileId: String,
+        relPath: String,
+        requestId: String,
+        driveAccountId: String,
+        sessionUri: String,
+        offset: Long = 0L,
+        windowLength: Long = 0L,
+        isSegmentedWindow: Boolean = false,
+    ) {
+        val adapter = adapters[volumeKey] ?: throw IllegalArgumentException("Unknown volume: $volumeKey")
+        val cipherSource = resolveOutboundEncryptedSource(adapter, volumeKey, relPath, fileId)
+        try {
+            val driveFileId = cipherSource.inputStream.use { input ->
+                GoogleDriveTransferHelper.uploadEncryptedStreamToDrive(
+                    httpClient = httpClient,
+                    sessionUri = sessionUri,
+                    inputStream = input,
+                    totalBytes = cipherSource.totalSize,
+                    offset = offset,
+                    windowLength = windowLength,
+                )
+            }
+            if (driveFileId.isBlank()) {
+                throw IllegalStateException("Google Drive did not return a fileId for $fileId")
+            }
+            val baseUrl = creds.serverUrl.trim().trimEnd('/')
+            val bodyJson = JSONObject().apply {
+                put("deviceId", creds.deviceId)
+                put("volumeKey", volumeKey)
+                put("fileId", fileId)
+                put("requestId", requestId)
+                put("driveAccountId", driveAccountId)
+                put("driveFileId", driveFileId)
+                put("size", if (windowLength > 0L) windowLength else cipherSource.totalSize)
+                put("isSegmentedWindow", isSegmentedWindow)
+                put("offset", offset)
+            }.toString().toRequestBody("application/json".toMediaType())
+            val req = Request.Builder()
+                .url("$baseUrl/api/transfers/on-demand-complete")
+                .header("x-device-id", creds.deviceId)
+                .header("x-device-token", creds.deviceToken)
+                .post(bodyJson)
+                .build()
+            httpClient.newCall(req).execute().use { resp ->
+                if (!resp.isSuccessful) {
+                    val err = resp.body?.string() ?: ""
+                    throw IllegalStateException("on-demand-complete failed (${resp.code}): ${err.take(120)}")
+                }
+            }
+        } finally {
+            runCatching { cipherSource.cleanupTempFile?.delete() }
         }
     }
 

@@ -68,6 +68,13 @@ export interface FileEntry {
   integrityHash?: string | null;
   streamHeader?: string | null;
   encryptedMeta?: string | null;
+  pinnedImportant?: boolean;
+  onAgent?: boolean;
+  inDrive?: boolean;
+  driveFileId?: string | null;
+  driveAccountId?: string | null;
+  driveHeadId?: string | null;
+  thumbInDrive?: boolean;
 }
 
 export interface KdfParameters {

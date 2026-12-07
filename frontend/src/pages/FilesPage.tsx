@@ -1,9 +1,15 @@
 import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
   AlertTriangle, ArrowUpDown, ChevronLeft, ChevronRight, Cloud, Download, Eye, FolderOpen, FolderPlus,
-  Grid, List, Move, Pause, Pencil, RefreshCw, RotateCcw, Share2,
+  Grid, List, Move, Pause, Pencil, RefreshCw, RotateCcw, Share2, ShieldCheck,
   SlidersHorizontal, Trash2, Upload, X, XCircle,
 } from 'lucide-react';
+import {
+  downloadFromDriveDirect,
+  triggerOnDemandDrivePull,
+  uploadToDriveResumable,
+} from '../utils/googleDriveClient';
+import { getCachedEncryptedFile, putCachedEncryptedFile } from '../utils/localMediaCache';
 import { apiFetch, formatBytes } from '../api/client';
 import {
   computeBlindIndex,
@@ -382,10 +388,41 @@ export const FilesPage: React.FC<Props> = ({
       if (!blob) return;
       const bytes = new Uint8Array(await blob.arrayBuffer());
       const encryptedThumb = await encryptThumbnail(vrk, bytes, fileId);
-      await apiFetch('/api/files/thumbnail', {
+      const ticketRes = await apiFetch<{
+        provider: string;
+        accountId?: string;
+        sessionUri?: string;
+      }>('/api/files/thumbnail/ticket', {
         method: 'POST',
-        body: JSON.stringify({ deviceId, volumeKey, entryId: fileId, encryptedThumb }),
-      });
+        body: JSON.stringify({
+          deviceId,
+          volumeKey,
+          fileName: `${fileId}.cldt`,
+          encryptedSize: encryptedThumb.length,
+        }),
+      }).catch(() => null);
+
+      if (ticketRes?.provider === 'gdrive' && ticketRes.sessionUri && ticketRes.accountId) {
+        const up = await uploadToDriveResumable(
+          ticketRes.sessionUri,
+          new TextEncoder().encode(encryptedThumb)
+        );
+        await apiFetch('/api/files/thumbnail', {
+          method: 'POST',
+          body: JSON.stringify({
+            deviceId,
+            volumeKey,
+            entryId: fileId,
+            driveAccountId: ticketRes.accountId,
+            driveThumbId: up.id,
+          }),
+        });
+      } else {
+        await apiFetch('/api/files/thumbnail', {
+          method: 'POST',
+          body: JSON.stringify({ deviceId, volumeKey, entryId: fileId, encryptedThumb }),
+        });
+      }
     } catch {
       // ignore non-critical thumbnail failure
     }
@@ -650,32 +687,45 @@ export const FilesPage: React.FC<Props> = ({
 
         let putOk = false;
         let putStatus = 0;
-        try {
-          const putResp = await fetch(jobResp.uploadUrl, {
-            method: 'PUT',
-            headers: { 'Content-Type': 'text/plain' },
-            body: cipherBlob,
-          });
-          putOk = putResp.ok;
-          putStatus = putResp.status;
-        } catch {
-          // CORS preflight block (e.g. Filebase OPTIONS 403): fall back to streaming encrypted proxy
-          putOk = false;
-        }
-        if (!putOk) {
-          const proxyResp = await fetch(`/api/delivery/jobs/${encodeURIComponent(jobResp.job.id)}/proxy-upload`, {
-            method: 'PUT',
-            credentials: 'include',
-            headers: { 'Content-Type': 'text/plain' },
-            body: cipherBlob,
-          });
-          if (!proxyResp.ok) {
-            throw new Error(`Staging upload failed (${putStatus || proxyResp.status})`);
+        let uploadedDriveFileId = '';
+        if (jobResp.provider === 'gdrive' && jobResp.uploadUrl) {
+          const driveUploaded = await uploadToDriveResumable(
+            jobResp.uploadUrl,
+            cipherBlob,
+            (doneBytes, _tot) => {
+              updateJob(job.id, { offset: Math.min(job.file.size, Math.floor(doneBytes * 0.9)) });
+            }
+          );
+          uploadedDriveFileId = driveUploaded.id || '';
+          putOk = true;
+        } else {
+          try {
+            const putResp = await fetch(jobResp.uploadUrl, {
+              method: 'PUT',
+              headers: { 'Content-Type': 'text/plain' },
+              body: cipherBlob,
+            });
+            putOk = putResp.ok;
+            putStatus = putResp.status;
+          } catch {
+            // CORS preflight block (e.g. Filebase OPTIONS 403): fall back to streaming encrypted proxy
+            putOk = false;
+          }
+          if (!putOk) {
+            const proxyResp = await fetch(`/api/delivery/jobs/${encodeURIComponent(jobResp.job.id)}/proxy-upload`, {
+              method: 'PUT',
+              credentials: 'include',
+              headers: { 'Content-Type': 'text/plain' },
+              body: cipherBlob,
+            });
+            if (!proxyResp.ok) {
+              throw new Error(`Staging upload failed (${putStatus || proxyResp.status})`);
+            }
           }
         }
         await apiFetch(`/api/delivery/jobs/${encodeURIComponent(jobResp.job.id)}/staged`, {
           method: 'POST',
-          body: JSON.stringify({}),
+          body: JSON.stringify(uploadedDriveFileId ? { driveFileId: uploadedDriveFileId } : {}),
         });
 
         if (mimeCat === 'video') {
@@ -1438,20 +1488,64 @@ export const FilesPage: React.FC<Props> = ({
       if (!entry.entryId || !entry.wrappedFek || ((entry.encryptionVersion === 'e2ee-v1' || entry.encryptionVersion === 'e2ee-v3') && !entry.streamHeader)) {
         throw new Error('Vault locked or missing E2EE key envelope');
       }
-      const qs = new URLSearchParams({
-        deviceId,
-        volumeKey,
-        fileId: entry.entryId,
-      });
-      const resp = await fetch(`/api/transfers/download?${qs.toString()}`, { credentials: 'include' });
-      if (!resp.ok) {
-        const d = await resp.json().catch(() => ({}));
-        throw new Error(d.error || `Download failed (${resp.status})`);
+      const blobCacheKey = `${deviceId}:${volumeKey}:${entry.entryId}:${entry.integrityHash || entry.modifiedAt || ''}`;
+      let cipherBytes = await getCachedEncryptedFile(blobCacheKey);
+      let resolvedServerE2ee = '';
+      let resolvedFrameSize = 0;
+      let resolvedStreamHeader = '';
+      let resolvedIntegrityHash = '';
+
+      if (!cipherBytes) {
+        const plan = await apiFetch<{
+          mode: string;
+          downloadUrl?: string;
+          accessToken?: string;
+          canStageToDrive?: boolean;
+          fallbackDownloadUrl?: string;
+        }>('/api/transfers/resolve-source', {
+          method: 'POST',
+          body: JSON.stringify({ deviceId, volumeKey, fileId: entry.entryId }),
+        }).catch(() => null);
+
+        if (plan?.mode === 'gdrive_direct' && plan.downloadUrl && plan.accessToken) {
+          cipherBytes = await downloadFromDriveDirect(plan.downloadUrl, plan.accessToken);
+        } else if (plan?.mode === 's3_direct' && plan.downloadUrl) {
+          const s3Resp = await fetch(plan.downloadUrl);
+          if (s3Resp.ok) cipherBytes = new Uint8Array(await s3Resp.arrayBuffer());
+        } else if (plan?.mode === 'agent_online' && plan.canStageToDrive) {
+          try {
+            showToast(`Pulling ${entry.name} via Google Drive (0 Render bandwidth)...`, 'info');
+            const ready = await triggerOnDemandDrivePull(deviceId, volumeKey, entry.entryId);
+            cipherBytes = await downloadFromDriveDirect(ready.downloadUrl, ready.accessToken);
+          } catch {
+            // Fallback seamlessly to standard online stream if on-demand Drive staging fails
+          }
+        }
+
+        if (!cipherBytes) {
+          const qs = new URLSearchParams({
+            deviceId,
+            volumeKey,
+            fileId: entry.entryId,
+          });
+          const resp = await fetch(`/api/transfers/download?${qs.toString()}`, { credentials: 'include' });
+          if (!resp.ok) {
+            const d = await resp.json().catch(() => ({}));
+            throw new Error(d.error || `Download failed (${resp.status})`);
+          }
+          resolvedServerE2ee = resp.headers.get('X-Cloudora-E2EE') || '';
+          resolvedFrameSize = Number(resp.headers.get('X-Cloudora-Frame-Size') || 0);
+          resolvedStreamHeader = resp.headers.get('X-Cloudora-Stream-Header') || '';
+          resolvedIntegrityHash = resp.headers.get('X-Cloudora-Integrity-Hash') || '';
+          cipherBytes = new Uint8Array(await resp.arrayBuffer());
+        }
+
+        await putCachedEncryptedFile(blobCacheKey, cipherBytes);
       }
-      const cipherBytes = new Uint8Array(await resp.arrayBuffer());
+
       const keyVer = entry.keyVersion || 1;
       const fek = await unwrapEntryFek(entry);
-      const serverE2ee = resp.headers.get('X-Cloudora-E2EE');
+      const serverE2ee = resolvedServerE2ee;
       const plainParts: BlobPart[] = [];
 
       try {
@@ -1467,8 +1561,8 @@ export const FilesPage: React.FC<Props> = ({
             chunkIndex += 1;
           }
         } else {
-          const framePlainSize = entry.frameSize || Number(resp.headers.get('X-Cloudora-Frame-Size') || 0) || PLAIN_CHUNK_SIZE;
-          const stream = await createDecryptStream(fek, entry.streamHeader || resp.headers.get('X-Cloudora-Stream-Header') || '', entry.entryId, keyVer);
+          const framePlainSize = entry.frameSize || resolvedFrameSize || PLAIN_CHUNK_SIZE;
+          const stream = await createDecryptStream(fek, entry.streamHeader || resolvedStreamHeader || '', entry.entryId, keyVer);
           const cipherChunkMax = framePlainSize + SECRETSTREAM_ABYTES;
           let offset = 0;
           let chunkIndex = 0;
@@ -1493,7 +1587,7 @@ export const FilesPage: React.FC<Props> = ({
             ? 'application/pdf'
             : 'application/octet-stream';
         const outBlob = new Blob(plainParts, { type: mime });
-        const expectedHash = entry.integrityHash || resp.headers.get('X-Cloudora-Integrity-Hash') || '';
+        const expectedHash = entry.integrityHash || resolvedIntegrityHash || '';
         if (expectedHash) {
           const hashBuf = await crypto.subtle.digest('SHA-256', await outBlob.arrayBuffer());
           const actualHash = Array.from(new Uint8Array(hashBuf))
@@ -2800,6 +2894,41 @@ export const FilesPage: React.FC<Props> = ({
                   <Share2 size={16} strokeWidth={1.75} />
                   Encrypted Share
                 </Button>
+                {sheetEntry.entryId && (
+                  <Button
+                    variant="secondary"
+                    onClick={async () => {
+                      const e = sheetEntry;
+                      setSheetEntry(null);
+                      try {
+                        const nextPin = !e.pinnedImportant;
+                        const pinRes = await apiFetch<{ inDrive?: boolean; needsAgentSync?: boolean }>(
+                          `/api/files/${encodeURIComponent(e.entryId!)}/pin`,
+                          {
+                            method: 'PATCH',
+                            body: JSON.stringify({ deviceId, volumeKey, pinnedImportant: nextPin }),
+                          }
+                        );
+                        if (nextPin && pinRes.needsAgentSync && isOnline) {
+                          triggerOnDemandDrivePull(deviceId, volumeKey, e.entryId!).catch(() => {});
+                        }
+                        showToast(
+                          nextPin
+                            ? 'Marked Important (protected from Google Drive LRU eviction)'
+                            : 'Removed Important protection (LRU-eligible)',
+                          'ok'
+                        );
+                        loadFiles(true);
+                      } catch (err: any) {
+                        showToast(err?.message || 'Failed to update Important status', 'danger');
+                      }
+                    }}
+                    style={{ justifyContent: 'flex-start' }}
+                  >
+                    <ShieldCheck size={16} strokeWidth={1.75} />
+                    {sheetEntry.pinnedImportant ? 'Unpin Important' : 'Pin Important (Keep in Drive)'}
+                  </Button>
+                )}
               </>
             )}
             <Button variant="secondary" onClick={() => { const e = sheetEntry; setSheetEntry(null); handleRenameEntry(e); }} style={{ justifyContent: 'flex-start' }}>

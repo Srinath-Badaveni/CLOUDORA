@@ -1,8 +1,15 @@
 import { config } from '../../config.js';
 import { col } from '../../db/mongo.js';
+import { unsealSecret } from '../../utils/secretSeal.js';
 import { BackblazeB2EmergencyProvider } from './BackblazeB2EmergencyProvider.js';
 import { DbbyteStorageProvider } from './DbbyteStorageProvider.js';
 import { FilebaseStorageProvider } from './FilebaseStorageProvider.js';
+import {
+  getUserDrivePoolStats,
+  getUserGoogleOAuthApp,
+  isGoogleOAuthAvailable,
+  pickDriveAccountForWrite,
+} from './GoogleDrivePoolProvider.js';
 import { TigrisStorageProvider } from './TigrisStorageProvider.js';
 
 const ACTIVE_STAGING_STATUSES = [
@@ -16,6 +23,37 @@ const ACTIVE_STAGING_STATUSES = [
   'FAILED_RETRYABLE',
 ];
 
+export const VALID_PROVIDER_MODES = ['staging', 'lru_cache', 'important_only', 'emergency', 'disabled'];
+
+function getS3ProviderDefaults() {
+  return {
+    tigris: {
+      defaultMode: 'staging',
+      defaultPriority: 2,
+      budgetBytes: config.tigris.freeStorageBudgetBytes,
+      autoDeleteAfterAck: true,
+    },
+    dbbyte: {
+      defaultMode: 'staging',
+      defaultPriority: 3,
+      budgetBytes: config.dbbyte.freeStorageBudgetBytes,
+      autoDeleteAfterAck: true,
+    },
+    filebase: {
+      defaultMode: 'lru_cache',
+      defaultPriority: 4,
+      budgetBytes: config.filebase.maxQuotaBytes,
+      autoDeleteAfterAck: false,
+    },
+    b2_emergency: {
+      defaultMode: 'emergency',
+      defaultPriority: 5,
+      budgetBytes: config.b2.maxQuotaBytes,
+      autoDeleteAfterAck: true,
+    },
+  };
+}
+
 function currentMonth() {
   const d = new Date();
   return `${d.getUTCFullYear()}-${String(d.getUTCMonth() + 1).padStart(2, '0')}`;
@@ -25,15 +63,17 @@ export async function getPrimaryStagingProvider() {
   const usageCol = await col('storage_provider_usage');
   const doc = await usageCol.findOne({ id: 'routing:config' });
   const p = doc?.primary_staging_provider;
-  if (p === 'dbbyte' || p === 'filebase') return p;
+  if (p === 'dbbyte' || p === 'filebase' || p === 'gdrive') return p;
   return 'tigris';
 }
 
 export async function setPrimaryStagingProvider(provider) {
   const normalized =
-    provider === 'dbbyte' || provider === 'filebase' || provider === 'tigris' ? provider : null;
+    provider === 'dbbyte' || provider === 'filebase' || provider === 'tigris' || provider === 'gdrive'
+      ? provider
+      : null;
   if (!normalized) {
-    throw new Error('primaryProvider must be "tigris", "dbbyte", or "filebase"');
+    throw new Error('primaryProvider must be "gdrive", "tigris", "dbbyte", or "filebase"');
   }
   const usageCol = await col('storage_provider_usage');
   await usageCol.updateOne(
@@ -44,28 +84,112 @@ export async function setPrimaryStagingProvider(provider) {
   return normalized;
 }
 
+function buildProviderFromCreds(providerName, credsOverride = null) {
+  if (providerName === 'tigris') return new TigrisStorageProvider(credsOverride);
+  if (providerName === 'dbbyte') return new DbbyteStorageProvider(credsOverride);
+  if (providerName === 'filebase') return new FilebaseStorageProvider(credsOverride);
+  if (providerName === 'b2_emergency') return new BackblazeB2EmergencyProvider(credsOverride);
+  return null;
+}
+
 /**
- * Evicts the least-recently-used (LRU) long-term cached objects from Filebase
- * until `usedBytes + bytesNeeded <= config.filebase.maxQuotaBytes`.
+ * Loads per-user runtime controls and sealed custom credentials for Tigris, DBByte, Filebase, and Backblaze B2.
+ */
+export async function getUserProviderControlMap(userId) {
+  const map = {};
+  let userDocs = [];
+  if (userId) {
+    const cfgCol = await col('cloud_provider_configs');
+    userDocs = await cfgCol.find({ user_id: String(userId) }).toArray();
+  }
+  const docByProvider = new Map(userDocs.map((d) => [d.provider, d]));
+
+  for (const [name, def] of Object.entries(getS3ProviderDefaults())) {
+    const doc = docByProvider.get(name);
+    let customCreds = null;
+    if (doc?.sealed_config) {
+      try {
+        customCreds = JSON.parse(unsealSecret(doc.sealed_config));
+      } catch {
+        customCreds = null;
+      }
+    }
+    const inst = buildProviderFromCreds(name, customCreds);
+    const sysInst = buildProviderFromCreds(name, null);
+    const disconnected = Boolean(doc?.disconnected);
+    const configured = Boolean(inst?.isConfigured());
+    const enabled = doc?.enabled !== undefined ? Boolean(doc.enabled) && !disconnected : configured;
+    const mode = VALID_PROVIDER_MODES.includes(doc?.mode)
+      ? doc.mode
+      : name === 'b2_emergency' && customCreds && configured
+      ? 'emergency'
+      : def.defaultMode;
+    const autoDeleteAfterAck =
+      doc?.auto_delete_after_ack !== undefined
+        ? Boolean(doc.auto_delete_after_ack)
+        : mode === 'staging'
+        ? true
+        : def.autoDeleteAfterAck;
+
+    map[name] = {
+      provider: name,
+      configured: disconnected ? false : configured,
+      systemConfigured: Boolean(sysInst?.isConfigured()),
+      hasCustomCredentials: Boolean(customCreds),
+      disconnected,
+      enabled: enabled && mode !== 'disabled',
+      mode,
+      priority: Number(doc?.priority ?? def.defaultPriority),
+      budgetBytes: Number(doc?.budget_bytes || def.budgetBytes),
+      autoDeleteAfterAck,
+      customMeta: customCreds
+        ? {
+            endpoint: customCreds.endpoint || '',
+            region: customCreds.region || '',
+            bucket: customCreds.bucket || '',
+          }
+        : null,
+      credentials: disconnected ? null : customCreds,
+    };
+  }
+  return map;
+}
+
+export async function getProviderInstanceForUser(userId, providerName) {
+  if (!userId) return buildProviderFromCreds(providerName, null);
+  const controls = await getUserProviderControlMap(userId);
+  const ctrl = controls[providerName];
+  if (!ctrl || ctrl.disconnected) return null;
+  return buildProviderFromCreds(providerName, ctrl.credentials || null);
+}
+
+/**
+ * Evicts the least-recently-used (LRU) non-important objects from Filebase
+ * until `usedBytes + bytesNeeded <= budgetBytes`.
  */
 export async function evictOldestFilebaseObjects(userId, bytesNeeded = 0) {
-  const fb = new FilebaseStorageProvider();
+  const fb = (await getProviderInstanceForUser(userId, 'filebase')) || new FilebaseStorageProvider();
   if (!fb.isConfigured()) return 0;
+  const controls = userId ? await getUserProviderControlMap(userId) : null;
+  const maxQuota = controls?.filebase?.budgetBytes || config.filebase.maxQuotaBytes;
+
   const cacheCol = await col('file_metadata_cache');
   const docs = await cacheCol
     .find({ user_id: userId, filebase_object_key: { $exists: true, $ne: '' } })
     .toArray();
   let used = docs.reduce((sum, d) => sum + Number(d.filebase_size || d.size || 0), 0);
-  if (used + bytesNeeded <= config.filebase.maxQuotaBytes) {
+  if (used + bytesNeeded <= maxQuota) {
     return used;
   }
-  const sorted = [...docs].sort((a, b) => {
-    const ta = new Date(a.filebase_last_accessed_at || a.cached_at || 0).getTime();
-    const tb = new Date(b.filebase_last_accessed_at || b.cached_at || 0).getTime();
-    return ta - tb;
-  });
+  const sorted = [...docs]
+    .filter((d) => !d.pinned_important)
+    .sort((a, b) => {
+      const ta = new Date(a.filebase_last_accessed_at || a.cached_at || 0).getTime();
+      const tb = new Date(b.filebase_last_accessed_at || b.cached_at || 0).getTime();
+      return ta - tb;
+    });
   for (const doc of sorted) {
-    if (used + bytesNeeded <= config.filebase.maxQuotaBytes) break;
+    if (used + bytesNeeded <= maxQuota) break;
     const key = String(doc.filebase_object_key || '');
     const objBytes = Number(doc.filebase_size || doc.size || 0);
     if (key) {
@@ -75,7 +199,7 @@ export async function evictOldestFilebaseObjects(userId, bytesNeeded = 0) {
       { id: doc.id },
       {
         $unset: { filebase_object_key: '', filebase_size: '', filebase_last_accessed_at: '' },
-        $set: { storage_backend: doc.b2_head_key ? 'hybrid' : 'agent' },
+        $set: { storage_backend: doc.drive_file_id || doc.b2_head_key ? 'hybrid' : 'agent' },
       }
     );
     used = Math.max(0, used - objBytes);
@@ -83,7 +207,7 @@ export async function evictOldestFilebaseObjects(userId, bytesNeeded = 0) {
   return used;
 }
 
-export async function getStagingUsageSummary() {
+export async function getStagingUsageSummary(userId = null) {
   const jobsCol = await col('delivery_jobs');
   const usageCol = await col('storage_provider_usage');
   const cacheCol = await col('file_metadata_cache');
@@ -96,10 +220,12 @@ export async function getStagingUsageSummary() {
   let dbbyteActiveBytes = 0;
   let filebaseStagingBytes = 0;
   let b2EmergencyActiveBytes = 0;
+  let gdriveStagingBytes = 0;
   let tigrisActiveCount = 0;
   let dbbyteActiveCount = 0;
   let filebaseStagingCount = 0;
   let b2EmergencyActiveCount = 0;
+  let gdriveStagingCount = 0;
 
   for (const job of activeJobs) {
     const bytes = Number(job.encrypted_size || 0);
@@ -115,6 +241,9 @@ export async function getStagingUsageSummary() {
     } else if (job.provider === 'b2_emergency') {
       b2EmergencyActiveBytes += bytes;
       b2EmergencyActiveCount += 1;
+    } else if (job.provider === 'gdrive') {
+      gdriveStagingBytes += bytes;
+      gdriveStagingCount += 1;
     }
   }
 
@@ -141,52 +270,95 @@ export async function getStagingUsageSummary() {
   const filebaseReq = (await usageCol.findOne({ id: `filebase:${m}` })) || { class_a_requests: 0, class_b_requests: 0 };
   const b2Req = (await usageCol.findOne({ id: `b2_emergency:${m}` })) || { class_a_requests: 0, class_b_requests: 0 };
 
-  const tigrisBudget = config.tigris.freeStorageBudgetBytes;
+  const controls = await getUserProviderControlMap(userId);
+  const tigrisBudget = controls.tigris.budgetBytes;
   const classALimit = config.tigris.classAMonthlyLimit;
   const classBLimit = config.tigris.classBMonthlyLimit;
-  const dbbyteBudget = config.dbbyte.freeStorageBudgetBytes;
-  const filebaseBudget = config.filebase.maxQuotaBytes;
+  const dbbyteBudget = controls.dbbyte.budgetBytes;
+  const filebaseBudget = controls.filebase.budgetBytes;
+  const b2Budget = controls.b2_emergency.budgetBytes;
+
+  const gdrivePool = userId
+    ? await getUserDrivePoolStats(userId)
+    : { accounts: [], totalLimitBytes: 0, totalPinnedBytes: 0, totalLruBytes: 0, totalFreeBytes: 0 };
+  const userOAuthApp = userId ? await getUserGoogleOAuthApp(userId) : null;
 
   const warnings = [];
-  if (tigrisActiveBytes >= tigrisBudget * 0.85) {
+  if (tigrisActiveBytes >= tigrisBudget * 0.85 && controls.tigris.enabled) {
     warnings.push('Tigris staging pool is above 85% of free storage budget');
   }
-  if ((tigrisReq.class_a_requests || 0) >= classALimit * 0.8) {
+  if ((tigrisReq.class_a_requests || 0) >= classALimit * 0.8 && controls.tigris.enabled) {
     warnings.push('Tigris Class A requests approaching monthly free limit');
   }
-  if ((tigrisReq.class_b_requests || 0) >= classBLimit * 0.8) {
+  if ((tigrisReq.class_b_requests || 0) >= classBLimit * 0.8 && controls.tigris.enabled) {
     warnings.push('Tigris Class B requests approaching monthly free limit');
   }
 
-  const tigrisConfigured = new TigrisStorageProvider().isConfigured();
-  const dbbyteConfigured = new DbbyteStorageProvider().isConfigured();
-  const filebaseConfigured = new FilebaseStorageProvider().isConfigured();
-  const b2Configured = new BackblazeB2EmergencyProvider().isConfigured();
-  const b2Budget = config.b2.maxQuotaBytes;
+  const tigrisConfigured = controls.tigris.configured;
+  const dbbyteConfigured = controls.dbbyte.configured;
+  const filebaseConfigured = controls.filebase.configured;
+  const b2Configured = controls.b2_emergency.configured;
+  const gdriveEnabledAccounts = gdrivePool.accounts.filter((a) => a.enabled && a.mode !== 'disabled');
 
   const primaryProvider = await getPrimaryStagingProvider();
-  const tierOrder =
-    primaryProvider === 'dbbyte'
-      ? ['dbbyte', 'tigris']
-      : primaryProvider === 'filebase'
-      ? ['filebase', 'tigris', 'dbbyte']
-      : ['tigris', 'dbbyte'];
-
+  const s3Candidates = ['tigris', 'dbbyte', 'filebase'].sort(
+    (a, b) => controls[a].priority - controls[b].priority
+  );
   const hasCapacity = (name) => {
-    if (name === 'tigris') return tigrisConfigured && tigrisActiveBytes < tigrisBudget;
-    if (name === 'dbbyte') return dbbyteConfigured && dbbyteActiveBytes < dbbyteBudget;
-    if (name === 'filebase') return filebaseConfigured && filebaseTotalBytes < filebaseBudget;
+    if (name === 'gdrive') {
+      return gdriveEnabledAccounts.some((a) => ['staging', 'lru_cache'].includes(a.mode));
+    }
+    const ctrl = controls[name];
+    if (!ctrl || !ctrl.enabled || !ctrl.configured || !['staging', 'lru_cache'].includes(ctrl.mode)) {
+      return false;
+    }
+    if (name === 'tigris') return tigrisActiveBytes < tigrisBudget;
+    if (name === 'dbbyte') return dbbyteActiveBytes < dbbyteBudget;
+    if (name === 'filebase') return filebaseTotalBytes < filebaseBudget;
     return false;
   };
 
-  let nextOfflineProvider = tierOrder.find((name) => hasCapacity(name)) || null;
-  if (!nextOfflineProvider && config.staging.enableB2OfflineSharingFallback && b2Configured) {
+  let nextOfflineProvider = null;
+  if (primaryProvider === 'gdrive' && hasCapacity('gdrive')) {
+    nextOfflineProvider = 'gdrive';
+  } else if (hasCapacity(primaryProvider)) {
+    nextOfflineProvider = primaryProvider;
+  } else {
+    if (hasCapacity('gdrive')) {
+      nextOfflineProvider = 'gdrive';
+    } else {
+      nextOfflineProvider = s3Candidates.find((name) => hasCapacity(name)) || null;
+    }
+  }
+  if (
+    !nextOfflineProvider &&
+    controls.b2_emergency.enabled &&
+    (config.staging.enableB2OfflineSharingFallback || controls.b2_emergency.hasCustomCredentials) &&
+    b2Configured
+  ) {
     nextOfflineProvider = 'b2_emergency';
   }
 
   return {
+    gdrive: {
+      oauthConfigured: isGoogleOAuthAvailable() || Boolean(userOAuthApp?.clientId),
+      hasUserOAuthApp: Boolean(userOAuthApp?.clientId),
+      redirectUri: userOAuthApp?.redirectUri || config.googleDrive.redirectUri || '',
+      accountCount: gdrivePool.accounts.length,
+      activeAccountCount: gdriveEnabledAccounts.length,
+      stagingBytes: gdriveStagingBytes,
+      stagingJobs: gdriveStagingCount,
+      totalLimitBytes: gdrivePool.totalLimitBytes,
+      totalPinnedBytes: gdrivePool.totalPinnedBytes,
+      totalLruBytes: gdrivePool.totalLruBytes,
+      totalFreeBytes: gdrivePool.totalFreeBytes,
+      accounts: gdrivePool.accounts.map(({ _doc, ...rest }) => rest),
+    },
     tigris: {
       configured: tigrisConfigured,
+      enabled: controls.tigris.enabled,
+      mode: controls.tigris.mode,
+      priority: controls.tigris.priority,
       activeBytes: tigrisActiveBytes,
       activeJobs: tigrisActiveCount,
       budgetBytes: tigrisBudget,
@@ -198,6 +370,9 @@ export async function getStagingUsageSummary() {
     },
     dbbyte: {
       configured: dbbyteConfigured,
+      enabled: controls.dbbyte.enabled,
+      mode: controls.dbbyte.mode,
+      priority: controls.dbbyte.priority,
       activeBytes: dbbyteActiveBytes,
       activeJobs: dbbyteActiveCount,
       budgetBytes: dbbyteBudget,
@@ -209,6 +384,9 @@ export async function getStagingUsageSummary() {
     },
     filebase: {
       configured: filebaseConfigured,
+      enabled: controls.filebase.enabled,
+      mode: controls.filebase.mode,
+      priority: controls.filebase.priority,
       activeBytes: filebaseTotalBytes,
       lruBytes: filebaseLruBytes,
       stagingBytes: filebaseStagingBytes,
@@ -228,14 +406,17 @@ export async function getStagingUsageSummary() {
       remainingBytes: Math.max(0, b2Budget - b2ActiveBytes),
     },
     b2EmergencyFallback: {
-      enabled: config.staging.enableB2OfflineSharingFallback,
+      enabled: controls.b2_emergency.enabled && (config.staging.enableB2OfflineSharingFallback || controls.b2_emergency.hasCustomCredentials),
       configured: b2Configured,
+      mode: controls.b2_emergency.mode,
+      priority: controls.b2_emergency.priority,
       activeBytes: b2EmergencyActiveBytes,
       activeJobs: b2EmergencyActiveCount,
       dailyEgressBudgetBytes: config.staging.b2EmergencyDailyEgressBudgetBytes,
       classARequests: b2Req.class_a_requests || 0,
       classBRequests: b2Req.class_b_requests || 0,
     },
+    providerControls: controls,
     routing: {
       primaryProvider,
       nextOfflineProvider,
@@ -247,50 +428,79 @@ export async function getStagingUsageSummary() {
 }
 
 /**
- * Selects the staging provider according to Cloudora V3 priority:
- *   1. Tigris primary temporary staging
- *   2. DBByte secondary temporary staging overflow
- *   3. Filebase tertiary staging overflow (long-term LRU pool)
- *   4. B2 emergency offline-sharing fallback ONLY when ENABLE_B2_OFFLINE_SHARING_FALLBACK=true
+ * Selects the staging provider across connected Google Drives + Tigris + DBByte + Filebase + B2
+ * while honoring user enable/disable, custom roles, priority order, and capacity limits.
  */
 export async function selectStagingProvider({
+  userId = null,
   encryptedSize,
   destOnline,
   allowEmergencyFallback = false,
+  purpose = 'staging',
 }) {
   const size = Math.max(0, Number(encryptedSize) || 0);
-  const tigris = new TigrisStorageProvider();
-  const dbbyte = new DbbyteStorageProvider();
-  const filebase = new FilebaseStorageProvider();
-  const b2Emergency = new BackblazeB2EmergencyProvider();
-  const summary = await getStagingUsageSummary();
-
+  const summary = await getStagingUsageSummary(userId);
+  const controls = summary.providerControls;
   const rawPrimary = summary.routing?.primaryProvider || 'tigris';
 
-  if (rawPrimary === 'filebase') {
-    if (filebase.isConfigured() && size <= summary.filebase.budgetBytes && size <= summary.filebase.remainingBytes) {
+  // Build ordered candidates obeying user priority & primary override
+  const s3Names = ['tigris', 'dbbyte', 'filebase'].filter((name) => {
+    const ctrl = controls[name];
+    if (!ctrl || !ctrl.enabled || !ctrl.configured) return false;
+    if (ctrl.mode === 'disabled' || ctrl.mode === 'emergency') return false;
+    if (ctrl.mode === 'important_only' && purpose !== 'important') return false;
+    // Preserve Filebase manual-only behavior unless user explicitly set Filebase primary or switched it to 'staging'
+    if (name === 'filebase' && rawPrimary !== 'filebase' && ctrl.mode !== 'staging' && purpose !== 'cache') {
+      return false;
+    }
+    return true;
+  });
+
+  s3Names.sort((a, b) => {
+    if (a === rawPrimary) return -1;
+    if (b === rawPrimary) return 1;
+    return controls[a].priority - controls[b].priority;
+  });
+
+  // Check if Google Drive Pool is connected & eligible
+  const gdriveActive = (summary.gdrive?.activeAccountCount || 0) > 0;
+  const tryDriveFirst =
+    userId &&
+    gdriveActive &&
+    (rawPrimary === 'gdrive' || purpose === 'important' || purpose === 'cache');
+
+  if (tryDriveFirst) {
+    const pick = await pickDriveAccountForWrite(userId, size, {
+      purpose: purpose === 'important' ? 'important' : purpose === 'cache' ? 'cache' : 'staging',
+      allowScratchZone: purpose === 'scratch',
+    });
+    if (pick.ok) {
       return {
         ok: true,
-        providerName: 'filebase',
-        provider: filebase,
-        reason: 'Primary Filebase staging selected (saving Tigris/DBByte limits)',
+        providerName: 'gdrive',
+        driveAccount: pick.account,
+        evictedCount: pick.evictedCount,
+        freedBytes: pick.freedBytes,
+        reason:
+          pick.evictedCount > 0
+            ? `Google Drive (${pick.account.email}) selected after evicting ${pick.evictedCount} LRU file(s)`
+            : `Google Drive (${pick.account.email}) selected`,
       };
     }
   }
 
-  const primary = rawPrimary === 'dbbyte' ? 'dbbyte' : 'tigris';
-  const secondary = primary === 'tigris' ? 'dbbyte' : 'tigris';
-  const providers = { tigris, dbbyte };
-  const labels = { tigris: 'Tigris', dbbyte: 'DBByte' };
-
-  const evalCandidate = (name) => {
-    const inst = providers[name];
+  const labels = { tigris: 'Tigris', dbbyte: 'DBByte', filebase: 'Filebase' };
+  const evalS3Candidate = (name) => {
+    const inst = buildProviderFromCreds(name, controls[name].credentials || null);
     const stats = summary[name];
     const exceedsBudget = size > stats.budgetBytes;
-    const fitsRemaining = size <= stats.remainingBytes;
-    const withinRequests = stats.classARequests < stats.classALimit && stats.classBRequests < stats.classBLimit;
-    const ok = inst.isConfigured() && !exceedsBudget && fitsRemaining && withinRequests;
-    const reason = !inst.isConfigured()
+    const fitsRemaining = name === 'filebase' ? size <= stats.budgetBytes : size <= stats.remainingBytes;
+    const withinRequests =
+      name === 'filebase'
+        ? true
+        : stats.classARequests < stats.classALimit && stats.classBRequests < stats.classBLimit;
+    const ok = Boolean(inst?.isConfigured()) && !exceedsBudget && fitsRemaining && withinRequests;
+    const reason = !inst?.isConfigured()
       ? `${labels[name]} is not configured`
       : exceedsBudget
       ? `File exceeds ${labels[name]} free storage allowance`
@@ -300,46 +510,57 @@ export async function selectStagingProvider({
     return { ok, inst, exceedsBudget, reason };
   };
 
-  // 1. User-selected Primary staging provider (Tigris or DBByte)
-  const first = evalCandidate(primary);
-  if (first.ok) {
-    return {
-      ok: true,
-      providerName: primary,
-      provider: first.inst,
-      reason: `Primary ${labels[primary]} temporary staging selected`,
-    };
+  let firstReason = 'No cloud storage provider enabled';
+  let allExceeded = true;
+  for (let i = 0; i < s3Names.length; i++) {
+    const name = s3Names[i];
+    const res = evalS3Candidate(name);
+    if (i === 0) firstReason = res.reason;
+    if (!res.exceedsBudget) allExceeded = false;
+    if (res.ok) {
+      return {
+        ok: true,
+        providerName: name,
+        provider: res.inst,
+        reason: i === 0 ? `Primary ${labels[name]} staging selected` : `${labels[name]} overflow staging selected (${firstReason})`,
+        fallbackReason: i === 0 ? null : firstReason,
+      };
+    }
   }
 
-  // 2. Secondary staging overflow (the other of Tigris / DBByte)
-  const second = evalCandidate(secondary);
-  if (second.ok) {
-    return {
-      ok: true,
-      providerName: secondary,
-      provider: second.inst,
-      reason: `${labels[secondary]} overflow staging selected (${first.reason})`,
-      fallbackReason: first.reason,
-    };
+  // Fallback to Google Drive Pool if S3 pools are disabled/full and Drive wasn't tried first
+  if (userId && gdriveActive && !tryDriveFirst) {
+    const pick = await pickDriveAccountForWrite(userId, size, { purpose });
+    if (pick.ok) {
+      return {
+        ok: true,
+        providerName: 'gdrive',
+        driveAccount: pick.account,
+        evictedCount: pick.evictedCount,
+        freedBytes: pick.freedBytes,
+        reason: `Google Drive (${pick.account.email}) overflow selected`,
+        fallbackReason: firstReason,
+      };
+    }
   }
 
-  const primaryReason = first.reason;
-  const exceedsPrimaryBudget = first.exceedsBudget && second.exceedsBudget;
-
-  // 3. B2 emergency fallback (only when explicitly enabled); Filebase is manual-only unless set as primaryProvider
+  // Emergency Backblaze B2 fallback
+  const b2Ctrl = controls.b2_emergency;
+  const b2Inst = buildProviderFromCreds('b2_emergency', b2Ctrl.credentials || null);
+  const b2Allowed = b2Ctrl.enabled && b2Ctrl.configured && (config.staging.enableB2OfflineSharingFallback || b2Ctrl.hasCustomCredentials);
   if (
-    config.staging.enableB2OfflineSharingFallback &&
+    b2Allowed &&
     allowEmergencyFallback &&
     !destOnline &&
-    b2Emergency.isEnabled() &&
+    b2Inst.isEnabled() &&
     size <= config.staging.b2EmergencyDailyEgressBudgetBytes
   ) {
     return {
       ok: true,
       providerName: 'b2_emergency',
-      provider: b2Emergency,
-      reason: `Emergency B2 offline-sharing fallback triggered (${primaryReason})`,
-      fallbackReason: primaryReason,
+      provider: b2Inst,
+      reason: `Emergency B2 offline-sharing fallback triggered (${firstReason})`,
+      fallbackReason: firstReason,
     };
   }
 
@@ -348,7 +569,7 @@ export async function selectStagingProvider({
     providerName: null,
     provider: null,
     waitingStatus: 'WAITING_FOR_STORAGE',
-    reason: primaryReason,
-    exceedsFreeAllowance: exceedsPrimaryBudget,
+    reason: firstReason,
+    exceedsFreeAllowance: s3Names.length > 0 && allExceeded,
   };
 }

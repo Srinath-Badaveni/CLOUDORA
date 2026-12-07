@@ -97,10 +97,11 @@ export function presignB2Url({
   return `${baseUrl.origin}${canonicalUri}?${canonicalQuery}&X-Amz-Signature=${signature}`;
 }
 
-export async function deleteB2Object(objectKey) {
-  if (!isB2Configured() || !objectKey) return false;
+export async function deleteB2Object(objectKey, overrideConfig = null) {
+  if (!overrideConfig && !isB2Configured()) return false;
+  if (!objectKey) return false;
   try {
-    const url = presignB2Url({ method: 'DELETE', objectKey, expiresSec: 120 });
+    const url = presignB2Url({ method: 'DELETE', objectKey, expiresSec: 120, overrideConfig });
     const resp = await fetch(url, { method: 'DELETE' });
     return resp.ok || resp.status === 404;
   } catch (err) {

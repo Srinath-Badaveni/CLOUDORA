@@ -6,6 +6,7 @@ import android.content.IntentFilter
 import android.os.BatteryManager
 import com.pocketcloud.agent.BuildConfig
 import com.pocketcloud.agent.protocol.Protocol
+import com.pocketcloud.agent.network.GoogleDriveTransferHelper
 import com.pocketcloud.agent.security.CredentialStore
 import com.pocketcloud.agent.security.PairedCredentials
 import com.pocketcloud.agent.storage.SafStorageAdapter
@@ -262,6 +263,7 @@ class PocketCloudClient(
                         put("deviceName", creds.deviceName)
                         put("agentVersion", BuildConfig.VERSION_NAME)
                         put("agentBoxPub", agentBoxKeyPair.publicKeyB64)
+                        GoogleDriveTransferHelper.detectTailscaleIpv4()?.let { put("tailscaleIp", it) }
                         put("volumes", arr)
                         put("timestamp", Instant.now().toString())
                     }.toString()
@@ -540,6 +542,33 @@ class PocketCloudClient(
                 }
             }
 
+            Protocol.STAGE_TO_DRIVE_ON_DEMAND -> {
+                scope.launch(Dispatchers.IO) {
+                    val reply = runCatching {
+                        transferEngine.stageCipherFileToDriveOnDemand(
+                            creds = creds,
+                            httpClient = httpClient,
+                            volumeKey = msg.optString("volumeKey", "internal"),
+                            fileId = msg.getString("fileId"),
+                            relPath = msg.optString("relativePath", ""),
+                            requestId = msg.optString("requestId", requestId),
+                            driveAccountId = msg.getString("driveAccountId"),
+                            sessionUri = msg.getString("sessionUri"),
+                            offset = msg.optLong("offset", 0L),
+                            windowLength = msg.optLong("length", 0L),
+                            isSegmentedWindow = msg.optBoolean("isSegmentedWindow", false),
+                        )
+                        JSONObject().apply {
+                            put("protocolVersion", Protocol.VERSION)
+                            put("type", Protocol.STAGE_TO_DRIVE_RESULT)
+                            put("requestId", requestId)
+                            put("status", "ok")
+                        }
+                    }.getOrElse { errorReply(Protocol.STAGE_TO_DRIVE_RESULT, requestId, it) }
+                    ws.send(reply.toString())
+                }
+            }
+
             Protocol.DELIVERY_AVAILABLE -> {
                 val jobId = msg.optString("jobId", "")
                 val volumeKey = msg.optString("volumeKey", "").ifBlank { adapters.keys.firstOrNull() ?: "primary" }
@@ -747,6 +776,7 @@ class PocketCloudClient(
             encryptedMeta = metaJson.optString("encryptedMeta", ""),
             plainSha256 = metaJson.optString("plainSha256", ""),
             expectedCipherSize = metaJson.optLong("encryptedSize", 0L),
+            bearerAccessToken = metaJson.optString("accessToken", ""),
         )
         val ackBody = JSONObject().apply {
             put("localPath", localPath)

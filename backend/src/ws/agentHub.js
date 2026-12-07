@@ -23,6 +23,7 @@ const RPC_RESPONSE_TYPES = new Set([
   'TRANSFER_RESUME_RESULT',
   'TRANSFER_CANCEL_RESULT',
   'STAGE_TO_B2_RESULT',
+  MSG.STAGE_TO_DRIVE_RESULT,
   MSG.THUMBNAIL_RESULT,
 ]);
 
@@ -95,6 +96,29 @@ export function getDevicePresence(deviceId) {
 export function getDeviceAgentPubKey(deviceId) {
   const entry = activeAgents.get(deviceId);
   return entry?.agentBoxPub || null;
+}
+
+export function getDeviceDirectEndpoints(deviceId) {
+  const entry = activeAgents.get(deviceId);
+  if (!entry) return { tailscaleIp: null, directUrl: null };
+  return {
+    tailscaleIp: entry.tailscaleIp || null,
+    directUrl: entry.directUrl || null,
+  };
+}
+
+export function sendDeviceNotification(deviceId, payload) {
+  const entry = activeAgents.get(deviceId);
+  if (!entry || entry.ws.readyState !== 1) return false;
+  entry.ws.send(
+    JSON.stringify({
+      protocolVersion: '1.0',
+      ...payload,
+      deviceId,
+      timestamp: new Date().toISOString(),
+    })
+  );
+  return true;
 }
 
 export function isDeviceConnected(deviceId) {
@@ -318,7 +342,7 @@ export function createAgentWss() {
       }
 
       if (msg.type === MSG.DEVICE_REGISTER) {
-        const { requestId, deviceId, deviceToken, deviceName, agentVersion, volumes, agentBoxPub } = msg;
+        const { requestId, deviceId, deviceToken, deviceName, agentVersion, volumes, agentBoxPub, tailscaleIp, directUrl } = msg;
         if (!deviceId || !deviceToken || typeof deviceId !== 'string' || typeof deviceToken !== 'string') {
           ws.send(JSON.stringify({ type: MSG.DEVICE_REGISTER_ACK, requestId, status: 'error', error: 'Missing deviceId or deviceToken' }));
           ws.close(4002, 'Invalid registration payload');
@@ -376,6 +400,8 @@ export function createAgentWss() {
             deviceName: safeName,
             agentVersion: safeVersion,
             agentBoxPub: typeof agentBoxPub === 'string' ? agentBoxPub.slice(0, 128) : null,
+            tailscaleIp: typeof tailscaleIp === 'string' ? tailscaleIp.slice(0, 64) : null,
+            directUrl: typeof directUrl === 'string' ? directUrl.slice(0, 256) : null,
             connectedAtMs: nowMs,
             lastHeartbeatMs: nowMs,
             telemetry: null,
@@ -549,6 +575,14 @@ export function createAgentWss() {
           if (msg.status === 'ok') dl.onComplete(msg);
           else dl.onError(new Error(msg.error || 'Download failed on device'));
         }
+        return;
+      }
+
+      if (msg.type === MSG.P2P_ANSWER || msg.type === MSG.P2P_ICE_CANDIDATE || msg.type === MSG.STAGE_TO_DRIVE_READY) {
+        broadcastToUser(authedUserId, {
+          ...msg,
+          deviceId: authedDeviceId,
+        });
         return;
       }
 

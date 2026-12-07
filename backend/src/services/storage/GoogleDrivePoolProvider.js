@@ -1,0 +1,674 @@
+import crypto from 'crypto';
+import { config } from '../../config.js';
+import { col } from '../../db/mongo.js';
+import { sealSecret, unsealSecret } from '../../utils/secretSeal.js';
+
+const GOOGLE_AUTH_URL = 'https://accounts.google.com/o/oauth2/v2/auth';
+const GOOGLE_TOKEN_URL = 'https://oauth2.googleapis.com/token';
+const GOOGLE_USERINFO_URL = 'https://www.googleapis.com/oauth2/v2/userinfo';
+const GOOGLE_DRIVE_API = 'https://www.googleapis.com/drive/v3';
+const GOOGLE_DRIVE_UPLOAD = 'https://www.googleapis.com/upload/drive/v3';
+
+const DRIVE_SCOPES = [
+  'https://www.googleapis.com/auth/drive.file',
+  'https://www.googleapis.com/auth/userinfo.email',
+].join(' ');
+
+// In-memory short-lived access token cache: accountId -> { accessToken, expiresAtMs }
+const accessTokenCache = new Map();
+
+function sleep(ms) {
+  return new Promise((r) => setTimeout(r, ms));
+}
+
+async function fetchWithRetry(url, init = {}, maxRetries = 3) {
+  let attempt = 0;
+  while (true) {
+    const resp = await fetch(url, init);
+    if ((resp.status === 429 || resp.status >= 500) && attempt < maxRetries) {
+      const retryAfter = Number(resp.headers.get('retry-after') || 0);
+      const jitter = Math.floor(Math.random() * 250);
+      const backoffMs = retryAfter > 0 ? retryAfter * 1000 : Math.min(5000, 350 * 2 ** attempt) + jitter;
+      await sleep(backoffMs);
+      attempt += 1;
+      continue;
+    }
+    return resp;
+  }
+}
+
+export function resolveOAuthClientCredentials(accountDoc = null, override = {}) {
+  const customClientId =
+    override.clientId ||
+    (accountDoc?.sealed_client_id ? unsealSecret(accountDoc.sealed_client_id) : '');
+  const customClientSecret =
+    override.clientSecret ||
+    (accountDoc?.sealed_client_secret ? unsealSecret(accountDoc.sealed_client_secret) : '');
+  const clientId = String(customClientId || config.googleDrive.clientId || '').trim();
+  const clientSecret = String(customClientSecret || config.googleDrive.clientSecret || '').trim();
+  return { clientId, clientSecret };
+}
+
+export function isGoogleOAuthAvailable(override = {}) {
+  const { clientId, clientSecret } = resolveOAuthClientCredentials(null, override);
+  return Boolean(clientId && clientSecret);
+}
+
+export async function saveUserGoogleOAuthApp(userId, { clientId, clientSecret, redirectUri = '' }) {
+  const cleanId = String(clientId || '').trim();
+  const cleanSecret = String(clientSecret || '').trim();
+  const cleanRedirect = String(redirectUri || '').trim();
+  if (!cleanId || !cleanSecret) {
+    throw Object.assign(new Error('Google Client ID and Client Secret are required'), { status: 400 });
+  }
+  const cfgCol = await col('cloud_provider_configs');
+  const id = `${userId}:gdrive_oauth`;
+  const now = new Date();
+  await cfgCol.updateOne(
+    { id },
+    {
+      $set: {
+        id,
+        user_id: String(userId),
+        provider: 'gdrive_oauth',
+        sealed_config: sealSecret(JSON.stringify({ clientId: cleanId, clientSecret: cleanSecret, redirectUri: cleanRedirect })),
+        updated_at: now,
+      },
+      $setOnInsert: { created_at: now },
+    },
+    { upsert: true }
+  );
+  return { clientId: cleanId, redirectUri: cleanRedirect };
+}
+
+export async function getUserGoogleOAuthApp(userId) {
+  if (!userId) return null;
+  const cfgCol = await col('cloud_provider_configs');
+  const doc = await cfgCol.findOne({ id: `${userId}:gdrive_oauth` });
+  if (!doc?.sealed_config) return null;
+  try {
+    const parsed = JSON.parse(unsealSecret(doc.sealed_config));
+    if (parsed?.clientId && parsed?.clientSecret) {
+      return {
+        clientId: String(parsed.clientId),
+        clientSecret: String(parsed.clientSecret),
+        redirectUri: String(parsed.redirectUri || ''),
+      };
+    }
+  } catch {
+    return null;
+  }
+  return null;
+}
+
+export function buildGoogleAuthUrl({ state, redirectUri, clientId }) {
+  const resolvedClientId = String(clientId || config.googleDrive.clientId || '').trim();
+  const resolvedRedirect = String(redirectUri || config.googleDrive.redirectUri || '').trim();
+  if (!resolvedClientId || !resolvedRedirect) {
+    throw Object.assign(
+      new Error('Google OAuth Client ID and Redirect URI must be configured'),
+      { status: 400 }
+    );
+  }
+  const params = new URLSearchParams({
+    client_id: resolvedClientId,
+    redirect_uri: resolvedRedirect,
+    response_type: 'code',
+    scope: DRIVE_SCOPES,
+    access_type: 'offline',
+    prompt: 'select_account consent',
+    include_granted_scopes: 'true',
+    state: String(state || ''),
+  });
+  return `${GOOGLE_AUTH_URL}?${params.toString()}`;
+}
+
+export async function exchangeGoogleAuthCode({ code, redirectUri, clientId, clientSecret }) {
+  const creds = resolveOAuthClientCredentials(null, { clientId, clientSecret });
+  const resolvedRedirect = String(redirectUri || config.googleDrive.redirectUri || '').trim();
+  if (!creds.clientId || !creds.clientSecret || !resolvedRedirect) {
+    throw Object.assign(new Error('Missing Google OAuth client credentials or redirect URI'), {
+      status: 400,
+    });
+  }
+  const body = new URLSearchParams({
+    code: String(code),
+    client_id: creds.clientId,
+    client_secret: creds.clientSecret,
+    redirect_uri: resolvedRedirect,
+    grant_type: 'authorization_code',
+  });
+  const resp = await fetchWithRetry(GOOGLE_TOKEN_URL, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/x-www-form-urlencoded' },
+    body: body.toString(),
+  });
+  const json = await resp.json().catch(() => ({}));
+  if (!resp.ok || !json.access_token) {
+    throw Object.assign(
+      new Error(json.error_description || json.error || 'Google OAuth code exchange failed'),
+      { status: 400 }
+    );
+  }
+  return {
+    accessToken: json.access_token,
+    refreshToken: json.refresh_token || '',
+    expiresInSec: Number(json.expires_in || 3600),
+  };
+}
+
+export async function fetchGoogleUserEmail(accessToken) {
+  const resp = await fetchWithRetry(GOOGLE_USERINFO_URL, {
+    headers: { Authorization: `Bearer ${accessToken}` },
+  });
+  const json = await resp.json().catch(() => ({}));
+  if (!resp.ok) return '';
+  return String(json.email || '').trim();
+}
+
+export async function mintAccessTokenForAccount(accountDoc) {
+  if (!accountDoc || accountDoc.enabled === false || accountDoc.mode === 'disabled') {
+    throw Object.assign(new Error('Google Drive account is disabled'), { status: 400 });
+  }
+  if (accountDoc.mock_access_token) {
+    return accountDoc.mock_access_token;
+  }
+  const cached = accessTokenCache.get(accountDoc.id);
+  if (cached && cached.expiresAtMs > Date.now() + 60_000) {
+    return cached.accessToken;
+  }
+
+  const refreshToken = unsealSecret(accountDoc.encrypted_refresh_token);
+  if (!refreshToken) {
+    throw Object.assign(new Error(`Google Drive account "${accountDoc.email || accountDoc.id}" missing refresh token`), {
+      status: 401,
+    });
+  }
+  const { clientId, clientSecret } = resolveOAuthClientCredentials(accountDoc);
+  if (!clientId || !clientSecret) {
+    throw Object.assign(new Error('Google OAuth Client ID/Secret not configured on server or account'), {
+      status: 500,
+    });
+  }
+
+  const body = new URLSearchParams({
+    client_id: clientId,
+    client_secret: clientSecret,
+    refresh_token: refreshToken,
+    grant_type: 'refresh_token',
+  });
+  const resp = await fetchWithRetry(GOOGLE_TOKEN_URL, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/x-www-form-urlencoded' },
+    body: body.toString(),
+  });
+  const json = await resp.json().catch(() => ({}));
+  if (!resp.ok || !json.access_token) {
+    if (json.error === 'invalid_grant') {
+      const drivesCol = await col('google_drive_accounts');
+      await drivesCol
+        .updateOne(
+          { id: accountDoc.id },
+          { $set: { status: 'reauth_required', last_error: 'OAuth refresh token expired or revoked', updated_at: new Date() } }
+        )
+        .catch(() => {});
+    }
+    throw Object.assign(
+      new Error(json.error_description || json.error || 'Failed to refresh Google Drive token'),
+      { status: 401 }
+    );
+  }
+
+  const expiresInSec = Number(json.expires_in || 3600);
+  accessTokenCache.set(accountDoc.id, {
+    accessToken: json.access_token,
+    expiresAtMs: Date.now() + expiresInSec * 1000,
+  });
+  if (accountDoc.status !== 'connected') {
+    const drivesCol = await col('google_drive_accounts');
+    await drivesCol
+      .updateOne({ id: accountDoc.id }, { $set: { status: 'connected', last_error: null, updated_at: new Date() } })
+      .catch(() => {});
+  }
+  return json.access_token;
+}
+
+export async function ensureDriveVaultFolder(accountDoc, folderName = 'cloudora-vault') {
+  if (accountDoc.root_folder_id) return accountDoc.root_folder_id;
+  if (accountDoc.mock_access_token) return 'mock-vault-folder-id';
+  const accessToken = await mintAccessTokenForAccount(accountDoc);
+
+  // Check if folder already exists inside app-created scope
+  const q = encodeURIComponent(
+    `name='${folderName.replace(/'/g, "\\'")}' and mimeType='application/vnd.google-apps.folder' and trashed=false`
+  );
+  const searchResp = await fetchWithRetry(`${GOOGLE_DRIVE_API}/files?q=${q}&fields=files(id,name)&pageSize=1`, {
+    headers: { Authorization: `Bearer ${accessToken}` },
+  });
+  const searchJson = await searchResp.json().catch(() => ({}));
+  let folderId = searchJson?.files?.[0]?.id || '';
+
+  if (!folderId) {
+    const createResp = await fetchWithRetry(`${GOOGLE_DRIVE_API}/files`, {
+      method: 'POST',
+      headers: {
+        Authorization: `Bearer ${accessToken}`,
+        'Content-Type': 'application/json',
+      },
+      body: JSON.stringify({
+        name: folderName,
+        mimeType: 'application/vnd.google-apps.folder',
+      }),
+    });
+    const createJson = await createResp.json().catch(() => ({}));
+    if (!createResp.ok || !createJson.id) {
+      throw new Error(createJson?.error?.message || 'Failed to create cloudora-vault folder in Google Drive');
+    }
+    folderId = createJson.id;
+  }
+
+  const drivesCol = await col('google_drive_accounts');
+  await drivesCol.updateOne(
+    { id: accountDoc.id },
+    { $set: { root_folder_id: folderId, updated_at: new Date() } }
+  );
+  return folderId;
+}
+
+export async function refreshDriveAccountQuota(accountDoc) {
+  if (accountDoc.mock_access_token) {
+    return {
+      limitBytes: Number(accountDoc.limit_bytes || config.googleDrive.defaultLimitBytes),
+      driveReportedUsedBytes: Number(accountDoc.drive_reported_used_bytes || 0),
+    };
+  }
+  const accessToken = await mintAccessTokenForAccount(accountDoc);
+  const resp = await fetchWithRetry(`${GOOGLE_DRIVE_API}/about?fields=storageQuota,user`, {
+    headers: { Authorization: `Bearer ${accessToken}` },
+  });
+  const json = await resp.json().catch(() => ({}));
+  if (!resp.ok) {
+    throw new Error(json?.error?.message || 'Failed to fetch Google Drive quota');
+  }
+  const quota = json.storageQuota || {};
+  const limitBytes = Number(quota.limit || accountDoc.limit_bytes || config.googleDrive.defaultLimitBytes);
+  const usedBytes = Number(quota.usage || 0);
+  const email = String(json.user?.emailAddress || accountDoc.email || '').trim();
+  const drivesCol = await col('google_drive_accounts');
+  await drivesCol.updateOne(
+    { id: accountDoc.id },
+    {
+      $set: {
+        ...(email ? { email } : {}),
+        limit_bytes: limitBytes,
+        drive_reported_used_bytes: usedBytes,
+        last_quota_check_at: new Date(),
+        updated_at: new Date(),
+      },
+    }
+  );
+  return { limitBytes, driveReportedUsedBytes: usedBytes, email };
+}
+
+export async function generateDriveIds(accountDoc, count = 10) {
+  if (accountDoc.mock_access_token) {
+    return Array.from({ length: count }, () => `mock_${crypto.randomBytes(8).toString('hex')}`);
+  }
+  const accessToken = await mintAccessTokenForAccount(accountDoc);
+  const safeCount = Math.min(100, Math.max(1, Number(count) || 1));
+  const resp = await fetchWithRetry(`${GOOGLE_DRIVE_API}/files/generateIds?count=${safeCount}&space=drive`, {
+    headers: { Authorization: `Bearer ${accessToken}` },
+  });
+  const json = await resp.json().catch(() => ({}));
+  if (!resp.ok || !Array.isArray(json.ids)) {
+    throw new Error(json?.error?.message || 'Failed to generate Drive file IDs');
+  }
+  return json.ids;
+}
+
+export async function initiateDriveResumableUpload({
+  accountDoc,
+  fileName,
+  sizeBytes = 0,
+  mimeType = 'application/octet-stream',
+  origin = '',
+  preGeneratedId = '',
+}) {
+  const folderId = await ensureDriveVaultFolder(accountDoc);
+  const accessToken = await mintAccessTokenForAccount(accountDoc);
+  if (accountDoc.mock_access_token) {
+    const mockId = preGeneratedId || `mock_${crypto.randomBytes(8).toString('hex')}`;
+    return {
+      accountId: accountDoc.id,
+      driveFileId: mockId,
+      sessionUri: `https://www.googleapis.com/upload/drive/v3/files?uploadType=resumable&upload_id=${mockId}`,
+      accessToken,
+      folderId,
+    };
+  }
+
+  const metadata = {
+    name: String(fileName || `cloudora_${Date.now()}.clde3`),
+    mimeType,
+    parents: [folderId],
+    ...(preGeneratedId ? { id: preGeneratedId } : {}),
+  };
+  const headers = {
+    Authorization: `Bearer ${accessToken}`,
+    'Content-Type': 'application/json; charset=UTF-8',
+    'X-Upload-Content-Type': mimeType,
+    ...(Number(sizeBytes) > 0 ? { 'X-Upload-Content-Length': String(Number(sizeBytes)) } : {}),
+    ...(origin ? { Origin: origin } : {}),
+  };
+
+  const resp = await fetchWithRetry(`${GOOGLE_DRIVE_UPLOAD}/files?uploadType=resumable&fields=id,size`, {
+    method: 'POST',
+    headers,
+    body: JSON.stringify(metadata),
+  });
+  const sessionUri = resp.headers.get('location') || resp.headers.get('Location') || '';
+  if (!resp.ok || !sessionUri) {
+    const errText = await resp.text().catch(() => '');
+    throw new Error(`Google Drive resumable init failed (${resp.status}): ${errText.slice(0, 200)}`);
+  }
+
+  return {
+    accountId: accountDoc.id,
+    driveFileId: preGeneratedId || '',
+    sessionUri,
+    accessToken,
+    folderId,
+  };
+}
+
+export async function mintDriveDownloadTicket(accountDoc, driveFileId) {
+  const accessToken = await mintAccessTokenForAccount(accountDoc);
+  return {
+    provider: 'gdrive',
+    accountId: accountDoc.id,
+    email: accountDoc.email || '',
+    driveFileId: String(driveFileId),
+    accessToken,
+    downloadUrl: `${GOOGLE_DRIVE_API}/files/${encodeURIComponent(String(driveFileId))}?alt=media`,
+  };
+}
+
+export async function deleteDriveFile(accountDoc, driveFileId) {
+  if (!accountDoc || !driveFileId) return false;
+  if (accountDoc.mock_access_token) return true;
+  try {
+    const accessToken = await mintAccessTokenForAccount(accountDoc);
+    const resp = await fetchWithRetry(
+      `${GOOGLE_DRIVE_API}/files/${encodeURIComponent(String(driveFileId))}`,
+      {
+        method: 'DELETE',
+        headers: { Authorization: `Bearer ${accessToken}` },
+      }
+    );
+    return resp.ok || resp.status === 404;
+  } catch {
+    return false;
+  }
+}
+
+/**
+ * Computes tracked Cloudora bytes per Google Drive account (Pinned Important,
+ * LRU Auto-Cached, Thumbnail Packs, and Free Headroom).
+ */
+export async function getUserDrivePoolStats(userId) {
+  const drivesCol = await col('google_drive_accounts');
+  const cacheCol = await col('file_metadata_cache');
+  const jobsCol = await col('delivery_jobs');
+
+  const accounts = await drivesCol.find({ user_id: userId }).toArray();
+  const sortedAccounts = [...accounts].sort((a, b) => Number(a.priority || 10) - Number(b.priority || 10));
+
+  const cachedDocs = await cacheCol
+    .find({ user_id: userId, drive_account_id: { $exists: true, $ne: '' } })
+    .toArray();
+  const activeJobs = await jobsCol
+    .find({
+      user_id: userId,
+      provider: 'gdrive',
+      status: { $in: ['WAITING_UPLOAD', 'UPLOADING_TO_STAGING', 'STAGED', 'WAITING_FOR_AGENT', 'AGENT_CONNECTED', 'DELIVERING', 'VERIFYING'] },
+    })
+    .toArray();
+
+  const statsByAccount = sortedAccounts.map((acc) => {
+    const accDocs = cachedDocs.filter((d) => d.drive_account_id === acc.id);
+    const accJobs = activeJobs.filter((j) => j.drive_account_id === acc.id);
+    let pinnedBytes = 0;
+    let pinnedCount = 0;
+    let lruBytes = 0;
+    let lruCount = 0;
+    let thumbPackBytes = 0;
+
+    for (const doc of accDocs) {
+      const sz = Number(doc.drive_size || doc.size || 0);
+      if (doc.is_thumb_pack) {
+        thumbPackBytes += sz;
+      } else if (doc.drive_file_id) {
+        if (doc.pinned_important) {
+          pinnedBytes += sz;
+          pinnedCount += 1;
+        } else {
+          lruBytes += sz;
+          lruCount += 1;
+        }
+      }
+    }
+    const stagingBytes = accJobs.reduce((sum, j) => sum + Number(j.encrypted_size || 0), 0);
+    const limitBytes = Number(acc.limit_bytes || config.googleDrive.defaultLimitBytes);
+    const reservedScratchBytes = Number(
+      acc.reserved_scratch_bytes ?? config.googleDrive.defaultReservedScratchBytes
+    );
+    const trackedUsedBytes = pinnedBytes + lruBytes + thumbPackBytes + stagingBytes;
+    const softCeiling = Math.max(0, limitBytes - reservedScratchBytes);
+    const freeUsableBytes = Math.max(0, softCeiling - trackedUsedBytes);
+    const freeWithScratchBytes = Math.max(0, limitBytes - trackedUsedBytes);
+
+    return {
+      id: acc.id,
+      email: acc.email || 'Google Drive',
+      label: acc.label || acc.email || 'Google Drive',
+      enabled: acc.enabled !== false,
+      mode: acc.mode || 'lru_cache', // 'staging' | 'lru_cache' | 'important_only' | 'emergency' | 'disabled'
+      priority: Number(acc.priority ?? 10),
+      status: acc.status || 'connected',
+      limitBytes,
+      reservedScratchBytes,
+      pinnedBytes,
+      pinnedCount,
+      lruBytes,
+      lruCount,
+      thumbPackBytes,
+      stagingBytes,
+      trackedUsedBytes,
+      driveReportedUsedBytes: Number(acc.drive_reported_used_bytes || 0),
+      freeUsableBytes,
+      freeWithScratchBytes,
+      lastQuotaCheckAt: acc.last_quota_check_at || null,
+      lastError: acc.last_error || null,
+      _doc: acc,
+    };
+  });
+
+  return {
+    accounts: statsByAccount,
+    totalLimitBytes: statsByAccount.filter((a) => a.enabled).reduce((s, a) => s + a.limitBytes, 0),
+    totalPinnedBytes: statsByAccount.reduce((s, a) => s + a.pinnedBytes, 0),
+    totalLruBytes: statsByAccount.reduce((s, a) => s + a.lruBytes, 0),
+    totalFreeBytes: statsByAccount.filter((a) => a.enabled).reduce((s, a) => s + a.freeUsableBytes, 0),
+  };
+}
+
+/**
+ * Evicts the least-recently-used NON-pinned files that are already safely stored
+ * on the Agent phone (`on_agent === true`) until `bytesNeeded` fits in the target Drive account.
+ */
+export async function evictOldestDriveObjects(userId, accountStat, bytesNeeded, { allowScratchZone = false } = {}) {
+  const targetFree = allowScratchZone ? accountStat.freeWithScratchBytes : accountStat.freeUsableBytes;
+  if (targetFree >= bytesNeeded) {
+    return { freedBytes: 0, evictedCount: 0, remainingFree: targetFree };
+  }
+
+  const deficit = bytesNeeded - targetFree;
+  const cacheCol = await col('file_metadata_cache');
+  const candidates = await cacheCol
+    .find({
+      user_id: userId,
+      drive_account_id: accountStat.id,
+      on_agent: true,
+    })
+    .toArray();
+
+  const evictable = candidates
+    .filter((d) => Boolean(d.drive_file_id) && !d.pinned_important && !d.is_thumb_pack)
+    .sort((a, b) => {
+      const ta = new Date(a.drive_last_accessed_at || a.cached_at || 0).getTime();
+      const tb = new Date(b.drive_last_accessed_at || b.cached_at || 0).getTime();
+      return ta - tb;
+    });
+
+  let freedBytes = 0;
+  let evictedCount = 0;
+  for (const doc of evictable) {
+    if (freedBytes >= deficit) break;
+    const objBytes = Number(doc.drive_size || doc.size || 0);
+    const ok = await deleteDriveFile(accountStat._doc, doc.drive_file_id);
+    if (!ok) continue;
+
+    await cacheCol.updateOne(
+      { id: doc.id },
+      {
+        $unset: {
+          drive_account_id: '',
+          drive_file_id: '',
+          drive_size: '',
+          drive_last_accessed_at: '',
+        },
+        $set: {
+          storage_backend: doc.drive_head_id || doc.b2_head_key ? 'hybrid' : 'agent',
+          catalog_bumped_at: new Date(),
+        },
+      }
+    );
+    freedBytes += objBytes;
+    evictedCount += 1;
+  }
+
+  return {
+    freedBytes,
+    evictedCount,
+    remainingFree: targetFree + freedBytes,
+  };
+}
+
+/**
+ * Selects the best Google Drive account for storing or temporarily staging `bytesNeeded`.
+ * Tries accounts with free headroom first; then triggers Important-protected LRU eviction.
+ */
+export async function pickDriveAccountForWrite(
+  userId,
+  bytesNeeded,
+  { purpose = 'staging', allowScratchZone = false, preferAccountId = '' } = {}
+) {
+  const pool = await getUserDrivePoolStats(userId);
+  const size = Math.max(0, Number(bytesNeeded) || 0);
+
+  const eligible = pool.accounts.filter((acc) => {
+    if (!acc.enabled || acc.mode === 'disabled') return false;
+    if (acc.status === 'reauth_required') return false;
+    if (purpose === 'important') return ['lru_cache', 'important_only', 'staging'].includes(acc.mode);
+    if (purpose === 'cache') return acc.mode === 'lru_cache';
+    if (purpose === 'staging') return ['staging', 'lru_cache'].includes(acc.mode);
+    if (purpose === 'scratch') return true;
+    return acc.mode !== 'emergency';
+  });
+
+  if (eligible.length === 0) {
+    return { ok: false, reason: 'No enabled Google Drive accounts available for this role' };
+  }
+
+  const ordered = [...eligible].sort((a, b) => {
+    if (preferAccountId && a.id === preferAccountId) return -1;
+    if (preferAccountId && b.id === preferAccountId) return 1;
+    const pDiff = a.priority - b.priority;
+    if (pDiff !== 0) return pDiff;
+    return b.freeUsableBytes - a.freeUsableBytes;
+  });
+
+  // Pass 1: Account already has space without needing eviction
+  for (const acc of ordered) {
+    const avail = allowScratchZone ? acc.freeWithScratchBytes : acc.freeUsableBytes;
+    if (avail >= size) {
+      return { ok: true, account: acc, evictedCount: 0, freedBytes: 0 };
+    }
+  }
+
+  // Pass 2: Run Important-protected LRU eviction across eligible accounts
+  for (const acc of ordered) {
+    const ev = await evictOldestDriveObjects(userId, acc, size, { allowScratchZone });
+    if (ev.remainingFree >= size) {
+      return {
+        ok: true,
+        account: acc,
+        evictedCount: ev.evictedCount,
+        freedBytes: ev.freedBytes,
+      };
+    }
+  }
+
+  return {
+    ok: false,
+    reason: 'Google Drive pool is full of protected Important/pending files; add another Google account or unpin old files',
+  };
+}
+
+export async function connectDriveAccountWithTokens({
+  userId,
+  email = '',
+  label = '',
+  refreshToken,
+  clientId = '',
+  clientSecret = '',
+  mode = 'lru_cache',
+  limitBytes = config.googleDrive.defaultLimitBytes,
+  reservedScratchBytes = config.googleDrive.defaultReservedScratchBytes,
+  mockAccessToken = '',
+}) {
+  const drivesCol = await col('google_drive_accounts');
+  const cleanEmail = String(email || '').trim();
+  const existing = cleanEmail
+    ? await drivesCol.findOne({ user_id: userId, email: cleanEmail })
+    : null;
+
+  const accountId = existing?.id || `gdrive_${crypto.randomBytes(8).toString('hex')}`;
+  const existingCount = await drivesCol.countDocuments({ user_id: userId });
+  const now = new Date();
+
+  const doc = {
+    id: accountId,
+    user_id: userId,
+    email: cleanEmail || existing?.email || 'Google Drive',
+    label: String(label || cleanEmail || existing?.label || `Google Drive #${existingCount + 1}`),
+    encrypted_refresh_token: refreshToken ? sealSecret(refreshToken) : existing?.encrypted_refresh_token || '',
+    ...(clientId ? { sealed_client_id: sealSecret(clientId) } : {}),
+    ...(clientSecret ? { sealed_client_secret: sealSecret(clientSecret) } : {}),
+    ...(mockAccessToken ? { mock_access_token: mockAccessToken } : {}),
+    enabled: true,
+    mode: ['staging', 'lru_cache', 'important_only', 'emergency', 'disabled'].includes(mode) ? mode : 'lru_cache',
+    priority: existing?.priority ?? existingCount + 1,
+    limit_bytes: Number(limitBytes || config.googleDrive.defaultLimitBytes),
+    reserved_scratch_bytes: Number(reservedScratchBytes ?? config.googleDrive.defaultReservedScratchBytes),
+    root_folder_id: existing?.root_folder_id || '',
+    status: 'connected',
+    last_error: null,
+    created_at: existing?.created_at || now,
+    updated_at: now,
+  };
+
+  await drivesCol.updateOne({ id: accountId }, { $set: doc }, { upsert: true });
+  accessTokenCache.delete(accountId);
+  return doc;
+}

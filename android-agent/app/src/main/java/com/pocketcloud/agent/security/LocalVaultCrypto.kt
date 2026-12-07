@@ -600,16 +600,31 @@ object LocalVaultCrypto {
                 ?: throw IllegalStateException("Vault compartment '$vaultId' is locked; enter your Long Master Password")
             val uid = activeUserId.ifBlank { userIdHint }
             require(uid.isNotBlank()) { "Active user ID missing for v3 FEK unwrap" }
-            return unwrapFekWithVaultKey(
-                vaultKey = vEntry.first,
-                wrappedFileKey = wrappedFekB64,
-                keyWrapNonce = keyWrapNonce,
-                userId = uid,
-                vaultId = vaultId,
-                fileId = fileId,
-                keyVersion = vaultKeyVersion,
-                encryptionVersion = encryptionVersion.ifBlank { E2EE_VERSION_V3 },
-            )
+            val primaryFmt = encryptionVersion.ifBlank { E2EE_VERSION_V3 }
+            val fallbackFmt = if (primaryFmt == E2EE_VERSION_V3) E2EE_VERSION_V2 else E2EE_VERSION_V3
+            return try {
+                unwrapFekWithVaultKey(
+                    vaultKey = vEntry.first,
+                    wrappedFileKey = wrappedFekB64,
+                    keyWrapNonce = keyWrapNonce,
+                    userId = uid,
+                    vaultId = vaultId,
+                    fileId = fileId,
+                    keyVersion = vaultKeyVersion,
+                    encryptionVersion = primaryFmt,
+                )
+            } catch (_: Throwable) {
+                unwrapFekWithVaultKey(
+                    vaultKey = vEntry.first,
+                    wrappedFileKey = wrappedFekB64,
+                    keyWrapNonce = keyWrapNonce,
+                    userId = uid,
+                    vaultId = vaultId,
+                    fileId = fileId,
+                    keyVersion = vaultKeyVersion,
+                    encryptionVersion = fallbackFmt,
+                )
+            }
         }
         val effectiveVrk = vrk ?: activeVrk
             ?: throw IllegalStateException("Cloudora encryption keys are locked")

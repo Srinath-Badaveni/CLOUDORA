@@ -2390,21 +2390,113 @@ object CloudApiClient {
         val meta = fetchEncryptionMetadata(base, cookie).getOrThrow()
         val userId = meta.optString("userId", "")
         if (userId.isBlank()) throw IllegalStateException("Missing userId in encryption metadata")
-        val pendingStr = prefs.getPendingMasterPacket()
-        val lockJson = pendingStr?.let { runCatching { JSONObject(it) }.getOrNull() }
-            ?: meta.optJSONObject("masterLock")
-            ?: throw IllegalStateException("No Master RSA-2048 encrypted packet found. Approve this device on Web first.")
+        val arkVersion = meta.optInt("arkVersion", 1)
 
-        val unlocked = com.cloudora.client.crypto.E2eeCrypto.unlockMasterRsaLock(
-            masterPassword = masterPassword,
-            userId = userId,
-            masterLock = lockJson,
-        )
-        val vrkB64 = unlocked.getString("vrkB64")
-        val vrkVer = unlocked.optInt("vrkVersion", 1)
-        val arkB64 = unlocked.getString("arkB64")
-        val arkVer = unlocked.optInt("arkVersion", meta.optInt("arkVersion", 1))
-        val resolvedArk = com.cloudora.client.crypto.E2eeCrypto.fromB64Url(arkB64)
+        val serverMasterLock = meta.optJSONObject("masterLock")
+        val pendingJson = prefs.getPendingMasterPacket()?.let { runCatching { JSONObject(it) }.getOrNull() }
+        val lockCandidates = listOfNotNull(serverMasterLock, pendingJson)
+        val pwCandidates = listOf(masterPassword, masterPassword.trim()).distinct().filter { it.isNotEmpty() }
+
+        var unlockedPair: Triple<ByteArray, Int, Pair<ByteArray, Int>?>? = null
+
+        for (lockObj in lockCandidates) {
+            for (pw in pwCandidates) {
+                val res = runCatching {
+                    com.cloudora.client.crypto.E2eeCrypto.unlockMasterRsaLock(
+                        masterPassword = pw,
+                        userId = userId,
+                        masterLock = lockObj,
+                    )
+                }.getOrNull()
+                if (res != null) {
+                    val arkB = com.cloudora.client.crypto.E2eeCrypto.fromB64Url(res.getString("arkB64"))
+                    val arkV = res.optInt("arkVersion", arkVersion)
+                    val vrkB = res.optString("vrkB64", "").takeIf { it.isNotBlank() }?.let {
+                        com.cloudora.client.crypto.E2eeCrypto.fromB64Url(it)
+                    }
+                    val vrkV = res.optInt("vrkVersion", 1)
+                    unlockedPair = Triple(arkB, arkV, vrkB?.let { it to vrkV })
+                    break
+                }
+            }
+            if (unlockedPair != null) break
+        }
+
+        // Fallback to ARK recovery backups (password / 256-bit recovery_secret) if masterLock failed or absent
+        if (unlockedPair == null) {
+            val backups = meta.optJSONArray("recoveryBackups")
+            if (backups != null) {
+                for (i in 0 until backups.length()) {
+                    val b = backups.optJSONObject(i) ?: continue
+                    val method = b.optString("method", "")
+                    val encArk = b.optString("encryptedArkBackup", "")
+                    val nonce = b.optString("recoveryNonce", "")
+                    val bVer = b.optInt("arkVersion", arkVersion)
+                    if (encArk.isBlank() || nonce.isBlank()) continue
+                    for (pw in pwCandidates) {
+                        val arkAttempt = when (method) {
+                            "password" -> {
+                                val salt = b.optString("recoverySalt", "")
+                                val kdf = b.optJSONObject("kdfParameters")
+                                val ops = kdf?.optLong("opsLimit", 2L) ?: 2L
+                                val mem = kdf?.optLong("memLimit", 67108864L) ?: 67108864L
+                                if (salt.isNotBlank()) {
+                                    runCatching {
+                                        com.cloudora.client.crypto.E2eeCrypto.unlockArkWithPassword(
+                                            password = pw,
+                                            encryptedArkBackup = encArk,
+                                            recoveryNonce = nonce,
+                                            recoverySalt = salt,
+                                            opsLimit = ops,
+                                            memLimit = mem,
+                                            userId = userId,
+                                            arkVersion = bVer,
+                                        )
+                                    }.getOrNull()
+                                } else null
+                            }
+                            "recovery_secret" -> runCatching {
+                                com.cloudora.client.crypto.E2eeCrypto.unlockArkWithRecoverySecret(
+                                    secretB64 = pw,
+                                    encryptedArkBackup = encArk,
+                                    recoveryNonce = nonce,
+                                    userId = userId,
+                                    arkVersion = bVer,
+                                )
+                            }.getOrNull()
+                            else -> null
+                        }
+                        if (arkAttempt != null) {
+                            val legacyVrk = pwCandidates.firstNotNullOfOrNull { p ->
+                                runCatching {
+                                    val recReq = Request.Builder().url("$base/api/keys/recovery").header("Cookie", cookie).get().build()
+                                    http.newCall(recReq).execute().use { resp ->
+                                        if (!resp.isSuccessful) return@use null
+                                        val j = JSONObject(resp.body?.string() ?: "{}")
+                                        val sB64 = j.optString("saltB64", "")
+                                        val wVrk = j.optString("wrappedVrk", "")
+                                        val kVer = j.optInt("keyVersion", 1)
+                                        if (sB64.isNotBlank() && wVrk.isNotBlank()) {
+                                            com.cloudora.client.crypto.E2eeCrypto.unlockWithRecovery(p, sB64, wVrk) to kVer
+                                        } else null
+                                    }
+                                }.getOrNull()
+                            }
+                            unlockedPair = Triple(arkAttempt, bVer, legacyVrk)
+                            break
+                        }
+                    }
+                    if (unlockedPair != null) break
+                }
+            }
+        }
+
+        val resolved = unlockedPair
+            ?: throw IllegalStateException("Decryption failed: Long Master Password or Recovery Key does not match this account.")
+
+        val resolvedArk = resolved.first
+        val arkVer = resolved.second
+        val resolvedVrkPair = resolved.third
         val vaultKeys = mutableMapOf<String, Pair<ByteArray, Int>>()
         val vaults = meta.optJSONArray("vaults")
         if (vaults != null) {
@@ -2438,7 +2530,10 @@ object CloudApiClient {
                 }
             }
         }
-        prefs.saveVaultKey(vrkB64, vrkVer)
+        if (resolvedVrkPair != null) {
+            prefs.saveVaultKey(com.cloudora.client.crypto.E2eeCrypto.toB64Url(resolvedVrkPair.first), resolvedVrkPair.second)
+            resolvedVrkPair.first.fill(0)
+        }
         prefs.saveV3Hierarchy(userId, resolvedArk, arkVer, vaultKeys)
         prefs.clearPendingMasterPacket()
         resolvedArk.fill(0)
@@ -2461,13 +2556,22 @@ object CloudApiClient {
         try {
             val meta = fetchEncryptionMetadata(base, cookie).getOrThrow()
             if (!meta.optBoolean("initialized", false)) {
+                prefs.clearVaultKey()
+                prefs.clearV3Hierarchy()
                 return@runCatching "NOT_INITIALIZED"
-            }
-            if (prefs.getVaultKey() != null && com.cloudora.client.crypto.E2eeCrypto.activeVaultKeys.isNotEmpty()) {
-                return@runCatching "SYNCED"
             }
             val userId = meta.optString("userId", "")
             val arkVersion = meta.optInt("arkVersion", 1)
+            val staleMismatch = com.cloudora.client.crypto.E2eeCrypto.activeUserId.isNotBlank() &&
+                (com.cloudora.client.crypto.E2eeCrypto.activeUserId != userId ||
+                    com.cloudora.client.crypto.E2eeCrypto.activeArkVersion != arkVersion)
+            if (staleMismatch) {
+                prefs.clearVaultKey()
+                prefs.clearV3Hierarchy()
+            }
+            if (!staleMismatch && prefs.getVaultKey() != null && com.cloudora.client.crypto.E2eeCrypto.activeVaultKeys.isNotEmpty()) {
+                return@runCatching "SYNCED"
+            }
             val devices = meta.optJSONArray("devices")
             var enrolledObj: JSONObject? = null
             if (devices != null) {
@@ -2481,6 +2585,7 @@ object CloudApiClient {
             }
             val rsaPub = runCatching { com.cloudora.client.crypto.KeystoreManager.getRsaPublicKeySpkiB64() }.getOrNull()
             if (enrolledObj == null || (!rsaPub.isNullOrBlank() && enrolledObj.optString("rsaPublicKey", "").isBlank())) {
+                prefs.clearPendingMasterPacket()
                 val enrollBody = JSONObject().apply {
                     put("deviceId", devId.deviceId)
                     put("deviceName", "${android.os.Build.MANUFACTURER} ${android.os.Build.MODEL}".trim().ifBlank { "Android Client" })
@@ -2511,8 +2616,14 @@ object CloudApiClient {
                 throw IllegalStateException("This Android device was revoked")
             }
 
-            if (!prefs.getPendingMasterPacket().isNullOrBlank()) {
-                return@runCatching "AWAITING_MASTER_PASSWORD"
+            val pendingStr = prefs.getPendingMasterPacket()
+            if (!pendingStr.isNullOrBlank()) {
+                val pArkVer = runCatching { JSONObject(pendingStr).optInt("arkVersion", -1) }.getOrDefault(-1)
+                if (pArkVer == arkVersion) {
+                    return@runCatching "AWAITING_MASTER_PASSWORD"
+                } else {
+                    prefs.clearPendingMasterPacket()
+                }
             }
 
             val envStr = enrolledObj.optString("encryptedKeyEnvelope", "")

@@ -47,6 +47,7 @@ object AgentKeySyncManager {
         try {
             val meta = fetchEncryptionMetadata(base, cookie).getOrThrow()
             if (!meta.optBoolean("initialized", false)) {
+                creds.clearOfflineWrappedVrk()
                 return@runCatching "NOT_INITIALIZED"
             }
 
@@ -77,6 +78,7 @@ object AgentKeySyncManager {
 
             val rsaPub = runCatching { KeystoreManager.getRsaPublicKeySpkiB64() }.getOrNull()
             if (enrolledObj == null || (!rsaPub.isNullOrBlank() && enrolledObj.optString("rsaPublicKey", "").isBlank())) {
+                creds.clearPendingMasterPacket()
                 val modelName = "${android.os.Build.MANUFACTURER} ${android.os.Build.MODEL}".trim().ifBlank { "Android Agent" }
                 val enrollBody = JSONObject().apply {
                     put("deviceId", devId.deviceId)
@@ -196,23 +198,28 @@ object AgentKeySyncManager {
         var resolvedVrk: ByteArray? = null
         var resolvedVrkVer = 1
 
-        val pendingStr = creds.getPendingMasterPacket()
-        val lockJson = pendingStr?.let { runCatching { JSONObject(it) }.getOrNull() }
-            ?: meta.optJSONObject("masterLock")
+        val serverMasterLock = meta.optJSONObject("masterLock")
+        val pendingJson = creds.getPendingMasterPacket()?.let { runCatching { JSONObject(it) }.getOrNull() }
+        val lockCandidates = listOfNotNull(serverMasterLock, pendingJson)
+        val pwCandidates = listOf(masterPassword, masterPassword.trim()).distinct().filter { it.isNotEmpty() }
 
-        if (lockJson != null) {
-            runCatching {
-                LocalVaultCrypto.unlockMasterRsaLock(
-                    masterPassword = masterPassword,
-                    userId = userId,
-                    masterLock = lockJson,
-                )
-            }.onSuccess { unlocked ->
-                resolvedArk = LocalVaultCrypto.fromB64Url(unlocked.getString("arkB64"))
-                resolvedArkVer = unlocked.optInt("arkVersion", arkVersion)
-                resolvedVrk = LocalVaultCrypto.fromB64Url(unlocked.getString("vrkB64"))
-                resolvedVrkVer = unlocked.optInt("vrkVersion", 1)
+        for (lockObj in lockCandidates) {
+            for (pw in pwCandidates) {
+                runCatching {
+                    LocalVaultCrypto.unlockMasterRsaLock(
+                        masterPassword = pw,
+                        userId = userId,
+                        masterLock = lockObj,
+                    )
+                }.onSuccess { unlocked ->
+                    resolvedArk = LocalVaultCrypto.fromB64Url(unlocked.getString("arkB64"))
+                    resolvedArkVer = unlocked.optInt("arkVersion", arkVersion)
+                    resolvedVrk = LocalVaultCrypto.fromB64Url(unlocked.getString("vrkB64"))
+                    resolvedVrkVer = unlocked.optInt("vrkVersion", 1)
+                }
+                if (resolvedArk != null) break
             }
+            if (resolvedArk != null) break
         }
 
         // Fallback to ARK recovery backups (password / 256-bit recovery_secret) + legacy /api/keys/recovery if needed

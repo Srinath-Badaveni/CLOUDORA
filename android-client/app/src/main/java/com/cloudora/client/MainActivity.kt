@@ -585,6 +585,10 @@ class MainActivity : ComponentActivity() {
                                 initialServerUrl = serverUrl,
                                 initialEmail = prefs.getEmail(),
                                 onSignedIn = { url, newCookie, email ->
+                                    if (!prefs.getEmail().equals(email.trim(), ignoreCase = true)) {
+                                        prefs.clearVaultKey()
+                                        prefs.clearV3Hierarchy()
+                                    }
                                     prefs.setServerUrl(url)
                                     prefs.saveSession(email, newCookie)
                                     serverUrl = prefs.getServerUrl()

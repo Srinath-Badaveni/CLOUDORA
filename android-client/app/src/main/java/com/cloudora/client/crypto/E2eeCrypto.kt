@@ -744,16 +744,31 @@ object E2eeCrypto {
                 ?: throw IllegalStateException("Vault compartment '$vaultId' is locked; unlock your security hierarchy")
             val uid = activeUserId
             if (uid.isBlank()) throw IllegalStateException("Active user ID missing for v3 key unwrap")
-            return unwrapFekWithVaultKey(
-                vaultKey = vEntry.first,
-                wrappedFileKey = wrappedFekB64,
-                keyWrapNonce = keyWrapNonce,
-                userId = uid,
-                vaultId = vaultId,
-                fileId = fileId,
-                keyVersion = vaultKeyVersion,
-                encryptionVersion = encryptionVersion.ifBlank { E2EE_VERSION_V3 },
-            )
+            val primaryFmt = encryptionVersion.ifBlank { E2EE_VERSION_V3 }
+            val fallbackFmt = if (primaryFmt == E2EE_VERSION_V3) E2EE_VERSION_V2 else E2EE_VERSION_V3
+            return try {
+                unwrapFekWithVaultKey(
+                    vaultKey = vEntry.first,
+                    wrappedFileKey = wrappedFekB64,
+                    keyWrapNonce = keyWrapNonce,
+                    userId = uid,
+                    vaultId = vaultId,
+                    fileId = fileId,
+                    keyVersion = vaultKeyVersion,
+                    encryptionVersion = primaryFmt,
+                )
+            } catch (_: Throwable) {
+                unwrapFekWithVaultKey(
+                    vaultKey = vEntry.first,
+                    wrappedFileKey = wrappedFekB64,
+                    keyWrapNonce = keyWrapNonce,
+                    userId = uid,
+                    vaultId = vaultId,
+                    fileId = fileId,
+                    keyVersion = vaultKeyVersion,
+                    encryptionVersion = fallbackFmt,
+                )
+            }
         }
         val vrk = activeVrk
             ?: throw IllegalStateException("E2EE Vault locked: unlock your vault to access legacy files")

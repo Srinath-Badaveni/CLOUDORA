@@ -2,7 +2,6 @@ package com.cloudora.client
 
 import android.content.Intent
 import android.graphics.Bitmap
-import android.content.Intent
 import android.graphics.BitmapFactory
 import android.graphics.pdf.PdfRenderer
 import android.media.MediaPlayer

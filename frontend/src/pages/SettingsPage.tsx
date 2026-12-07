@@ -1,5 +1,5 @@
 import React, { useEffect, useState } from 'react';
-import { KeyRound, LogOut, Palette, Shield, ShieldCheck } from 'lucide-react';
+import { LogOut, Palette, Shield, ShieldCheck } from 'lucide-react';
 import { apiFetch, formatTime } from '../api/client';
 import { BottomSheet } from '../components/BottomSheet';
 import { Button } from '../components/Button';
@@ -7,7 +7,6 @@ import { Card, StatusPill } from '../components/Card';
 import { SegmentedControl } from '../components/Chip';
 import { SecurityDashboard } from '../components/SecurityDashboard';
 import { useToast } from '../components/Toast';
-import { useVault } from '../crypto/vaultContext';
 import { applyThemeMode, getInitialThemeMode, ThemeMode } from '../tokens';
 import { User } from '../types';
 
@@ -37,11 +36,6 @@ export const SettingsPage: React.FC<Props> = ({ user, onLogout, themeMode, onCha
   const [confirmLogoutAll, setConfirmLogoutAll] = useState(false);
   const [localTheme, setLocalTheme] = useState<ThemeMode>(() => themeMode ?? getInitialThemeMode());
   const { showToast } = useToast();
-  const vault = useVault();
-  const [recoveryInput, setRecoveryInput] = useState('');
-  const [vaultBusy, setVaultBusy] = useState(false);
-  const [vaultErr, setVaultErr] = useState('');
-  const [createdPhrase, setCreatedPhrase] = useState<string | null>(null);
 
   const activeTheme = themeMode ?? localTheme;
 
@@ -232,101 +226,6 @@ export const SettingsPage: React.FC<Props> = ({ user, onLogout, themeMode, onCha
               onChange={(e) => setCode(e.target.value)}
             />
             <Button type="submit" variant="danger">Disable 2FA</Button>
-          </form>
-        )}
-      </Card>
-
-      <Card style={{ padding: 20 }}>
-        <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginBottom: 12 }}>
-          <div style={{ display: 'flex', alignItems: 'center', gap: 10 }}>
-            <KeyRound size={18} />
-            <div>
-              <h3 style={{ margin: 0, fontSize: 'var(--text-base)', fontWeight: 600 }}>Encryption Keys &amp; Vault</h3>
-              <div style={{ fontSize: 'var(--text-xs)', color: 'var(--muted)' }}>
-                Save and manage your E2EE Vault Root Key (v{vault.keyVersion}) in Settings.
-              </div>
-            </div>
-          </div>
-          <StatusPill tone={vault.status === 'unlocked' ? 'ok' : 'warn'}>
-            {vault.status === 'unlocked' ? 'Unlocked' : vault.status === 'uninitialized' ? 'Not Setup' : 'Locked'}
-          </StatusPill>
-        </div>
-
-        {createdPhrase && (
-          <div style={{ padding: 12, borderRadius: 8, background: 'var(--surface-2)', marginBottom: 12 }}>
-            <div style={{ fontSize: 'var(--text-xs)', color: 'var(--muted)', marginBottom: 4 }}>
-              Save this Recovery Key safely (needed to unlock other devices):
-            </div>
-            <code style={{ wordBreak: 'break-all', fontSize: 'var(--text-sm)' }}>{createdPhrase}</code>
-          </div>
-        )}
-
-        {vaultErr && (
-          <p style={{ color: 'var(--danger)', fontSize: 'var(--text-sm)', margin: '0 0 10px' }}>{vaultErr}</p>
-        )}
-
-        {vault.status === 'unlocked' ? (
-          <div style={{ display: 'flex', gap: 10, flexWrap: 'wrap' }}>
-            <Button
-              variant="ghost"
-              onClick={async () => {
-                await vault.lockVault();
-                showToast('Vault locked and key cleared from browser', 'ok');
-              }}
-            >
-              Lock &amp; Clear Saved Key
-            </Button>
-          </div>
-        ) : vault.status === 'uninitialized' ? (
-          <Button
-            variant="primary"
-            disabled={vaultBusy}
-            onClick={async () => {
-              setVaultBusy(true);
-              setVaultErr('');
-              try {
-                const phrase = await vault.initializeVault();
-                setCreatedPhrase(phrase);
-                showToast('E2EE Vault created & key saved', 'ok');
-              } catch (e) {
-                setVaultErr(e instanceof Error ? e.message : 'Failed to create vault');
-              } finally {
-                setVaultBusy(false);
-              }
-            }}
-          >
-            {vaultBusy ? 'Creating Keys...' : 'Create E2EE Vault & Save Key'}
-          </Button>
-        ) : (
-          <form
-            onSubmit={async (e) => {
-              e.preventDefault();
-              setVaultBusy(true);
-              setVaultErr('');
-              try {
-                await vault.unlockWithRecovery(recoveryInput);
-                setRecoveryInput('');
-                showToast('Vault unlocked & key saved', 'ok');
-              } catch (err) {
-                setVaultErr(err instanceof Error ? err.message : 'Invalid recovery key');
-              } finally {
-                setVaultBusy(false);
-              }
-            }}
-            style={{ display: 'flex', gap: 10, maxWidth: 460, flexWrap: 'wrap' }}
-          >
-            <input
-              type="password"
-              className="c-input"
-              required
-              placeholder="Paste Recovery Key / Passphrase"
-              value={recoveryInput}
-              onChange={(e) => setRecoveryInput(e.target.value)}
-              style={{ flex: 1, minWidth: 220 }}
-            />
-            <Button type="submit" variant="primary" disabled={vaultBusy}>
-              {vaultBusy ? 'Unlocking...' : 'Unlock & Save Key'}
-            </Button>
           </form>
         )}
       </Card>

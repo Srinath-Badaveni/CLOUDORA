@@ -40,6 +40,7 @@ import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.hapticfeedback.HapticFeedbackType
 import androidx.compose.ui.platform.LocalHapticFeedback
 import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.input.PasswordVisualTransformation
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.documentfile.provider.DocumentFile
@@ -1172,42 +1173,43 @@ class MainActivity : ComponentActivity() {
             }
 
             item {
-                var vaultUnlocked by remember { mutableStateOf(prefs.getVaultKey() != null) }
-                var v3Unlocked by remember { mutableStateOf(com.cloudora.client.crypto.E2eeCrypto.activeVaultKeys.isNotEmpty()) }
-                var v3ServerInitialized by remember { mutableStateOf(false) }
-                var vaultInitialized by remember { mutableStateOf<Boolean?>(null) }
-                var recoveryInput by remember { mutableStateOf("") }
-                var v3RecoveryInput by remember { mutableStateOf("") }
+                var vaultUnlocked by remember {
+                    mutableStateOf(
+                        prefs.getVaultKey() != null &&
+                            com.cloudora.client.crypto.E2eeCrypto.activeVaultKeys.isNotEmpty()
+                    )
+                }
+                var syncStatus by remember { mutableStateOf("CHECKING") } // CHECKING | NOT_INITIALIZED | PENDING_APPROVAL | AWAITING_MASTER_PASSWORD | SYNCED
+                var deviceFp by remember { mutableStateOf("") }
+                var masterPwInput by remember { mutableStateOf("") }
+                var masterPwConfirm by remember { mutableStateOf("") }
                 var vaultBusy by remember { mutableStateOf(false) }
                 var vaultErr by remember { mutableStateOf("") }
-                var v3StatusMsg by remember { mutableStateOf("") }
+                var vaultStatusMsg by remember { mutableStateOf("") }
                 var pairDeviceName by remember { mutableStateOf("Redmi Storage Agent") }
                 var generatedCode by remember { mutableStateOf("") }
                 var pairBusy by remember { mutableStateOf(false) }
                 var pairErr by remember { mutableStateOf("") }
                 val scope = rememberCoroutineScope()
 
-                LaunchedEffect(vaultUnlocked, v3Unlocked) {
+                LaunchedEffect(vaultUnlocked) {
                     val ck = prefs.getCookie().orEmpty()
                     val srv = prefs.getServerUrl()
+                    val fp = withContext(Dispatchers.IO) {
+                        prefs.getOrCreateClientV3DeviceIdentity().also { it.boxSecretKey.fill(0) }.fingerprint
+                    }
+                    deviceFp = fp
                     if (ck.isNotBlank() && srv.isNotBlank()) {
-                        if (!vaultUnlocked) {
-                            val res = withContext(Dispatchers.IO) { CloudApiClient.getVaultInitialized(srv, ck) }
-                            vaultInitialized = res.getOrNull()
+                        val sRes = withContext(Dispatchers.IO) {
+                            CloudApiClient.enrollAndSyncWithWebApproval(prefs, srv, ck)
                         }
-                        val meta = withContext(Dispatchers.IO) { CloudApiClient.fetchEncryptionMetadata(srv, ck).getOrNull() }
-                        if (meta != null) {
-                            v3ServerInitialized = meta.optBoolean("initialized", false)
-                        }
-                        if (!v3Unlocked || !vaultUnlocked) {
-                            val syncRes = withContext(Dispatchers.IO) {
-                                CloudApiClient.enrollAndSyncWithWebApproval(prefs, srv, ck).getOrNull()
-                            }
-                            if (syncRes == "SYNCED") {
-                                vaultUnlocked = prefs.getVaultKey() != null
-                                v3Unlocked = com.cloudora.client.crypto.E2eeCrypto.activeVaultKeys.isNotEmpty()
-                                v3StatusMsg = "Keys synced from Web approval"
-                            }
+                        val statusStr = sRes.getOrNull() ?: "PENDING_APPROVAL"
+                        syncStatus = statusStr
+                        if (statusStr == "SYNCED") {
+                            vaultUnlocked = prefs.getVaultKey() != null &&
+                                com.cloudora.client.crypto.E2eeCrypto.activeVaultKeys.isNotEmpty()
+                        } else if (sRes.isFailure) {
+                            vaultErr = sRes.exceptionOrNull()?.message ?: ""
                         }
                     }
                 }
@@ -1219,199 +1221,211 @@ class MainActivity : ComponentActivity() {
                         verticalAlignment = Alignment.CenterVertically,
                     ) {
                         Text(
-                            if (vaultUnlocked && v3Unlocked) "E2EE + V3 Keys Active"
-                            else if (vaultUnlocked) "VRK Active (V3 Check)"
-                            else if (vaultInitialized == false) "Create E2EE Vault"
-                            else "E2EE Vault Locked",
+                            when {
+                                vaultUnlocked -> "Master RSA-2048 · ARK + VRK Active"
+                                syncStatus == "NOT_INITIALIZED" -> "Create Master E2EE Key"
+                                syncStatus == "AWAITING_MASTER_PASSWORD" -> "Encrypted Packet Ready"
+                                syncStatus == "PENDING_APPROVAL" -> "Device Pending Approval"
+                                else -> "E2EE Vault Locked"
+                            },
                             style = MaterialTheme.typography.titleSmall,
                             color = palette.text,
                         )
                         StatusPill(
-                            text = if (vaultUnlocked && v3Unlocked) "Full Access"
-                            else if (vaultUnlocked) "VRK Only"
-                            else if (vaultInitialized == false) "Not Setup"
-                            else "Locked",
-                            tone = if (vaultUnlocked && (!v3ServerInitialized || v3Unlocked)) StatusTone.Ok else StatusTone.Warn,
+                            text = when {
+                                vaultUnlocked -> "Unlocked"
+                                syncStatus == "NOT_INITIALIZED" -> "Not Setup"
+                                syncStatus == "AWAITING_MASTER_PASSWORD" -> "Enter Password"
+                                syncStatus == "PENDING_APPROVAL" -> "Pending Approval"
+                                else -> "Locked"
+                            },
+                            tone = if (vaultUnlocked) StatusTone.Ok else StatusTone.Warn,
                             showDot = true,
                         )
                     }
                     if (!vaultUnlocked) {
                         Spacer(Modifier.height(6.dp))
-                        val isNewVault = vaultInitialized == false
-                        Text(
-                            if (isNewVault) "Create a Recovery Passphrase (min 6 characters) to initialize your E2EE Vault & V3 keys."
-                            else "Enter your E2EE Recovery Passphrase or approve this device from Web Settings → Security.",
-                            style = MaterialTheme.typography.bodySmall,
-                            color = palette.muted,
-                        )
-                        Spacer(Modifier.height(8.dp))
-                        OutlinedTextField(
-                            value = recoveryInput,
-                            onValueChange = { recoveryInput = it },
-                            label = { Text(if (isNewVault) "New Recovery Passphrase" else "Recovery Passphrase / Key") },
-                            singleLine = true,
-                            modifier = Modifier.fillMaxWidth(),
-                        )
-                        if (vaultErr.isNotBlank()) {
-                            Spacer(Modifier.height(4.dp))
-                            Text(vaultErr, style = MaterialTheme.typography.bodySmall, color = palette.danger)
-                        }
-                        Spacer(Modifier.height(8.dp))
-                        Button(
-                            enabled = !vaultBusy && recoveryInput.trim().length >= if (isNewVault) 6 else 1,
-                            onClick = {
-                                val ck = prefs.getCookie().orEmpty()
-                                val srv = prefs.getServerUrl()
-                                if (ck.isBlank() || srv.isBlank()) {
-                                    vaultErr = "Sign in to Cloudora first."
-                                    return@Button
-                                }
-                                vaultBusy = true
-                                vaultErr = ""
-                                scope.launch(Dispatchers.IO) {
-                                    val res = if (isNewVault) {
-                                        CloudApiClient.initializeVaultOnClient(
-                                            srv,
-                                            ck,
-                                            android.os.Build.MODEL ?: "Android Client",
-                                            recoveryInput,
-                                            prefs,
-                                        )
-                                    } else {
-                                        CloudApiClient.unlockVaultWithRecovery(srv, ck, recoveryInput, prefs)
-                                    }
-                                    withContext(Dispatchers.Main) {
-                                        vaultBusy = false
-                                        if (res.isSuccess) {
-                                            vaultUnlocked = true
-                                            v3Unlocked = com.cloudora.client.crypto.E2eeCrypto.activeVaultKeys.isNotEmpty()
-                                            vaultInitialized = true
-                                            recoveryInput = ""
-                                        } else {
-                                            vaultErr = res.exceptionOrNull()?.message ?: "Vault operation failed"
-                                        }
-                                    }
-                                }
-                            },
-                        ) {
+                        val isNewVault = syncStatus == "NOT_INITIALIZED"
+                        if (deviceFp.isNotBlank()) {
                             Text(
-                                if (vaultBusy) (if (isNewVault) "Creating Keys..." else "Unlocking...")
-                                else (if (isNewVault) "Create E2EE Vault & Keys" else "Unlock E2EE Vault")
+                                "Device Fingerprint: $deviceFp",
+                                style = MaterialTheme.typography.labelSmall,
+                                color = palette.muted,
                             )
-                        }
-                    }
-                    if (!v3Unlocked && v3ServerInitialized) {
-                        Spacer(Modifier.height(10.dp))
-                        Text(
-                            "Web V3 Compartments Locked: paste V3 Password or 256-bit Recovery Secret from Web Security Dashboard, OR approve this phone on Web.",
-                            style = MaterialTheme.typography.bodySmall,
-                            color = palette.warn,
-                        )
-                        Spacer(Modifier.height(6.dp))
-                        OutlinedTextField(
-                            value = v3RecoveryInput,
-                            onValueChange = { v3RecoveryInput = it },
-                            label = { Text("V3 Password or Recovery Secret") },
-                            singleLine = true,
-                            modifier = Modifier.fillMaxWidth(),
-                        )
-                        if (v3StatusMsg.isNotBlank()) {
                             Spacer(Modifier.height(4.dp))
-                            Text(v3StatusMsg, style = MaterialTheme.typography.bodySmall, color = palette.muted)
                         }
-                        Spacer(Modifier.height(6.dp))
-                        Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                            Button(
-                                enabled = !vaultBusy && v3RecoveryInput.trim().isNotEmpty(),
-                                onClick = {
-                                    val ck = prefs.getCookie().orEmpty()
-                                    val srv = prefs.getServerUrl()
-                                    if (ck.isBlank() || srv.isBlank()) return@Button
-                                    vaultBusy = true
-                                    v3StatusMsg = ""
-                                    scope.launch(Dispatchers.IO) {
-                                        val input = v3RecoveryInput.trim()
-                                        val byPw = CloudApiClient.recoverArkHierarchy(prefs, srv, ck, password = input)
-                                        val finalRes = if (byPw.isSuccess) byPw else CloudApiClient.recoverArkHierarchy(prefs, srv, ck, recoverySecretB64 = input)
-                                        withContext(Dispatchers.Main) {
-                                            vaultBusy = false
-                                            if (finalRes.isSuccess) {
-                                                v3Unlocked = true
-                                                v3RecoveryInput = ""
-                                                v3StatusMsg = "V3 Compartments unlocked (${finalRes.getOrNull()})"
-                                            } else {
-                                                v3StatusMsg = finalRes.exceptionOrNull()?.message ?: "Invalid V3 secret/password"
+                        when {
+                            isNewVault -> {
+                                Text(
+                                    "Set a Long Master Password (min 12 chars) to protect your Master RSA-2048 key, ARK, and VRK.",
+                                    style = MaterialTheme.typography.bodySmall,
+                                    color = palette.muted,
+                                )
+                                Spacer(Modifier.height(8.dp))
+                                OutlinedTextField(
+                                    value = masterPwInput,
+                                    onValueChange = { masterPwInput = it },
+                                    label = { Text("Long Master Password (min 12 chars)") },
+                                    visualTransformation = PasswordVisualTransformation(),
+                                    singleLine = true,
+                                    modifier = Modifier.fillMaxWidth(),
+                                )
+                                Spacer(Modifier.height(6.dp))
+                                OutlinedTextField(
+                                    value = masterPwConfirm,
+                                    onValueChange = { masterPwConfirm = it },
+                                    label = { Text("Confirm Long Master Password") },
+                                    visualTransformation = PasswordVisualTransformation(),
+                                    singleLine = true,
+                                    modifier = Modifier.fillMaxWidth(),
+                                )
+                                if (vaultErr.isNotBlank()) {
+                                    Spacer(Modifier.height(4.dp))
+                                    Text(vaultErr, style = MaterialTheme.typography.bodySmall, color = palette.danger)
+                                }
+                                Spacer(Modifier.height(8.dp))
+                                Button(
+                                    enabled = !vaultBusy && masterPwInput.trim().length >= 12 && masterPwInput == masterPwConfirm,
+                                    onClick = {
+                                        val ck = prefs.getCookie().orEmpty()
+                                        val srv = prefs.getServerUrl()
+                                        if (ck.isBlank() || srv.isBlank()) {
+                                            vaultErr = "Sign in to Cloudora first."
+                                            return@Button
+                                        }
+                                        vaultBusy = true
+                                        vaultErr = ""
+                                        scope.launch(Dispatchers.IO) {
+                                            val res = CloudApiClient.initializeVaultOnClient(
+                                                srv,
+                                                ck,
+                                                android.os.Build.MODEL ?: "Android Client",
+                                                masterPwInput,
+                                                prefs,
+                                            )
+                                            withContext(Dispatchers.Main) {
+                                                vaultBusy = false
+                                                if (res.isSuccess) {
+                                                    vaultUnlocked = true
+                                                    syncStatus = "SYNCED"
+                                                    masterPwInput = ""
+                                                    masterPwConfirm = ""
+                                                    vaultStatusMsg = "Master RSA-2048 + ARK + VRK initialized!"
+                                                } else {
+                                                    vaultErr = res.exceptionOrNull()?.message ?: "Vault initialization failed"
+                                                }
                                             }
                                         }
-                                    }
-                                },
-                            ) {
-                                Text("Unlock V3")
+                                    },
+                                ) {
+                                    Text(if (vaultBusy) "Creating RSA-2048 Keys..." else "Create Master E2EE Keys")
+                                }
                             }
-                            OutlinedButton(
-                                enabled = !vaultBusy,
-                                onClick = {
-                                    val ck = prefs.getCookie().orEmpty()
-                                    val srv = prefs.getServerUrl()
-                                    if (ck.isBlank() || srv.isBlank()) return@OutlinedButton
-                                    vaultBusy = true
-                                    scope.launch(Dispatchers.IO) {
-                                        val sRes = CloudApiClient.enrollAndSyncWithWebApproval(prefs, srv, ck)
-                                        withContext(Dispatchers.Main) {
-                                            vaultBusy = false
-                                            when (sRes.getOrNull()) {
-                                                "SYNCED" -> {
-                                                    vaultUnlocked = prefs.getVaultKey() != null
-                                                    v3Unlocked = com.cloudora.client.crypto.E2eeCrypto.activeVaultKeys.isNotEmpty()
-                                                    v3StatusMsg = "Keys synced from Web approval!"
+                            syncStatus == "PENDING_APPROVAL" -> {
+                                Text(
+                                    "Approve this device on Web (Devices or Settings → Approve & Send Encrypted Packet), then tap Check Approval.",
+                                    style = MaterialTheme.typography.bodySmall,
+                                    color = palette.muted,
+                                )
+                                if (vaultErr.isNotBlank()) {
+                                    Spacer(Modifier.height(4.dp))
+                                    Text(vaultErr, style = MaterialTheme.typography.bodySmall, color = palette.danger)
+                                }
+                                if (vaultStatusMsg.isNotBlank()) {
+                                    Spacer(Modifier.height(4.dp))
+                                    Text(vaultStatusMsg, style = MaterialTheme.typography.bodySmall, color = palette.muted)
+                                }
+                                Spacer(Modifier.height(8.dp))
+                                Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                                    Button(
+                                        enabled = !vaultBusy,
+                                        onClick = {
+                                            val ck = prefs.getCookie().orEmpty()
+                                            val srv = prefs.getServerUrl()
+                                            if (ck.isBlank() || srv.isBlank()) return@Button
+                                            vaultBusy = true
+                                            vaultErr = ""
+                                            vaultStatusMsg = ""
+                                            scope.launch(Dispatchers.IO) {
+                                                val sRes = CloudApiClient.enrollAndSyncWithWebApproval(prefs, srv, ck)
+                                                withContext(Dispatchers.Main) {
+                                                    vaultBusy = false
+                                                    val st = sRes.getOrNull()
+                                                    if (st != null) {
+                                                        syncStatus = st
+                                                        if (st == "SYNCED") {
+                                                            vaultUnlocked = true
+                                                        } else if (st == "PENDING_APPROVAL") {
+                                                            vaultStatusMsg = "Still awaiting approval on Web."
+                                                        }
+                                                    } else {
+                                                        vaultErr = sRes.exceptionOrNull()?.message ?: "Check failed"
+                                                    }
                                                 }
-                                                "PENDING_APPROVAL" -> {
-                                                    v3StatusMsg = "Device enrolled. Open Web Settings → Security and click 'Approve & Sync Keys'."
-                                                }
-                                                else -> {
-                                                    v3StatusMsg = sRes.exceptionOrNull()?.message ?: "V3 sync unavailable"
-                                                }
                                             }
-                                        }
-                                    }
-                                },
-                            ) {
-                                Text("Sync from Web")
-                            }
-                        }
-                    } else if (!vaultUnlocked) {
-                        Spacer(Modifier.height(6.dp))
-                        OutlinedButton(
-                            enabled = !vaultBusy,
-                            onClick = {
-                                val ck = prefs.getCookie().orEmpty()
-                                val srv = prefs.getServerUrl()
-                                if (ck.isBlank() || srv.isBlank()) return@OutlinedButton
-                                vaultBusy = true
-                                scope.launch(Dispatchers.IO) {
-                                    val sRes = CloudApiClient.enrollAndSyncWithWebApproval(prefs, srv, ck)
-                                    withContext(Dispatchers.Main) {
-                                        vaultBusy = false
-                                        when (sRes.getOrNull()) {
-                                            "SYNCED" -> {
-                                                vaultUnlocked = prefs.getVaultKey() != null
-                                                v3Unlocked = com.cloudora.client.crypto.E2eeCrypto.activeVaultKeys.isNotEmpty()
-                                            }
-                                            "PENDING_APPROVAL" -> {
-                                                vaultErr = "Enrolled! Click 'Approve & Sync Keys' in Web Settings → Security, then tap this button again."
-                                            }
-                                            else -> {
-                                                vaultErr = sRes.exceptionOrNull()?.message ?: "Web sync status: ${sRes.getOrNull()}"
-                                            }
-                                        }
+                                        },
+                                    ) {
+                                        Text(if (vaultBusy) "Checking..." else "Check Approval")
                                     }
                                 }
-                            },
-                        ) {
-                            Text("Sync Keys from Approved Web")
+                            }
+                            else -> {
+                                Text(
+                                    "Encrypted RSA-2048 shared packet received. Enter your Long Master Password to decrypt ARK + VRK and save them encrypted locally.",
+                                    style = MaterialTheme.typography.bodySmall,
+                                    color = palette.muted,
+                                )
+                                Spacer(Modifier.height(8.dp))
+                                OutlinedTextField(
+                                    value = masterPwInput,
+                                    onValueChange = { masterPwInput = it },
+                                    label = { Text("Long Master Password") },
+                                    visualTransformation = PasswordVisualTransformation(),
+                                    singleLine = true,
+                                    modifier = Modifier.fillMaxWidth(),
+                                )
+                                if (vaultErr.isNotBlank()) {
+                                    Spacer(Modifier.height(4.dp))
+                                    Text(vaultErr, style = MaterialTheme.typography.bodySmall, color = palette.danger)
+                                }
+                                if (vaultStatusMsg.isNotBlank()) {
+                                    Spacer(Modifier.height(4.dp))
+                                    Text(vaultStatusMsg, style = MaterialTheme.typography.bodySmall, color = palette.muted)
+                                }
+                                Spacer(Modifier.height(8.dp))
+                                Button(
+                                    enabled = !vaultBusy && masterPwInput.isNotEmpty(),
+                                    onClick = {
+                                        val ck = prefs.getCookie().orEmpty()
+                                        val srv = prefs.getServerUrl()
+                                        if (ck.isBlank() || srv.isBlank()) {
+                                            vaultErr = "Sign in to Cloudora first."
+                                            return@Button
+                                        }
+                                        vaultBusy = true
+                                        vaultErr = ""
+                                        scope.launch(Dispatchers.IO) {
+                                            val uRes = CloudApiClient.unlockWithMasterPassword(prefs, srv, ck, masterPwInput)
+                                            withContext(Dispatchers.Main) {
+                                                vaultBusy = false
+                                                if (uRes.isSuccess) {
+                                                    vaultUnlocked = true
+                                                    syncStatus = "SYNCED"
+                                                    masterPwInput = ""
+                                                    vaultStatusMsg = "Keys decrypted & saved locally (${uRes.getOrNull()})"
+                                                } else {
+                                                    vaultErr = uRes.exceptionOrNull()?.message ?: "Invalid Long Master Password"
+                                                }
+                                            }
+                                        }
+                                    },
+                                ) {
+                                    Text(if (vaultBusy) "Decrypting Packet..." else "Open Packet & Save Locally")
+                                }
+                            }
                         }
                     }
-                    if (vaultUnlocked || v3Unlocked) {
+                    if (vaultUnlocked) {
                         Spacer(Modifier.height(6.dp))
                         var b2Info by remember { mutableStateOf<Triple<Boolean, Long, Long>?>(null) }
                         LaunchedEffect(vaultUnlocked) {
@@ -1438,10 +1452,10 @@ class MainActivity : ComponentActivity() {
                                 prefs.clearVaultKey()
                                 prefs.clearV3Hierarchy()
                                 vaultUnlocked = false
-                                v3Unlocked = false
+                                syncStatus = "AWAITING_MASTER_PASSWORD"
                             },
                         ) {
-                            Text("Lock E2EE Vault")
+                            Text("Lock & Clear Local Keys")
                         }
                     }
                 }

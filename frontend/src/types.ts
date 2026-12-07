@@ -126,12 +126,31 @@ export interface SecurityEventDto {
   createdAt: string;
 }
 
+export interface MasterRsaEnvelopeDto {
+  rsaWrappedKeyB64: string;
+  payloadIvB64: string;
+  payloadCipherB64: string;
+}
+
+export interface MasterLockDto {
+  masterRsaPublicKey: string;
+  encryptedMasterRsaPriv: string;
+  masterRsaPrivNonce: string;
+  masterRsaPrivSalt: string;
+  kdfParameters: KdfParameters | null;
+  masterEncryptedRoot: MasterRsaEnvelopeDto;
+  arkVersion: number;
+  vrkVersion: number;
+  updatedAt?: string;
+}
+
 export interface EncryptionMetadataResponse {
   initialized: boolean;
   arkVersion: number;
   encryptionFormat: string;
   recoveryBackups: RecoveryBackupMetadataDto[];
   hasLegacyRecovery: boolean;
+  masterLock?: MasterLockDto | null;
   vaults: VaultKeyMetadataDto[];
   devices: EnrolledDeviceMetadataDto[];
   stats: {

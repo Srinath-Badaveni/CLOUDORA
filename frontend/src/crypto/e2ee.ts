@@ -497,7 +497,7 @@ export interface KeyWrapAadParams {
   fileId: string;
   keyVersion: number;
   encryptionVersion: string;
-  purpose: 'vault-wrap' | 'fek-wrap' | 'device-ark-wrap' | 'ark-recovery-secret' | 'ark-recovery-password';
+  purpose: 'vault-wrap' | 'fek-wrap' | 'device-ark-wrap' | 'ark-recovery-secret' | 'ark-recovery-password' | 'master-rsa-priv';
 }
 
 export function buildKeyWrapAad(params: KeyWrapAadParams): string {
@@ -812,5 +812,211 @@ export async function unlockArkWithPassword(params: {
     return aeadUnwrapWithNonce(kdfKey, params.encryptedArkBackup, params.recoveryNonce, aad);
   } finally {
     zeroizeBytes(kdfKey);
+  }
+}
+
+export interface MasterLockBundle {
+  masterRsaPublicKey: string;
+  encryptedMasterRsaPriv: string;
+  masterRsaPrivNonce: string;
+  masterRsaPrivSalt: string;
+  kdfParameters: { alg: 'argon2id13'; opsLimit: number; memLimit: number; saltBytes: number };
+  masterEncryptedRoot: {
+    rsaWrappedKeyB64: string;
+    payloadIvB64: string;
+    payloadCipherB64: string;
+  };
+  arkVersion: number;
+  vrkVersion: number;
+}
+
+function bytesToStdB64Local(bytes: Uint8Array): string {
+  let bin = '';
+  for (let i = 0; i < bytes.length; i += 1) bin += String.fromCharCode(bytes[i]);
+  return btoa(bin);
+}
+
+function stdB64ToBytesLocal(b64: string): Uint8Array {
+  const bin = atob(b64.trim());
+  const out = new Uint8Array(bin.length);
+  for (let i = 0; i < bin.length; i += 1) out[i] = bin.charCodeAt(i);
+  return out;
+}
+
+/**
+ * Generates an Account Master RSA-2048 (OAEP SHA-256) keypair, encrypts { ARK, VRK }
+ * with RSA-2048 + AES-256-GCM hybrid, and encrypts the Master RSA-2048 private key
+ * with Argon2id(longMasterPassword) + XChaCha20-Poly1305.
+ */
+export async function createMasterRsaLock(params: {
+  masterPassword: string;
+  userId: string;
+  arkB64: string;
+  arkVersion: number;
+  vrkB64: string;
+  vrkVersion: number;
+}): Promise<MasterLockBundle> {
+  if (params.masterPassword.trim().length < 12) {
+    throw new Error('Long Master Password must be at least 12 characters');
+  }
+  const s = await getSodium();
+  const kp = await crypto.subtle.generateKey(
+    {
+      name: 'RSA-OAEP',
+      modulusLength: 2048,
+      publicExponent: new Uint8Array([1, 0, 1]),
+      hash: 'SHA-256',
+    },
+    true,
+    ['encrypt', 'decrypt']
+  );
+  const spkiBytes = new Uint8Array(await crypto.subtle.exportKey('spki', kp.publicKey));
+  const pkcs8Bytes = new Uint8Array(await crypto.subtle.exportKey('pkcs8', kp.privateKey));
+  const masterRsaPublicKey = bytesToStdB64Local(spkiBytes);
+
+  const ewkRaw = crypto.getRandomValues(new Uint8Array(32));
+  const opsLimit = s.crypto_pwhash_OPSLIMIT_INTERACTIVE;
+  const memLimit = s.crypto_pwhash_MEMLIMIT_INTERACTIVE;
+  const saltBytes = s.crypto_pwhash_SALTBYTES;
+  const salt = s.randombytes_buf(saltBytes);
+  const saltB64 = toB64(salt);
+  const kdfKey = s.crypto_pwhash(32, params.masterPassword, salt, opsLimit, memLimit, s.crypto_pwhash_ALG_ARGON2ID13);
+  const rootBytes = new TextEncoder().encode(
+    JSON.stringify({
+      arkB64: params.arkB64,
+      arkVersion: params.arkVersion,
+      vrkB64: params.vrkB64,
+      vrkVersion: params.vrkVersion,
+    })
+  );
+
+  try {
+    const rsaWrappedBuf = await crypto.subtle.encrypt(
+      { name: 'RSA-OAEP' },
+      kp.publicKey,
+      ewkRaw.buffer as ArrayBuffer
+    );
+    const aesKey = await crypto.subtle.importKey(
+      'raw',
+      ewkRaw.buffer as ArrayBuffer,
+      { name: 'AES-GCM' },
+      false,
+      ['encrypt']
+    );
+    const iv = crypto.getRandomValues(new Uint8Array(12));
+    const ctBuf = await crypto.subtle.encrypt(
+      { name: 'AES-GCM', iv },
+      aesKey,
+      rootBytes.buffer as ArrayBuffer
+    );
+
+    const aad = buildKeyWrapAad({
+      userId: params.userId,
+      vaultId: `salt:${saltB64}`,
+      fileId: 'master-rsa',
+      keyVersion: params.arkVersion,
+      encryptionVersion: E2EE_VERSION_V3,
+      purpose: 'master-rsa-priv',
+    });
+    const { wrappedKeyB64, nonceB64 } = await aeadWrapWithNonce(kdfKey, pkcs8Bytes, aad);
+
+    return {
+      masterRsaPublicKey,
+      encryptedMasterRsaPriv: wrappedKeyB64,
+      masterRsaPrivNonce: nonceB64,
+      masterRsaPrivSalt: saltB64,
+      kdfParameters: { alg: 'argon2id13', opsLimit, memLimit, saltBytes },
+      masterEncryptedRoot: {
+        rsaWrappedKeyB64: bytesToStdB64Local(new Uint8Array(rsaWrappedBuf)),
+        payloadIvB64: bytesToStdB64Local(iv),
+        payloadCipherB64: bytesToStdB64Local(new Uint8Array(ctBuf)),
+      },
+      arkVersion: params.arkVersion,
+      vrkVersion: params.vrkVersion,
+    };
+  } finally {
+    zeroizeBytes(pkcs8Bytes);
+    zeroizeBytes(ewkRaw);
+    zeroizeBytes(kdfKey);
+    zeroizeBytes(rootBytes);
+  }
+}
+
+/**
+ * Uses the user's Long Master Password -> Argon2id -> decrypts Master RSA-2048 Private Key
+ * -> RSA-OAEP-2048 decrypts { ARK, VRK } in RAM.
+ */
+export async function unlockMasterRsaLock(params: {
+  masterPassword: string;
+  userId: string;
+  masterLock: MasterLockBundle;
+}): Promise<{ arkB64: string; arkVersion: number; vrkB64: string; vrkVersion: number }> {
+  const s = await getSodium();
+  const salt = fromB64(params.masterLock.masterRsaPrivSalt);
+  const opsLimit = params.masterLock.kdfParameters?.opsLimit || s.crypto_pwhash_OPSLIMIT_INTERACTIVE;
+  const memLimit = params.masterLock.kdfParameters?.memLimit || s.crypto_pwhash_MEMLIMIT_INTERACTIVE;
+  const kdfKey = s.crypto_pwhash(32, params.masterPassword, salt, opsLimit, memLimit, s.crypto_pwhash_ALG_ARGON2ID13);
+  let pkcs8Bytes: Uint8Array | null = null;
+  let ewkRaw: Uint8Array | null = null;
+  try {
+    const aad = buildKeyWrapAad({
+      userId: params.userId,
+      vaultId: `salt:${params.masterLock.masterRsaPrivSalt}`,
+      fileId: 'master-rsa',
+      keyVersion: params.masterLock.arkVersion || 1,
+      encryptionVersion: E2EE_VERSION_V3,
+      purpose: 'master-rsa-priv',
+    });
+    pkcs8Bytes = await aeadUnwrapWithNonce(
+      kdfKey,
+      params.masterLock.encryptedMasterRsaPriv,
+      params.masterLock.masterRsaPrivNonce,
+      aad
+    );
+    const privKey = await crypto.subtle.importKey(
+      'pkcs8',
+      new Uint8Array(pkcs8Bytes).buffer as ArrayBuffer,
+      { name: 'RSA-OAEP', hash: 'SHA-256' },
+      false,
+      ['decrypt']
+    );
+    const rsaBytes = stdB64ToBytesLocal(params.masterLock.masterEncryptedRoot.rsaWrappedKeyB64);
+    ewkRaw = new Uint8Array(
+      await crypto.subtle.decrypt(
+        { name: 'RSA-OAEP' },
+        privKey,
+        rsaBytes.buffer as ArrayBuffer
+      )
+    );
+    const aesKey = await crypto.subtle.importKey(
+      'raw',
+      new Uint8Array(ewkRaw).buffer as ArrayBuffer,
+      { name: 'AES-GCM' },
+      false,
+      ['decrypt']
+    );
+    const iv = stdB64ToBytesLocal(params.masterLock.masterEncryptedRoot.payloadIvB64);
+    const ct = stdB64ToBytesLocal(params.masterLock.masterEncryptedRoot.payloadCipherB64);
+    const plainBytes = new Uint8Array(
+      await crypto.subtle.decrypt(
+        { name: 'AES-GCM', iv: iv.buffer as ArrayBuffer },
+        aesKey,
+        ct.buffer as ArrayBuffer
+      )
+    );
+    try {
+      return JSON.parse(new TextDecoder().decode(plainBytes)) as {
+        arkB64: string;
+        arkVersion: number;
+        vrkB64: string;
+        vrkVersion: number;
+      };
+    } finally {
+      zeroizeBytes(plainBytes);
+    }
+  } finally {
+    zeroizeBytes(kdfKey);
+    zeroizeBytes(pkcs8Bytes);
+    zeroizeBytes(ewkRaw);
   }
 }

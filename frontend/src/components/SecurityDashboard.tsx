@@ -13,30 +13,54 @@ export const SecurityDashboard: React.FC = () => {
   const { showToast } = useToast();
   const [busy, setBusy] = useState(false);
   const [err, setErr] = useState('');
-  const [recoveryPwInput, setRecoveryPwInput] = useState('');
+  const [masterPw, setMasterPw] = useState('');
+  const [masterPwConfirm, setMasterPwConfirm] = useState('');
+  const [rotatePwInput, setRotatePwInput] = useState('');
+  const [showEmergency, setShowEmergency] = useState(false);
   const [restoreSecretInput, setRestoreSecretInput] = useState('');
-  const [restorePwInput, setRestorePwInput] = useState('');
 
   const meta = vault.encryptionMeta;
   const backups = meta?.recoveryBackups || [];
   const hasSecretBackup = backups.some((b) => b.method === 'recovery_secret');
-  const hasPasswordBackup = backups.some((b) => b.method === 'password');
-  const hasAnyBackup = hasSecretBackup || hasPasswordBackup || vault.hasRecovery;
-
   const activeVaults = (meta?.vaults || []).filter((v) => v.status === 'active');
   const rotatingVaults = (meta?.vaults || []).filter((v) => v.status === 'rotating');
   const devices = meta?.devices || [];
   const events = meta?.securityEvents || [];
 
-  const handleInitHierarchy = async () => {
+  const handleInitializeMaster = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (masterPw.trim().length < 12) {
+      setErr('Long Master Password must be at least 12 characters');
+      return;
+    }
+    if (masterPw !== masterPwConfirm) {
+      setErr('Passwords do not match');
+      return;
+    }
     setBusy(true);
     setErr('');
     try {
-      await vault.initializeHierarchy(recoveryPwInput.trim() || undefined);
-      setRecoveryPwInput('');
-      showToast('Hierarchical ARK & 4 Vault Keys initialized', 'ok');
-    } catch (e) {
-      setErr(e instanceof Error ? e.message : 'Failed to initialize hierarchy');
+      await vault.initializeMasterVault(masterPw);
+      setMasterPw('');
+      setMasterPwConfirm('');
+      showToast('Master RSA-2048 + ARK + VRK keys created & saved encrypted locally', 'ok');
+    } catch (ex) {
+      setErr(ex instanceof Error ? ex.message : 'Failed to initialize master vault');
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  const handleUnlockPacket = async (e: React.FormEvent) => {
+    e.preventDefault();
+    setBusy(true);
+    setErr('');
+    try {
+      await vault.unlockWithMasterPassword(masterPw);
+      setMasterPw('');
+      showToast('Shared RSA-2048 packet opened — ARK + VRK saved encrypted locally', 'ok');
+    } catch (ex) {
+      setErr(ex instanceof Error ? ex.message : 'Invalid Long Master Password');
     } finally {
       setBusy(false);
     }
@@ -48,8 +72,8 @@ export const SecurityDashboard: React.FC = () => {
     try {
       const res = await vault.rotateVault(vaultId);
       showToast(`Rotated ${vaultId} to v${res.newKeyVersion}`, 'ok');
-    } catch (e) {
-      setErr(e instanceof Error ? e.message : 'Vault rotation failed');
+    } catch (ex) {
+      setErr(ex instanceof Error ? ex.message : 'Vault rotation failed');
     } finally {
       setBusy(false);
     }
@@ -61,45 +85,63 @@ export const SecurityDashboard: React.FC = () => {
     try {
       await vault.retireVaultVersion(vaultId, ver);
       showToast(`Retired ${vaultId} v${ver}`, 'ok');
-    } catch (e) {
-      setErr(e instanceof Error ? e.message : 'Retire failed');
+    } catch (ex) {
+      setErr(ex instanceof Error ? ex.message : 'Retire failed');
     } finally {
       setBusy(false);
     }
   };
 
   const handleRotateArk = async () => {
+    if (rotatePwInput.trim().length < 12) {
+      setErr('Enter your Long Master Password (min 12 chars) to re-wrap rotated ARK with RSA-2048');
+      return;
+    }
     setBusy(true);
     setErr('');
     try {
-      const res = await vault.rotateAccountRoot();
-      showToast(`Account Root Key rotated to v${res.newArkVersion}. Save the new recovery secret!`, 'ok');
-    } catch (e) {
-      setErr(e instanceof Error ? e.message : 'Root rotation failed');
+      const res = await vault.rotateAccountRoot(rotatePwInput);
+      setRotatePwInput('');
+      showToast(`ARK rotated to v${res.newArkVersion} & re-locked with Master RSA-2048`, 'ok');
+    } catch (ex) {
+      setErr(ex instanceof Error ? ex.message : 'Root rotation failed');
     } finally {
       setBusy(false);
     }
   };
 
+  const statusLabel =
+    vault.status === 'unlocked'
+      ? 'Master RSA-2048 · ARK + VRK Active'
+      : vault.status === 'uninitialized'
+      ? 'Not Initialized'
+      : vault.status === 'awaiting_master_password'
+      ? 'Encrypted Packet Ready — Enter Long Password'
+      : vault.status === 'pending_approval'
+      ? 'Pending Device Approval'
+      : vault.status === 'revoked'
+      ? 'Revoked'
+      : 'Locked';
+
   return (
     <div style={{ display: 'flex', flexDirection: 'column', gap: 16 }}>
-      {/* A. Encryption Overview */}
+      {/* Unified Master RSA-2048 + ARK + VRK Security Card */}
       <Card style={{ padding: 20 }}>
         <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', flexWrap: 'wrap', gap: 10, marginBottom: 12 }}>
           <div style={{ display: 'flex', alignItems: 'center', gap: 10 }}>
             <Shield size={19} color="var(--accent)" />
             <div>
               <h3 style={{ margin: 0, fontSize: 'var(--text-base)', fontWeight: 600 }}>
-                Compartmentalized E2EE Security Overview
+                Master RSA-2048 + Unified ARK &amp; VRK Vault
               </h3>
               <div style={{ fontSize: 'var(--text-xs)', color: 'var(--muted)' }}>
-                Format: <code>{meta?.encryptionFormat || 'e2ee-v2'}</code> · ARK v{vault.arkVersion || meta?.arkVersion || 0} · Web keystore: non-extractable AES-256-GCM (IndexedDB)
+                ARK v{vault.arkVersion || meta?.arkVersion || 0} · VRK v{vault.keyVersion} · Local storage: IndexedDB AES-256-GCM (non-extractable)
               </div>
             </div>
           </div>
           <div style={{ display: 'flex', gap: 8, alignItems: 'center' }}>
-            <StatusPill tone={vault.hierarchyInitialized ? 'ok' : 'warn'}>
-              {vault.hierarchyInitialized ? 'ARK + 4 Vaults Active' : 'Legacy Single-VRK'}
+            <StatusPill tone={vault.status === 'unlocked' ? 'ok' : vault.status === 'revoked' ? 'danger' : 'warn'}>
+              {statusLabel}
             </StatusPill>
             <Button variant="secondary" size="sm" onClick={() => vault.refreshVault()} disabled={busy}>
               <RefreshCw size={14} />
@@ -108,89 +150,180 @@ export const SecurityDashboard: React.FC = () => {
           </div>
         </div>
 
-        <div
-          style={{
-            display: 'grid',
-            gridTemplateColumns: 'repeat(auto-fit, minmax(150px, 1fr))',
-            gap: 10,
-            marginBottom: 12,
-          }}
-        >
-          <div style={{ padding: 10, borderRadius: 8, border: '1px solid var(--border)' }}>
-            <div style={{ fontSize: 'var(--text-xs)', color: 'var(--muted)' }}>Active Vaults</div>
-            <div style={{ fontWeight: 700, fontSize: 'var(--text-base)' }}>{meta?.stats.activeVaults ?? activeVaults.length}</div>
-          </div>
-          <div style={{ padding: 10, borderRadius: 8, border: '1px solid var(--border)' }}>
-            <div style={{ fontSize: 'var(--text-xs)', color: 'var(--muted)' }}>V3 Encrypted Files</div>
-            <div style={{ fontWeight: 700, fontSize: 'var(--text-base)' }}>{meta?.stats.v3EncryptedFiles ?? 0}</div>
-          </div>
-          <div style={{ padding: 10, borderRadius: 8, border: '1px solid var(--border)' }}>
-            <div style={{ fontSize: 'var(--text-xs)', color: 'var(--muted)' }}>Legacy Files (Readable)</div>
-            <div style={{ fontWeight: 700, fontSize: 'var(--text-base)' }}>{meta?.stats.legacyFiles ?? 0}</div>
-          </div>
-          <div style={{ padding: 10, borderRadius: 8, border: '1px solid var(--border)' }}>
-            <div style={{ fontSize: 'var(--text-xs)', color: 'var(--muted)' }}>Recovery Backups</div>
-            <div style={{ fontWeight: 700, fontSize: 'var(--text-base)' }}>
-              {hasSecretBackup && hasPasswordBackup ? 'Dual (Secret + PW)' : hasAnyBackup ? 'Partial' : 'None'}
-            </div>
-          </div>
-        </div>
+        {err && <p style={{ color: 'var(--danger)', fontSize: 'var(--text-xs)', margin: '0 0 10px' }}>{err}</p>}
 
-        {!hasAnyBackup && (
-          <div
-            style={{
-              display: 'flex',
-              alignItems: 'center',
-              gap: 8,
-              padding: 10,
-              borderRadius: 8,
-              border: '1px solid var(--danger)',
-              color: 'var(--danger)',
-              fontSize: 'var(--text-xs)',
-              marginBottom: 10,
-            }}
-          >
-            <AlertTriangle size={16} />
-            <span>
-              Warning: No ARK recovery backup is saved. Losing every enrolled device without a recovery secret or recovery password will permanently prevent decrypting your files.
-            </span>
-          </div>
-        )}
-
-        {err && <p style={{ color: 'var(--danger)', fontSize: 'var(--text-xs)', margin: '0 0 8px' }}>{err}</p>}
-
-        {!vault.hierarchyInitialized ? (
-          <div style={{ display: 'flex', flexWrap: 'wrap', gap: 8, alignItems: 'center' }}>
+        {/* State 1: Uninitialized */}
+        {vault.status === 'uninitialized' && (
+          <form onSubmit={handleInitializeMaster} style={{ display: 'flex', flexDirection: 'column', gap: 10, maxWidth: 520 }}>
+            <p style={{ margin: 0, fontSize: 'var(--text-xs)', color: 'var(--muted)' }}>
+              Create a <strong>Long Master Password (min 12 characters)</strong>. It protects your Master RSA-2048 private key,
+              which encrypts both your <code>ARK</code> and <code>VRK</code> before anything is stored or forwarded to other devices.
+            </p>
             <input
               type="password"
               className="c-input"
-              placeholder="Optional recovery password (min 8 chars)"
-              value={recoveryPwInput}
-              onChange={(e) => setRecoveryPwInput(e.target.value)}
-              style={{ flex: 1, minWidth: 220 }}
+              required
+              minLength={12}
+              placeholder="Long Master Password (min 12 characters)"
+              value={masterPw}
+              onChange={(e) => setMasterPw(e.target.value)}
             />
-            <Button variant="primary" size="sm" disabled={busy} onClick={handleInitHierarchy}>
-              <KeyRound size={14} />
-              {busy ? 'Initializing...' : 'Upgrade to ARK + 4 Vaults'}
-            </Button>
+            <input
+              type="password"
+              className="c-input"
+              required
+              minLength={12}
+              placeholder="Confirm Long Master Password"
+              value={masterPwConfirm}
+              onChange={(e) => setMasterPwConfirm(e.target.value)}
+            />
+            <div>
+              <Button type="submit" variant="primary" disabled={busy}>
+                <KeyRound size={14} />
+                {busy ? 'Generating RSA-2048 + ARK + VRK...' : 'Initialize Master RSA-2048 Vault'}
+              </Button>
+            </div>
+          </form>
+        )}
+
+        {/* State 2: Pending Approval */}
+        {vault.status === 'pending_approval' && (
+          <div style={{ display: 'flex', flexDirection: 'column', gap: 10 }}>
+            <div style={{ padding: 12, borderRadius: 8, background: 'var(--surface-2)', fontSize: 'var(--text-xs)' }}>
+              <div style={{ fontWeight: 600, marginBottom: 4 }}>Step 1: Approve this browser on an already-unlocked device</div>
+              <div style={{ color: 'var(--muted)', marginBottom: 6 }}>
+                Open <strong>Devices</strong> or <strong>Settings</strong> on your unlocked device, verify this safety fingerprint, and click{' '}
+                <strong>Approve &amp; Send Encrypted Packet</strong>.
+              </div>
+              {vault.identity && (
+                <div>
+                  Safety Fingerprint: <code>{vault.identity.fingerprint}</code>
+                </div>
+              )}
+            </div>
+            <div style={{ display: 'flex', gap: 8, flexWrap: 'wrap' }}>
+              <Button variant="primary" size="sm" disabled={busy} onClick={() => vault.refreshVault()}>
+                <RefreshCw size={14} />
+                Check for Approved Packet
+              </Button>
+              {vault.hasMasterLock && (
+                <Button variant="ghost" size="sm" onClick={() => setShowEmergency((v) => !v)}>
+                  Use Long Master Password / Emergency Secret
+                </Button>
+              )}
+            </div>
           </div>
-        ) : (
-          <div style={{ display: 'flex', flexWrap: 'wrap', gap: 8 }}>
-            <Button variant="secondary" size="sm" disabled={busy} onClick={handleRotateArk}>
-              Rotate Account Root Key (ARK)
-            </Button>
+        )}
+
+        {/* State 3: Shared Packet Received — Require Long Master Password */}
+        {(vault.status === 'awaiting_master_password' || vault.status === 'locked') && (
+          <form onSubmit={handleUnlockPacket} style={{ display: 'flex', flexDirection: 'column', gap: 10, maxWidth: 520 }}>
+            <div style={{ padding: 10, borderRadius: 8, background: 'var(--surface-2)', fontSize: 'var(--text-xs)' }}>
+              <strong>Shared RSA-2048 Encrypted Packet Ready</strong> — Your device received the encrypted <code>ARK + VRK</code> packet.
+              Enter your <strong>Long Master Password</strong> to decrypt it with RSA-2048 and save your keys locally in encrypted format.
+            </div>
+            <div style={{ display: 'flex', gap: 8, flexWrap: 'wrap' }}>
+              <input
+                type="password"
+                className="c-input"
+                required
+                placeholder="Enter your Long Master Password"
+                value={masterPw}
+                onChange={(e) => setMasterPw(e.target.value)}
+                style={{ flex: 1, minWidth: 220 }}
+              />
+              <Button type="submit" variant="primary" disabled={busy || !masterPw}>
+                <Lock size={14} />
+                {busy ? 'Decrypting...' : 'Open Packet & Save Locally'}
+              </Button>
+            </div>
+          </form>
+        )}
+
+        {/* State 4: Revoked */}
+        {vault.status === 'revoked' && (
+          <div style={{ display: 'flex', alignItems: 'center', gap: 8, color: 'var(--danger)', fontSize: 'var(--text-sm)' }}>
+            <AlertTriangle size={16} />
+            <span>This device key was revoked and its encrypted key packet has been wiped.</span>
           </div>
+        )}
+
+        {/* State 5: Unlocked Summary + Controls */}
+        {vault.status === 'unlocked' && (
+          <>
+            <div
+              style={{
+                display: 'grid',
+                gridTemplateColumns: 'repeat(auto-fit, minmax(150px, 1fr))',
+                gap: 10,
+                marginBottom: 12,
+              }}
+            >
+              <div style={{ padding: 10, borderRadius: 8, border: '1px solid var(--border)' }}>
+                <div style={{ fontSize: 'var(--text-xs)', color: 'var(--muted)' }}>Active Compartments</div>
+                <div style={{ fontWeight: 700, fontSize: 'var(--text-base)' }}>{meta?.stats.activeVaults ?? activeVaults.length}</div>
+              </div>
+              <div style={{ padding: 10, borderRadius: 8, border: '1px solid var(--border)' }}>
+                <div style={{ fontSize: 'var(--text-xs)', color: 'var(--muted)' }}>V3 Encrypted Files</div>
+                <div style={{ fontWeight: 700, fontSize: 'var(--text-base)' }}>{meta?.stats.v3EncryptedFiles ?? 0}</div>
+              </div>
+              <div style={{ padding: 10, borderRadius: 8, border: '1px solid var(--border)' }}>
+                <div style={{ fontSize: 'var(--text-xs)', color: 'var(--muted)' }}>Legacy Files</div>
+                <div style={{ fontWeight: 700, fontSize: 'var(--text-base)' }}>{meta?.stats.legacyFiles ?? 0}</div>
+              </div>
+              <div style={{ padding: 10, borderRadius: 8, border: '1px solid var(--border)' }}>
+                <div style={{ fontSize: 'var(--text-xs)', color: 'var(--muted)' }}>Root Custody</div>
+                <div style={{ fontWeight: 700, fontSize: 'var(--text-base)' }}>
+                  {vault.hasMasterLock ? 'Master RSA-2048' : 'Device Sealed'}
+                </div>
+              </div>
+            </div>
+
+            {vault.lastRecoverySecret && (
+              <div style={{ padding: 12, borderRadius: 8, background: 'var(--surface-2)', marginBottom: 12 }}>
+                <div style={{ fontSize: 'var(--text-xs)', fontWeight: 600, marginBottom: 4 }}>
+                  Emergency 256-bit Recovery Secret (shown once — keep offline in case all devices are lost):
+                </div>
+                <code style={{ wordBreak: 'break-all', fontSize: 'var(--text-xs)' }}>{vault.lastRecoverySecret}</code>
+              </div>
+            )}
+
+            <div style={{ display: 'flex', flexWrap: 'wrap', gap: 8, alignItems: 'center' }}>
+              <Button
+                variant="ghost"
+                size="sm"
+                onClick={async () => {
+                  await vault.lockVault();
+                  showToast('Local keys cleared — enter Long Master Password to unlock again', 'info');
+                }}
+              >
+                <Lock size={14} />
+                Lock &amp; Clear Local Keys
+              </Button>
+              <input
+                type="password"
+                className="c-input"
+                placeholder="Long Master Password to rotate ARK"
+                value={rotatePwInput}
+                onChange={(e) => setRotatePwInput(e.target.value)}
+                style={{ flex: 1, minWidth: 220 }}
+              />
+              <Button variant="secondary" size="sm" disabled={busy || rotatePwInput.trim().length < 12} onClick={handleRotateArk}>
+                Rotate ARK + Re-Wrap RSA-2048
+              </Button>
+            </div>
+          </>
         )}
       </Card>
 
-      {/* B. Category Vault Management */}
-      {vault.hierarchyInitialized && (
+      {/* Compartment Vault Keys */}
+      {vault.status === 'unlocked' && vault.hierarchyInitialized && (
         <Card style={{ padding: 20 }}>
           <h3 style={{ margin: '0 0 8px', fontSize: 'var(--text-base)', fontWeight: 600 }}>
             Compartment Vault Keys (Photos, Videos, Documents, Other)
           </h3>
           <p style={{ margin: '0 0 12px', fontSize: 'var(--text-xs)', color: 'var(--muted)' }}>
-            Each category has an independent random 256-bit key wrapped by the ARK. Compromising one category key never exposes other vaults.
+            Each category has an independent 256-bit key wrapped by your ARK.
           </p>
           <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fit, minmax(210px, 1fr))', gap: 10 }}>
             {activeVaults.map((v) => (
@@ -228,7 +361,7 @@ export const SecurityDashboard: React.FC = () => {
         </Card>
       )}
 
-      {/* C. Device Management & Enrollment Security */}
+      {/* Device Approval Queue */}
       {devices.length > 0 && (
         <Card style={{ padding: 20 }}>
           <div style={{ display: 'flex', alignItems: 'center', gap: 8, marginBottom: 10 }}>
@@ -256,7 +389,7 @@ export const SecurityDashboard: React.FC = () => {
                     {d.deviceName} ({d.platform})
                   </div>
                   <div style={{ color: 'var(--muted)' }}>
-                    Custody: <code>{d.keyWrapAlgorithm || (d.rsaPublicKey ? 'rsa-oaep-2048+x25519' : 'x25519')}</code> · Security: <code>{d.hardwareSecurityLevel}</code> · ARK v{d.arkVersion}
+                    FP: <code>{d.fingerprint}</code> · ARK v{d.arkVersion} · <code>{d.keyWrapAlgorithm || 'rsa-oaep-2048+x25519'}</code>
                     {d.lastAuthorizedAt ? ` · Last active ${formatTime(d.lastAuthorizedAt)}` : ''}
                   </div>
                 </div>
@@ -264,27 +397,30 @@ export const SecurityDashboard: React.FC = () => {
                   <StatusPill tone={d.enrollmentStatus === 'enrolled' ? 'ok' : d.enrollmentStatus === 'revoked' ? 'danger' : 'warn'}>
                     {d.enrollmentStatus}
                   </StatusPill>
-                  {d.enrollmentStatus !== 'revoked' && (d.enrollmentStatus === 'pending_approval' || !d.hasEnvelope) && d.deviceId !== vault.identity?.deviceId && (
-                    <Button
-                      variant="primary"
-                      size="sm"
-                      disabled={busy || (!vault.hierarchyInitialized && !vault.vrk)}
-                      onClick={async () => {
-                        setBusy(true);
-                        setErr('');
-                        try {
-                          await vault.approveEnrolledDevice(d);
-                          showToast(`Synced E2EE keys to ${d.deviceName}`, 'ok');
-                        } catch (e) {
-                          setErr(e instanceof Error ? e.message : 'Approve & Sync failed');
-                        } finally {
-                          setBusy(false);
-                        }
-                      }}
-                    >
-                      Approve &amp; Sync Keys
-                    </Button>
-                  )}
+                  {vault.status === 'unlocked' &&
+                    d.enrollmentStatus !== 'revoked' &&
+                    (d.enrollmentStatus === 'pending_approval' || !d.hasEnvelope) &&
+                    d.deviceId !== vault.identity?.deviceId && (
+                      <Button
+                        variant="primary"
+                        size="sm"
+                        disabled={busy}
+                        onClick={async () => {
+                          setBusy(true);
+                          setErr('');
+                          try {
+                            await vault.approveEnrolledDevice(d);
+                            showToast(`Sent RSA-2048 encrypted ARK+VRK packet to ${d.deviceName}`, 'ok');
+                          } catch (ex) {
+                            setErr(ex instanceof Error ? ex.message : 'Approve failed');
+                          } finally {
+                            setBusy(false);
+                          }
+                        }}
+                      >
+                        Approve &amp; Send Encrypted Packet
+                      </Button>
+                    )}
                   {d.enrollmentStatus !== 'revoked' && (
                     <Button
                       variant="danger"
@@ -294,9 +430,9 @@ export const SecurityDashboard: React.FC = () => {
                         setBusy(true);
                         try {
                           await vault.revokeEnrolledDevice(d.deviceId);
-                          showToast(`Revoked device ${d.deviceName}`, 'ok');
-                        } catch (e) {
-                          setErr(e instanceof Error ? e.message : 'Revoke failed');
+                          showToast(`Revoked device ${d.deviceName}`, 'info');
+                        } catch (ex) {
+                          setErr(ex instanceof Error ? ex.message : 'Revoke failed');
                         } finally {
                           setBusy(false);
                         }
@@ -312,153 +448,93 @@ export const SecurityDashboard: React.FC = () => {
         </Card>
       )}
 
-      {/* D. Dual ARK Recovery Controls */}
-      <Card style={{ padding: 20 }}>
-        <div style={{ display: 'flex', alignItems: 'center', gap: 8, marginBottom: 10 }}>
-          <Lock size={17} />
-          <h3 style={{ margin: 0, fontSize: 'var(--text-base)', fontWeight: 600 }}>
-            Zero-Knowledge Recovery (Secret + Password Backup)
-          </h3>
-        </div>
-
-        {vault.lastRecoverySecret && (
-          <div style={{ padding: 12, borderRadius: 8, background: 'var(--surface-2)', marginBottom: 12 }}>
-            <div style={{ fontSize: 'var(--text-xs)', fontWeight: 600, marginBottom: 4 }}>
-              256-bit Recovery Secret (shown once — store offline safely):
+      {/* Emergency Recovery Section (only if user lost all devices or toggles fallback) */}
+      {(vault.status !== 'uninitialized' && (showEmergency || vault.status === 'unlocked')) && (
+        <Card style={{ padding: 20 }}>
+          <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginBottom: 10 }}>
+            <div style={{ display: 'flex', alignItems: 'center', gap: 8 }}>
+              <Lock size={17} />
+              <h3 style={{ margin: 0, fontSize: 'var(--text-base)', fontWeight: 600 }}>
+                Emergency 256-bit Recovery Secret Backup
+              </h3>
             </div>
-            <code style={{ wordBreak: 'break-all', fontSize: 'var(--text-xs)' }}>{vault.lastRecoverySecret}</code>
+            <StatusPill tone={hasSecretBackup ? 'ok' : 'warn'}>
+              {hasSecretBackup ? 'Backup Saved' : 'Missing'}
+            </StatusPill>
           </div>
-        )}
-
-        <div style={{ display: 'flex', flexWrap: 'wrap', gap: 8, marginBottom: 12 }}>
-          <StatusPill tone={hasSecretBackup ? 'ok' : 'warn'}>
-            {hasSecretBackup ? '256-bit Recovery Secret: Saved' : 'Recovery Secret: Missing'}
-          </StatusPill>
-          <StatusPill tone={hasPasswordBackup ? 'ok' : 'warn'}>
-            {hasPasswordBackup ? 'Password Backup (Argon2id): Saved' : 'Password Backup: Not Set'}
-          </StatusPill>
-        </div>
-
-        {vault.hierarchyInitialized && (
-          <div style={{ display: 'flex', flexDirection: 'column', gap: 10 }}>
-            <div style={{ display: 'flex', flexWrap: 'wrap', gap: 8 }}>
-              <input
-                type="password"
-                className="c-input"
-                placeholder="Set/Update Password Recovery Backup (min 8 chars)"
-                value={recoveryPwInput}
-                onChange={(e) => setRecoveryPwInput(e.target.value)}
-                style={{ flex: 1, minWidth: 220 }}
-              />
-              <Button
-                variant="secondary"
-                size="sm"
-                disabled={busy || recoveryPwInput.trim().length < 8}
-                onClick={async () => {
-                  setBusy(true);
-                  setErr('');
-                  try {
-                    await vault.setupPasswordRecovery(recoveryPwInput);
-                    setRecoveryPwInput('');
-                    showToast('Password recovery backup saved (Argon2id + XChaCha20-Poly1305)', 'ok');
-                  } catch (e) {
-                    setErr(e instanceof Error ? e.message : 'Failed to save password backup');
-                  } finally {
-                    setBusy(false);
-                  }
-                }}
-              >
-                Save Password Backup
-              </Button>
-              <Button
-                variant="ghost"
-                size="sm"
-                disabled={busy}
-                onClick={async () => {
-                  setBusy(true);
-                  setErr('');
-                  try {
-                    await vault.regenerateRecoverySecret();
-                    showToast('Regenerated 256-bit Recovery Secret', 'ok');
-                  } catch (e) {
-                    setErr(e instanceof Error ? e.message : 'Failed to regenerate secret');
-                  } finally {
-                    setBusy(false);
-                  }
-                }}
-              >
-                Regenerate Secret
-              </Button>
-            </div>
-
-            <div style={{ display: 'flex', flexWrap: 'wrap', gap: 8 }}>
-              <input
-                type="password"
-                className="c-input"
-                placeholder="Restore/Verify with 256-bit Recovery Secret"
-                value={restoreSecretInput}
-                onChange={(e) => setRestoreSecretInput(e.target.value)}
-                style={{ flex: 1, minWidth: 200 }}
-              />
-              <Button
-                variant="secondary"
-                size="sm"
-                disabled={busy || !restoreSecretInput.trim()}
-                onClick={async () => {
-                  setBusy(true);
-                  setErr('');
-                  try {
-                    await vault.unlockHierarchyWithSecret(restoreSecretInput);
-                    setRestoreSecretInput('');
-                    showToast('ARK & Vault Keys restored via Recovery Secret', 'ok');
-                  } catch (e) {
-                    setErr(e instanceof Error ? e.message : 'Invalid recovery secret');
-                  } finally {
-                    setBusy(false);
-                  }
-                }}
-              >
-                Unlock via Secret
-              </Button>
-            </div>
-
-            {hasPasswordBackup && (
-              <div style={{ display: 'flex', flexWrap: 'wrap', gap: 8 }}>
+          {vault.status === 'unlocked' ? (
+            <Button
+              variant="ghost"
+              size="sm"
+              disabled={busy}
+              onClick={async () => {
+                setBusy(true);
+                setErr('');
+                try {
+                  await vault.regenerateRecoverySecret();
+                  showToast('Regenerated 256-bit Recovery Secret', 'ok');
+                } catch (ex) {
+                  setErr(ex instanceof Error ? ex.message : 'Failed to regenerate secret');
+                } finally {
+                  setBusy(false);
+                }
+              }}
+            >
+              Regenerate 256-bit Emergency Recovery Secret
+            </Button>
+          ) : (
+            <div style={{ display: 'flex', flexDirection: 'column', gap: 8 }}>
+              {vault.hasMasterLock && (
+                <form onSubmit={handleUnlockPacket} style={{ display: 'flex', gap: 8, flexWrap: 'wrap' }}>
+                  <input
+                    type="password"
+                    className="c-input"
+                    placeholder="Unlock directly with Long Master Password"
+                    value={masterPw}
+                    onChange={(e) => setMasterPw(e.target.value)}
+                    style={{ flex: 1, minWidth: 220 }}
+                  />
+                  <Button type="submit" variant="secondary" size="sm" disabled={busy || !masterPw}>
+                    Unlock with Master Password
+                  </Button>
+                </form>
+              )}
+              <div style={{ display: 'flex', gap: 8, flexWrap: 'wrap' }}>
                 <input
                   type="password"
                   className="c-input"
-                  placeholder="Restore/Verify with Recovery Password"
-                  value={restorePwInput}
-                  onChange={(e) => setRestorePwInput(e.target.value)}
+                  placeholder="Emergency 256-bit Recovery Secret"
+                  value={restoreSecretInput}
+                  onChange={(e) => setRestoreSecretInput(e.target.value)}
                   style={{ flex: 1, minWidth: 200 }}
                 />
                 <Button
                   variant="secondary"
                   size="sm"
-                  disabled={busy || !restorePwInput}
+                  disabled={busy || !restoreSecretInput.trim()}
                   onClick={async () => {
                     setBusy(true);
                     setErr('');
                     try {
-                      await vault.unlockHierarchyWithPassword(restorePwInput);
-                      setRestorePwInput('');
-                      showToast('ARK & Vault Keys restored via Password', 'ok');
-                    } catch (e) {
-                      setErr(e instanceof Error ? e.message : 'Invalid recovery password');
+                      await vault.unlockHierarchyWithSecret(restoreSecretInput);
+                      setRestoreSecretInput('');
+                      showToast('ARK restored via Emergency Recovery Secret', 'ok');
+                    } catch (ex) {
+                      setErr(ex instanceof Error ? ex.message : 'Invalid recovery secret');
                     } finally {
                       setBusy(false);
                     }
                   }}
                 >
-                  Unlock via Password
+                  Restore via Secret
                 </Button>
               </div>
-            )}
-          </div>
-        )}
-      </Card>
+            </div>
+          )}
+        </Card>
+      )}
 
-      {/* E. Security Events */}
+      {/* Security Events */}
       {events.length > 0 && (
         <Card style={{ padding: 0, overflowX: 'auto' }}>
           <div style={{ padding: '16px 20px 10px', display: 'flex', alignItems: 'center', gap: 8 }}>

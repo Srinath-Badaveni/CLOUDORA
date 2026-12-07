@@ -71,6 +71,16 @@ const PageFallback: React.FC = () => (
 const CompactVaultNotice: React.FC<{ visible: boolean; onOpenSettings: () => void }> = ({ visible, onOpenSettings }) => {
   const { status } = useVault();
   if (!visible || status === 'unlocked' || status === 'loading') return null;
+  const msg =
+    status === 'uninitialized'
+      ? 'E2EE Master Key is not set up yet. Create your Long Master Password in Settings.'
+      : status === 'pending_approval'
+      ? 'This browser is waiting for device approval. Approve it in Devices / Settings, then enter your Long Master Password.'
+      : status === 'awaiting_master_password'
+      ? 'Encrypted shared packet received! Enter your Long Master Password in Settings to open & save keys locally.'
+      : status === 'revoked'
+      ? 'This device key has been revoked.'
+      : 'E2EE Vault is locked. Enter your Long Master Password in Settings.';
   return (
     <Card
       style={{
@@ -82,9 +92,7 @@ const CompactVaultNotice: React.FC<{ visible: boolean; onOpenSettings: () => voi
         gap: 12,
       }}
     >
-      <span style={{ fontSize: 'var(--text-sm)', color: 'var(--muted)' }}>
-        E2EE Vault is {status === 'uninitialized' ? 'not set up' : 'locked'}. Manage your encryption key in Settings.
-      </span>
+      <span style={{ fontSize: 'var(--text-sm)', color: 'var(--muted)' }}>{msg}</span>
       <Button variant="primary" size="sm" onClick={onOpenSettings}>
         Open Key Settings
       </Button>
@@ -105,7 +113,13 @@ const E2eeStatusPill: React.FC = () => {
   return (
     <StatusPill tone={status === 'revoked' ? 'danger' : 'warn'}>
       <Lock size={12} strokeWidth={1.75} />
-      {status === 'pending_approval' ? 'Pending Approval' : status === 'revoked' ? 'Revoked' : 'Vault Locked'}
+      {status === 'pending_approval'
+        ? 'Pending Approval'
+        : status === 'awaiting_master_password'
+        ? 'Password Required'
+        : status === 'revoked'
+        ? 'Revoked'
+        : 'Vault Locked'}
     </StatusPill>
   );
 };

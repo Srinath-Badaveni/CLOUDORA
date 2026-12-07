@@ -10,8 +10,17 @@ import com.goterl.lazysodium.interfaces.PwHash
 import com.goterl.lazysodium.interfaces.SecretStream
 import com.goterl.lazysodium.interfaces.Sign
 import org.json.JSONObject
+import java.security.KeyFactory
+import java.security.KeyPairGenerator
 import java.security.SecureRandom
+import java.security.spec.MGF1ParameterSpec
+import java.security.spec.PKCS8EncodedKeySpec
 import java.util.concurrent.ConcurrentHashMap
+import javax.crypto.Cipher
+import javax.crypto.spec.GCMParameterSpec
+import javax.crypto.spec.OAEPParameterSpec
+import javax.crypto.spec.PSource
+import javax.crypto.spec.SecretKeySpec
 
 object E2eeCrypto {
     private val sodium = LazySodiumAndroid(SodiumAndroid())
@@ -837,6 +846,154 @@ object E2eeCrypto {
             put("method", "recovery_secret")
             put("encryptedArkBackup", wrappedB64)
             put("recoveryNonce", nonceB64)
+        }
+    }
+
+    /**
+     * Generates an Account Master RSA-2048 (OAEP SHA-256) keypair, encrypts { ARK, VRK }
+     * with RSA-2048 + AES-256-GCM hybrid, and wraps the Master RSA private key with
+     * Argon2id(longMasterPassword) + XChaCha20-Poly1305.
+     */
+    fun createMasterRsaLock(
+        masterPassword: String,
+        userId: String,
+        ark: ByteArray,
+        arkVersion: Int,
+        vrk: ByteArray,
+        vrkVersion: Int,
+    ): JSONObject {
+        require(masterPassword.trim().length >= 12) { "Long Master Password must be at least 12 characters" }
+        val kpg = KeyPairGenerator.getInstance("RSA")
+        kpg.initialize(2048)
+        val kp = kpg.generateKeyPair()
+        val masterRsaPublicKey = Base64.encodeToString(kp.public.encoded, Base64.NO_WRAP)
+        val pkcs8Bytes = kp.private.encoded
+        val ewkRaw = randomBytes(32)
+        val iv = randomBytes(12)
+        val opsLimit = PwHash.OPSLIMIT_INTERACTIVE
+        val memLimit = PwHash.MEMLIMIT_INTERACTIVE
+        val salt = randomBytes(PwHash.SALTBYTES)
+        val saltB64 = toB64Url(salt)
+        val kdfKey = ByteArray(32)
+        val passBytes = masterPassword.toByteArray(Charsets.UTF_8)
+        val ok = sodium.cryptoPwHash(
+            kdfKey,
+            kdfKey.size,
+            passBytes,
+            passBytes.size,
+            salt,
+            opsLimit,
+            memLimit,
+            PwHash.Alg.PWHASH_ALG_ARGON2ID13,
+        )
+        check(ok) { "Argon2id key derivation failed" }
+        val rootBytes = JSONObject().apply {
+            put("arkB64", toB64Url(ark))
+            put("arkVersion", arkVersion)
+            put("vrkB64", toB64Url(vrk))
+            put("vrkVersion", vrkVersion)
+        }.toString().toByteArray(Charsets.UTF_8)
+
+        return try {
+            val rsaCipher = Cipher.getInstance("RSA/ECB/OAEPPadding")
+            val oaepParams = OAEPParameterSpec("SHA-256", "MGF1", MGF1ParameterSpec.SHA256, PSource.PSpecified.DEFAULT)
+            rsaCipher.init(Cipher.ENCRYPT_MODE, kp.public, oaepParams)
+            val rsaWrapped = rsaCipher.doFinal(ewkRaw)
+
+            val aesCipher = Cipher.getInstance("AES/GCM/NoPadding")
+            aesCipher.init(Cipher.ENCRYPT_MODE, SecretKeySpec(ewkRaw, "AES"), GCMParameterSpec(128, iv))
+            val ct = aesCipher.doFinal(rootBytes)
+
+            val aad = buildKeyWrapAad("master-rsa-priv", userId, "salt:$saltB64", "master-rsa", arkVersion, E2EE_VERSION_V3)
+            val (wrappedPrivB64, noncePrivB64) = aeadWrapWithNonce(kdfKey, pkcs8Bytes, aad)
+
+            JSONObject().apply {
+                put("masterRsaPublicKey", masterRsaPublicKey)
+                put("encryptedMasterRsaPriv", wrappedPrivB64)
+                put("masterRsaPrivNonce", noncePrivB64)
+                put("masterRsaPrivSalt", saltB64)
+                put("kdfParameters", JSONObject().apply {
+                    put("alg", "argon2id13")
+                    put("opsLimit", opsLimit.toLong())
+                    put("memLimit", memLimit.toLong())
+                    put("saltBytes", PwHash.SALTBYTES)
+                })
+                put("masterEncryptedRoot", JSONObject().apply {
+                    put("rsaWrappedKeyB64", Base64.encodeToString(rsaWrapped, Base64.NO_WRAP))
+                    put("payloadIvB64", Base64.encodeToString(iv, Base64.NO_WRAP))
+                    put("payloadCipherB64", Base64.encodeToString(ct, Base64.NO_WRAP))
+                })
+                put("arkVersion", arkVersion)
+                put("vrkVersion", vrkVersion)
+            }
+        } finally {
+            pkcs8Bytes.fill(0)
+            ewkRaw.fill(0)
+            kdfKey.fill(0)
+            rootBytes.fill(0)
+        }
+    }
+
+    /**
+     * Unlocks a Master RSA-2048 lock packet using the user's Long Master Password:
+     * Argon2id -> decrypt Master RSA-2048 Private Key -> RSA-OAEP-2048 decrypt { ARK, VRK }.
+     */
+    fun unlockMasterRsaLock(
+        masterPassword: String,
+        userId: String,
+        masterLock: JSONObject,
+    ): JSONObject {
+        val saltB64 = masterLock.getString("masterRsaPrivSalt")
+        val salt = fromB64Url(saltB64)
+        val kdf = masterLock.optJSONObject("kdfParameters")
+        val opsLimit = kdf?.optLong("opsLimit", PwHash.OPSLIMIT_INTERACTIVE.toLong()) ?: PwHash.OPSLIMIT_INTERACTIVE.toLong()
+        val memLimit = kdf?.optLong("memLimit", PwHash.MEMLIMIT_INTERACTIVE.toLong()) ?: PwHash.MEMLIMIT_INTERACTIVE.toLong()
+        val arkVer = masterLock.optInt("arkVersion", 1)
+        val kdfKey = ByteArray(32)
+        val passBytes = masterPassword.toByteArray(Charsets.UTF_8)
+        val ok = sodium.cryptoPwHash(
+            kdfKey,
+            kdfKey.size,
+            passBytes,
+            passBytes.size,
+            salt,
+            opsLimit,
+            com.sun.jna.NativeLong(memLimit),
+            PwHash.Alg.PWHASH_ALG_ARGON2ID13,
+        )
+        check(ok) { "Argon2id key derivation failed" }
+        var pkcs8Bytes: ByteArray? = null
+        var ewkRaw: ByteArray? = null
+        return try {
+            val aad = buildKeyWrapAad("master-rsa-priv", userId, "salt:$saltB64", "master-rsa", arkVer, E2EE_VERSION_V3)
+            pkcs8Bytes = aeadUnwrapWithNonce(
+                kdfKey,
+                masterLock.getString("encryptedMasterRsaPriv"),
+                masterLock.getString("masterRsaPrivNonce"),
+                aad,
+            )
+            val privKey = KeyFactory.getInstance("RSA").generatePrivate(PKCS8EncodedKeySpec(pkcs8Bytes))
+            val encRoot = masterLock.getJSONObject("masterEncryptedRoot")
+            val rsaBytes = Base64.decode(encRoot.getString("rsaWrappedKeyB64"), Base64.DEFAULT)
+            val rsaCipher = Cipher.getInstance("RSA/ECB/OAEPPadding")
+            val oaepParams = OAEPParameterSpec("SHA-256", "MGF1", MGF1ParameterSpec.SHA256, PSource.PSpecified.DEFAULT)
+            rsaCipher.init(Cipher.DECRYPT_MODE, privKey, oaepParams)
+            ewkRaw = rsaCipher.doFinal(rsaBytes)
+
+            val iv = Base64.decode(encRoot.getString("payloadIvB64"), Base64.DEFAULT)
+            val ct = Base64.decode(encRoot.getString("payloadCipherB64"), Base64.DEFAULT)
+            val aesCipher = Cipher.getInstance("AES/GCM/NoPadding")
+            aesCipher.init(Cipher.DECRYPT_MODE, SecretKeySpec(ewkRaw, "AES"), GCMParameterSpec(128, iv))
+            val pt = aesCipher.doFinal(ct)
+            try {
+                JSONObject(String(pt, Charsets.UTF_8))
+            } finally {
+                pt.fill(0)
+            }
+        } finally {
+            kdfKey.fill(0)
+            pkcs8Bytes?.fill(0)
+            ewkRaw?.fill(0)
         }
     }
 }

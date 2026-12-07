@@ -28,6 +28,9 @@ const FORBIDDEN_SECRET_FIELDS = new Set([
   'recoverySecret',
   'rawRecoverySecret',
   'privateKey',
+  'masterRsaPrivateKey',
+  'rawMasterRsaPrivateKey',
+  'masterPassword',
   'boxSecretKey',
   'signSecretKey',
   'vrk',
@@ -99,6 +102,7 @@ router.post('/initialize', async (req, res) => {
       vaults = [],
       recoveryBackups = [],
       device = null,
+      masterLock = null,
     } = req.body || {};
 
     if (!Array.isArray(vaults) || vaults.length < 4) {
@@ -137,6 +141,29 @@ router.post('/initialize', async (req, res) => {
         updated_at: now,
       }));
 
+    const sanitizedMasterLock =
+      masterLock?.masterRsaPublicKey &&
+      masterLock?.encryptedMasterRsaPriv &&
+      masterLock?.masterRsaPrivNonce &&
+      masterLock?.masterRsaPrivSalt &&
+      masterLock?.masterEncryptedRoot?.rsaWrappedKeyB64
+        ? {
+            masterRsaPublicKey: String(masterLock.masterRsaPublicKey),
+            encryptedMasterRsaPriv: String(masterLock.encryptedMasterRsaPriv),
+            masterRsaPrivNonce: String(masterLock.masterRsaPrivNonce),
+            masterRsaPrivSalt: String(masterLock.masterRsaPrivSalt),
+            kdfParameters: masterLock.kdfParameters || null,
+            masterEncryptedRoot: {
+              rsaWrappedKeyB64: String(masterLock.masterEncryptedRoot.rsaWrappedKeyB64),
+              payloadIvB64: String(masterLock.masterEncryptedRoot.payloadIvB64),
+              payloadCipherB64: String(masterLock.masterEncryptedRoot.payloadCipherB64),
+            },
+            arkVersion: Number(masterLock.arkVersion || arkVersion),
+            vrkVersion: Number(masterLock.vrkVersion || 1),
+            updatedAt: now,
+          }
+        : null;
+
     await accCol.updateOne(
       { user_id: userId },
       {
@@ -145,6 +172,7 @@ router.post('/initialize', async (req, res) => {
           ark_version: Number(arkVersion),
           encryption_format: 'e2ee-v3',
           recovery_backups: sanitizedBackups,
+          ...(sanitizedMasterLock ? { master_lock: sanitizedMasterLock } : {}),
           created_at: existingAcc?.created_at || now,
           updated_at: now,
         },
@@ -274,6 +302,7 @@ router.get('/metadata', async (req, res) => {
         updatedAt: b.updated_at,
       })),
       hasLegacyRecovery: Boolean(legacyRec?.wrapped_vrk),
+      masterLock: accountMeta?.master_lock || null,
       vaults: vaults.map((v) => ({
         vaultId: v.vault_id,
         vaultType: v.vault_type,
@@ -675,6 +704,7 @@ router.post('/keys/rotate', async (req, res) => {
       vaults = [],
       recoveryBackups = [],
       deviceEnvelopes = [],
+      masterLock = null,
     } = req.body || {};
 
     if (!newArkVersion || !Array.isArray(vaults) || vaults.length < 4) {
@@ -698,6 +728,29 @@ router.post('/keys/rotate', async (req, res) => {
         updated_at: now,
       }));
 
+    const sanitizedRotateMasterLock =
+      masterLock?.masterRsaPublicKey &&
+      masterLock?.encryptedMasterRsaPriv &&
+      masterLock?.masterRsaPrivNonce &&
+      masterLock?.masterRsaPrivSalt &&
+      masterLock?.masterEncryptedRoot?.rsaWrappedKeyB64
+        ? {
+            masterRsaPublicKey: String(masterLock.masterRsaPublicKey),
+            encryptedMasterRsaPriv: String(masterLock.encryptedMasterRsaPriv),
+            masterRsaPrivNonce: String(masterLock.masterRsaPrivNonce),
+            masterRsaPrivSalt: String(masterLock.masterRsaPrivSalt),
+            kdfParameters: masterLock.kdfParameters || null,
+            masterEncryptedRoot: {
+              rsaWrappedKeyB64: String(masterLock.masterEncryptedRoot.rsaWrappedKeyB64),
+              payloadIvB64: String(masterLock.masterEncryptedRoot.payloadIvB64),
+              payloadCipherB64: String(masterLock.masterEncryptedRoot.payloadCipherB64),
+            },
+            arkVersion: Number(masterLock.arkVersion || newArkVersion),
+            vrkVersion: Number(masterLock.vrkVersion || 1),
+            updatedAt: now,
+          }
+        : null;
+
     await accCol.updateOne(
       { user_id: userId },
       {
@@ -707,6 +760,7 @@ router.post('/keys/rotate', async (req, res) => {
           previous_ark_version: Number(existingAcc?.ark_version || 1),
           encryption_format: 'e2ee-v3',
           ...(sanitizedBackups.length > 0 ? { recovery_backups: sanitizedBackups } : {}),
+          ...(sanitizedRotateMasterLock ? { master_lock: sanitizedRotateMasterLock } : {}),
           updated_at: now,
         },
       },

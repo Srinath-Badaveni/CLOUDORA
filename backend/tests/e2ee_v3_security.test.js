@@ -1012,6 +1012,64 @@ async function runV3SecurityTests() {
     assert.equal(recoveredFromRsa.arkB64, toB64(newArk));
     assert.equal(recoveredFromRsa.vrkB64, toB64(vrk));
 
+    // Verify plaintext masterRsaPrivateKey / masterPassword are rejected and masterLock persists cleanly
+    const rejectMasterPrivRes = await fetch(`${baseUrl}/api/encryption/keys/rotate`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', Cookie: cookie },
+      body: JSON.stringify({
+        newArkVersion: 3,
+        vaults: [],
+        masterRsaPrivateKey: 'SHOULD_BE_BLOCKED',
+      }),
+    });
+    assert.equal(rejectMasterPrivRes.status, 400);
+    assert.equal((await rejectMasterPrivRes.json()).code, 'PLAINTEXT_KEY_FORBIDDEN');
+
+    const rejectMasterPwRes = await fetch(`${baseUrl}/api/encryption/keys/rotate`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', Cookie: cookie },
+      body: JSON.stringify({
+        newArkVersion: 3,
+        vaults: [],
+        masterPassword: 'my-super-long-master-password',
+      }),
+    });
+    assert.equal(rejectMasterPwRes.status, 400);
+    assert.equal((await rejectMasterPwRes.json()).code, 'PLAINTEXT_KEY_FORBIDDEN');
+
+    const masterLockPayload = {
+      masterRsaPublicKey: rsaSpkiB64,
+      encryptedMasterRsaPriv: 'cipher_priv_b64',
+      masterRsaPrivNonce: 'nonce_b64',
+      masterRsaPrivSalt: 'salt_b64',
+      kdfParameters: { alg: 'argon2id13', opsLimit: 2, memLimit: 67108864, saltBytes: 16 },
+      masterEncryptedRoot: {
+        rsaWrappedKeyB64: rsaWrappedKey.toString('base64'),
+        payloadIvB64: ivGcm.toString('base64'),
+        payloadCipherB64: Buffer.concat([ctGcm, tagGcm]).toString('base64'),
+      },
+      arkVersion: 3,
+      vrkVersion: 1,
+    };
+    const rotMasterRes = await fetch(`${baseUrl}/api/encryption/keys/rotate`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', Cookie: cookie },
+      body: JSON.stringify({
+        newArkVersion: 3,
+        vaults: [
+          { vaultId: 'vault_photos', vaultType: 'photos', keyVersion: 3, wrappedVaultKey: 'wvp3', wrappingNonce: 'n3' },
+          { vaultId: 'vault_videos', vaultType: 'videos', keyVersion: 3, wrappedVaultKey: 'wvv3', wrappingNonce: 'n3' },
+          { vaultId: 'vault_documents', vaultType: 'documents', keyVersion: 3, wrappedVaultKey: 'wvd3', wrappingNonce: 'n3' },
+          { vaultId: 'vault_other', vaultType: 'other', keyVersion: 3, wrappedVaultKey: 'wvo3', wrappingNonce: 'n3' },
+        ],
+        masterLock: masterLockPayload,
+      }),
+    });
+    assert.equal(rotMasterRes.status, 200);
+    const metaMaster = await (await fetch(`${baseUrl}/api/encryption/metadata`, { headers: { Cookie: cookie } })).json();
+    assert.equal(metaMaster.masterLock?.masterRsaPublicKey, rsaSpkiB64);
+    assert.equal(metaMaster.masterLock?.encryptedMasterRsaPriv, 'cipher_priv_b64');
+
     assert.equal(seenBackendErrors.length, 0, `Unexpected Agent errors: ${seenBackendErrors.join('; ')}`);
     console.log('ALL E2EE-V3 SECURITY & KEY ISOLATION TESTS PASSED');
   } finally {

@@ -261,7 +261,31 @@ class ClientPrefs(context: Context) {
 
     fun clearV3Hierarchy() {
         com.cloudora.client.crypto.E2eeCrypto.clearHierarchyMemory()
-        prefs.edit().remove("e2ee_v3_hierarchy_sealed").apply()
+        prefs.edit()
+            .remove("e2ee_v3_hierarchy_sealed")
+            .remove("e2ee_pending_master_packet_sealed")
+            .apply()
+    }
+
+    fun savePendingMasterPacket(packetJson: String) {
+        val raw = packetJson.toByteArray(Charsets.UTF_8)
+        val sealed = com.cloudora.client.crypto.KeystoreManager.sealBytes(raw)
+        raw.fill(0)
+        prefs.edit().putString("e2ee_pending_master_packet_sealed", sealed).apply()
+    }
+
+    fun getPendingMasterPacket(): String? {
+        val sealed = prefs.getString("e2ee_pending_master_packet_sealed", null) ?: return null
+        return runCatching {
+            val raw = com.cloudora.client.crypto.KeystoreManager.unsealBytes(sealed)
+            val txt = String(raw, Charsets.UTF_8)
+            raw.fill(0)
+            txt
+        }.getOrNull()
+    }
+
+    fun clearPendingMasterPacket() {
+        prefs.edit().remove("e2ee_pending_master_packet_sealed").apply()
     }
 
     fun getOrCreateClientV3DeviceIdentity(): AndroidV3DeviceIdentity {

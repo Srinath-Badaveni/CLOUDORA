@@ -27,14 +27,11 @@ export const DevicesPage: React.FC<Props> = ({ devices, onReload }) => {
   const {
     status: vaultStatus,
     identity,
-    keyDevices,
     keyVersion,
     encryptionMeta,
     vrk,
     hierarchyInitialized,
-    approveDevice,
     approveEnrolledDevice,
-    revokeAndRotate,
     revokeEnrolledDevice,
   } = useVault();
 
@@ -265,11 +262,15 @@ export const DevicesPage: React.FC<Props> = ({ devices, onReload }) => {
           <div style={{ display: 'flex', alignItems: 'center', gap: 8 }}>
             <KeyRound size={18} color="var(--accent)" />
             <h3 style={{ margin: 0, fontSize: 'var(--text-base)', fontWeight: 600 }}>
-              E2EE Cryptographic Device Identities (Key v{keyVersion})
+              Unified E2EE Devices (Master RSA-2048 · ARK + VRK v{keyVersion})
             </h3>
           </div>
           <StatusPill tone={vaultStatus === 'unlocked' ? 'ok' : 'warn'}>
-            {vaultStatus === 'unlocked' ? 'Vault Unlocked' : vaultStatus}
+            {vaultStatus === 'unlocked'
+              ? 'Unlocked'
+              : vaultStatus === 'awaiting_master_password'
+              ? 'Password Required'
+              : vaultStatus}
           </StatusPill>
         </div>
 
@@ -293,62 +294,11 @@ export const DevicesPage: React.FC<Props> = ({ devices, onReload }) => {
         )}
 
         <div style={{ display: 'flex', flexDirection: 'column', gap: 8 }}>
-          {keyDevices.map((kd) => (
-            <div
-              key={kd.deviceId}
-              style={{
-                display: 'flex',
-                justifyContent: 'space-between',
-                alignItems: 'center',
-                flexWrap: 'wrap',
-                gap: 10,
-                padding: '10px 12px',
-                borderRadius: 10,
-                border: '1px solid var(--border)',
-                background: 'var(--surface)',
-              }}
-            >
-              <div>
-                <div style={{ display: 'flex', alignItems: 'center', gap: 8 }}>
-                  <strong style={{ fontSize: 'var(--text-sm)' }}>{kd.deviceName}</strong>
-                  <StatusPill tone={kd.status === 'trusted' ? 'ok' : kd.status === 'revoked' ? 'danger' : 'warn'} dot>
-                    {kd.status}
-                  </StatusPill>
-                  {kd.deviceId === identity?.deviceId && <StatusPill tone="muted">This Device</StatusPill>}
-                </div>
-                <div style={{ fontSize: 'var(--text-xs)', color: 'var(--muted)', fontFamily: 'monospace', marginTop: 3 }}>
-                  FP: {kd.fingerprint} · v{kd.keyVersion}
-                </div>
-              </div>
-              <div style={{ display: 'flex', gap: 8 }}>
-                {kd.status === 'pending_approval' && vaultStatus === 'unlocked' && (
-                  <Button
-                    variant="primary"
-                    size="sm"
-                    onClick={async () => {
-                      await approveDevice(kd);
-                      showToast(`Approved ${kd.deviceName} & wrapped Vault Key`, 'ok');
-                    }}
-                  >
-                    <ShieldCheck size={14} /> Approve &amp; Wrap Key
-                  </Button>
-                )}
-                {kd.status !== 'revoked' && kd.deviceId !== identity?.deviceId && vaultStatus === 'unlocked' && (
-                  <Button
-                    variant="danger"
-                    size="sm"
-                    onClick={async () => {
-                      await revokeAndRotate(kd.deviceId);
-                      showToast(`Revoked ${kd.deviceName} & rotated Vault Key`, 'info');
-                    }}
-                  >
-                    <ShieldAlert size={14} /> Revoke &amp; Rotate
-                  </Button>
-                )}
-              </div>
+          {(encryptionMeta?.devices || []).length === 0 && (
+            <div style={{ fontSize: 'var(--text-xs)', color: 'var(--muted)', padding: '6px 2px' }}>
+              No E2EE client devices enrolled yet. Initialize your Master Key in Settings first.
             </div>
-          ))}
-
+          )}
           {(encryptionMeta?.devices || []).map((ed) => (
             <div
               key={`v3_${ed.deviceId}`}
@@ -380,20 +330,20 @@ export const DevicesPage: React.FC<Props> = ({ devices, onReload }) => {
                 </div>
               </div>
               <div style={{ display: 'flex', gap: 8 }}>
-                {ed.enrollmentStatus !== 'revoked' && ed.deviceId !== identity?.deviceId && (ed.enrollmentStatus === 'pending_approval' || !ed.hasEnvelope) && (hierarchyInitialized || Boolean(vrk)) && (
+                {ed.enrollmentStatus !== 'revoked' && ed.deviceId !== identity?.deviceId && (ed.enrollmentStatus === 'pending_approval' || !ed.hasEnvelope) && (hierarchyInitialized || Boolean(vrk)) && vaultStatus === 'unlocked' && (
                   <Button
                     variant="primary"
                     size="sm"
                     onClick={async () => {
                       try {
                         await approveEnrolledDevice(ed);
-                        showToast(`Approved ${ed.deviceName} (${ed.rsaPublicKey ? 'RSA-2048 + X25519' : 'X25519'}) & synced keys`, 'ok');
+                        showToast(`Approved ${ed.deviceName} — sent RSA-2048 encrypted ARK+VRK packet`, 'ok');
                       } catch (e) {
                         showToast(e instanceof Error ? e.message : 'Approve failed', 'danger');
                       }
                     }}
                   >
-                    <ShieldCheck size={14} /> Approve &amp; Sync Keys
+                    <ShieldCheck size={14} /> Approve &amp; Send Encrypted Packet
                   </Button>
                 )}
                 {ed.enrollmentStatus !== 'revoked' && ed.deviceId !== identity?.deviceId && (

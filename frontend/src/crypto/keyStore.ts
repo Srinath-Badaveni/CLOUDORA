@@ -125,6 +125,46 @@ export async function clearVaultKeyLocally(): Promise<void> {
   const db = await openDb();
   await idbDelete(db, 'vault');
   await idbDelete(db, 'hierarchy');
+  await idbDelete(db, 'pending_master_packet');
+}
+
+export async function saveMasterLockLocally(masterLockJson: string): Promise<void> {
+  const db = await openDb();
+  const wrappingKey = await getOrCreateWrappingKey(db);
+  const bytes = new TextEncoder().encode(masterLockJson);
+  const sealed = await sealBytes(wrappingKey, bytes);
+  await idbPut(db, { id: 'master_lock', ...sealed });
+}
+
+export async function loadMasterLockLocally(): Promise<string | null> {
+  const db = await openDb();
+  const wrappingKey = await getOrCreateWrappingKey(db);
+  const rec = await idbGet<{ id: 'master_lock'; iv: Uint8Array; ciphertext: Uint8Array }>(db, 'master_lock');
+  if (!rec) return null;
+  const pt = await unsealBytes(wrappingKey, rec.iv, rec.ciphertext);
+  return new TextDecoder().decode(pt);
+}
+
+export async function savePendingMasterPacket(packetJson: string): Promise<void> {
+  const db = await openDb();
+  const wrappingKey = await getOrCreateWrappingKey(db);
+  const bytes = new TextEncoder().encode(packetJson);
+  const sealed = await sealBytes(wrappingKey, bytes);
+  await idbPut(db, { id: 'pending_master_packet', ...sealed });
+}
+
+export async function loadPendingMasterPacket(): Promise<string | null> {
+  const db = await openDb();
+  const wrappingKey = await getOrCreateWrappingKey(db);
+  const rec = await idbGet<{ id: 'pending_master_packet'; iv: Uint8Array; ciphertext: Uint8Array }>(db, 'pending_master_packet');
+  if (!rec) return null;
+  const pt = await unsealBytes(wrappingKey, rec.iv, rec.ciphertext);
+  return new TextDecoder().decode(pt);
+}
+
+export async function clearPendingMasterPacket(): Promise<void> {
+  const db = await openDb();
+  await idbDelete(db, 'pending_master_packet');
 }
 
 export interface StoredVaultKeyEntry {

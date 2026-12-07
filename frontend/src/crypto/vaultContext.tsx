@@ -5,6 +5,7 @@ import {
   categoryToVaultType,
   createArkPasswordBackup,
   createArkRecoverySecretBackup,
+  createMasterRsaLock,
   createRecoveryEnvelope,
   DEFAULT_VAULT_CATEGORIES,
   defaultVaultIdForType,
@@ -16,9 +17,11 @@ import {
   generateRecoveryPhrase,
   generateRecoverySecret256,
   generateVaultRootKey,
+  MasterLockBundle,
   toB64,
   unlockArkWithPassword,
   unlockArkWithRecoverySecret,
+  unlockMasterRsaLock,
   unlockRecoveryEnvelope,
   unwrapFileKey,
   unwrapV3SyncEnvelopeFromDevice,
@@ -31,15 +34,20 @@ import {
   zeroizeBytes,
 } from './e2ee';
 import {
+  clearPendingMasterPacket,
   clearVaultKeyLocally,
   initializeNewVault,
   loadHierarchyLocally,
+  loadMasterLockLocally,
   loadOrCreateDeviceIdentity,
   loadOrCreateDeviceRsaKeypair,
+  loadPendingMasterPacket,
   loadVaultKeyLocally,
   rsaUnwrapHybridLocally,
   rsaWrapHybridForDevice,
   saveHierarchyLocally,
+  saveMasterLockLocally,
+  savePendingMasterPacket,
   saveVaultKeyLocally,
   StoredHierarchyState,
   StoredVaultKeyEntry,
@@ -49,6 +57,7 @@ export type VaultStatus =
   | 'loading'
   | 'uninitialized'
   | 'pending_approval'
+  | 'awaiting_master_password'
   | 'locked'
   | 'unlocked'
   | 'revoked';
@@ -71,12 +80,15 @@ interface VaultContextValue {
   lastRecoveryPhrase: string | null;
   // Hierarchical ARK + Vault Keys (e2ee-v3)
   hierarchyInitialized: boolean;
+  hasMasterLock: boolean;
   arkVersion: number;
   encryptionMeta: EncryptionMetadataResponse | null;
   lastRecoverySecret: string | null;
   getActiveVaultForCategory: (mimeCategory: string) => ActiveCategoryVault | null;
   getVaultKeyById: (vaultId: string, version?: number) => Uint8Array | null;
   refreshVault: () => Promise<void>;
+  initializeMasterVault: (masterPassword: string) => Promise<string>;
+  unlockWithMasterPassword: (masterPassword: string) => Promise<void>;
   initializeVault: () => Promise<string>;
   initializeHierarchy: (recoveryPassword?: string) => Promise<string>;
   setupPasswordRecovery: (password: string) => Promise<void>;
@@ -112,6 +124,8 @@ export const VaultProvider: React.FC<{ userId: string | null; children: React.Re
   const [hierarchyState, setHierarchyState] = useState<StoredHierarchyState | null>(null);
   const [encryptionMeta, setEncryptionMeta] = useState<EncryptionMetadataResponse | null>(null);
   const [lastRecoverySecret, setLastRecoverySecret] = useState<string | null>(null);
+  const [masterLockState, setMasterLockState] = useState<MasterLockBundle | null>(null);
+  const [pendingPacketState, setPendingPacketState] = useState<MasterLockBundle | null>(null);
 
   const syncHierarchyFromServer = useCallback(
     async (meta: EncryptionMetadataResponse, currentArk: Uint8Array | null, id: DeviceIdentity) => {
@@ -203,6 +217,15 @@ export const VaultProvider: React.FC<{ userId: string | null; children: React.Re
       setHasRecovery(keyStatus.hasRecoveryEnvelope);
       setKeyVersion(keyStatus.currentKeyVersion || 1);
       if (encMeta) setEncryptionMeta(encMeta);
+      if (encMeta?.masterLock) {
+        setMasterLockState(encMeta.masterLock as MasterLockBundle);
+        await saveMasterLockLocally(JSON.stringify(encMeta.masterLock)).catch(() => {});
+      } else {
+        const localMl = await loadMasterLockLocally().catch(() => null);
+        if (localMl) {
+          setMasterLockState(JSON.parse(localMl) as MasterLockBundle);
+        }
+      }
 
       const thisDev = keyStatus.devices.find((d) => d.deviceId === id.deviceId);
       const thisHierarchyDev = encMeta?.devices.find((d) => d.deviceId === id.deviceId);
@@ -210,6 +233,7 @@ export const VaultProvider: React.FC<{ userId: string | null; children: React.Re
         await clearVaultKeyLocally();
         setVrk(null);
         setHierarchyState(null);
+        setPendingPacketState(null);
         setStatus('revoked');
         return;
       }
@@ -222,10 +246,17 @@ export const VaultProvider: React.FC<{ userId: string | null; children: React.Re
           await syncHierarchyFromServer(encMeta, localArk, id).catch(() => {});
           zeroizeBytes(localArk);
         }
+        const localVrkRec = await loadVaultKeyLocally().catch(() => null);
+        if (localVrkRec) {
+          setVrk(localVrkRec.vrk);
+          setKeyVersion(localVrkRec.keyVersion);
+          setStatus('unlocked');
+          return;
+        }
       } else if (encMeta?.initialized) {
         const rsaKp = await loadOrCreateDeviceRsaKeypair().catch(() => null);
         if (thisHierarchyDev?.encryptedKeyEnvelope) {
-          // Device has been approved by another trusted device — unwrap RSA-OAEP-2048 or X25519 envelope
+          // Device received an approved sync packet — unwrap outer device envelope first
           try {
             const envObj = JSON.parse(thisHierarchyDev.encryptedKeyEnvelope) as {
               rsaEnvelope?: { rsaWrappedKeyB64: string; payloadIvB64: string; payloadCipherB64: string };
@@ -240,12 +271,26 @@ export const VaultProvider: React.FC<{ userId: string | null; children: React.Re
             }
             if (plainBytes) {
               const decoded = JSON.parse(new TextDecoder().decode(plainBytes)) as {
+                packetType?: string;
+                masterLock?: MasterLockBundle;
                 arkB64?: string;
                 arkVersion?: number;
                 vrkB64?: string;
                 vrkVersion?: number;
               };
               zeroizeBytes(plainBytes);
+              if (decoded.packetType === 'master-rsa-2048-locked' && decoded.masterLock) {
+                await savePendingMasterPacket(JSON.stringify(decoded.masterLock));
+                setPendingPacketState(decoded.masterLock);
+                setStatus('awaiting_master_password');
+                return;
+              }
+              if (encMeta.masterLock) {
+                await savePendingMasterPacket(JSON.stringify(encMeta.masterLock));
+                setPendingPacketState(encMeta.masterLock as MasterLockBundle);
+                setStatus('awaiting_master_password');
+                return;
+              }
               if (decoded.vrkB64) {
                 const decodedVrk = fromB64(decoded.vrkB64);
                 await saveVaultKeyLocally(decodedVrk, decoded.vrkVersion || 1);
@@ -259,10 +304,10 @@ export const VaultProvider: React.FC<{ userId: string | null; children: React.Re
               }
             }
           } catch {
-            // Fall through cleanly if envelope requires recovery
+            // Fall through cleanly if envelope requires master password / recovery
           }
         } else if (!thisHierarchyDev) {
-          // Enroll new Web device as pending approval so an already-unlocked browser can approve & sync keys to it
+          // Enroll new Web device as pending approval so an already-unlocked browser can send the RSA-2048 locked packet
           await apiFetch('/api/encryption/device/enroll', {
             method: 'POST',
             body: JSON.stringify({
@@ -280,10 +325,27 @@ export const VaultProvider: React.FC<{ userId: string | null; children: React.Re
           }).catch(() => {});
           const refreshedMeta = await apiFetch<EncryptionMetadataResponse>('/api/encryption/metadata').catch(() => null);
           if (refreshedMeta) setEncryptionMeta(refreshedMeta);
+          setStatus('pending_approval');
+          return;
+        }
+        const savedPending = await loadPendingMasterPacket().catch(() => null);
+        if (savedPending) {
+          setPendingPacketState(JSON.parse(savedPending) as MasterLockBundle);
+          setStatus('awaiting_master_password');
+          return;
+        }
+        if (thisHierarchyDev?.enrollmentStatus === 'pending_approval' || !thisHierarchyDev?.hasEnvelope) {
+          setStatus('pending_approval');
+          return;
+        }
+        if (encMeta.masterLock) {
+          setPendingPacketState(encMeta.masterLock as MasterLockBundle);
+          setStatus('awaiting_master_password');
+          return;
         }
       }
 
-      if (!keyStatus.vaultInitialized) {
+      if (!keyStatus.vaultInitialized && !encMeta?.initialized) {
         setStatus('uninitialized');
         return;
       }
@@ -449,6 +511,114 @@ export const VaultProvider: React.FC<{ userId: string | null; children: React.Re
       };
     },
     []
+  );
+
+  const initializeMasterVault = useCallback(
+    async (masterPassword: string) => {
+      if (!userId) throw new Error('Must be signed in');
+      if (masterPassword.trim().length < 12) {
+        throw new Error('Long Master Password must be at least 12 characters');
+      }
+      const id = identity || (await loadOrCreateDeviceIdentity());
+      setIdentity(id);
+
+      // 1. Unified VRK + Legacy key registry backed by the same Long Master Password
+      const { vrk: newVrk, keyVersion: ver, vrkB64 } = await initializeNewVault();
+      const recovery = await createRecoveryEnvelope(newVrk, masterPassword);
+      await apiFetch('/api/keys/device/register', {
+        method: 'POST',
+        body: JSON.stringify({
+          deviceId: id.deviceId,
+          deviceName: `${navigator.platform || 'Web'} Browser`,
+          deviceType: 'web',
+          boxPublicKey: id.boxPublicKey,
+          signPublicKey: id.signPublicKey,
+          fingerprint: id.fingerprint,
+          initializeVault: true,
+          recoveryEnvelope: {
+            saltB64: recovery.saltB64,
+            wrappedVrk: recovery.wrappedVrk,
+          },
+        }),
+      }).catch(() => {});
+
+      // 2. Unified ARK + 4 Category Vault Keys + Master RSA-2048 Lock
+      const { secretDisplay, stored, apiBody } = await buildFreshHierarchyPayload(userId, 1, id, masterPassword);
+      const rsaKp = await loadOrCreateDeviceRsaKeypair().catch(() => null);
+      if (rsaKp && apiBody.device) {
+        Object.assign(apiBody.device, {
+          publicKeyRsa: rsaKp.publicKeySpkiB64,
+          keyWrapAlgorithm: 'rsa-oaep-2048+x25519',
+          hardwareSecurityLevel: 'webcrypto_rsa2048_non_extractable',
+        });
+      }
+      const masterLock = await createMasterRsaLock({
+        masterPassword,
+        userId,
+        arkB64: stored.arkB64,
+        arkVersion: 1,
+        vrkB64,
+        vrkVersion: ver,
+      });
+
+      await apiFetch('/api/encryption/initialize', {
+        method: 'POST',
+        body: JSON.stringify({ ...apiBody, masterLock }),
+      });
+
+      await saveMasterLockLocally(JSON.stringify(masterLock));
+      await saveHierarchyLocally(stored);
+      await clearPendingMasterPacket().catch(() => {});
+      setMasterLockState(masterLock);
+      setHierarchyState(stored);
+      setVrk(newVrk);
+      setKeyVersion(ver);
+      setHasRecovery(true);
+      setLastRecoverySecret(secretDisplay);
+      await refreshVault();
+      return secretDisplay;
+    },
+    [userId, identity, buildFreshHierarchyPayload, refreshVault]
+  );
+
+  const unlockWithMasterPassword = useCallback(
+    async (masterPassword: string) => {
+      if (!userId) throw new Error('Must be signed in');
+      const id = identity || (await loadOrCreateDeviceIdentity());
+      setIdentity(id);
+      const meta = await apiFetch<EncryptionMetadataResponse>('/api/encryption/metadata');
+      const lockToOpen = pendingPacketState || (meta.masterLock as MasterLockBundle | null) || masterLockState;
+      if (!lockToOpen) {
+        throw new Error('No Master RSA-2048 packet found. Approve this device first.');
+      }
+
+      const unlocked = await unlockMasterRsaLock({
+        masterPassword,
+        userId,
+        masterLock: lockToOpen,
+      });
+
+      const decodedVrk = fromB64(unlocked.vrkB64);
+      const decodedArk = fromB64(unlocked.arkB64);
+      try {
+        await saveVaultKeyLocally(decodedVrk, unlocked.vrkVersion || 1);
+        await syncHierarchyFromServer(meta, decodedArk, id);
+        await saveMasterLockLocally(JSON.stringify(lockToOpen));
+        await clearPendingMasterPacket().catch(() => {});
+        setPendingPacketState(null);
+        setMasterLockState(lockToOpen);
+        setVrk(decodedVrk);
+        setKeyVersion(unlocked.vrkVersion || 1);
+        await apiFetch('/api/encryption/events', {
+          method: 'POST',
+          body: JSON.stringify({ eventType: 'DEVICE_UNLOCKED_WITH_MASTER_RSA', deviceId: id.deviceId }),
+        }).catch(() => {});
+        await refreshVault();
+      } finally {
+        zeroizeBytes(decodedArk);
+      }
+    },
+    [userId, identity, pendingPacketState, masterLockState, syncHierarchyFromServer, refreshVault]
   );
 
   const initializeHierarchy = useCallback(
@@ -717,12 +887,22 @@ export const VaultProvider: React.FC<{ userId: string | null; children: React.Re
         throw new Error('Target device missing RSA-2048 and X25519 public keys');
       }
       const targetArkVer = hierarchyState?.arkVersion || encryptionMeta?.arkVersion || 1;
+      const activeMasterLock =
+        (encryptionMeta?.masterLock as MasterLockBundle | null) ||
+        masterLockState ||
+        (await loadMasterLockLocally().then((s) => (s ? (JSON.parse(s) as MasterLockBundle) : null)).catch(() => null));
+
+      if (!activeMasterLock) {
+        throw new Error('Master RSA-2048 lock packet is missing; initialize or upgrade with a Long Master Password first.');
+      }
+
+      // Forward ONLY the RSA-2048 encrypted main key packet — target device MUST enter Long Master Password to open it
       const syncPayload = new TextEncoder().encode(
         JSON.stringify({
-          arkB64: hierarchyState?.arkB64 || '',
-          arkVersion: targetArkVer,
-          vrkB64: vrk ? toB64(vrk) : '',
-          vrkVersion: keyVersion,
+          packetType: 'master-rsa-2048-locked',
+          arkVersion: activeMasterLock.arkVersion || targetArkVer,
+          vrkVersion: activeMasterLock.vrkVersion || keyVersion,
+          masterLock: activeMasterLock,
         })
       );
       try {
@@ -741,7 +921,7 @@ export const VaultProvider: React.FC<{ userId: string | null; children: React.Re
           x25519Obj = JSON.parse(xRaw) as Record<string, unknown>;
         }
         const encryptedKeyEnvelope = JSON.stringify({
-          format: rsaEnvelope ? 'rsa-oaep-2048+x25519' : 'x25519',
+          format: rsaEnvelope ? 'master-rsa-2048+device-rsa-x25519' : 'master-rsa-2048+x25519',
           ...(rsaEnvelope ? { rsaEnvelope } : {}),
           ...x25519Obj,
         });
@@ -766,7 +946,7 @@ export const VaultProvider: React.FC<{ userId: string | null; children: React.Re
         zeroizeBytes(syncPayload);
       }
     },
-    [identity, hierarchyState, encryptionMeta?.arkVersion, vrk, keyVersion, refreshVault]
+    [identity, hierarchyState, encryptionMeta, masterLockState, vrk, keyVersion, refreshVault]
   );
 
   const revokeEnrolledDevice = useCallback(
@@ -983,12 +1163,25 @@ export const VaultProvider: React.FC<{ userId: string | null; children: React.Re
           recoveryBackups.push({ method: 'password', ...pwBackup });
         }
 
+        const rotatedMasterLock =
+          recoveryPassword && recoveryPassword.trim().length >= 12 && vrk
+            ? await createMasterRsaLock({
+                masterPassword: recoveryPassword,
+                userId,
+                arkB64: toB64(newArk),
+                arkVersion: newArkVer,
+                vrkB64: toB64(vrk),
+                vrkVersion: keyVersion,
+              })
+            : null;
+
         await apiFetch('/api/encryption/keys/rotate', {
           method: 'POST',
           body: JSON.stringify({
             newArkVersion: newArkVer,
             vaults: vaultsPayload,
             recoveryBackups,
+            ...(rotatedMasterLock ? { masterLock: rotatedMasterLock } : {}),
           }),
         });
 
@@ -997,6 +1190,10 @@ export const VaultProvider: React.FC<{ userId: string | null; children: React.Re
           arkVersion: newArkVer,
           vaults: nextVaults,
         };
+        if (rotatedMasterLock) {
+          await saveMasterLockLocally(JSON.stringify(rotatedMasterLock));
+          setMasterLockState(rotatedMasterLock);
+        }
         await saveHierarchyLocally(nextState);
         setHierarchyState(nextState);
         setLastRecoverySecret(secretDisplay);
@@ -1007,7 +1204,7 @@ export const VaultProvider: React.FC<{ userId: string | null; children: React.Re
         zeroizeBytes(secretBytes);
       }
     },
-    [userId, hierarchyState, refreshVault]
+    [userId, hierarchyState, vrk, keyVersion, refreshVault]
   );
 
   const migrateLegacyFilesBatch = useCallback(
@@ -1065,8 +1262,9 @@ export const VaultProvider: React.FC<{ userId: string | null; children: React.Re
     await clearVaultKeyLocally();
     setVrk(null);
     setHierarchyState(null);
-    setStatus('locked');
-  }, []);
+    setPendingPacketState(null);
+    setStatus(masterLockState || encryptionMeta?.masterLock ? 'awaiting_master_password' : 'locked');
+  }, [masterLockState, encryptionMeta?.masterLock]);
 
   return (
     <VaultContext.Provider
@@ -1080,12 +1278,15 @@ export const VaultProvider: React.FC<{ userId: string | null; children: React.Re
         hasRecovery,
         lastRecoveryPhrase,
         hierarchyInitialized: Boolean(encryptionMeta?.initialized || hierarchyState),
+        hasMasterLock: Boolean(masterLockState || encryptionMeta?.masterLock || pendingPacketState),
         arkVersion: hierarchyState?.arkVersion || encryptionMeta?.arkVersion || 0,
         encryptionMeta,
         lastRecoverySecret,
         getActiveVaultForCategory,
         getVaultKeyById,
         refreshVault,
+        initializeMasterVault,
+        unlockWithMasterPassword,
         initializeVault,
         initializeHierarchy,
         setupPasswordRecovery,

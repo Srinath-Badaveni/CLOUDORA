@@ -563,7 +563,7 @@ export function createAgentWss() {
               {
                 device_id: authedDeviceId,
                 volume_key: volumeKey,
-                encryption_version: { $in: ['e2ee-v1', 'e2ee-v2'] },
+                encryption_version: { $in: ['e2ee-v1', 'e2ee-v2', 'e2ee-v3'] },
               },
               { projection: { relative_path: 1 } }
             )
@@ -575,8 +575,8 @@ export function createAgentWss() {
           const ops = [];
           for (const e of batch) {
             const rel = String(e.relativePath || '').replace(/^\/+/, '');
-            // Never overwrite E2EE vault metadata or store plaintext names for .clde/.clde2 objects
-            if (rel.startsWith('.cloudora-vault/') || rel.endsWith('.clde') || rel.endsWith('.clde2')) {
+            // Never overwrite E2EE vault metadata or store plaintext names for .clde/.clde2/.clde3 objects
+            if (rel.startsWith('.cloudora-vault/') || rel.endsWith('.clde') || rel.endsWith('.clde2') || rel.endsWith('.clde3')) {
               continue;
             }
             if (e2eePaths.has(rel)) {

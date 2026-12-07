@@ -1,11 +1,12 @@
 import crypto from "crypto";
 import { Router } from "express";
 import { col } from "../db/mongo.js";
-import { requireAuth } from "../middleware/auth.js";
+import { requireAuth, requireAuthOrAgentDevice } from "../middleware/auth.js";
 import { deleteB2Object } from "../services/b2Storage.js";
 import { FilebaseStorageProvider } from "../services/storage/FilebaseStorageProvider.js";
 import { logAudit } from "../utils/audit.js";
 import { isDeviceConnected, sendDeviceRpc } from "../ws/agentHub.js";
+import { broadcastToUser } from "../ws/clientHub.js";
 import { MSG } from "../ws/protocol.js";
 
 const router = Router();
@@ -143,13 +144,16 @@ router.get("/list", requireAuth, async (req, res) => {
 });
 
 // Upload encrypted thumbnail (opaque ciphertext; backend never receives plaintext image)
-router.post("/thumbnail", requireAuth, async (req, res) => {
+router.post("/thumbnail", requireAuthOrAgentDevice, async (req, res) => {
   try {
     const { deviceId, volumeKey = "internal", entryId, encryptedThumb } = req.body || {};
     if (!deviceId || !entryId || !encryptedThumb) {
       return res.status(400).json({ error: "deviceId, entryId, and encryptedThumb are required" });
     }
-    await assertDeviceOwnership(String(deviceId), req.session.userId);
+    if (req.authDeviceId && req.authDeviceId !== String(deviceId)) {
+      return res.status(403).json({ error: "Device mismatch" });
+    }
+    await assertDeviceOwnership(String(deviceId), req.authUserId);
     const cacheKey = `${deviceId}:${volumeKey}:${entryId}`;
     putThumbCache(cacheKey, String(encryptedThumb));
 
@@ -317,6 +321,118 @@ router.post("/folder", requireAuth, async (req, res) => {
     return res.status(201).json({ ok: true, entryId, parentId, volumeKey });
   } catch (err) {
     return res.status(err.status || 500).json({ error: err.message || "Failed to create folder" });
+  }
+});
+
+// Batch-register opaque E2EE folders & files ingested locally on Agent (e.g., via USB)
+router.post("/e2ee/batch", requireAuthOrAgentDevice, async (req, res) => {
+  try {
+    const { deviceId, volumeKey = "internal", items = [] } = req.body || {};
+    if (!deviceId || !["internal", "microsd"].includes(String(volumeKey)) || !Array.isArray(items)) {
+      return res.status(400).json({ error: "deviceId, valid volumeKey, and items array are required" });
+    }
+    if (req.authDeviceId && req.authDeviceId !== String(deviceId)) {
+      return res.status(403).json({ error: "Device mismatch" });
+    }
+    await assertDeviceOwnership(String(deviceId), req.authUserId);
+
+    const now = new Date();
+    const cacheCol = await col("file_metadata_cache");
+    let registered = 0;
+
+    for (const item of items.slice(0, 200)) {
+      const entryId = String(item?.entryId || "").trim();
+      const parentId = String(item?.parentId || "root").trim() || "root";
+      const encryptedMeta = String(item?.encryptedMeta || "").trim();
+      const isDir = Boolean(item?.isDir);
+      if (!entryId || !encryptedMeta) continue;
+
+      const id = `${deviceId}:${volumeKey}:${entryId}`;
+      const modDate = item?.modifiedAt ? new Date(item.modifiedAt) : now;
+      const safeMod = Number.isNaN(modDate.getTime()) ? now : modDate;
+
+      if (isDir) {
+        await cacheCol.updateOne(
+          { id },
+          {
+            $set: {
+              id,
+              user_id: req.authUserId,
+              device_id: String(deviceId),
+              volume_key: String(volumeKey),
+              entry_id: entryId,
+              parent_id: parentId,
+              is_dir: true,
+              size: 0,
+              modified_at: safeMod,
+              encryption_version: "e2ee-v2",
+              encrypted_meta: encryptedMeta,
+              cached_at: now,
+            },
+          },
+          { upsert: true }
+        );
+        registered += 1;
+        continue;
+      }
+
+      const encVer = String(item?.encryptionVersion || "e2ee-v3");
+      const wrappedFek = String(item?.wrappedFek || "").trim();
+      const relPath = String(item?.relativePath || `.cloudora-vault/${entryId}.clde3`).trim();
+      if (!["e2ee-v1", "e2ee-v2", "e2ee-v3"].includes(encVer) || !wrappedFek) continue;
+      if (!relPath.startsWith(".cloudora-vault/") || relPath.includes("..")) {
+        return res.status(400).json({ error: "All Agent E2EE file paths must reside inside .cloudora-vault/" });
+      }
+
+      await cacheCol.updateOne(
+        { id },
+        {
+          $set: {
+            id,
+            user_id: req.authUserId,
+            device_id: String(deviceId),
+            volume_key: String(volumeKey),
+            entry_id: entryId,
+            parent_id: parentId,
+            relative_path: relPath,
+            storage_backend: "agent",
+            is_dir: false,
+            size: Number(item?.size || 0),
+            plain_size: Number(item?.plainSize || item?.size || 0),
+            chunk_size: Number(item?.chunkSize || 4 * 1024 * 1024),
+            modified_at: safeMod,
+            encryption_version: encVer,
+            key_version: Number(item?.keyVersion || 1),
+            vault_key_version: Number(item?.vaultKeyVersion || item?.keyVersion || 1),
+            wrapped_fek: wrappedFek,
+            ...(item?.keyWrapNonce ? { key_wrap_nonce: String(item.keyWrapNonce) } : {}),
+            ...(item?.vaultId ? { vault_id: String(item.vaultId) } : {}),
+            ...(item?.frameSize ? { frame_size: Number(item.frameSize) } : {}),
+            ...(item?.integrityHash ? { integrity_hash: String(item.integrityHash) } : {}),
+            stream_header: String(item?.streamHeader || ""),
+            encrypted_meta: encryptedMeta,
+            cached_at: now,
+          },
+          $unset: { name: "", parent_path: "", mime_category: "" },
+        },
+        { upsert: true }
+      );
+      registered += 1;
+    }
+
+    if (registered > 0) {
+      const devicesCol = await col("devices");
+      await devicesCol.updateOne({ id: String(deviceId) }, { $inc: { catalog_version: 1 } });
+      broadcastToUser(req.authUserId, {
+        type: "CATALOG_UPDATED",
+        deviceId: String(deviceId),
+        volumeKey: String(volumeKey),
+      });
+    }
+
+    return res.status(201).json({ ok: true, registered });
+  } catch (err) {
+    return res.status(err.status || 500).json({ error: err.message || "Failed to register E2EE batch" });
   }
 });
 

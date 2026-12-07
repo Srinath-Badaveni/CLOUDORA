@@ -550,6 +550,7 @@ class MainActivity : ComponentActivity() {
             val list = adapters.values.map { it.probeStatus() }
             AgentStateStore.update { it.copy(volumes = list) }
             AgentForegroundService.sharedClient?.sendStorageStatus()
+            AgentForegroundService.sharedClient?.triggerUsbVaultSync(force = true)
         }
     }
 }

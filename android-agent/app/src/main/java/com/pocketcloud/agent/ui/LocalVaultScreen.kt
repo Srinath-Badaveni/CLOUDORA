@@ -636,6 +636,7 @@ fun LocalVaultScreen(
                                                 vrk = unlocked
                                                 localPassphrase = ""
                                                 loadCatalog(unlocked)
+                                                com.pocketcloud.agent.service.AgentForegroundService.sharedClient?.triggerUsbVaultSync(force = true)
                                             }
                                         }.onFailure {
                                             withContext(Dispatchers.Main) {
@@ -727,6 +728,7 @@ fun LocalVaultScreen(
                                             AgentVaultSession.vrk = activeVrk
                                             vrk = activeVrk
                                             loadCatalog(activeVrk)
+                                            com.pocketcloud.agent.service.AgentForegroundService.sharedClient?.triggerUsbVaultSync(force = true)
                                         }
                                     }
                                 }.onFailure { err ->
@@ -800,6 +802,7 @@ fun LocalVaultScreen(
                                                             AgentVaultSession.vrk = activeVrk
                                                             vrk = activeVrk
                                                             loadCatalog(activeVrk)
+                                                            com.pocketcloud.agent.service.AgentForegroundService.sharedClient?.triggerUsbVaultSync(force = true)
                                                         }
                                                     }
                                                 }.onFailure { err ->
@@ -898,6 +901,7 @@ fun LocalVaultScreen(
                                                     masterPasswordInput = ""
                                                     localPassphrase = ""
                                                     loadCatalog(unlocked)
+                                                    com.pocketcloud.agent.service.AgentForegroundService.sharedClient?.triggerUsbVaultSync(force = true)
                                                 }
                                             }.onFailure { err ->
                                                 withContext(Dispatchers.Main) {

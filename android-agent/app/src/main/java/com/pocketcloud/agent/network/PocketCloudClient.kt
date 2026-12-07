@@ -203,6 +203,7 @@ class PocketCloudClient(
                 put("timestamp", Instant.now().toString())
             }.toString()
         )
+        launchIndexSync(creds, force = false)
     }
 
     private fun openSocket(creds: PairedCredentials) {
@@ -331,7 +332,7 @@ class PocketCloudClient(
                     }
                     startHeartbeatLoop(ws, creds)
                     sendStorageStatus()
-                    launchIndexSync(ws, creds, force = false)
+                    launchIndexSync(creds, force = false)
                     pollPendingDeliveries(ws, creds)
                 } else {
                     AgentStateStore.update {
@@ -464,7 +465,7 @@ class PocketCloudClient(
 
             Protocol.SYNC_INDEX -> {
                 val volKey = msg.optString("volumeKey").takeIf { it.isNotBlank() }
-                launchIndexSync(ws, creds, volKey, force = true)
+                launchIndexSync(creds, volKey, force = true)
             }
 
             Protocol.UPLOAD_START -> {
@@ -808,66 +809,33 @@ class PocketCloudClient(
         }
     }
 
+    fun triggerUsbVaultSync(onlyVolumeKey: String? = null, force: Boolean = true) {
+        val creds = credentialStore.getCredentials() ?: return
+        launchIndexSync(creds, onlyVolumeKey, force)
+    }
+
     private fun launchIndexSync(
-        ws: WebSocket,
         creds: PairedCredentials,
         onlyVolumeKey: String? = null,
         force: Boolean = true,
     ) {
         val now = System.currentTimeMillis()
-        if (!force && now - lastAutoIndexSyncMs < 15 * 60 * 1000L) {
+        if (!force && now - lastAutoIndexSyncMs < 2 * 60 * 1000L) {
             return
         }
         lastAutoIndexSyncMs = now
         scope.launch(Dispatchers.IO) {
-            val targets = if (onlyVolumeKey != null) {
-                adapters.filterKeys { it == onlyVolumeKey }
-            } else {
-                adapters
-            }
-            for ((volKey, adapter) in targets) {
-                runCatching {
-                    val entries = adapter.scanAllEntries()
-                    val syncId = UUID.randomUUID().toString()
-                    val batchSize = 350
-                    var idx = 0
-                    while (idx < entries.size) {
-                        val end = (idx + batchSize).coerceAtMost(entries.size)
-                        val arr = JSONArray()
-                        for (item in entries.subList(idx, end)) {
-                            arr.put(item.toJson())
-                        }
-                        ws.send(
-                            JSONObject().apply {
-                                put("protocolVersion", Protocol.VERSION)
-                                put("type", Protocol.INDEX_SYNC)
-                                put("deviceId", creds.deviceId)
-                                put("volumeKey", volKey)
-                                put("syncId", syncId)
-                                put("entries", arr)
-                            }.toString()
-                        )
-                        idx = end
-                    }
-                    ws.send(
-                        JSONObject().apply {
-                            put("protocolVersion", Protocol.VERSION)
-                            put("type", Protocol.INDEX_SYNC_COMPLETE)
-                            put("deviceId", creds.deviceId)
-                            put("volumeKey", volKey)
-                            put("syncId", syncId)
-                            put("totalEntries", entries.size)
-                        }.toString()
-                    )
-                    // Pre-warm up to 60 thumbnails locally so first grid load is fast
-                    var warmed = 0
-                    for (item in entries) {
-                        if (warmed >= 60) break
-                        if (!item.isDir && (item.mimeCategory == "image" || item.mimeCategory == "video")) {
-                            runCatching { adapter.generateThumbnailBase64(item.relativePath, 240) }
-                            warmed++
-                        }
-                    }
+            runCatching {
+                val summary = com.pocketcloud.agent.security.UsbVaultEncryptor.ingestAllVolumes(
+                    context = context,
+                    credentialStore = credentialStore,
+                    creds = creds,
+                    adapters = adapters,
+                    httpClient = httpClient,
+                    onlyVolumeKey = onlyVolumeKey,
+                )
+                if (summary.skippedLocked) {
+                    lastAutoIndexSyncMs = 0L
                 }
             }
         }

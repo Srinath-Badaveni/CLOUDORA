@@ -1,9 +1,8 @@
-import argon2 from 'argon2';
 import crypto from 'crypto';
 import { Router } from 'express';
 import { config } from '../config.js';
 import { col } from '../db/mongo.js';
-import { requireAuth } from '../middleware/auth.js';
+import { requireAuth, requireAuthOrAgentDevice } from '../middleware/auth.js';
 import { runDeliveryCleanup } from '../services/deliveryCleanup.js';
 import { redisCoordinator } from '../services/redisCoordinator.js';
 import { BackblazeB2EmergencyProvider } from '../services/storage/BackblazeB2EmergencyProvider.js';
@@ -49,34 +48,6 @@ function getProvider(providerName) {
 function canTransition(from, to) {
   if (from === to) return true;
   return Boolean(VALID_TRANSITIONS[from]?.has(to));
-}
-
-async function requireAuthOrAgentDevice(req, res, next) {
-  if (req.session && req.session.userId) {
-    req.authUserId = req.session.userId;
-    return next();
-  }
-  const deviceId = String(req.headers['x-device-id'] || '').trim();
-  const deviceToken = String(req.headers['x-device-token'] || '').trim();
-  if (!deviceId || !deviceToken) {
-    return res.status(401).json({ error: 'Authentication required' });
-  }
-  try {
-    const devicesCol = await col('devices');
-    const device = await devicesCol.findOne({ id: deviceId });
-    if (!device || !device.token_hash) {
-      return res.status(401).json({ error: 'Invalid device credentials' });
-    }
-    const valid = await argon2.verify(device.token_hash, deviceToken);
-    if (!valid) {
-      return res.status(401).json({ error: 'Invalid device credentials' });
-    }
-    req.authUserId = String(device.user_id);
-    req.authDeviceId = String(device.id);
-    return next();
-  } catch (err) {
-    return res.status(500).json({ error: err.message || 'Device auth failed' });
-  }
 }
 
 async function assertUserOwnsDevice(userId, deviceId) {

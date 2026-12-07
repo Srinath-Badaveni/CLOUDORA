@@ -14,6 +14,7 @@ import java.io.InputStream
 import java.io.OutputStream
 import java.security.KeyFactory
 import java.security.KeyPairGenerator
+import java.security.MessageDigest
 import java.security.SecureRandom
 import java.security.spec.MGF1ParameterSpec
 import java.security.spec.PKCS8EncodedKeySpec
@@ -28,7 +29,8 @@ object LocalVaultCrypto {
     private val sodium = LazySodiumAndroid(SodiumAndroid())
     private val rng = SecureRandom()
 
-    private const val PLAIN_CHUNK_SIZE = 4 * 1024 * 1024
+    const val PLAIN_CHUNK_SIZE = 4 * 1024 * 1024
+    const val V2_PLAIN_CHUNK_SIZE = 1024 * 1024
     const val E2EE_VERSION_V1 = "e2ee-v1"
     const val E2EE_VERSION_V2 = "e2ee-v2"
     const val E2EE_VERSION_V3 = "e2ee-v3"
@@ -793,5 +795,238 @@ object LocalVaultCrypto {
         } finally {
             kdfKey.fill(0)
         }
+    }
+
+    data class StreamEncryptOutcome(
+        val streamHeaderB64: String,
+        val plainBytes: Long,
+        val cipherBytes: Long,
+        val plainSha256Hex: String,
+    )
+
+    fun generateFileKey(): ByteArray {
+        val key = ByteArray(SecretStream.KEYBYTES)
+        sodium.cryptoSecretStreamKeygen(key)
+        return key
+    }
+
+    fun categoryToVaultType(mimeCategory: String): String {
+        return when (mimeCategory.lowercase()) {
+            "image", "photo", "photos" -> "photos"
+            "video", "videos" -> "videos"
+            "pdf", "text", "document", "documents" -> "documents"
+            else -> "other"
+        }
+    }
+
+    fun defaultVaultIdForType(vaultType: String): String = "vault_$vaultType"
+
+    fun computeBlindIndex(vrk: ByteArray, normalizedPath: String): String {
+        val indexKey = deriveSubkey(vrk, 2L, "CLDRINDX")
+        return try {
+            val out = ByteArray(GenericHash.BYTES)
+            val msg = normalizedPath.toByteArray(Charsets.UTF_8)
+            sodium.cryptoGenericHash(out, out.size, msg, msg.size.toLong(), indexKey, indexKey.size)
+            out.joinToString("") { "%02x".format(it) }
+        } finally {
+            indexKey.fill(0)
+        }
+    }
+
+    fun encryptMetadata(
+        vrk: ByteArray,
+        name: String,
+        relativePath: String,
+        parentPath: String,
+        mimeCategory: String,
+        size: Long,
+        modifiedAtIso: String,
+        entryId: String,
+    ): String {
+        val metaKey = deriveSubkey(vrk, 1L, "CLDRMETA")
+        return try {
+            val json = JSONObject().apply {
+                put("name", name)
+                put("relativePath", relativePath)
+                put("parentPath", parentPath)
+                put("mimeCategory", mimeCategory)
+                put("size", size)
+                put("modifiedAt", modifiedAtIso)
+            }.toString().toByteArray(Charsets.UTF_8)
+            aeadEncrypt(metaKey, json, "meta:$entryId")
+        } finally {
+            metaKey.fill(0)
+        }
+    }
+
+    fun encryptThumbnail(vrk: ByteArray, thumbBytes: ByteArray, entryId: String): String {
+        val thumbKey = deriveSubkey(vrk, 3L, "CLDRTHMB")
+        return try {
+            aeadEncrypt(thumbKey, thumbBytes, "thumb:$entryId")
+        } finally {
+            thumbKey.fill(0)
+        }
+    }
+
+    fun wrapFileKey(vrk: ByteArray, fek: ByteArray, fileId: String, keyVersion: Int): String {
+        val wrapKey = deriveSubkey(vrk, 4L, "CLDRFEKW")
+        return try {
+            aeadEncrypt(wrapKey, fek, "fek:$fileId:v$keyVersion")
+        } finally {
+            wrapKey.fill(0)
+        }
+    }
+
+    fun wrapFekWithVaultKey(
+        vaultKey: ByteArray,
+        fek: ByteArray,
+        userId: String,
+        vaultId: String,
+        fileId: String,
+        keyVersion: Int,
+        encryptionVersion: String = E2EE_VERSION_V3,
+    ): Pair<String, String> {
+        val aad = buildKeyWrapAad("fek-wrap", userId, vaultId, fileId, keyVersion, encryptionVersion)
+        return aeadWrapWithNonce(vaultKey, fek, aad)
+    }
+
+    fun encryptV3SecretStream(
+        fek: ByteArray,
+        fileId: String,
+        keyVersion: Int,
+        plainIn: InputStream,
+        cipherOut: OutputStream,
+    ): StreamEncryptOutcome {
+        val state = SecretStream.State()
+        val header = ByteArray(SecretStream.HEADERBYTES)
+        check(sodium.cryptoSecretStreamInitPush(state, header, fek)) { "Failed to init secretstream push" }
+        val headerB64 = toB64Url(header)
+        val digest = MessageDigest.getInstance("SHA-256")
+        val buf = ByteArray(PLAIN_CHUNK_SIZE)
+        var plainTotal = 0L
+        var cipherTotal = 0L
+        var chunkIdx = 0
+        var pendingByte = plainIn.read()
+
+        if (pendingByte < 0) {
+            val ct = ByteArray(SecretStream.ABYTES)
+            val ctLen = longArrayOf(0L)
+            val ad = "chunk:$fileId:v$keyVersion:0".toByteArray(Charsets.UTF_8)
+            val ok = sodium.cryptoSecretStreamPush(
+                state,
+                ct,
+                ctLen,
+                ByteArray(0),
+                0L,
+                ad,
+                ad.size.toLong(),
+                SecretStream.TAG_FINAL,
+            )
+            check(ok) { "Failed to encrypt empty chunk 0" }
+            val len = ctLen[0].toInt()
+            cipherOut.write(ct, 0, len)
+            cipherTotal += len
+        } else {
+            while (pendingByte >= 0) {
+                buf[0] = pendingByte.toByte()
+                var readTotal = 1
+                while (readTotal < buf.size) {
+                    val n = plainIn.read(buf, readTotal, buf.size - readTotal)
+                    if (n < 0) break
+                    readTotal += n
+                }
+                val nextPending = plainIn.read()
+                val isFinal = nextPending < 0
+                digest.update(buf, 0, readTotal)
+                plainTotal += readTotal
+
+                val ct = ByteArray(readTotal + SecretStream.ABYTES)
+                val ctLen = longArrayOf(0L)
+                val ad = "chunk:$fileId:v$keyVersion:$chunkIdx".toByteArray(Charsets.UTF_8)
+                val tag = if (isFinal) SecretStream.TAG_FINAL else SecretStream.TAG_MESSAGE
+                val ok = sodium.cryptoSecretStreamPush(
+                    state,
+                    ct,
+                    ctLen,
+                    buf,
+                    readTotal.toLong(),
+                    ad,
+                    ad.size.toLong(),
+                    tag,
+                )
+                check(ok) { "Failed to encrypt chunk $chunkIdx" }
+                val len = ctLen[0].toInt()
+                cipherOut.write(ct, 0, len)
+                cipherTotal += len
+                chunkIdx++
+                pendingByte = nextPending
+            }
+        }
+        cipherOut.flush()
+        val shaHex = digest.digest().joinToString("") { "%02x".format(it) }
+        return StreamEncryptOutcome(
+            streamHeaderB64 = headerB64,
+            plainBytes = plainTotal,
+            cipherBytes = cipherTotal,
+            plainSha256Hex = shaHex,
+        )
+    }
+
+    fun encryptV2ChunksWithDigest(
+        fek: ByteArray,
+        fileId: String,
+        keyVersion: Int,
+        plainIn: InputStream,
+        cipherOut: OutputStream,
+    ): StreamEncryptOutcome {
+        val digest = MessageDigest.getInstance("SHA-256")
+        val npub = AEAD.XCHACHA20POLY1305_IETF_NPUBBYTES
+        val abytes = AEAD.XCHACHA20POLY1305_IETF_ABYTES
+        val buf = ByteArray(V2_PLAIN_CHUNK_SIZE)
+        var plainTotal = 0L
+        var cipherTotal = 0L
+        var chunkIdx = 0
+        while (true) {
+            var readTotal = 0
+            while (readTotal < buf.size) {
+                val n = plainIn.read(buf, readTotal, buf.size - readTotal)
+                if (n < 0) break
+                readTotal += n
+            }
+            if (readTotal <= 0 && chunkIdx > 0) break
+            if (readTotal > 0) {
+                digest.update(buf, 0, readTotal)
+                plainTotal += readTotal
+            }
+            val nonce = ByteArray(npub).also { rng.nextBytes(it) }
+            val ct = ByteArray(readTotal + abytes)
+            val ctLen = longArrayOf(0L)
+            val ad = "v2:$fileId:v$keyVersion:$chunkIdx".toByteArray(Charsets.UTF_8)
+            val ok = sodium.cryptoAeadXChaCha20Poly1305IetfEncrypt(
+                ct,
+                ctLen,
+                buf,
+                readTotal.toLong(),
+                ad,
+                ad.size.toLong(),
+                null,
+                nonce,
+                fek,
+            )
+            check(ok) { "v2 chunk $chunkIdx encryption failed" }
+            val ctInt = ctLen[0].toInt()
+            cipherOut.write(nonce)
+            cipherOut.write(ct, 0, ctInt)
+            cipherTotal += npub + ctInt
+            chunkIdx++
+        }
+        cipherOut.flush()
+        val shaHex = digest.digest().joinToString("") { "%02x".format(it) }
+        return StreamEncryptOutcome(
+            streamHeaderB64 = "",
+            plainBytes = plainTotal,
+            cipherBytes = cipherTotal,
+            plainSha256Hex = shaHex,
+        )
     }
 }

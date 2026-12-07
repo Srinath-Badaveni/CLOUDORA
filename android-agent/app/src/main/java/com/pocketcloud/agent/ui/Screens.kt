@@ -805,6 +805,7 @@ fun ServiceScreen(
                     if (st == "SYNCED") {
                         keySaved = true
                         AgentVaultSession.vrk = com.pocketcloud.agent.security.LocalVaultCrypto.activeVrk
+                        com.pocketcloud.agent.service.AgentForegroundService.sharedClient?.triggerUsbVaultSync(force = true)
                     } else {
                         keySaved = false
                     }
@@ -907,6 +908,7 @@ fun ServiceScreen(
                                         if (st == "SYNCED") {
                                             keySaved = true
                                             AgentVaultSession.vrk = com.pocketcloud.agent.security.LocalVaultCrypto.activeVrk
+                                            com.pocketcloud.agent.service.AgentForegroundService.sharedClient?.triggerUsbVaultSync(force = true)
                                         }
                                     }.onFailure { err ->
                                         keyErr = err.message ?: "Check failed"
@@ -961,6 +963,7 @@ fun ServiceScreen(
                                             if (st == "SYNCED") {
                                                 keySaved = true
                                                 AgentVaultSession.vrk = com.pocketcloud.agent.security.LocalVaultCrypto.activeVrk
+                                                com.pocketcloud.agent.service.AgentForegroundService.sharedClient?.triggerUsbVaultSync(force = true)
                                             } else if (st == "PENDING_APPROVAL") {
                                                 keyMsg = "Still awaiting approval on Web."
                                             }
@@ -1029,6 +1032,7 @@ fun ServiceScreen(
                                         AgentVaultSession.vrk = com.pocketcloud.agent.security.LocalVaultCrypto.activeVrk
                                         masterPwInput = ""
                                         keyMsg = "ARK + VRK + Vault Keys saved ($secLevel)"
+                                        com.pocketcloud.agent.service.AgentForegroundService.sharedClient?.triggerUsbVaultSync(force = true)
                                     }.onFailure { err ->
                                         keyErr = err.message ?: "Invalid Long Master Password"
                                     }

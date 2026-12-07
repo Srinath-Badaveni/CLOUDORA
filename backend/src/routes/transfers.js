@@ -236,6 +236,55 @@ router.post('/upload', requireAuth, async (req, res) => {
   }
 });
 
+export async function streamFromFilebaseCache({ res, userId, deviceId, volumeKey, fileId }) {
+  if (!fileId) return false;
+  const fb = new FilebaseStorageProvider();
+  if (!fb.isConfigured()) return false;
+  const cacheCol = await col('file_metadata_cache');
+  const fbDoc =
+    (await cacheCol.findOne({
+      device_id: deviceId,
+      volume_key: volumeKey,
+      entry_id: fileId,
+      filebase_object_key: { $exists: true, $ne: '' },
+    })) ||
+    (await cacheCol.findOne({
+      user_id: userId,
+      entry_id: fileId,
+      filebase_object_key: { $exists: true, $ne: '' },
+    }));
+  if (!fbDoc?.filebase_object_key) return false;
+  try {
+    const fbUrl = await fb.presignDownload({ objectKey: fbDoc.filebase_object_key, expiresSec: 600 });
+    const fbResp = await fetch(fbUrl);
+    if (!fbResp.ok || !fbResp.body) return false;
+    await cacheCol.updateOne({ id: fbDoc.id }, { $set: { filebase_last_accessed_at: new Date() } }).catch(() => {});
+    res.setHeader('Content-Type', 'application/octet-stream');
+    res.setHeader('Cache-Control', 'no-store');
+    const cLen = fbResp.headers.get('content-length');
+    if (cLen) res.setHeader('Content-Length', cLen);
+    res.setHeader('X-Cloudora-E2EE', fbDoc.encryption_version || 'e2ee-v2');
+    res.setHeader('X-Cloudora-File-Id', fbDoc.entry_id || fileId);
+    res.setHeader('X-Cloudora-Wrapped-Fek', fbDoc.wrapped_fek || '');
+    res.setHeader('X-Cloudora-Stream-Header', fbDoc.stream_header || '');
+    res.setHeader('X-Cloudora-Key-Version', String(fbDoc.key_version || 1));
+    if (fbDoc.vault_key_version) res.setHeader('X-Cloudora-Vault-Key-Version', String(fbDoc.vault_key_version));
+    if (fbDoc.vault_id) res.setHeader('X-Cloudora-Vault-Id', fbDoc.vault_id);
+    if (fbDoc.key_wrap_nonce) res.setHeader('X-Cloudora-Key-Wrap-Nonce', fbDoc.key_wrap_nonce);
+    if (fbDoc.integrity_hash) res.setHeader('X-Cloudora-Integrity-Hash', fbDoc.integrity_hash);
+    const reader = fbResp.body.getReader();
+    while (true) {
+      const { done, value } = await reader.read();
+      if (done) break;
+      if (value) res.write(Buffer.from(value));
+    }
+    res.end();
+    return true;
+  } catch {
+    return false;
+  }
+}
+
 export async function streamFileFromDevice({
   res,
   userId,
@@ -248,6 +297,9 @@ export async function streamFileFromDevice({
 }) {
   const presence = getDevicePresence(deviceId);
   if (!presence.connected) {
+    if (fileId && (await streamFromFilebaseCache({ res, userId, deviceId, volumeKey, fileId }))) {
+      return;
+    }
     return res.status(503).json({ error: presence.reason || 'Device is offline', code: presence.code });
   }
   if (getActiveDownloadCount(deviceId) >= MAX_CONCURRENT_DOWNLOADS_PER_DEVICE) {
@@ -320,6 +372,10 @@ export async function streamFileFromDevice({
         `[Transfer] failed id=${transferId} device=${deviceId} code=${errCode} chunks=${chunkCount} bytes=${bytesSent} ms=${Date.now() - startedAt}`
       );
       if (!headersSent && !res.headersSent) {
+        if (fileId && (await streamFromFilebaseCache({ res, userId, deviceId, volumeKey, fileId }))) {
+          resolve();
+          return;
+        }
         res.status(httpStatus).json({ error: errMsg, code: errCode, transferId });
       } else {
         res.destroy(new Error(errMsg));
@@ -602,46 +658,8 @@ router.get('/download', requireAuth, async (req, res) => {
     }
 
     if (!isDeviceConnected(deviceId)) {
-      // Long-term Filebase LRU cache fallback when Agent is offline
-      const cacheCol = await col('file_metadata_cache');
-      const fbDoc = await cacheCol.findOne({
-        device_id: deviceId,
-        volume_key: volumeKey,
-        entry_id: fileId,
-        filebase_object_key: { $exists: true, $ne: '' },
-      });
-      const fb = new FilebaseStorageProvider();
-      if (fbDoc?.filebase_object_key && fb.isConfigured()) {
-        try {
-          await cacheCol.updateOne({ id: fbDoc.id }, { $set: { filebase_last_accessed_at: new Date() } });
-          const fbUrl = await fb.presignDownload({ objectKey: fbDoc.filebase_object_key, expiresSec: 600 });
-          const fbResp = await fetch(fbUrl);
-          if (fbResp.ok && fbResp.body) {
-            res.setHeader('Content-Type', 'application/octet-stream');
-            res.setHeader('Cache-Control', 'no-store');
-            const cLen = fbResp.headers.get('content-length');
-            if (cLen) res.setHeader('Content-Length', cLen);
-            res.setHeader('X-Cloudora-E2EE', fbDoc.encryption_version || 'e2ee-v2');
-            res.setHeader('X-Cloudora-File-Id', fbDoc.entry_id || fileId);
-            res.setHeader('X-Cloudora-Wrapped-Fek', fbDoc.wrapped_fek || '');
-            res.setHeader('X-Cloudora-Stream-Header', fbDoc.stream_header || '');
-            res.setHeader('X-Cloudora-Key-Version', String(fbDoc.key_version || 1));
-            if (fbDoc.vault_key_version) res.setHeader('X-Cloudora-Vault-Key-Version', String(fbDoc.vault_key_version));
-            if (fbDoc.vault_id) res.setHeader('X-Cloudora-Vault-Id', fbDoc.vault_id);
-            if (fbDoc.key_wrap_nonce) res.setHeader('X-Cloudora-Key-Wrap-Nonce', fbDoc.key_wrap_nonce);
-            if (fbDoc.integrity_hash) res.setHeader('X-Cloudora-Integrity-Hash', fbDoc.integrity_hash);
-            const reader = fbResp.body.getReader();
-            while (true) {
-              const { done, value } = await reader.read();
-              if (done) break;
-              if (value) res.write(Buffer.from(value));
-            }
-            res.end();
-            return;
-          }
-        } catch {
-          // Fall through to standard device offline handling
-        }
+      if (await streamFromFilebaseCache({ res, userId: req.session.userId, deviceId, volumeKey, fileId })) {
+        return;
       }
     }
   }

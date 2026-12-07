@@ -628,8 +628,9 @@ export function createAgentWss() {
           await cacheCol.deleteMany({
             device_id: authedDeviceId,
             volume_key: volumeKey,
-            encryption_version: { $nin: ['e2ee-v1', 'e2ee-v2'] },
+            encryption_version: { $nin: ['e2ee-v1', 'e2ee-v2', 'e2ee-v3'] },
             storage_backend: { $ne: 'staged' },
+            $or: [{ filebase_object_key: { $exists: false } }, { filebase_object_key: '' }],
             sync_id: { $ne: syncId },
           });
           const devicesCol = await col('devices');

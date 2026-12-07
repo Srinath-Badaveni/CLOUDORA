@@ -9,12 +9,15 @@ import {
   createDecryptStream,
   decryptThumbnail,
   decryptV2Chunk,
+  E2EE_VERSION_V3,
   encryptThumbnail,
   PLAIN_CHUNK_SIZE,
   SECRETSTREAM_ABYTES,
+  unwrapFekWithVaultKey,
   unwrapFileKey,
   V2_OVERHEAD_BYTES,
   V2_PLAIN_CHUNK_SIZE,
+  zeroizeBytes,
 } from '../crypto/e2ee';
 import { useVault } from '../crypto/vaultContext';
 import { FileEntry } from '../types';
@@ -97,7 +100,7 @@ export const FileCard: React.FC<FileCardProps> = React.memo(
     const isImage = isImageEntry(entry);
     const isVideo = isVideoEntry(entry);
     const isMedia = isImage || isVideo;
-    const { vrk } = useVault();
+    const { vrk, userId, getVaultKeyById } = useVault();
     const [thumbObjUrl, setThumbObjUrl] = useState<string | null>(null);
     const [imgStage, setImgStage] = useState<'thumb' | 'failed'>('thumb');
 
@@ -110,7 +113,11 @@ export const FileCard: React.FC<FileCardProps> = React.memo(
       }
 
       // Legacy pre-E2EE file thumbnail
-      if (entry.encryptionVersion !== 'e2ee-v1' && entry.encryptionVersion !== 'e2ee-v2') {
+      if (
+        entry.encryptionVersion !== 'e2ee-v1' &&
+        entry.encryptionVersion !== 'e2ee-v2' &&
+        entry.encryptionVersion !== 'e2ee-v3'
+      ) {
         if (!isOnline) {
           setThumbObjUrl(null);
           return;
@@ -161,16 +168,39 @@ export const FileCard: React.FC<FileCardProps> = React.memo(
             if (!dlResp.ok) throw new Error('no image');
             const cipherBytes = new Uint8Array(await dlResp.arrayBuffer());
             const keyVer = entry.keyVersion || 1;
-            const fek = await unwrapFileKey(vrk, entry.wrappedFek, entry.entryId!, keyVer);
+            let fek: Uint8Array;
+            if (entry.vaultId && entry.keyWrapNonce && userId) {
+              const vkVer = entry.vaultKeyVersion || keyVer;
+              const vk = getVaultKeyById(entry.vaultId, vkVer);
+              if (!vk) throw new Error('Vault key locked');
+              try {
+                fek = await unwrapFekWithVaultKey({
+                  vaultKey: vk,
+                  wrappedFileKey: entry.wrappedFek,
+                  keyWrapNonce: entry.keyWrapNonce,
+                  userId,
+                  vaultId: entry.vaultId,
+                  fileId: entry.entryId!,
+                  keyVersion: vkVer,
+                  encryptionVersion: entry.encryptionVersion || E2EE_VERSION_V3,
+                });
+              } finally {
+                zeroizeBytes(vk);
+              }
+            } else {
+              fek = await unwrapFileKey(vrk, entry.wrappedFek, entry.entryId!, keyVer);
+            }
             const parts: BlobPart[] = [];
-            if (dlResp.headers.get('X-Cloudora-E2EE') === 'e2ee-v2' || entry.encryptionVersion === 'e2ee-v2') {
+            const serverE2ee = dlResp.headers.get('X-Cloudora-E2EE');
+            if (serverE2ee === 'e2ee-v2' || (entry.encryptionVersion === 'e2ee-v2' && serverE2ee !== 'e2ee-v3')) {
               const maxV2 = V2_PLAIN_CHUNK_SIZE + V2_OVERHEAD_BYTES;
               for (let off = 0, idx = 0; off < cipherBytes.length; off += maxV2, idx++) {
                 const pt = await decryptV2Chunk(fek, entry.entryId!, keyVer, idx, cipherBytes.subarray(off, Math.min(cipherBytes.length, off + maxV2)));
                 parts.push(new Uint8Array(pt));
               }
             } else {
-              const stream = await createDecryptStream(fek, entry.streamHeader!, entry.entryId!, keyVer);
+              const sHdr = entry.streamHeader || dlResp.headers.get('X-Cloudora-Stream-Header') || '';
+              const stream = await createDecryptStream(fek, sHdr, entry.entryId!, keyVer);
               const maxC = PLAIN_CHUNK_SIZE + SECRETSTREAM_ABYTES;
               for (let off = 0, idx = 0; off < cipherBytes.length; off += maxC, idx++) {
                 const slice = cipherBytes.subarray(off, Math.min(cipherBytes.length, off + maxC));

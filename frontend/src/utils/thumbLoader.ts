@@ -177,6 +177,17 @@ export async function loadDecryptedThumbnail(
     await acquireSlot();
     try {
       if (signal?.aborted) return null;
+      const lowerName = (entry.name || '').toLowerCase();
+      const isMediaLike =
+        Boolean(entry.thumbInDrive) ||
+        entry.mediaKind === 'photo' ||
+        entry.mediaKind === 'video' ||
+        entry.mimeCategory === 'image' ||
+        entry.mimeCategory === 'video' ||
+        /\.(jpe?g|png|webp|gif|bmp|avif|heic|heif|mp4|mkv|webm|mov|avi|3gp|m4v|pdf)$/i.test(lowerName);
+      if (!isMediaLike) {
+        return null;
+      }
       const cipher = await fetchThumbCipherWithRetry(entry.deviceId!, entry.volumeKey, entry.entryId!, signal);
       if (cipher && !signal?.aborted) {
         const plainBytes = await decryptThumbnail(vrk, cipher, entry.entryId!);

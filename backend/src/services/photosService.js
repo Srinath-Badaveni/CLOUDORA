@@ -34,9 +34,9 @@ export function inferMediaKind(doc = {}) {
     return 'photo';
   }
   const rel = String(doc.relative_path || doc.name || '').toLowerCase();
-  if (/\.(jpg|jpeg|png|webp|gif|heic|heif|avif|bmp)$/.test(rel)) return 'photo';
+  if (/\.(jpg|jpeg|png|webp|gif|heic|heif|avif|bmp|svg)$/.test(rel)) return 'photo';
   if (/\.(mp4|mkv|webm|mov|avi|3gp|m4v)$/.test(rel)) return 'video';
-  if (/\.(pdf|doc|docx|txt|md|csv|xlsx|xls|ppt|pptx)$/.test(rel)) return 'document';
+  if (/\.(pdf|doc|docx|odt|rtf|txt|md|csv|xlsx|xls|ods|ppt|pptx|odp|json|xml|log|yaml|yml|html|htm|ini|conf)$/.test(rel)) return 'document';
   return 'other';
 }
 

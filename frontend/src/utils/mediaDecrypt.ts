@@ -25,15 +25,40 @@ export interface VaultKeyAccess {
 
 export function inferMediaMime(entry: FileEntry): string {
   const lower = (entry.name || '').toLowerCase();
+  if (lower.endsWith('.jpg') || lower.endsWith('.jpeg')) return 'image/jpeg';
   if (lower.endsWith('.png')) return 'image/png';
   if (lower.endsWith('.webp')) return 'image/webp';
   if (lower.endsWith('.gif')) return 'image/gif';
   if (lower.endsWith('.avif')) return 'image/avif';
+  if (lower.endsWith('.bmp')) return 'image/bmp';
+  if (lower.endsWith('.svg')) return 'image/svg+xml';
   if (lower.endsWith('.heic') || lower.endsWith('.heif')) return 'image/heic';
-  if (entry.mediaKind === 'video' || entry.mimeCategory === 'video' || /\.(mp4|mkv|webm|mov|m4v|3gp)$/.test(lower)) {
+  if (lower.endsWith('.pdf') || entry.mimeCategory === 'pdf') return 'application/pdf';
+  if (lower.endsWith('.json')) return 'application/json;charset=utf-8';
+  if (lower.endsWith('.csv')) return 'text/csv;charset=utf-8';
+  if (lower.endsWith('.html') || lower.endsWith('.htm')) return 'text/html;charset=utf-8';
+  if (lower.endsWith('.xml')) return 'application/xml;charset=utf-8';
+  if (/\.(txt|md|log|yaml|yml|ini|conf|sh|py|kt|java|sql|css|js|ts|tsx|jsx)$/.test(lower) || entry.mimeCategory === 'text') {
+    return 'text/plain;charset=utf-8';
+  }
+  if (lower.endsWith('.doc')) return 'application/msword';
+  if (lower.endsWith('.docx')) return 'application/vnd.openxmlformats-officedocument.wordprocessingml.document';
+  if (lower.endsWith('.xls')) return 'application/vnd.ms-excel';
+  if (lower.endsWith('.xlsx')) return 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet';
+  if (lower.endsWith('.ppt')) return 'application/vnd.ms-powerpoint';
+  if (lower.endsWith('.pptx')) return 'application/vnd.openxmlformats-officedocument.presentationml.presentation';
+  if (lower.endsWith('.mp3')) return 'audio/mpeg';
+  if (lower.endsWith('.m4a')) return 'audio/mp4';
+  if (lower.endsWith('.wav')) return 'audio/wav';
+  if (lower.endsWith('.ogg')) return 'audio/ogg';
+  if (lower.endsWith('.flac')) return 'audio/flac';
+  if (lower.endsWith('.aac')) return 'audio/aac';
+  if (lower.endsWith('.zip')) return 'application/zip';
+  if (entry.mediaKind === 'video' || entry.mimeCategory === 'video' || /\.(mp4|mkv|webm|mov|m4v|3gp|avi)$/.test(lower)) {
     return inferVideoMime(entry.name || 'video.mp4');
   }
-  return 'image/jpeg';
+  if (entry.mediaKind === 'photo' || entry.mimeCategory === 'image') return 'image/jpeg';
+  return 'application/octet-stream';
 }
 
 interface KeyEnvelope {

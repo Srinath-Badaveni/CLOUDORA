@@ -370,8 +370,22 @@ fun CloudoraMediaThumbnail(
     val context = LocalContext.current
     val base = serverUrl.trim().trimEnd('/')
     val dev = item.deviceId.ifBlank { defaultDeviceId }
+    val lowerName = remember(item.name) { item.name.lowercase() }
+    val extBadge = remember(item.name, item.mimeCategory) {
+        val ext = item.name.substringAfterLast('.', "").trim()
+        if (ext.isNotBlank() && ext.length <= 8) ext.uppercase() else item.mimeCategory.ifBlank { "FILE" }.uppercase()
+    }
     val isVideo = item.mediaKind == "video" || item.isVideoFile()
     val isImage = !isVideo && (item.mediaKind == "photo" || item.isImageFile())
+    val isPdf = item.mimeCategory == "pdf" || lowerName.endsWith(".pdf")
+    val isSheet = item.mimeCategory == "spreadsheet" || lowerName.substringAfterLast('.', "") in setOf("xlsx", "xls", "ods", "csv")
+    val isAudio = item.mimeCategory == "audio" || lowerName.substringAfterLast('.', "") in setOf("mp3", "m4a", "wav", "ogg", "flac", "aac")
+    val isArchive = item.mimeCategory == "archive" || lowerName.substringAfterLast('.', "") in setOf("zip", "rar", "7z", "tar", "gz")
+    val isCodeOrText = item.mimeCategory == "text" || lowerName.substringAfterLast('.', "") in setOf(
+        "txt", "md", "json", "log", "xml", "yaml", "yml", "html", "htm", "css", "js", "ts", "tsx", "jsx", "py", "kt", "java", "sql", "sh", "ini", "conf"
+    )
+    val isDocumentLike = !isImage && !isVideo
+    val shouldFetchThumb = isImage || isVideo || isPdf
     val canFallback = isImage && (item.size <= 0L || item.size <= 14L * 1024L * 1024L)
 
     val thumbUrl = remember(base, dev, item.volumeKey, item.entryId) {
@@ -420,6 +434,18 @@ fun CloudoraMediaThumbnail(
         }
     }
 
+    val (docIcon, docTint) = remember(isPdf, isSheet, isAudio, isArchive, isCodeOrText, item.mediaKind, item.mimeCategory) {
+        when {
+            isPdf -> Icons.Rounded.PictureAsPdf to Color(0xFFEF4444)
+            isSheet -> Icons.Rounded.TableChart to Color(0xFF22C55E)
+            isAudio -> Icons.Rounded.AudioFile to Color(0xFFA855F7)
+            isArchive -> Icons.Rounded.FolderZip to Color(0xFFF59E0B)
+            isCodeOrText -> Icons.Rounded.Code to Color(0xFF38BDF8)
+            item.mediaKind == "document" || item.mimeCategory == "document" -> Icons.Rounded.Description to Color(0xFF3B82F6)
+            else -> Icons.Rounded.InsertDriveFile to Color(0xFF9CA3AF)
+        }
+    }
+
     Box(modifier = modifier.background(palette.surface2), contentAlignment = Alignment.Center) {
         if (blurBmp != null && !imageLoaded) {
             Image(
@@ -429,7 +455,7 @@ fun CloudoraMediaThumbnail(
                 modifier = Modifier.fillMaxSize(),
             )
         }
-        if (req != null && !imageFailed) {
+        if (shouldFetchThumb && req != null && !imageFailed) {
             AsyncImage(
                 model = req,
                 imageLoader = imageLoader,
@@ -445,12 +471,77 @@ fun CloudoraMediaThumbnail(
                     }
                 },
             )
+        } else if (isDocumentLike) {
+            Column(
+                modifier = Modifier
+                    .fillMaxSize()
+                    .padding(horizontal = 8.dp, vertical = 10.dp),
+                horizontalAlignment = Alignment.CenterHorizontally,
+                verticalArrangement = Arrangement.Center,
+            ) {
+                Box(
+                    modifier = Modifier
+                        .size(40.dp)
+                        .clip(RoundedCornerShape(12.dp))
+                        .background(docTint.copy(alpha = 0.16f)),
+                    contentAlignment = Alignment.Center,
+                ) {
+                    Icon(
+                        imageVector = docIcon,
+                        contentDescription = extBadge,
+                        tint = docTint,
+                        modifier = Modifier.size(22.dp),
+                    )
+                }
+                Spacer(Modifier.height(5.dp))
+                Surface(
+                    shape = PillShape,
+                    color = docTint.copy(alpha = 0.18f),
+                ) {
+                    Text(
+                        text = extBadge,
+                        style = MaterialTheme.typography.labelSmall,
+                        fontWeight = FontWeight.Bold,
+                        color = palette.text,
+                        maxLines = 1,
+                        modifier = Modifier.padding(horizontal = 7.dp, vertical = 2.dp),
+                    )
+                }
+                Spacer(Modifier.height(14.dp))
+            }
         } else {
             Icon(
                 if (isVideo) Icons.Rounded.Videocam else Icons.Rounded.Image,
                 contentDescription = null,
                 tint = palette.muted,
             )
+        }
+
+        if (isDocumentLike || (imageFailed && item.name.isNotBlank())) {
+            Column(
+                modifier = Modifier
+                    .align(Alignment.BottomCenter)
+                    .fillMaxWidth()
+                    .background(Color.Black.copy(alpha = 0.72f))
+                    .padding(horizontal = 6.dp, vertical = 4.dp),
+            ) {
+                Text(
+                    text = item.name.ifBlank { extBadge },
+                    style = MaterialTheme.typography.labelSmall,
+                    fontWeight = FontWeight.SemiBold,
+                    color = Color.White,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis,
+                )
+                if (item.size > 0L) {
+                    Text(
+                        text = fmtBytes(item.size),
+                        style = MaterialTheme.typography.labelSmall,
+                        color = Color.White.copy(alpha = 0.75f),
+                        maxLines = 1,
+                    )
+                }
+            }
         }
     }
 }

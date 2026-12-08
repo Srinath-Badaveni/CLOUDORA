@@ -28,7 +28,7 @@ export const SearchPage: React.FC<SearchPageProps> = ({
     setLocalQuery(next);
     onExternalQueryChange?.(next);
   };
-  const [kindFilter, setKindFilter] = useState<'all' | 'photo' | 'video' | 'document'>('all');
+  const [kindFilter, setKindFilter] = useState<'all' | 'photo' | 'video' | 'document' | 'other'>('all');
   const [favOnly, setFavOnly] = useState(false);
   const [screenshotOnly, setScreenshotOnly] = useState(false);
   const [selectedAlbumId, setSelectedAlbumId] = useState('');
@@ -42,6 +42,23 @@ export const SearchPage: React.FC<SearchPageProps> = ({
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState<string | null>(null);
 
+  const inferSearchMediaKind = (name?: string, mimeCategory?: string, rawKind?: FileEntry['mediaKind']): 'photo' | 'video' | 'document' | 'other' => {
+    const mc = String(mimeCategory || '').toLowerCase();
+    const n = String(name || '').toLowerCase();
+    if (mc === 'image' || mc === 'photo' || /\.(jpe?g|png|webp|gif|heic|heif|avif|bmp|svg|dng|raw)$/.test(n)) return 'photo';
+    if (mc === 'video' || /\.(mp4|mkv|webm|mov|avi|3gp|m4v)$/.test(n)) return 'video';
+    if (
+      mc === 'pdf' ||
+      mc === 'text' ||
+      mc === 'document' ||
+      mc === 'spreadsheet' ||
+      /\.(pdf|doc|docx|odt|rtf|txt|md|csv|xlsx|xls|ods|ppt|pptx|odp|json|xml|log|yaml|yml|html|htm|ini|conf)$/.test(n)
+    ) {
+      return 'document';
+    }
+    return rawKind || 'other';
+  };
+
   const decryptEntries = useCallback(
     async (list: FileEntry[]): Promise<FileEntry[]> => {
       if (!vrk) return list;
@@ -50,11 +67,14 @@ export const SearchPage: React.FC<SearchPageProps> = ({
           if (raw.encryptedMeta && raw.entryId) {
             try {
               const meta = await decryptMetadata(vrk, raw.encryptedMeta, raw.entryId);
+              const nextName = meta.name || raw.name;
+              const nextCat = meta.mimeCategory || raw.mimeCategory;
               return {
                 ...raw,
-                name: meta.name || raw.name,
+                name: nextName,
                 relativePath: meta.relativePath || raw.relativePath,
-                mimeCategory: meta.mimeCategory || raw.mimeCategory,
+                mimeCategory: nextCat,
+                mediaKind: inferSearchMediaKind(nextName, nextCat, raw.mediaKind),
                 size: meta.size || raw.size,
                 takenAt: raw.takenAt || meta.takenAt || meta.modifiedAt || raw.modifiedAt,
                 modifiedAt: meta.modifiedAt || raw.modifiedAt,
@@ -82,13 +102,21 @@ export const SearchPage: React.FC<SearchPageProps> = ({
     setLoading(true);
     setError(null);
     try {
-      const [tlResp, colResp, monthsResp] = await Promise.all([
-        apiFetch<{ items: FileEntry[] }>('/api/photos/timeline?limit=200&kind=all'),
+      const [tlAll, tlDocs, tlOther, colResp, monthsResp] = await Promise.all([
+        apiFetch<{ items: FileEntry[] }>('/api/photos/timeline?limit=500&kind=all'),
+        apiFetch<{ items: FileEntry[] }>('/api/photos/timeline?limit=200&kind=document').catch(() => ({ items: [] })),
+        apiFetch<{ items: FileEntry[] }>('/api/photos/timeline?limit=200&kind=other').catch(() => ({ items: [] })),
         apiFetch<{ albums: AlbumCollection[] }>('/api/photos/collections').catch(() => ({ albums: [] })),
         apiFetch<{ months: TimelineMonthBucket[] }>('/api/photos/timeline/months').catch(() => ({ months: [] })),
       ]);
 
-      const decItems = await decryptEntries(tlResp.items || []);
+      const mergedMap = new Map<string, FileEntry>();
+      for (const item of [...(tlAll.items || []), ...(tlDocs.items || []), ...(tlOther.items || [])]) {
+        const k = `${item.deviceId || 'd'}:${item.volumeKey}:${item.entryId || item.relativePath}`;
+        if (!mergedMap.has(k)) mergedMap.set(k, item);
+      }
+
+      const decItems = await decryptEntries(Array.from(mergedMap.values()));
       const resolvedAlbums = await Promise.all(
         (colResp.albums || []).map(async (a) => {
           if (vrk && a.encryptedTitle) {
@@ -148,10 +176,14 @@ export const SearchPage: React.FC<SearchPageProps> = ({
       if (toMs && Number.isFinite(tsMs) && tsMs > toMs) return false;
 
       if (!q) return true;
+      const extMatch = (item.name || '').toLowerCase().match(/\.([a-z0-9]{1,8})$/);
       const hay = [
         item.name || '',
+        item.relativePath || '',
+        extMatch ? extMatch[1] : '',
         item.mediaKind || '',
         item.mimeCategory || '',
+        item.mediaKind === 'document' ? 'doc docs pdf document' : '',
         item.captureMonth || '',
         String(item.captureYear || ''),
         item.takenAt ? item.takenAt.slice(0, 10) : '',
@@ -193,7 +225,7 @@ export const SearchPage: React.FC<SearchPageProps> = ({
         <Search size={16} className="c-search__icon" />
         <input
           className="c-input c-search__input"
-          placeholder="Search photos by filename, date (2026-08), year, videos, favorites, camera…"
+          placeholder="Search photos, PDFs, docs, videos, 2026-08, favorites…"
           value={query}
           onChange={(e) => setQuery(e.target.value)}
         />
@@ -218,14 +250,22 @@ export const SearchPage: React.FC<SearchPageProps> = ({
         </div>
 
         <div style={{ display: 'flex', flexWrap: 'wrap', gap: 6, alignItems: 'center' }}>
-          {(['all', 'photo', 'video', 'document'] as const).map((k) => (
+          {(['all', 'photo', 'video', 'document', 'other'] as const).map((k) => (
             <button
               key={k}
               type="button"
               className={`c-chip ${kindFilter === k ? 'is-active' : ''}`}
               onClick={() => setKindFilter(k)}
             >
-              {k === 'all' ? 'All Types' : k === 'photo' ? 'Photos' : k === 'video' ? 'Videos' : 'Documents'}
+              {k === 'all'
+                ? 'All Types'
+                : k === 'photo'
+                ? 'Photos'
+                : k === 'video'
+                ? 'Videos'
+                : k === 'document'
+                ? 'Docs & PDFs'
+                : 'Other Files'}
             </button>
           ))}
           <button

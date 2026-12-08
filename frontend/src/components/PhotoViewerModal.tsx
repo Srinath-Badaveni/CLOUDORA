@@ -4,6 +4,8 @@ import {
   ChevronLeft,
   ChevronRight,
   Download,
+  ExternalLink,
+  FileText,
   FolderPlus,
   Heart,
   Info,
@@ -46,9 +48,30 @@ export const PhotoViewerModal: React.FC<PhotoViewerModalProps> = ({
     return found >= 0 ? found : 0;
   });
   const entry = items[index] || initialEntry;
-  const isVideo = entry.mediaKind === 'video' || entry.mimeCategory === 'video';
+  const lowerName = (entry.name || '').toLowerCase();
+  const extBadge = (lowerName.match(/\.([a-z0-9]{1,8})$/)?.[1] || entry.mimeCategory || 'file').toUpperCase();
+  const isVideo = entry.mediaKind === 'video' || entry.mimeCategory === 'video' || /\.(mp4|mkv|webm|mov|avi|3gp|m4v)$/.test(lowerName);
+  const isPdf = entry.mimeCategory === 'pdf' || lowerName.endsWith('.pdf');
+  const isSpreadsheet = entry.mimeCategory === 'spreadsheet' || /\.(xlsx|xls|ods|csv)$/.test(lowerName);
+  const isAudio = entry.mimeCategory === 'audio' || /\.(mp3|m4a|wav|ogg|flac|aac)$/.test(lowerName);
+  const isText =
+    !isSpreadsheet &&
+    (entry.mimeCategory === 'text' ||
+      /\.(txt|md|json|log|xml|yaml|yml|html|htm|css|js|ts|tsx|jsx|py|kt|java|sql|sh|ini|conf)$/.test(lowerName));
+  const isImage =
+    !isVideo &&
+    !isPdf &&
+    !isSpreadsheet &&
+    !isAudio &&
+    !isText &&
+    (entry.mediaKind === 'photo' ||
+      entry.mimeCategory === 'image' ||
+      /\.(jpe?g|png|webp|gif|heic|heif|avif|bmp|svg)$/.test(lowerName));
 
   const [mediaUrl, setMediaUrl] = useState<string | null>(null);
+  const [textContent, setTextContent] = useState<string | null>(null);
+  const [sheets, setSheets] = useState<Array<{ name: string; rows: string[][] }>>([]);
+  const [activeSheetIdx, setActiveSheetIdx] = useState(0);
   const [thumbFallbackUrl, setThumbFallbackUrl] = useState<string | null>(null);
   const [isPartialPreview, setIsPartialPreview] = useState(false);
   const [loading, setLoading] = useState(true);
@@ -103,6 +126,9 @@ export const PhotoViewerModal: React.FC<PhotoViewerModalProps> = ({
       setLoading(true);
       setError(null);
       setIsPartialPreview(false);
+      setTextContent(null);
+      setSheets([]);
+      setActiveSheetIdx(0);
 
       const memThumb = getPeekedMemoryThumb(thumbCacheKey(target));
       setThumbFallbackUrl(memThumb || target.blurDataUrl || null);
@@ -114,6 +140,33 @@ export const PhotoViewerModal: React.FC<PhotoViewerModalProps> = ({
 
       try {
         const res = await decryptEntryForViewer(target, vault.vrk, vault, { quality });
+        const tLower = (target.name || '').toLowerCase();
+        const tSheet = target.mimeCategory === 'spreadsheet' || /\.(xlsx|xls|ods|csv)$/.test(tLower);
+        const tText =
+          !tSheet &&
+          (target.mimeCategory === 'text' ||
+            /\.(txt|md|json|log|xml|yaml|yml|html|htm|css|js|ts|tsx|jsx|py|kt|java|sql|sh|ini|conf)$/.test(tLower));
+        if (tSheet) {
+          try {
+            const XLSX = await import('xlsx');
+            const ab = await res.blob.arrayBuffer();
+            const wb = XLSX.read(ab, { type: 'array' });
+            const parsed = wb.SheetNames.map((name) => {
+              const ws = wb.Sheets[name];
+              const rows = XLSX.utils.sheet_to_json(ws, { header: 1, raw: false }) as unknown[][];
+              return {
+                name,
+                rows: rows.slice(0, 400).map((r) => (Array.isArray(r) ? r.map((c) => String(c ?? '')) : [])),
+              };
+            });
+            setSheets(parsed);
+          } catch {
+            setTextContent(await res.blob.text().catch(() => ''));
+          }
+        } else if (tText) {
+          const txt = await res.blob.text();
+          setTextContent(txt.length > 300_000 ? `${txt.slice(0, 300_000)}\n\n…(truncated preview; download file for full contents)` : txt);
+        }
         const url = URL.createObjectURL(res.blob);
         setMediaUrl((prev) => {
           if (prev) URL.revokeObjectURL(prev);
@@ -263,7 +316,7 @@ export const PhotoViewerModal: React.FC<PhotoViewerModalProps> = ({
           </div>
 
           <div style={{ display: 'flex', alignItems: 'center', gap: 6, flexWrap: 'wrap' }}>
-            {!isVideo && (
+            {isImage && (
               <>
                 <button type="button" aria-label="Zoom out" onClick={() => { setScale((s) => Math.max(1, s - 0.5)); if (scale <= 1.5) setOffset({ x: 0, y: 0 }); }} style={iconBtnOverlay}>
                   <ZoomOut size={18} />
@@ -323,10 +376,10 @@ export const PhotoViewerModal: React.FC<PhotoViewerModalProps> = ({
           paddingRight: infoOpen ? 320 : 0,
         }}
         onClick={() => {
-          if (!isVideo && scale === 1) setChromeVisible((c) => !c);
+          if (isImage && scale === 1) setChromeVisible((c) => !c);
         }}
         onDoubleClick={() => {
-          if (isVideo) return;
+          if (!isImage) return;
           if (scale > 1) {
             setScale(1);
             setOffset({ x: 0, y: 0 });
@@ -335,13 +388,13 @@ export const PhotoViewerModal: React.FC<PhotoViewerModalProps> = ({
           }
         }}
         onWheel={(e) => {
-          if (isVideo) return;
+          if (!isImage) return;
           const next = Math.max(1, Math.min(4, scale + (e.deltaY < 0 ? 0.25 : -0.25)));
           setScale(next);
           if (next === 1) setOffset({ x: 0, y: 0 });
         }}
         onPointerDown={(e) => {
-          if (isVideo || scale <= 1) return;
+          if (!isImage || scale <= 1) return;
           dragStartRef.current = { x: e.clientX, y: e.clientY, origX: offset.x, origY: offset.y };
         }}
         onPointerMove={(e) => {
@@ -455,7 +508,7 @@ export const PhotoViewerModal: React.FC<PhotoViewerModalProps> = ({
           </div>
         )}
 
-        {!error && mediaUrl && !isVideo && (
+        {!error && mediaUrl && isImage && (
           <img
             src={mediaUrl}
             alt={entry.name}
@@ -469,6 +522,188 @@ export const PhotoViewerModal: React.FC<PhotoViewerModalProps> = ({
               cursor: scale > 1 ? 'grab' : 'default',
             }}
           />
+        )}
+
+        {!error && mediaUrl && isPdf && (
+          <div
+            style={{
+              width: '100%',
+              height: '100%',
+              padding: '72px 16px 20px',
+              display: 'flex',
+              flexDirection: 'column',
+              alignItems: 'center',
+              gap: 10,
+            }}
+            onClick={(e) => e.stopPropagation()}
+          >
+            <iframe
+              src={mediaUrl}
+              title={entry.name || 'PDF Preview'}
+              style={{
+                width: '100%',
+                maxWidth: 1040,
+                flex: 1,
+                minHeight: 0,
+                border: 'none',
+                borderRadius: 10,
+                background: '#FFFFFF',
+              }}
+            />
+          </div>
+        )}
+
+        {!error && mediaUrl && isAudio && (
+          <div
+            style={{
+              maxWidth: 440,
+              width: '90%',
+              padding: 24,
+              borderRadius: 16,
+              background: '#151518',
+              border: '1px solid rgba(255,255,255,0.14)',
+              textAlign: 'center',
+              display: 'flex',
+              flexDirection: 'column',
+              gap: 14,
+            }}
+            onClick={(e) => e.stopPropagation()}
+          >
+            <div style={{ fontWeight: 600, fontSize: 15, wordBreak: 'break-word' }}>{entry.name}</div>
+            <audio key={mediaUrl} src={mediaUrl} controls autoPlay style={{ width: '100%' }} />
+          </div>
+        )}
+
+        {!error && mediaUrl && isSpreadsheet && sheets.length > 0 && (
+          <div
+            style={{
+              width: '100%',
+              maxWidth: 1080,
+              height: '100%',
+              padding: '72px 16px 20px',
+              display: 'flex',
+              flexDirection: 'column',
+              gap: 10,
+            }}
+            onClick={(e) => e.stopPropagation()}
+          >
+            <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 8, flexWrap: 'wrap' }}>
+              <div className="c-scroll-row" style={{ gap: 6 }}>
+                {sheets.map((s, idx) => (
+                  <button
+                    key={s.name}
+                    type="button"
+                    className={`c-chip ${activeSheetIdx === idx ? 'is-active' : ''}`}
+                    onClick={() => setActiveSheetIdx(idx)}
+                  >
+                    {s.name}
+                  </button>
+                ))}
+              </div>
+              <span style={{ fontSize: 12, color: '#A1A1AA' }}>
+                {sheets[activeSheetIdx]?.rows.length || 0} rows
+              </span>
+            </div>
+            <div style={{ flex: 1, minHeight: 0, overflow: 'auto', borderRadius: 10, background: '#111114', border: '1px solid rgba(255,255,255,0.12)' }}>
+              <table className="c-table">
+                <tbody>
+                  {(sheets[activeSheetIdx]?.rows || []).map((row, rIdx) => (
+                    <tr key={rIdx} style={rIdx === 0 ? { background: 'rgba(255,255,255,0.06)', fontWeight: 600 } : undefined}>
+                      {row.map((cell, cIdx) => (
+                        <td key={cIdx} style={{ whiteSpace: 'nowrap', maxWidth: 280, overflow: 'hidden', textOverflow: 'ellipsis' }}>
+                          {cell}
+                        </td>
+                      ))}
+                    </tr>
+                  ))}
+                </tbody>
+              </table>
+            </div>
+          </div>
+        )}
+
+        {!error && mediaUrl && textContent !== null && (
+          <div
+            style={{
+              width: '100%',
+              maxWidth: 960,
+              height: '100%',
+              padding: '72px 16px 20px',
+              display: 'flex',
+            }}
+            onClick={(e) => e.stopPropagation()}
+          >
+            <pre
+              style={{
+                flex: 1,
+                minHeight: 0,
+                background: '#111114',
+                color: '#FAFAFA',
+                padding: 18,
+                borderRadius: 12,
+                border: '1px solid rgba(255,255,255,0.14)',
+                overflow: 'auto',
+                fontSize: '0.85rem',
+                margin: 0,
+                whiteSpace: 'pre-wrap',
+                wordBreak: 'break-word',
+              }}
+            >
+              {textContent}
+            </pre>
+          </div>
+        )}
+
+        {!error && mediaUrl && !isImage && !isVideo && !isPdf && !isAudio && !(isSpreadsheet && sheets.length > 0) && textContent === null && (
+          <div
+            style={{
+              maxWidth: 440,
+              width: '90%',
+              padding: 24,
+              borderRadius: 16,
+              background: '#151518',
+              border: '1px solid rgba(255,255,255,0.14)',
+              textAlign: 'center',
+              display: 'flex',
+              flexDirection: 'column',
+              alignItems: 'center',
+              gap: 12,
+            }}
+            onClick={(e) => e.stopPropagation()}
+          >
+            <div
+              style={{
+                width: 56,
+                height: 56,
+                borderRadius: 14,
+                background: 'rgba(255,255,255,0.08)',
+                display: 'flex',
+                alignItems: 'center',
+                justifyContent: 'center',
+              }}
+            >
+              <FileText size={28} />
+            </div>
+            <div style={{ fontWeight: 600, fontSize: 16, wordBreak: 'break-word' }}>{entry.name || 'Encrypted File'}</div>
+            <div style={{ fontSize: 13, color: '#A1A1AA' }}>
+              {extBadge} · {formatBytes(entry.plainSize || entry.size || 0)}
+            </div>
+            <div style={{ display: 'flex', gap: 10, flexWrap: 'wrap', justifyContent: 'center', marginTop: 4 }}>
+              <a
+                href={mediaUrl}
+                target="_blank"
+                rel="noopener noreferrer"
+                className="c-btn c-btn--secondary"
+              >
+                <ExternalLink size={15} />
+                Open in Browser
+              </a>
+              <button type="button" className="c-btn c-btn--primary" onClick={handleDownloadOriginal}>
+                <Download size={15} />
+                Download File
+              </button>
+            </div>
+          </div>
         )}
 
         {hasPrev && chromeVisible && (

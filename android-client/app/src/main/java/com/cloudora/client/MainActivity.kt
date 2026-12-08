@@ -659,6 +659,8 @@ class MainActivity : ComponentActivity() {
                         previewLoading = false
                         return
                     }
+                    val effDevId = item.deviceId.ifBlank { cloudState.activeDeviceId }
+                    val effVolKey = item.volumeKey.ifBlank { cloudState.activeVolume }
                     val isImg = item.mimeCategory == "image" || ext in setOf("png", "jpg", "jpeg", "gif", "webp", "bmp", "heic", "heif", "avif")
                     val isTxt = item.mimeCategory == "text" || ext in setOf(
                         "txt", "md", "csv", "json", "log", "xml", "yaml", "yml",
@@ -670,7 +672,7 @@ class MainActivity : ComponentActivity() {
                         if (isImg) {
                             val cached = com.cloudora.client.crypto.MediaCacheManager.getCachedFile(
                                 cacheDir,
-                                cloudState.activeDeviceId,
+                                effDevId,
                                 item,
                             )
                             if (cached != null) {
@@ -688,8 +690,8 @@ class MainActivity : ComponentActivity() {
                             val res = CloudApiClient.fetchPreviewBytes(
                                 serverUrl,
                                 ck,
-                                cloudState.activeDeviceId,
-                                item.volumeKey.ifBlank { cloudState.activeVolume },
+                                effDevId,
+                                effVolKey,
                                 item.relativePath,
                                 entryId = item.entryId,
                                 encryptionVersion = item.encryptionVersion,
@@ -698,7 +700,7 @@ class MainActivity : ComponentActivity() {
                                 res.onSuccess { fetched ->
                                     com.cloudora.client.crypto.MediaCacheManager.putBytes(
                                         cacheDir,
-                                        cloudState.activeDeviceId,
+                                        effDevId,
                                         item,
                                         fetched,
                                     )
@@ -716,8 +718,8 @@ class MainActivity : ComponentActivity() {
                                 this@MainActivity,
                                 serverUrl,
                                 ck,
-                                cloudState.activeDeviceId,
-                                item.volumeKey,
+                                effDevId,
+                                effVolKey,
                                 item.relativePath,
                                 Uri.fromFile(dest),
                                 entryId = item.entryId,
@@ -854,7 +856,25 @@ class MainActivity : ComponentActivity() {
                                 deviceId = cloudState.activeDeviceId,
                                 externalQuery = islandSearchQuery,
                                 onExternalQueryChange = { islandSearchQuery = it },
-                                onOpenViewer = { entry, list -> mediaViewerState = entry to list },
+                                onOpenViewer = { entry, list ->
+                                    val ext = entry.name.substringAfterLast('.', "").lowercase()
+                                    val mc = entry.mimeCategory.lowercase()
+                                    val isVisualMedia = mc in setOf("image", "photo", "video") ||
+                                        entry.mediaKind in setOf("photo", "video") ||
+                                        ext in setOf("png", "jpg", "jpeg", "gif", "webp", "bmp", "heic", "heif", "avif", "mp4", "mkv", "webm", "mov", "avi", "3gp", "m4v")
+                                    if (isVisualMedia) {
+                                        val mediaOnly = list.filter { it2 ->
+                                            val e2 = it2.name.substringAfterLast('.', "").lowercase()
+                                            val m2 = it2.mimeCategory.lowercase()
+                                            m2 in setOf("image", "photo", "video") ||
+                                                it2.mediaKind in setOf("photo", "video") ||
+                                                e2 in setOf("png", "jpg", "jpeg", "gif", "webp", "bmp", "heic", "heif", "avif", "mp4", "mkv", "webm", "mov", "avi", "3gp", "m4v")
+                                        }.ifEmpty { listOf(entry) }
+                                        mediaViewerState = entry to mediaOnly
+                                    } else {
+                                        openPreviewItem(entry)
+                                    }
+                                },
                             )
                             4 -> Column(modifier = Modifier.fillMaxSize()) {
                                 if (libraryRoute != LibraryRoute.Hub) {

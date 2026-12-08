@@ -63,7 +63,7 @@ fun SearchScreen(
         localQuery = next
         onExternalQueryChange?.invoke(next)
     }
-    var kindFilter by remember { mutableStateOf("all") } // all | photo | video | document
+    var kindFilter by remember { mutableStateOf("all") } // all | photo | video | document | other
     var favOnly by remember { mutableStateOf(false) }
     var screenshotOnly by remember { mutableStateOf(false) }
     var selectedAlbumId by remember { mutableStateOf("") }
@@ -78,7 +78,17 @@ fun SearchScreen(
         if (cookie.isNotBlank()) {
             loading = true
             withContext(Dispatchers.IO) {
-                PhotosApi.getTimeline(serverUrl, cookie, limit = 200, kind = "all").onSuccess { allItems = it.items }
+                val merged = LinkedHashMap<String, RemoteEntryDto>()
+                PhotosApi.getTimeline(serverUrl, cookie, limit = 500, kind = "all").onSuccess { p ->
+                    p.items.forEach { merged.putIfAbsent("${it.deviceId}:${it.volumeKey}:${it.entryId}", it) }
+                }
+                PhotosApi.getTimeline(serverUrl, cookie, limit = 200, kind = "document").onSuccess { p ->
+                    p.items.forEach { merged.putIfAbsent("${it.deviceId}:${it.volumeKey}:${it.entryId}", it) }
+                }
+                PhotosApi.getTimeline(serverUrl, cookie, limit = 200, kind = "other").onSuccess { p ->
+                    p.items.forEach { merged.putIfAbsent("${it.deviceId}:${it.volumeKey}:${it.entryId}", it) }
+                }
+                allItems = merged.values.toList()
                 PhotosApi.getCollections(serverUrl, cookie).onSuccess { albums = it.albums }
                 PhotosApi.getTimelineMonths(serverUrl, cookie).onSuccess { months = it }
             }
@@ -98,7 +108,17 @@ fun SearchScreen(
     val filtered = remember(allItems, query, kindFilter, favOnly, screenshotOnly, albumItemsSet) {
         val q = query.trim().lowercase(Locale.US)
         allItems.filter { item ->
-            if (kindFilter != "all" && item.mediaKind != kindFilter) return@filter false
+            val ext = item.name.substringAfterLast('.', "").lowercase(Locale.US)
+            val mc = item.mimeCategory.lowercase(Locale.US)
+            val effectiveKind = when {
+                mc == "image" || mc == "photo" || ext in setOf("png", "jpg", "jpeg", "gif", "webp", "bmp", "heic", "heif", "avif", "svg") -> "photo"
+                mc == "video" || ext in setOf("mp4", "mkv", "webm", "mov", "avi", "3gp", "m4v") -> "video"
+                mc in setOf("pdf", "text", "document", "spreadsheet") || ext in setOf(
+                    "pdf", "doc", "docx", "odt", "rtf", "txt", "md", "csv", "xlsx", "xls", "ods", "ppt", "pptx", "odp", "json", "xml", "log", "yaml", "yml", "html", "htm", "ini", "conf"
+                ) -> "document"
+                else -> item.mediaKind.ifBlank { "other" }
+            }
+            if (kindFilter != "all" && effectiveKind != kindFilter) return@filter false
             if (favOnly && !item.isFavorite) return@filter false
             if (screenshotOnly && !item.isScreenshot) return@filter false
             val aSet = albumItemsSet
@@ -106,8 +126,10 @@ fun SearchScreen(
             if (q.isBlank()) return@filter true
             val hay = listOf(
                 item.name,
-                item.mediaKind,
+                ext,
+                effectiveKind,
                 item.mimeCategory,
+                if (effectiveKind == "document") "doc docs pdf document" else "",
                 item.takenAt.take(10),
                 if (item.isFavorite) "favorite favorites" else "",
                 if (item.isScreenshot) "screenshot screenshots" else "",
@@ -202,7 +224,7 @@ fun SearchScreen(
                 SearchField(
                     value = query,
                     onValueChange = { setQuery(it) },
-                    placeholder = "Filename, 2026-08, videos, favorites…",
+                    placeholder = "Filename, PDF, docs, 2026-08, videos…",
                     modifier = Modifier.padding(horizontal = CloudoraSpacing.md),
                 )
             }
@@ -215,7 +237,8 @@ fun SearchScreen(
                 item { CloudoraChip("All", selected = kindFilter == "all", onClick = { kindFilter = "all" }) }
                 item { CloudoraChip("Photos", selected = kindFilter == "photo", onClick = { kindFilter = "photo" }) }
                 item { CloudoraChip("Videos", selected = kindFilter == "video", onClick = { kindFilter = "video" }) }
-                item { CloudoraChip("Documents", selected = kindFilter == "document", onClick = { kindFilter = "document" }) }
+                item { CloudoraChip("Docs & PDFs", selected = kindFilter == "document", onClick = { kindFilter = "document" }) }
+                item { CloudoraChip("Other", selected = kindFilter == "other", onClick = { kindFilter = "other" }) }
                 item { CloudoraChip("Favorites", selected = favOnly, onClick = { favOnly = !favOnly }) }
                 item { CloudoraChip("Screenshots", selected = screenshotOnly, onClick = { screenshotOnly = !screenshotOnly }) }
                 items(albums.take(6), key = { it.id }) { a ->

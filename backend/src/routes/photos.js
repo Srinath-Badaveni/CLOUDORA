@@ -84,7 +84,7 @@ router.get('/timeline', requireAuth, async (req, res) => {
       dedup = 'true',
     } = req.query;
 
-    const limitNum = Math.min(200, Math.max(1, Number(limit) || 60));
+    const limitNum = Math.min(500, Math.max(1, Number(limit) || 60));
     const includeUnclassified = String(req.query.includeUnclassified || '') === '1' || String(req.query.includeUnclassified || '') === 'true';
     const parsedCursor = decodeCursor(cursor);
     const cacheCol = await col('file_metadata_cache');
@@ -119,6 +119,9 @@ router.get('/timeline', requireAuth, async (req, res) => {
           return true;
         }
         if (k === 'media') return d.media_kind === 'photo' || d.media_kind === 'video';
+        if (k === 'document') {
+          return d.media_kind === 'document' || ['pdf', 'document', 'text', 'spreadsheet'].includes(String(d.mime_category || '').toLowerCase());
+        }
         return d.media_kind === k;
       });
     }

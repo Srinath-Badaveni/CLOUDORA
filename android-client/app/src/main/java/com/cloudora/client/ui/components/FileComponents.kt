@@ -1,7 +1,10 @@
 package com.cloudora.client.ui.components
 
+import android.graphics.BitmapFactory
+import android.util.Base64
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.ExperimentalFoundationApi
+import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.combinedClickable
@@ -22,6 +25,7 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.asImageBitmap
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.font.FontWeight
@@ -38,6 +42,7 @@ import com.cloudora.client.ui.theme.CloudoraSpacing
 import com.cloudora.client.ui.theme.CloudoraTheme
 import com.cloudora.client.ui.theme.PillShape
 import com.cloudora.client.ui.theme.TabularStyle
+import java.net.URLEncoder
 
 @Immutable
 data class FileActionCallbacks(
@@ -309,6 +314,92 @@ fun FileListRow(
                     Icon(Icons.Rounded.MoreHoriz, contentDescription = "Actions for ${item.name}", tint = palette.muted)
                 }
             }
+        }
+    }
+}
+
+/**
+ * Shared monochrome gallery thumbnail with blur placeholder + automatic 404 fallback
+ * to E2EE full preview stream (matching FileGridCard behavior) so all tabs render thumbnails.
+ */
+@Composable
+fun CloudoraMediaThumbnail(
+    item: RemoteEntryDto,
+    serverUrl: String,
+    defaultDeviceId: String,
+    imageLoader: ImageLoader,
+    modifier: Modifier = Modifier,
+) {
+    val palette = CloudoraTheme.palette
+    val context = LocalContext.current
+    val base = serverUrl.trim().trimEnd('/')
+    val dev = item.deviceId.ifBlank { defaultDeviceId }
+    val isVideo = item.mediaKind == "video" || item.isVideoFile()
+    val isImage = !isVideo && (item.mediaKind == "photo" || item.isImageFile())
+    val canFallback = isImage && (item.size <= 0L || item.size <= 14L * 1024L * 1024L)
+
+    val thumbUrl = remember(base, dev, item.volumeKey, item.entryId) {
+        if (base.isBlank() || dev.isBlank() || item.entryId.isBlank()) null
+        else "$base/api/files/thumbnail?deviceId=${URLEncoder.encode(dev, "UTF-8")}&volumeKey=${URLEncoder.encode(item.volumeKey.ifBlank { "internal" }, "UTF-8")}&entryId=${URLEncoder.encode(item.entryId, "UTF-8")}"
+    }
+    val previewUrl = remember(base, dev, item.volumeKey, item.entryId, item.relativePath, item.encryptionVersion) {
+        if (base.isBlank() || dev.isBlank() || item.entryId.isBlank()) null
+        else if (item.encryptionVersion in setOf("e2ee-v1", "e2ee-v2", "e2ee-v3")) {
+            "$base/api/transfers/download?deviceId=${URLEncoder.encode(dev, "UTF-8")}&volumeKey=${URLEncoder.encode(item.volumeKey.ifBlank { "internal" }, "UTF-8")}&fileId=${URLEncoder.encode(item.entryId, "UTF-8")}"
+        } else {
+            "$base/api/transfers/download?deviceId=${URLEncoder.encode(dev, "UTF-8")}&volumeKey=${URLEncoder.encode(item.volumeKey.ifBlank { "internal" }, "UTF-8")}&path=${URLEncoder.encode(item.relativePath, "UTF-8")}&preview=1"
+        }
+    }
+
+    var usePreviewFallback by remember(thumbUrl) { mutableStateOf(false) }
+    val activeUrl = if (usePreviewFallback && canFallback && !previewUrl.isNullOrBlank()) previewUrl else thumbUrl
+
+    val blurBmp = remember(item.blurDataUrl) {
+        val b64 = item.blurDataUrl.substringAfter("base64,", "")
+        if (b64.isBlank()) null else runCatching {
+            val bytes = Base64.decode(b64, Base64.DEFAULT)
+            BitmapFactory.decodeByteArray(bytes, 0, bytes.size)?.asImageBitmap()
+        }.getOrNull()
+    }
+
+    Box(modifier = modifier.background(palette.surface2), contentAlignment = Alignment.Center) {
+        if (blurBmp != null) {
+            Image(
+                bitmap = blurBmp,
+                contentDescription = null,
+                contentScale = ContentScale.Crop,
+                modifier = Modifier.fillMaxSize(),
+            )
+        }
+        if (activeUrl != null) {
+            SubcomposeAsyncImage(
+                model = ImageRequest.Builder(context)
+                    .data(activeUrl)
+                    .size(Size(360, 360))
+                    .crossfade(150)
+                    .build(),
+                imageLoader = imageLoader,
+                contentDescription = item.name,
+                contentScale = ContentScale.Crop,
+                modifier = Modifier.fillMaxSize(),
+                error = {
+                    if (!usePreviewFallback && canFallback && !previewUrl.isNullOrBlank()) {
+                        LaunchedEffect(thumbUrl) { usePreviewFallback = true }
+                    } else {
+                        Icon(
+                            if (isVideo) Icons.Rounded.Videocam else Icons.Rounded.Image,
+                            contentDescription = null,
+                            tint = palette.muted,
+                        )
+                    }
+                },
+            )
+        } else {
+            Icon(
+                if (isVideo) Icons.Rounded.Videocam else Icons.Rounded.Image,
+                contentDescription = null,
+                tint = palette.muted,
+            )
         }
     }
 }

@@ -107,7 +107,7 @@ export const PhotoViewerModal: React.FC<PhotoViewerModalProps> = ({
       const memThumb = getPeekedMemoryThumb(thumbCacheKey(target));
       setThumbFallbackUrl(memThumb || target.blurDataUrl || null);
       if (!memThumb && vault.vrk) {
-        void loadDecryptedThumbnail(target, vault.vrk).then((u) => {
+        void loadDecryptedThumbnail(target, vault.vrk, undefined, vault).then((u) => {
           if (u) setThumbFallbackUrl(u);
         });
       }

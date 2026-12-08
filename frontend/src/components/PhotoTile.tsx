@@ -1,5 +1,6 @@
 import React, { useEffect, useRef, useState } from 'react';
 import { Check, Cloud, Film, Heart, Image as ImageIcon, Play, Smartphone } from 'lucide-react';
+import { useVault } from '../crypto/vaultContext';
 import { FileEntry } from '../types';
 import { getPeekedMemoryThumb, loadDecryptedThumbnail, thumbCacheKey } from '../utils/thumbLoader';
 
@@ -35,6 +36,7 @@ export const PhotoTile: React.FC<PhotoTileProps> = React.memo(
     onToggleSelect,
     onToggleFavorite,
   }) => {
+    const vaultCtx = useVault();
     const key = thumbCacheKey(entry);
     const [thumbUrl, setThumbUrl] = useState<string | null>(() => getPeekedMemoryThumb(key));
     const [failed, setFailed] = useState(false);
@@ -78,7 +80,7 @@ export const PhotoTile: React.FC<PhotoTileProps> = React.memo(
     useEffect(() => {
       if (!visible || thumbUrl || !vrk || !entry.entryId || !entry.deviceId) return;
       const ctrl = new AbortController();
-      loadDecryptedThumbnail(entry, vrk, ctrl.signal).then((url) => {
+      loadDecryptedThumbnail(entry, vrk, ctrl.signal, vaultCtx).then((url) => {
         if (ctrl.signal.aborted) return;
         if (url) {
           setThumbUrl(url);
@@ -89,7 +91,7 @@ export const PhotoTile: React.FC<PhotoTileProps> = React.memo(
       return () => {
         ctrl.abort();
       };
-    }, [visible, thumbUrl, vrk, entry]);
+    }, [visible, thumbUrl, vrk, entry, vaultCtx]);
 
     const aspect =
       preserveAspect && entry.width && entry.height && entry.width > 0 && entry.height > 0

@@ -29,6 +29,7 @@ import com.cloudora.client.RemoteEntryDto
 import com.cloudora.client.ui.components.ButtonVariant
 import com.cloudora.client.ui.components.CloudoraButton
 import com.cloudora.client.ui.components.CloudoraCard
+import com.cloudora.client.ui.components.CloudoraMediaThumbnail
 import com.cloudora.client.ui.components.EmptyState
 import com.cloudora.client.ui.theme.CloudoraSpacing
 import com.cloudora.client.ui.theme.CloudoraTheme
@@ -140,12 +141,10 @@ fun MemoriesScreen(
                 modifier = Modifier.fillMaxSize(),
             ) {
                 items(grp.items, key = { "${it.deviceId}:${it.volumeKey}:${it.entryId}" }) { item ->
-                    val dev = item.deviceId.ifBlank { deviceId }
-                    val u = "${serverUrl.trim().trimEnd('/')}/api/files/thumbnail?deviceId=${URLEncoder.encode(dev, "UTF-8")}&volumeKey=${URLEncoder.encode(item.volumeKey, "UTF-8")}&entryId=${URLEncoder.encode(item.entryId, "UTF-8")}"
                     Box(
                         modifier = Modifier.aspectRatio(1f).background(palette.surface2).clickable { onOpenViewer(item, grp.items) },
                     ) {
-                        AsyncImage(model = u, imageLoader = imageLoader, contentDescription = item.name, contentScale = ContentScale.Crop, modifier = Modifier.fillMaxSize())
+                        CloudoraMediaThumbnail(item = item, serverUrl = serverUrl, defaultDeviceId = deviceId, imageLoader = imageLoader, modifier = Modifier.fillMaxSize())
                     }
                 }
             }
@@ -250,9 +249,7 @@ fun MemoriesScreen(
                             ) {
                                 Box(modifier = Modifier.fillMaxWidth().aspectRatio(1.25f).background(palette.surface2)) {
                                     m.coverItem?.let { cov ->
-                                        val dev = cov.deviceId.ifBlank { deviceId }
-                                        val u = "${serverUrl.trim().trimEnd('/')}/api/files/thumbnail?deviceId=${URLEncoder.encode(dev, "UTF-8")}&volumeKey=${URLEncoder.encode(cov.volumeKey, "UTF-8")}&entryId=${URLEncoder.encode(cov.entryId, "UTF-8")}"
-                                        AsyncImage(model = u, imageLoader = imageLoader, contentDescription = m.title, contentScale = ContentScale.Crop, modifier = Modifier.fillMaxSize())
+                                        CloudoraMediaThumbnail(item = cov, serverUrl = serverUrl, defaultDeviceId = deviceId, imageLoader = imageLoader, modifier = Modifier.fillMaxSize())
                                     }
                                 }
                                 Column(modifier = Modifier.padding(10.dp)) {
@@ -303,9 +300,7 @@ fun MemoriesScreen(
                     Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(12.dp)) {
                         Box(modifier = Modifier.size(64.dp).background(palette.surface2)) {
                             m.coverItem?.let { cov ->
-                                val dev = cov.deviceId.ifBlank { deviceId }
-                                val u = "${serverUrl.trim().trimEnd('/')}/api/files/thumbnail?deviceId=${URLEncoder.encode(dev, "UTF-8")}&volumeKey=${URLEncoder.encode(cov.volumeKey, "UTF-8")}&entryId=${URLEncoder.encode(cov.entryId, "UTF-8")}"
-                                AsyncImage(model = u, imageLoader = imageLoader, contentDescription = m.title, contentScale = ContentScale.Crop, modifier = Modifier.fillMaxSize())
+                                CloudoraMediaThumbnail(item = cov, serverUrl = serverUrl, defaultDeviceId = deviceId, imageLoader = imageLoader, modifier = Modifier.fillMaxSize())
                             }
                         }
                         Column(modifier = Modifier.weight(1f)) {
@@ -324,10 +319,8 @@ fun MemoriesScreen(
                 item {
                     LazyRow(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
                         items(data!!.recentHighlights, key = { "rec:${it.entryId}" }) { item ->
-                            val dev = item.deviceId.ifBlank { deviceId }
-                            val u = "${serverUrl.trim().trimEnd('/')}/api/files/thumbnail?deviceId=${URLEncoder.encode(dev, "UTF-8")}&volumeKey=${URLEncoder.encode(item.volumeKey, "UTF-8")}&entryId=${URLEncoder.encode(item.entryId, "UTF-8")}"
                             Box(modifier = Modifier.size(110.dp).background(palette.surface2).clickable { onOpenViewer(item, data!!.recentHighlights) }) {
-                                AsyncImage(model = u, imageLoader = imageLoader, contentDescription = item.name, contentScale = ContentScale.Crop, modifier = Modifier.fillMaxSize())
+                                CloudoraMediaThumbnail(item = item, serverUrl = serverUrl, defaultDeviceId = deviceId, imageLoader = imageLoader, modifier = Modifier.fillMaxSize())
                             }
                         }
                     }

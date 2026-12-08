@@ -45,6 +45,7 @@ import com.cloudora.client.TimelineMonthBucketDto
 import com.cloudora.client.ui.components.ButtonVariant
 import com.cloudora.client.ui.components.CloudoraButton
 import com.cloudora.client.ui.components.CloudoraChip
+import com.cloudora.client.ui.components.CloudoraMediaThumbnail
 import com.cloudora.client.ui.components.EmptyState
 import com.cloudora.client.ui.components.StatusPill
 import com.cloudora.client.ui.components.StatusTone
@@ -442,18 +443,6 @@ fun PhotosTimelineScreen(
                                 val entry = row.entry
                                 val isSel = entry.entryId in selectedIds
                                 val isVid = entry.mediaKind == "video" || entry.mimeCategory == "video"
-                                val devForEntry = entry.deviceId.ifBlank { deviceId }
-                                val thumbUrl = remember(entry.entryId, entry.volumeKey, devForEntry, serverUrl) {
-                                    if (entry.entryId.isBlank() || devForEntry.isBlank()) null
-                                    else "${serverUrl.trim().trimEnd('/')}/api/files/thumbnail?deviceId=${URLEncoder.encode(devForEntry, "UTF-8")}&volumeKey=${URLEncoder.encode(entry.volumeKey, "UTF-8")}&entryId=${URLEncoder.encode(entry.entryId, "UTF-8")}"
-                                }
-                                val blurBmp = remember(entry.blurDataUrl) {
-                                    val b64 = entry.blurDataUrl.substringAfter("base64,", "")
-                                    if (b64.isBlank()) null else runCatching {
-                                        val bytes = Base64.decode(b64, Base64.DEFAULT)
-                                        BitmapFactory.decodeByteArray(bytes, 0, bytes.size)?.asImageBitmap()
-                                    }.getOrNull()
-                                }
 
                                 Box(
                                     modifier = Modifier
@@ -473,28 +462,15 @@ fun PhotosTimelineScreen(
                                             },
                                         ),
                                 ) {
-                                    if (blurBmp != null) {
-                                        Image(
-                                            bitmap = blurBmp,
-                                            contentDescription = null,
-                                            contentScale = ContentScale.Crop,
-                                            modifier = Modifier.fillMaxSize(),
-                                        )
-                                    }
-                                    if (thumbUrl != null) {
-                                        AsyncImage(
-                                            model = ImageRequest.Builder(context)
-                                                .data(thumbUrl)
-                                                .crossfade(true)
-                                                .build(),
-                                            imageLoader = imageLoader,
-                                            contentDescription = entry.name,
-                                            contentScale = ContentScale.Crop,
-                                            modifier = Modifier
-                                                .fillMaxSize()
-                                                .then(if (isSel) Modifier.padding(6.dp).clip(RoundedCornerShape(6.dp)) else Modifier),
-                                        )
-                                    }
+                                    CloudoraMediaThumbnail(
+                                        item = entry,
+                                        serverUrl = serverUrl,
+                                        defaultDeviceId = deviceId,
+                                        imageLoader = imageLoader,
+                                        modifier = Modifier
+                                            .fillMaxSize()
+                                            .then(if (isSel) Modifier.padding(6.dp).clip(RoundedCornerShape(6.dp)) else Modifier),
+                                    )
                                     if (isSel) {
                                         Box(
                                             modifier = Modifier

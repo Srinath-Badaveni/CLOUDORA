@@ -9,14 +9,13 @@ import {
   SECRETSTREAM_ABYTES,
   unwrapFekWithVaultKey,
   unwrapFileKey,
-  V2_CIPHER_CHUNK_SIZE,
   V2_OVERHEAD_BYTES,
   V2_PLAIN_CHUNK_SIZE,
   zeroizeBytes,
 } from '../crypto/e2ee';
 import { FileEntry } from '../types';
 import { downloadFromDriveDirect, triggerOnDemandDrivePull } from './googleDriveClient';
-import { getCachedEncryptedFile, putCachedEncryptedFile } from './localMediaCache';
+import { deleteCachedEncryptedFile, getCachedEncryptedFile, putCachedEncryptedFile } from './localMediaCache';
 import { decodeHeadTailBundle, inferVideoMime } from './videoPreview';
 
 export interface VaultKeyAccess {
@@ -37,48 +36,216 @@ export function inferMediaMime(entry: FileEntry): string {
   return 'image/jpeg';
 }
 
-async function resolveFekForEntry(
-  entry: FileEntry,
+interface KeyEnvelope {
+  wrappedFek?: string;
+  keyVersion?: number;
+  vaultId?: string;
+  keyWrapNonce?: string;
+  vaultKeyVersion?: number;
+  encryptionVersion?: string;
+}
+
+async function tryUnwrapEnvelope(
+  entryId: string,
   vrk: Uint8Array,
   vaultCtx: VaultKeyAccess,
-  override?: {
-    wrappedFek?: string;
-    keyVersion?: number;
-    vaultId?: string;
-    keyWrapNonce?: string;
-    vaultKeyVersion?: number;
-    encryptionVersion?: string;
-  }
-): Promise<Uint8Array> {
-  const wFek = override?.wrappedFek || entry.wrappedFek || '';
-  const encVer = override?.encryptionVersion || entry.encryptionVersion || E2EE_VERSION;
-  const vId = override?.vaultId || entry.vaultId || '';
-  const wNonce = override?.keyWrapNonce || entry.keyWrapNonce || '';
-  const kVer = override?.keyVersion || entry.keyVersion || 1;
-  const vkVer = override?.vaultKeyVersion || entry.vaultKeyVersion || kVer;
+  env: KeyEnvelope
+): Promise<{ fek: Uint8Array; lockedCompartment?: string; lastError?: unknown }> {
+  const wFek = env.wrappedFek || '';
+  if (!wFek) return { fek: new Uint8Array(0), lastError: new Error('Missing wrapped FEK') };
 
-  if (!wFek || !entry.entryId) throw new Error('Missing wrapped key envelope');
+  const encVer = env.encryptionVersion || E2EE_VERSION;
+  const vId = env.vaultId || '';
+  const wNonce = env.keyWrapNonce || '';
+  const kVer = env.keyVersion || 1;
+  const vkVer = env.vaultKeyVersion || kVer;
+  let lastError: unknown = null;
+  let lockedCompartment: string | undefined;
 
   if (vId && wNonce && vaultCtx.userId) {
-    const unlockedKey = vaultCtx.getVaultKeyById(vId, vkVer);
-    if (unlockedKey) {
+    const verCandidates = Array.from(new Set([vkVer, kVer, 1].filter((n) => Number.isFinite(n) && n > 0)));
+    const primaryFmt = encVer || E2EE_VERSION_V3;
+    const altFmt = primaryFmt === E2EE_VERSION_V3 ? E2EE_VERSION_V2 : E2EE_VERSION_V3;
+    let hadAnyKey = false;
+
+    for (const vTry of verCandidates) {
+      const unlockedKey = vaultCtx.getVaultKeyById(vId, vTry) || vaultCtx.getVaultKeyById(vId);
+      if (!unlockedKey) continue;
+      hadAnyKey = true;
       try {
-        return await unwrapFekWithVaultKey({
-          vaultKey: unlockedKey,
-          wrappedFileKey: wFek,
-          keyWrapNonce: wNonce,
-          userId: vaultCtx.userId,
-          vaultId: vId,
-          fileId: entry.entryId,
-          keyVersion: vkVer,
-          encryptionVersion: encVer,
-        });
+        for (const fmtTry of [primaryFmt, altFmt]) {
+          for (const kvTry of verCandidates) {
+            try {
+              const fek = await unwrapFekWithVaultKey({
+                vaultKey: unlockedKey,
+                wrappedFileKey: wFek,
+                keyWrapNonce: wNonce,
+                userId: vaultCtx.userId,
+                vaultId: vId,
+                fileId: entryId,
+                keyVersion: kvTry,
+                encryptionVersion: fmtTry,
+              });
+              return { fek };
+            } catch (err) {
+              lastError = err;
+            }
+          }
+        }
       } finally {
         zeroizeBytes(unlockedKey);
       }
     }
+    if (!hadAnyKey) {
+      lockedCompartment = vId;
+    }
   }
-  return unwrapFileKey(vrk, wFek, entry.entryId, kVer);
+
+  // Fallback to VRK unwrap (v1/v2 or legacy entries)
+  const vrkVerCandidates = Array.from(new Set([kVer, vkVer, 1].filter((n) => Number.isFinite(n) && n > 0)));
+  for (const vTry of vrkVerCandidates) {
+    try {
+      const fek = await unwrapFileKey(vrk, wFek, entryId, vTry);
+      return { fek };
+    } catch (err) {
+      lastError = err;
+    }
+  }
+
+  return { fek: new Uint8Array(0), lockedCompartment, lastError };
+}
+
+export async function resolveFekForEntry(
+  entry: FileEntry,
+  vrk: Uint8Array,
+  vaultCtx: VaultKeyAccess,
+  override?: KeyEnvelope
+): Promise<Uint8Array> {
+  if (!entry.entryId) throw new Error('Missing entry ID');
+
+  const candidates: KeyEnvelope[] = [];
+  if (override?.wrappedFek) {
+    candidates.push({
+      wrappedFek: override.wrappedFek,
+      keyVersion: override.keyVersion || entry.keyVersion || 1,
+      vaultId: override.vaultId || entry.vaultId || '',
+      keyWrapNonce: override.keyWrapNonce || entry.keyWrapNonce || '',
+      vaultKeyVersion: override.vaultKeyVersion || entry.vaultKeyVersion || override.keyVersion || entry.keyVersion || 1,
+      encryptionVersion: override.encryptionVersion || entry.encryptionVersion || E2EE_VERSION,
+    });
+  }
+  if (entry.wrappedFek) {
+    candidates.push({
+      wrappedFek: entry.wrappedFek,
+      keyVersion: entry.keyVersion || 1,
+      vaultId: entry.vaultId || '',
+      keyWrapNonce: entry.keyWrapNonce || '',
+      vaultKeyVersion: entry.vaultKeyVersion || entry.keyVersion || 1,
+      encryptionVersion: entry.encryptionVersion || E2EE_VERSION,
+    });
+  }
+  if (candidates.length === 0) throw new Error('Missing wrapped key envelope');
+
+  let lockedCompartment: string | undefined;
+  let lastError: unknown = null;
+  for (const cand of candidates) {
+    const res = await tryUnwrapEnvelope(entry.entryId, vrk, vaultCtx, cand);
+    if (res.fek.length > 0) return res.fek;
+    if (res.lockedCompartment) lockedCompartment = res.lockedCompartment;
+    if (res.lastError) lastError = res.lastError;
+  }
+
+  if (lockedCompartment) {
+    throw new Error(`Vault compartment '${lockedCompartment}' is locked — unlock with your Long Master Password in Settings.`);
+  }
+  throw (lastError instanceof Error ? lastError : new Error('Key unwrap AEAD authentication failed'));
+}
+
+async function tryDecryptV2Bytes(
+  cipherBytes: Uint8Array,
+  fek: Uint8Array,
+  fileId: string,
+  keyVersions: number[],
+  frameCandidates: number[]
+): Promise<Uint8Array[] | null> {
+  for (const kv of keyVersions) {
+    for (const plainChunk of frameCandidates) {
+      if (plainChunk <= 0) continue;
+      const chunkMax = plainChunk + V2_OVERHEAD_BYTES;
+      try {
+        const parts: Uint8Array[] = [];
+        for (let off = 0, idx = 0; off < cipherBytes.length; off += chunkMax, idx++) {
+          const slice = cipherBytes.subarray(off, Math.min(cipherBytes.length, off + chunkMax));
+          const pt = await decryptV2Chunk(fek, fileId, kv, idx, slice);
+          parts.push(new Uint8Array(pt));
+        }
+        return parts;
+      } catch {
+        // Try next candidate
+      }
+    }
+  }
+  return null;
+}
+
+async function tryDecryptSecretStreamBytes(
+  cipherBytes: Uint8Array,
+  fek: Uint8Array,
+  sHdr: string,
+  fileId: string,
+  keyVersions: number[],
+  frameCandidates: number[]
+): Promise<Uint8Array[] | null> {
+  if (!sHdr) return null;
+  for (const kv of keyVersions) {
+    for (const plainChunk of frameCandidates) {
+      if (plainChunk <= 0) continue;
+      const chunkMax = plainChunk + SECRETSTREAM_ABYTES;
+      try {
+        const stream = await createDecryptStream(fek, sHdr, fileId, kv);
+        const parts: Uint8Array[] = [];
+        for (let off = 0, idx = 0; off < cipherBytes.length; off += chunkMax, idx++) {
+          const slice = cipherBytes.subarray(off, Math.min(cipherBytes.length, off + chunkMax));
+          const { plaintext } = stream.decryptChunk(slice, idx);
+          parts.push(new Uint8Array(plaintext));
+        }
+        return parts;
+      } catch {
+        // Try next candidate
+      }
+    }
+  }
+  return null;
+}
+
+async function decryptCipherPayloadResilient(params: {
+  cipherBytes: Uint8Array;
+  fek: Uint8Array;
+  fileId: string;
+  effEncVer: string;
+  effKeyVer: number;
+  entryKeyVer?: number;
+  streamHeader: string;
+  frameSize: number;
+}): Promise<Uint8Array[]> {
+  const { cipherBytes, fek, fileId, effEncVer, effKeyVer, entryKeyVer, streamHeader, frameSize } = params;
+  const keyVersions = Array.from(new Set([effKeyVer, entryKeyVer || 1, 1].filter((n) => Number.isFinite(n) && n > 0)));
+  const v2Frames = Array.from(new Set([V2_PLAIN_CHUNK_SIZE, frameSize, PLAIN_CHUNK_SIZE].filter((n) => n > 0)));
+  const streamFrames = Array.from(new Set([frameSize, PLAIN_CHUNK_SIZE, V2_PLAIN_CHUNK_SIZE].filter((n) => n > 0)));
+
+  if (effEncVer === E2EE_VERSION_V2) {
+    const v2 = await tryDecryptV2Bytes(cipherBytes, fek, fileId, keyVersions, v2Frames);
+    if (v2) return v2;
+    const ss = await tryDecryptSecretStreamBytes(cipherBytes, fek, streamHeader, fileId, keyVersions, streamFrames);
+    if (ss) return ss;
+  } else {
+    const ss = await tryDecryptSecretStreamBytes(cipherBytes, fek, streamHeader, fileId, keyVersions, streamFrames);
+    if (ss) return ss;
+    // If Agent re-encrypted a plaintext v1/v3 file on the fly via encryptV2FileStream, payload is e2ee-v2 AEAD
+    const v2 = await tryDecryptV2Bytes(cipherBytes, fek, fileId, keyVersions, v2Frames);
+    if (v2) return v2;
+  }
+  throw new Error('Unable to decrypt media payload with active vault keys');
 }
 
 export async function decryptEntryForViewer(
@@ -134,31 +301,44 @@ export async function decryptEntryForViewer(
           headTailUrl?: string;
           headTailAccessToken?: string;
           stageUrl?: string;
+          stageStatus?: string;
           directDeviceUrl?: string;
         };
         if (plan.headTailUrl) {
-          const htHeaders: Record<string, string> = {};
-          if (plan.headTailAccessToken) htHeaders.Authorization = `Bearer ${plan.headTailAccessToken}`;
-          const htResp = await fetch(plan.headTailUrl, { headers: htHeaders });
-          if (htResp.ok) {
-            const htBytes = new Uint8Array(await htResp.arrayBuffer());
+          const htBytes = plan.headTailAccessToken
+            ? await downloadFromDriveDirect(plan.headTailUrl, plan.headTailAccessToken).catch(() => null)
+            : await fetch(plan.headTailUrl).then(async (r) => (r.ok ? new Uint8Array(await r.arrayBuffer()) : null)).catch(() => null);
+          if (htBytes) {
             const decoded = decodeHeadTailBundle(htBytes);
             const partsList = Array.from(decoded.entries()).map(([index, bytes]) => ({ index, bytes }));
-            if (plan.stageUrl) {
-              const stResp = await fetch(plan.stageUrl);
-              if (stResp.ok) {
-                const stMap = decodeHeadTailBundle(new Uint8Array(await stResp.arrayBuffer()));
+            let stageMissing = false;
+            if (plan.stageUrl && (plan.stageStatus === 'staging' || plan.stageStatus === 'ready')) {
+              let stBytes: Uint8Array | null = null;
+              const maxAttempts = plan.stageStatus === 'staging' ? 30 : 2;
+              for (let attempt = 0; attempt < maxAttempts; attempt += 1) {
+                const stResp = await fetch(plan.stageUrl).catch(() => null);
+                if (stResp?.ok) {
+                  stBytes = new Uint8Array(await stResp.arrayBuffer());
+                  break;
+                }
+                if (stResp && stResp.status !== 404 && stResp.status !== 403) break;
+                if (attempt + 1 < maxAttempts) await new Promise((r) => setTimeout(r, 1500));
+              }
+              if (stBytes) {
+                const stMap = decodeHeadTailBundle(stBytes);
                 for (const [index, bytes] of stMap.entries()) partsList.push({ index, bytes });
+              } else {
+                stageMissing = true;
               }
             } else if (plan.directDeviceUrl) {
-              const dvResp = await fetch(plan.directDeviceUrl, { credentials: 'include' });
-              if (dvResp.ok) {
+              const dvResp = await fetch(plan.directDeviceUrl, { credentials: 'include' }).catch(() => null);
+              if (dvResp?.ok) {
                 const dvMap = decodeHeadTailBundle(new Uint8Array(await dvResp.arrayBuffer()));
                 for (const [index, bytes] of dvMap.entries()) partsList.push({ index, bytes });
               }
             }
             partsList.sort((a, b) => a.index - b.index);
-            if (partsList.length > 0 && (plan.isPreview || plan.mode === 'preview_only' || !plan.stageUrl)) {
+            if (partsList.length > 0 && (!stageMissing || plan.isPreview || plan.mode === 'preview_only' || !plan.stageUrl)) {
               const keyVer = plan.keyVersion || entry.keyVersion || 1;
               const fek = await resolveFekForEntry(entry, vrk, vaultCtx, plan);
               const fekId = plan.isPreview ? `prev_${entry.entryId}` : entry.entryId;
@@ -181,19 +361,19 @@ export async function decryptEntryForViewer(
     }
   }
 
-  // Ciphertext blob cache in IndexedDB (never plaintext!)
   const cacheKey = `${deviceId}:${volumeKey}:${entry.entryId}:${entry.integrityHash || entry.modifiedAt || ''}`;
-  let cipherBytes = await getCachedEncryptedFile(cacheKey);
-  let hdrEncVer = '';
-  let hdrWrappedFek = '';
-  let hdrKeyVer = 0;
-  let hdrVaultId = '';
-  let hdrWrapNonce = '';
-  let hdrVaultKeyVer = 0;
-  let hdrFrameSize = 0;
-  let hdrStreamHeader = '';
 
-  if (!cipherBytes) {
+  const fetchFromNetwork = async () => {
+    let hdrEncVer = '';
+    let hdrWrappedFek = '';
+    let hdrKeyVer = 0;
+    let hdrVaultId = '';
+    let hdrWrapNonce = '';
+    let hdrVaultKeyVer = 0;
+    let hdrFrameSize = 0;
+    let hdrStreamHeader = '';
+    let netCipher: Uint8Array | null = null;
+
     const plan = await apiFetch<{
       mode: string;
       downloadUrl?: string;
@@ -224,17 +404,17 @@ export async function decryptEntryForViewer(
     }
 
     if (plan?.mode === 'gdrive_direct' && plan.downloadUrl && plan.accessToken) {
-      cipherBytes = await downloadFromDriveDirect(plan.downloadUrl, plan.accessToken).catch(() => null);
+      netCipher = await downloadFromDriveDirect(plan.downloadUrl, plan.accessToken).catch(() => null);
     } else if (plan?.mode === 's3_direct' && plan.downloadUrl) {
       const s3Resp = await fetch(plan.downloadUrl).catch(() => null);
-      if (s3Resp?.ok) cipherBytes = new Uint8Array(await s3Resp.arrayBuffer());
+      if (s3Resp?.ok) netCipher = new Uint8Array(await s3Resp.arrayBuffer());
     } else if (plan?.mode === 'agent_online' && plan.canStageToDrive) {
-      const ready = await triggerOnDemandDrivePull(deviceId, volumeKey, entry.entryId).catch(() => null);
-      if (ready) cipherBytes = await downloadFromDriveDirect(ready.downloadUrl, ready.accessToken).catch(() => null);
+      const ready = await triggerOnDemandDrivePull(deviceId, volumeKey, entry.entryId!).catch(() => null);
+      if (ready) netCipher = await downloadFromDriveDirect(ready.downloadUrl, ready.accessToken).catch(() => null);
     }
 
-    if (!cipherBytes) {
-      const qs = new URLSearchParams({ deviceId, volumeKey, fileId: entry.entryId });
+    if (!netCipher) {
+      const qs = new URLSearchParams({ deviceId, volumeKey, fileId: entry.entryId! });
       const resp = await fetch(`/api/transfers/download?${qs.toString()}`, { credentials: 'include' });
       if (!resp.ok) {
         const errJson = await resp.json().catch(() => ({}));
@@ -248,44 +428,73 @@ export async function decryptEntryForViewer(
       hdrWrapNonce = resp.headers.get('X-Cloudora-Key-Wrap-Nonce') || hdrWrapNonce;
       hdrVaultKeyVer = Number(resp.headers.get('X-Cloudora-Vault-Key-Version') || 0) || hdrVaultKeyVer;
       hdrFrameSize = Number(resp.headers.get('X-Cloudora-Frame-Size') || 0) || hdrFrameSize;
-      cipherBytes = new Uint8Array(await resp.arrayBuffer());
+      netCipher = new Uint8Array(await resp.arrayBuffer());
     }
-    await putCachedEncryptedFile(cacheKey, cipherBytes);
+
+    return {
+      cipherBytes: netCipher,
+      hdrEncVer,
+      hdrWrappedFek,
+      hdrKeyVer,
+      hdrVaultId,
+      hdrWrapNonce,
+      hdrVaultKeyVer,
+      hdrFrameSize,
+      hdrStreamHeader,
+    };
+  };
+
+  const tryDecryptFetched = async (fetched: Awaited<ReturnType<typeof fetchFromNetwork>>) => {
+    const effEncVer = fetched.hdrEncVer || entry.encryptionVersion || E2EE_VERSION_V3;
+    const effKeyVer = fetched.hdrKeyVer || entry.keyVersion || 1;
+    const fek = await resolveFekForEntry(entry, vrk, vaultCtx, {
+      wrappedFek: fetched.hdrWrappedFek,
+      keyVersion: effKeyVer,
+      vaultId: fetched.hdrVaultId,
+      keyWrapNonce: fetched.hdrWrapNonce,
+      vaultKeyVersion: fetched.hdrVaultKeyVer,
+      encryptionVersion: effEncVer,
+    });
+    try {
+      const plainParts = await decryptCipherPayloadResilient({
+        cipherBytes: fetched.cipherBytes,
+        fek,
+        fileId: entry.entryId!,
+        effEncVer,
+        effKeyVer,
+        entryKeyVer: entry.keyVersion,
+        streamHeader: fetched.hdrStreamHeader || entry.streamHeader || '',
+        frameSize: fetched.hdrFrameSize || entry.frameSize || 0,
+      });
+      return new Blob(plainParts as BlobPart[], { type: mime });
+    } finally {
+      zeroizeBytes(fek);
+    }
+  };
+
+  const cachedCipher = await getCachedEncryptedFile(cacheKey);
+  if (cachedCipher && cachedCipher.byteLength > 0) {
+    try {
+      const blob = await tryDecryptFetched({
+        cipherBytes: cachedCipher,
+        hdrEncVer: '',
+        hdrWrappedFek: '',
+        hdrKeyVer: 0,
+        hdrVaultId: '',
+        hdrWrapNonce: '',
+        hdrVaultKeyVer: 0,
+        hdrFrameSize: 0,
+        hdrStreamHeader: '',
+      });
+      return { blob, isPartialPreview: false };
+    } catch {
+      // Evict stale or corrupt cached ciphertext blob and fetch fresh from network
+      await deleteCachedEncryptedFile(cacheKey);
+    }
   }
 
-  const effEncVer = hdrEncVer || entry.encryptionVersion || E2EE_VERSION_V3;
-  const effKeyVer = hdrKeyVer || entry.keyVersion || 1;
-  const fek = await resolveFekForEntry(entry, vrk, vaultCtx, {
-    wrappedFek: hdrWrappedFek,
-    keyVersion: effKeyVer,
-    vaultId: hdrVaultId,
-    keyWrapNonce: hdrWrapNonce,
-    vaultKeyVersion: hdrVaultKeyVer,
-    encryptionVersion: effEncVer,
-  });
-
-  const plainParts: BlobPart[] = [];
-  try {
-    if (effEncVer === E2EE_VERSION_V2) {
-      const chunkMax = (hdrFrameSize || entry.frameSize || V2_PLAIN_CHUNK_SIZE) + V2_OVERHEAD_BYTES;
-      for (let off = 0, idx = 0; off < cipherBytes.length; off += chunkMax, idx++) {
-        const slice = cipherBytes.subarray(off, Math.min(cipherBytes.length, off + chunkMax));
-        const pt = await decryptV2Chunk(fek, entry.entryId, effKeyVer, idx, slice);
-        plainParts.push(new Uint8Array(pt));
-      }
-    } else {
-      const sHdr = hdrStreamHeader || entry.streamHeader || '';
-      const framePlain = hdrFrameSize || entry.frameSize || PLAIN_CHUNK_SIZE;
-      const chunkMax = framePlain + SECRETSTREAM_ABYTES;
-      const stream = await createDecryptStream(fek, sHdr, entry.entryId, effKeyVer);
-      for (let off = 0, idx = 0; off < cipherBytes.length; off += chunkMax, idx++) {
-        const slice = cipherBytes.subarray(off, Math.min(cipherBytes.length, off + chunkMax));
-        const { plaintext } = stream.decryptChunk(slice, idx);
-        plainParts.push(new Uint8Array(plaintext));
-      }
-    }
-    return { blob: new Blob(plainParts, { type: mime }), isPartialPreview: false };
-  } finally {
-    zeroizeBytes(fek);
-  }
+  const fresh = await fetchFromNetwork();
+  const blob = await tryDecryptFetched(fresh);
+  await putCachedEncryptedFile(cacheKey, fresh.cipherBytes);
+  return { blob, isPartialPreview: false };
 }

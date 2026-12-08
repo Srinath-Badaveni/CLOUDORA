@@ -492,15 +492,23 @@ export async function streamFileFromDevice({
           res.setHeader('X-Content-Type-Options', 'nosniff');
           if (e2eeMeta) {
             const effectiveE2ee = header.encryptionVersion || e2eeMeta.encryptionVersion || 'e2ee-v1';
+            const headerFrameSize = Number(header.frameSize || 0);
+            const metaFrameSize = Number(e2eeMeta.frameSize || 0);
+            const effectiveFrameSize =
+              headerFrameSize > 0
+                ? headerFrameSize
+                : effectiveE2ee === 'e2ee-v2' && e2eeMeta.encryptionVersion && e2eeMeta.encryptionVersion !== 'e2ee-v2'
+                ? 1048576
+                : metaFrameSize;
             res.setHeader('X-Cloudora-E2EE', effectiveE2ee);
             res.setHeader('X-Cloudora-File-Id', e2eeMeta.fileId || '');
             res.setHeader('X-Cloudora-Wrapped-Fek', e2eeMeta.wrappedFek || '');
-            res.setHeader('X-Cloudora-Stream-Header', e2eeMeta.streamHeader || '');
+            res.setHeader('X-Cloudora-Stream-Header', effectiveE2ee === 'e2ee-v2' ? '' : e2eeMeta.streamHeader || '');
             res.setHeader('X-Cloudora-Key-Version', String(e2eeMeta.keyVersion || 1));
             if (e2eeMeta.vaultKeyVersion) res.setHeader('X-Cloudora-Vault-Key-Version', String(e2eeMeta.vaultKeyVersion));
             if (e2eeMeta.vaultId) res.setHeader('X-Cloudora-Vault-Id', e2eeMeta.vaultId);
             if (e2eeMeta.keyWrapNonce) res.setHeader('X-Cloudora-Key-Wrap-Nonce', e2eeMeta.keyWrapNonce);
-            if (e2eeMeta.frameSize) res.setHeader('X-Cloudora-Frame-Size', String(e2eeMeta.frameSize));
+            if (effectiveFrameSize > 0) res.setHeader('X-Cloudora-Frame-Size', String(effectiveFrameSize));
             if (e2eeMeta.integrityHash) res.setHeader('X-Cloudora-Integrity-Hash', e2eeMeta.integrityHash);
           }
           res.flushHeaders?.();

@@ -376,6 +376,19 @@ object PhotosApi {
             }
         }
         if (name.isBlank()) name = if (o.optString("mediaKind") == "video") "Encrypted Video" else "Encrypted Photo"
+        val rawKind = o.optString("mediaKind", "")
+        val resolvedKind = if (rawKind in setOf("photo", "video", "document")) {
+            rawKind
+        } else {
+            val lower = name.lowercase(Locale.US)
+            val mc = mimeCat.lowercase(Locale.US)
+            when {
+                mc == "video" || lower.endsWith(".mp4") || lower.endsWith(".mkv") || lower.endsWith(".webm") || lower.endsWith(".mov") || lower.endsWith(".3gp") || lower.endsWith(".m4v") -> "video"
+                mc == "image" || mc == "photo" || lower.endsWith(".jpg") || lower.endsWith(".jpeg") || lower.endsWith(".png") || lower.endsWith(".webp") || lower.endsWith(".gif") || lower.endsWith(".heic") || lower.endsWith(".heif") -> "photo"
+                mc in setOf("pdf", "text", "document") || lower.endsWith(".pdf") || lower.endsWith(".doc") || lower.endsWith(".docx") || lower.endsWith(".txt") -> "document"
+                else -> "other"
+            }
+        }
 
         return RemoteEntryDto(
             name = name,
@@ -393,7 +406,7 @@ object PhotosApi {
             inCloudCache = o.optBoolean("inCloudCache", false),
             cloudCacheProvider = o.optString("cloudCacheProvider", ""),
             deviceId = o.optString("deviceId", ""),
-            mediaKind = o.optString("mediaKind", if (mimeCat == "video") "video" else "photo"),
+            mediaKind = resolvedKind,
             takenAt = takenAt.ifBlank { modAt },
             uploadedAt = o.optString("uploadedAt", modAt),
             isFavorite = o.optBoolean("isFavorite", false),
@@ -452,12 +465,14 @@ object PhotosApi {
     ): Result<TimelinePageDto> {
         val base = serverUrl.trim().trimEnd('/')
         return runCatching {
+            val includeUnclassified = kind in setOf("media", "photo", "video")
             val params = buildList {
                 add("limit=$limit")
                 add("sort=${enc(sort)}")
                 add("kind=${enc(kind)}")
                 add("archived=${enc(archived)}")
                 add("deleted=${enc(deleted)}")
+                if (includeUnclassified) add("includeUnclassified=1")
                 if (!cursor.isNullOrBlank()) add("cursor=${enc(cursor)}")
                 if (favorite) add("favorite=true")
                 if (screenshot) add("screenshot=true")
@@ -473,8 +488,46 @@ object PhotosApi {
                 val raw = resp.body?.string() ?: "{}"
                 val j = JSONObject(raw)
                 if (!resp.isSuccessful) throw IllegalStateException(j.optString("error", "Timeline HTTP ${resp.code}"))
+                val rawArr = j.optJSONArray("items") ?: JSONArray()
+                val parsedAll = parseEntryArray(rawArr)
+                val backfill = JSONArray()
+                for (i in 0 until rawArr.length()) {
+                    val rawObj = rawArr.optJSONObject(i) ?: continue
+                    val dto = parsedAll.getOrNull(i) ?: continue
+                    val rawMk = rawObj.optString("mediaKind", "other")
+                    if ((rawMk.isBlank() || rawMk == "other") && dto.mediaKind in setOf("photo", "video", "document") && dto.entryId.isNotBlank()) {
+                        backfill.put(JSONObject().apply {
+                            put("entryId", dto.entryId)
+                            put("mediaKind", dto.mediaKind)
+                            if (dto.takenAt.isNotBlank()) put("takenAt", dto.takenAt)
+                            put("isScreenshot", dto.isScreenshot)
+                            if (dto.width > 0) put("width", dto.width)
+                            if (dto.height > 0) put("height", dto.height)
+                            if (dto.durationMs > 0) put("durationMs", dto.durationMs)
+                        })
+                    }
+                }
+                if (backfill.length() > 0) {
+                    runCatching {
+                        val bReq = Request.Builder()
+                            .url("$base/api/photos/backfill-kinds")
+                            .header("Cookie", cookie)
+                            .post(JSONObject().put("updates", backfill).toString().toRequestBody(jsonMedia))
+                            .build()
+                        CloudApiClient.http.newCall(bReq).execute().close()
+                    }
+                }
+                val finalItems = if (includeUnclassified) {
+                    parsedAll.filter { dto ->
+                        when (kind) {
+                            "photo" -> dto.mediaKind == "photo"
+                            "video" -> dto.mediaKind == "video"
+                            else -> dto.mediaKind == "photo" || dto.mediaKind == "video"
+                        }
+                    }
+                } else parsedAll
                 TimelinePageDto(
-                    items = parseEntryArray(j.optJSONArray("items")),
+                    items = finalItems,
                     nextCursor = if (j.isNull("nextCursor")) null else j.optString("nextCursor", ""),
                     hasMore = j.optBoolean("hasMore", false),
                     total = j.optInt("total", 0),

@@ -922,6 +922,39 @@ object CloudApiClient {
         }
     }
 
+    private fun tryDecryptV2Bytes(
+        rawBytes: ByteArray,
+        fek: ByteArray,
+        fId: String,
+        keyVersions: List<Int>,
+        frameSizes: List<Int>,
+    ): ByteArray? {
+        val overhead = com.cloudora.client.crypto.E2eeCrypto.V2_CIPHER_CHUNK_SIZE - (1024 * 1024)
+        for (kv in keyVersions) {
+            for (plainSize in frameSizes) {
+                if (plainSize <= 0) continue
+                val maxChunk = plainSize + overhead
+                val attempt = runCatching {
+                    val out = java.io.ByteArrayOutputStream()
+                    var off = 0
+                    var idx = 0
+                    while (off < rawBytes.size) {
+                        val end = minOf(rawBytes.size, off + maxChunk)
+                        val pt = com.cloudora.client.crypto.E2eeCrypto.decryptV2Chunk(
+                            fek, fId, kv, idx, rawBytes.copyOfRange(off, end)
+                        )
+                        out.write(pt)
+                        off = end
+                        idx++
+                    }
+                    out.toByteArray()
+                }.getOrNull()
+                if (attempt != null) return attempt
+            }
+        }
+        return null
+    }
+
     private fun decryptFetchedE2eeBytes(
         rawBytes: ByteArray,
         e2eeVer: String,
@@ -932,44 +965,40 @@ object CloudApiClient {
         vId: String,
         wrapNonce: String,
         vkVer: Int,
+        frameSize: Int = 0,
     ): ByteArray {
-        return when (e2eeVer) {
-            "e2ee-v2" -> {
-                val fek = com.cloudora.client.crypto.E2eeCrypto.resolveEntryFek(wFek, fId, kVer, e2eeVer, vId, wrapNonce, vkVer)
-                try {
-                    val out = java.io.ByteArrayOutputStream()
-                    val maxChunk = com.cloudora.client.crypto.E2eeCrypto.V2_CIPHER_CHUNK_SIZE
-                    var off = 0
-                    var idx = 0
-                    while (off < rawBytes.size) {
-                        val end = minOf(rawBytes.size, off + maxChunk)
-                        val pt = com.cloudora.client.crypto.E2eeCrypto.decryptV2Chunk(
-                            fek, fId, kVer, idx, rawBytes.copyOfRange(off, end)
-                        )
-                        out.write(pt)
-                        off = end
-                        idx++
+        if (e2eeVer !in setOf("e2ee-v1", "e2ee-v2", "e2ee-v3")) return rawBytes
+        val fek = com.cloudora.client.crypto.E2eeCrypto.resolveEntryFek(wFek, fId, kVer, e2eeVer, vId, wrapNonce, vkVer)
+        val kvCandidates = listOf(kVer, vkVer, 1).distinct()
+        val v2FrameCandidates = listOf(1024 * 1024, frameSize, com.cloudora.client.crypto.E2eeCrypto.PLAIN_CHUNK_SIZE).filter { it > 0 }.distinct()
+        val streamFrameCandidates = listOf(frameSize, com.cloudora.client.crypto.E2eeCrypto.PLAIN_CHUNK_SIZE, 1024 * 1024).filter { it > 0 }.distinct()
+        try {
+            if (e2eeVer == "e2ee-v2") {
+                tryDecryptV2Bytes(rawBytes, fek, fId, kvCandidates, v2FrameCandidates)?.let { return it }
+            }
+            if (sHdr.isNotBlank()) {
+                for (kv in kvCandidates) {
+                    for (fs in streamFrameCandidates) {
+                        val ss = runCatching {
+                            com.cloudora.client.crypto.E2eeCrypto.decryptFileBytesWithFek(
+                                fek = fek,
+                                streamHeaderB64 = sHdr,
+                                fileId = fId,
+                                keyVersion = kv,
+                                cipherBytes = rawBytes,
+                                framePlainSize = fs,
+                            )
+                        }.getOrNull()
+                        if (ss != null) return ss
                     }
-                    out.toByteArray()
-                } finally {
-                    fek.fill(0)
                 }
             }
-            "e2ee-v1", "e2ee-v3" -> {
-                val fek = com.cloudora.client.crypto.E2eeCrypto.resolveEntryFek(wFek, fId, kVer, e2eeVer, vId, wrapNonce, vkVer)
-                try {
-                    com.cloudora.client.crypto.E2eeCrypto.decryptFileBytesWithFek(
-                        fek = fek,
-                        streamHeaderB64 = sHdr,
-                        fileId = fId,
-                        keyVersion = kVer,
-                        cipherBytes = rawBytes,
-                    )
-                } finally {
-                    fek.fill(0)
-                }
+            if (e2eeVer != "e2ee-v2") {
+                tryDecryptV2Bytes(rawBytes, fek, fId, kvCandidates, v2FrameCandidates)?.let { return it }
             }
-            else -> rawBytes
+            throw IllegalStateException("Ciphertext cannot be decrypted using active vault keys")
+        } finally {
+            fek.fill(0)
         }
     }
 
@@ -1024,6 +1053,7 @@ object CloudApiClient {
                         vId = plan.optString("vaultId", ""),
                         wrapNonce = plan.optString("keyWrapNonce", ""),
                         vkVer = plan.optInt("vaultKeyVersion", kVer),
+                        frameSize = plan.optInt("frameSize", 0),
                     )
                 }
                 null
@@ -1052,6 +1082,7 @@ object CloudApiClient {
                     vId = resp.header("X-Cloudora-Vault-Id").orEmpty(),
                     wrapNonce = resp.header("X-Cloudora-Key-Wrap-Nonce").orEmpty(),
                     vkVer = resp.header("X-Cloudora-Vault-Key-Version")?.toIntOrNull() ?: kVer,
+                    frameSize = resp.header("X-Cloudora-Frame-Size")?.toIntOrNull() ?: 0,
                 )
             }
         }

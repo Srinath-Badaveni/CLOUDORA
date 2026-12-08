@@ -33,6 +33,7 @@ import com.cloudora.client.SmartCollectionsDto
 import com.cloudora.client.ui.components.ButtonVariant
 import com.cloudora.client.ui.components.CloudoraButton
 import com.cloudora.client.ui.components.CloudoraCard
+import com.cloudora.client.ui.components.CloudoraMediaThumbnail
 import com.cloudora.client.ui.components.EmptyState
 import com.cloudora.client.ui.theme.CloudoraSpacing
 import com.cloudora.client.ui.theme.CloudoraTheme
@@ -303,19 +304,17 @@ fun CollectionsScreen(
                     modifier = Modifier.fillMaxSize(),
                 ) {
                     items(detailItems, key = { "${it.deviceId}:${it.volumeKey}:${it.entryId}" }) { item ->
-                        val dev = item.deviceId.ifBlank { deviceId }
-                        val thumbUrl = "${serverUrl.trim().trimEnd('/')}/api/files/thumbnail?deviceId=${URLEncoder.encode(dev, "UTF-8")}&volumeKey=${URLEncoder.encode(item.volumeKey, "UTF-8")}&entryId=${URLEncoder.encode(item.entryId, "UTF-8")}"
                         Box(
                             modifier = Modifier
                                 .aspectRatio(1f)
                                 .background(palette.surface2)
                                 .clickable { onOpenViewer(item, detailItems) },
                         ) {
-                            AsyncImage(
-                                model = thumbUrl,
+                            CloudoraMediaThumbnail(
+                                item = item,
+                                serverUrl = serverUrl,
+                                defaultDeviceId = deviceId,
                                 imageLoader = imageLoader,
-                                contentDescription = item.name,
-                                contentScale = ContentScale.Crop,
                                 modifier = Modifier.fillMaxSize(),
                             )
                             if (activeSmartKey == "trash") {
@@ -416,9 +415,13 @@ fun CollectionsScreen(
                     Box(modifier = Modifier.fillMaxWidth().aspectRatio(1.25f).background(palette.surface2), contentAlignment = Alignment.Center) {
                         val cov = album.coverItem
                         if (cov != null && cov.entryId.isNotBlank()) {
-                            val dev = cov.deviceId.ifBlank { deviceId }
-                            val u = "${serverUrl.trim().trimEnd('/')}/api/files/thumbnail?deviceId=${URLEncoder.encode(dev, "UTF-8")}&volumeKey=${URLEncoder.encode(cov.volumeKey, "UTF-8")}&entryId=${URLEncoder.encode(cov.entryId, "UTF-8")}"
-                            AsyncImage(model = u, imageLoader = imageLoader, contentDescription = album.title, contentScale = ContentScale.Crop, modifier = Modifier.fillMaxSize())
+                            CloudoraMediaThumbnail(
+                                item = cov,
+                                serverUrl = serverUrl,
+                                defaultDeviceId = deviceId,
+                                imageLoader = imageLoader,
+                                modifier = Modifier.fillMaxSize(),
+                            )
                         } else {
                             Icon(Icons.Rounded.PhotoLibrary, contentDescription = null, tint = palette.muted)
                         }

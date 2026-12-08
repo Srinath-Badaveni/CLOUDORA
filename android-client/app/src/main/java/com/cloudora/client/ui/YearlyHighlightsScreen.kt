@@ -25,6 +25,7 @@ import com.cloudora.client.YearlyHighlightsDto
 import com.cloudora.client.ui.components.CloudoraButton
 import com.cloudora.client.ui.components.CloudoraCard
 import com.cloudora.client.ui.components.CloudoraChip
+import com.cloudora.client.ui.components.CloudoraMediaThumbnail
 import com.cloudora.client.ui.components.EmptyState
 import com.cloudora.client.ui.theme.CloudoraSpacing
 import com.cloudora.client.ui.theme.CloudoraTheme
@@ -189,12 +190,10 @@ fun YearlyHighlightsScreen(
                 item {
                     LazyRow(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
                         items(d.highlightItems, key = { "hl:${it.entryId}" }) { item ->
-                            val dev = item.deviceId.ifBlank { deviceId }
-                            val u = "${serverUrl.trim().trimEnd('/')}/api/files/thumbnail?deviceId=${URLEncoder.encode(dev, "UTF-8")}&volumeKey=${URLEncoder.encode(item.volumeKey, "UTF-8")}&entryId=${URLEncoder.encode(item.entryId, "UTF-8")}"
                             Box(
                                 modifier = Modifier.size(116.dp).background(palette.surface2).clickable { onOpenViewer(item, d.highlightItems) },
                             ) {
-                                AsyncImage(model = u, imageLoader = imageLoader, contentDescription = item.name, contentScale = ContentScale.Crop, modifier = Modifier.fillMaxSize())
+                                CloudoraMediaThumbnail(item = item, serverUrl = serverUrl, defaultDeviceId = deviceId, imageLoader = imageLoader, modifier = Modifier.fillMaxSize())
                             }
                         }
                     }

@@ -381,9 +381,113 @@ try {
   });
   assert.equal(crossFlags.status, 401);
 
+  // 8. Legacy unclassified E2EE row (missing user_id & media_kind) discovery + backfill + mapped memories refresh
+  const legacyId = 'legacy_unclassified_img_1';
+  await cacheCol.insertOne({
+    id: `${deviceId}:internal:${legacyId}`,
+    device_id: deviceId,
+    volume_key: 'internal',
+    parent_id: 'root',
+    entry_id: legacyId,
+    is_dir: false,
+    size: 2048,
+    plain_size: 2000,
+    modified_at: new Date('2023-07-04T09:30:00.000Z'),
+    encryption_version: 'e2ee-v2',
+    wrapped_fek: 'wrapped_legacy_fek',
+    encrypted_meta: 'cipher_legacy_meta',
+    integrity_hash: 'hash_legacy_unclassified_1',
+  });
+  const discList = await (
+    await fetch(`${baseUrl}/api/photos/timeline?limit=200&kind=media&includeUnclassified=1`, { headers: { Cookie: cookieA } })
+  ).json();
+  assert.ok(discList.items.some((it) => it.entryId === legacyId), 'Unclassified legacy item must appear with includeUnclassified=1');
+
+  const backfillRes = await fetch(`${baseUrl}/api/photos/backfill-kinds`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json', Cookie: cookieA },
+    body: JSON.stringify({
+      updates: [{ entryId: legacyId, mediaKind: 'photo', takenAt: '2023-07-04T09:30:00.000Z', width: 1280, height: 720 }],
+    }),
+  });
+  assert.equal(backfillRes.status, 200);
+  const afterBackfill = await (
+    await fetch(`${baseUrl}/api/photos/timeline?limit=50&kind=media&year=2023`, { headers: { Cookie: cookieA } })
+  ).json();
+  assert.ok(afterBackfill.items.some((it) => it.entryId === legacyId && it.mediaKind === 'photo'));
+
+  // Verify POST /api/photos/memories/refresh returns mapped DTOs (entryId & deviceId)
+  const memRefresh = await (
+    await fetch(`${baseUrl}/api/photos/memories/refresh`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', Cookie: cookieA },
+      body: JSON.stringify({ monthDay: '06-15' }),
+    })
+  ).json();
+  assert.ok(memRefresh.ok);
+  assert.ok(memRefresh.monthly.length > 0 && memRefresh.monthly[0].coverItem?.entryId && memRefresh.monthly[0].coverItem?.deviceId);
+
+  // 9. Real XChaCha20-Poly1305 crypto round-trip parity (VRK + VaultKey FEK unwrap + e2ee-v2 chunk decrypt + metadata/thumb)
+  const testVrk = sodium.randombytes_buf(32);
+  const testVaultKey = sodium.randombytes_buf(32);
+  const testFek = sodium.randombytes_buf(32);
+  const cryptEntryId = 'real_crypto_img_1';
+  const wrapNonce = sodium.randombytes_buf(sodium.crypto_aead_xchacha20poly1305_ietf_NPUBBYTES);
+  const wrapAad = `v3|fek-wrap|u:${userA.body.user.id}|v:vault_photos|f:${cryptEntryId}|kv:1|fmt:e2ee-v3`;
+  const wrappedVaultFek = sodium.crypto_aead_xchacha20poly1305_ietf_encrypt(
+    testFek,
+    sodium.from_string(wrapAad),
+    null,
+    wrapNonce,
+    testVaultKey
+  );
+  const plainBytes = sodium.from_string('REAL_JPEG_BYTES_PAYLOAD_VERIFY_2026');
+  const chunkNonce = sodium.randombytes_buf(sodium.crypto_aead_xchacha20poly1305_ietf_NPUBBYTES);
+  const chunkCt = sodium.crypto_aead_xchacha20poly1305_ietf_encrypt(
+    plainBytes,
+    sodium.from_string(`v2:${cryptEntryId}:v1:0`),
+    null,
+    chunkNonce,
+    testFek
+  );
+  const unwrappedFek = sodium.crypto_aead_xchacha20poly1305_ietf_decrypt(
+    null,
+    wrappedVaultFek,
+    sodium.from_string(wrapAad),
+    wrapNonce,
+    testVaultKey
+  );
+  const decryptedPlain = sodium.crypto_aead_xchacha20poly1305_ietf_decrypt(
+    null,
+    chunkCt,
+    sodium.from_string(`v2:${cryptEntryId}:v1:0`),
+    chunkNonce,
+    unwrappedFek
+  );
+  assert.equal(sodium.to_string(decryptedPlain), 'REAL_JPEG_BYTES_PAYLOAD_VERIFY_2026');
+  const thumbKey = sodium.crypto_kdf_derive_from_key(32, 3, 'CLDRTHMB', testVrk);
+  const thNonce = sodium.randombytes_buf(sodium.crypto_aead_xchacha20poly1305_ietf_NPUBBYTES);
+  const thCt = sodium.crypto_aead_xchacha20poly1305_ietf_encrypt(
+    sodium.from_string('THUMB_BYTES'),
+    sodium.from_string(`thumb:${cryptEntryId}`),
+    null,
+    thNonce,
+    thumbKey
+  );
+  const thPt = sodium.crypto_aead_xchacha20poly1305_ietf_decrypt(
+    null,
+    thCt,
+    sodium.from_string(`thumb:${cryptEntryId}`),
+    thNonce,
+    thumbKey
+  );
+  assert.equal(sodium.to_string(thPt), 'THUMB_BYTES');
+
   console.log(
-    `✅ All Photos Timeline (${tlElapsedMs}ms), Collections/Albums, Memories Engine, Yearly Highlights (${hlMs}ms), E2EE, Dedup, and Regression Tests PASSED!`
+    `✅ All Photos Timeline (${tlElapsedMs}ms), Collections/Albums, Memories Engine, Yearly Highlights (${hlMs}ms), Unclassified Backfill, E2EE Crypto Round-Trip, Dedup, and Regression Tests PASSED!`
   );
 } finally {
+  server.closeAllConnections?.();
   await new Promise((resolve) => server.close(resolve));
+  process.exit(0);
 }

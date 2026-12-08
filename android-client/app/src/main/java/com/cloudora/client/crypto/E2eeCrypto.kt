@@ -286,13 +286,14 @@ object E2eeCrypto {
         fileId: String,
         keyVersion: Int,
         cipherBytes: ByteArray,
+        framePlainSize: Int = PLAIN_CHUNK_SIZE,
     ): ByteArray {
         val header = fromB64Url(streamHeaderB64)
         require(header.size == SecretStream.HEADERBYTES) { "Invalid secretstream header" }
         val state = SecretStream.State()
         check(sodium.cryptoSecretStreamInitPull(state, header, fek)) { "Init pull failed" }
 
-        val maxCipherChunk = PLAIN_CHUNK_SIZE + SecretStream.ABYTES
+        val maxCipherChunk = (if (framePlainSize > 0) framePlainSize else PLAIN_CHUNK_SIZE) + SecretStream.ABYTES
         val out = java.io.ByteArrayOutputStream()
         var offset = 0
         var chunkIdx = 0
@@ -748,38 +749,51 @@ object E2eeCrypto {
         keyWrapNonce: String = "",
         vaultKeyVersion: Int = keyVersion,
     ): ByteArray {
+        var lastErr: Throwable? = null
+        var lockedVault: String? = null
         if (vaultId.isNotBlank() && keyWrapNonce.isNotBlank()) {
             val vEntry = activeVaultKeys[vaultId]
-                ?: throw IllegalStateException("Vault compartment '$vaultId' is locked; unlock your security hierarchy")
             val uid = activeUserId
-            if (uid.isBlank()) throw IllegalStateException("Active user ID missing for v3 key unwrap")
-            val primaryFmt = encryptionVersion.ifBlank { E2EE_VERSION_V3 }
-            val fallbackFmt = if (primaryFmt == E2EE_VERSION_V3) E2EE_VERSION_V2 else E2EE_VERSION_V3
-            val verCandidates = listOf(vaultKeyVersion, keyVersion).distinct()
-            var lastErr: Throwable? = null
-            for (vTry in verCandidates) {
-                for (fmtTry in listOf(primaryFmt, fallbackFmt)) {
-                    try {
-                        return unwrapFekWithVaultKey(
-                            vaultKey = vEntry.first,
-                            wrappedFileKey = wrappedFekB64,
-                            keyWrapNonce = keyWrapNonce,
-                            userId = uid,
-                            vaultId = vaultId,
-                            fileId = fileId,
-                            keyVersion = vTry,
-                            encryptionVersion = fmtTry,
-                        )
-                    } catch (e: Throwable) {
-                        lastErr = e
+            if (vEntry != null && uid.isNotBlank()) {
+                val primaryFmt = encryptionVersion.ifBlank { E2EE_VERSION_V3 }
+                val fallbackFmt = if (primaryFmt == E2EE_VERSION_V3) E2EE_VERSION_V2 else E2EE_VERSION_V3
+                val verCandidates = listOf(vaultKeyVersion, keyVersion, 1).distinct()
+                for (vTry in verCandidates) {
+                    for (fmtTry in listOf(primaryFmt, fallbackFmt)) {
+                        try {
+                            return unwrapFekWithVaultKey(
+                                vaultKey = vEntry.first,
+                                wrappedFileKey = wrappedFekB64,
+                                keyWrapNonce = keyWrapNonce,
+                                userId = uid,
+                                vaultId = vaultId,
+                                fileId = fileId,
+                                keyVersion = vTry,
+                                encryptionVersion = fmtTry,
+                            )
+                        } catch (e: Throwable) {
+                            lastErr = e
+                        }
                     }
                 }
+            } else {
+                lockedVault = vaultId
             }
-            throw lastErr ?: IllegalStateException("Key unwrap AEAD authentication failed")
         }
         val vrk = activeVrk
-            ?: throw IllegalStateException("E2EE Vault locked: unlock your vault to access legacy files")
-        return unwrapFekBytes(vrk, wrappedFekB64, fileId, keyVersion)
+        if (vrk != null) {
+            for (vTry in listOf(keyVersion, vaultKeyVersion, 1).distinct()) {
+                try {
+                    return unwrapFekBytes(vrk, wrappedFekB64, fileId, vTry)
+                } catch (e: Throwable) {
+                    lastErr = e
+                }
+            }
+        }
+        if (lockedVault != null) {
+            throw IllegalStateException("Vault compartment '$lockedVault' is locked; unlock with your Long Master Password")
+        }
+        throw lastErr ?: IllegalStateException("E2EE Vault locked: unlock your vault first")
     }
 
     fun deriveSyncEnvelopeKey(

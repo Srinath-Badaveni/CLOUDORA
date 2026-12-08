@@ -26,6 +26,7 @@ import com.cloudora.client.TimelineMonthBucketDto
 import com.cloudora.client.ui.components.ButtonVariant
 import com.cloudora.client.ui.components.CloudoraButton
 import com.cloudora.client.ui.components.CloudoraChip
+import com.cloudora.client.ui.components.CloudoraMediaThumbnail
 import com.cloudora.client.ui.components.EmptyState
 import com.cloudora.client.ui.components.SearchField
 import com.cloudora.client.ui.theme.CloudoraSpacing
@@ -201,12 +202,10 @@ fun SearchScreen(
                 modifier = Modifier.fillMaxSize(),
             ) {
                 items(filtered, key = { "${it.deviceId}:${it.volumeKey}:${it.entryId}" }) { item ->
-                    val dev = item.deviceId.ifBlank { deviceId }
-                    val u = "${serverUrl.trim().trimEnd('/')}/api/files/thumbnail?deviceId=${URLEncoder.encode(dev, "UTF-8")}&volumeKey=${URLEncoder.encode(item.volumeKey, "UTF-8")}&entryId=${URLEncoder.encode(item.entryId, "UTF-8")}"
                     Box(
                         modifier = Modifier.aspectRatio(1f).background(palette.surface2).clickable { onOpenViewer(item, filtered) },
                     ) {
-                        AsyncImage(model = u, imageLoader = imageLoader, contentDescription = item.name, contentScale = ContentScale.Crop, modifier = Modifier.fillMaxSize())
+                        CloudoraMediaThumbnail(item = item, serverUrl = serverUrl, defaultDeviceId = deviceId, imageLoader = imageLoader, modifier = Modifier.fillMaxSize())
                     }
                 }
             }

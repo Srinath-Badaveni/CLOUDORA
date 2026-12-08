@@ -5,6 +5,7 @@ import { isDeviceConnected } from '../ws/agentHub.js';
 import { mapCacheRowToDto } from './files.js';
 import {
   buildMemoriesForUser,
+  buildUserCacheOwnerFilter,
   buildYearlyHighlightsForUser,
   createAlbumId,
   deduplicateAssetRows,
@@ -84,11 +85,15 @@ router.get('/timeline', requireAuth, async (req, res) => {
     } = req.query;
 
     const limitNum = Math.min(200, Math.max(1, Number(limit) || 60));
+    const includeUnclassified = String(req.query.includeUnclassified || '') === '1' || String(req.query.includeUnclassified || '') === 'true';
     const parsedCursor = decodeCursor(cursor);
     const cacheCol = await col('file_metadata_cache');
+    const deviceOnlineMap = await getUserDeviceOnlineMap(userId);
+    const userDeviceIds = Array.from(deviceOnlineMap.keys());
+    const ownerFilter = buildUserCacheOwnerFilter(userId, userDeviceIds);
 
     const filter = {
-      user_id: userId,
+      ...ownerFilter,
       is_dir: false,
       ...(deviceId ? { device_id: String(deviceId) } : {}),
       ...(String(deleted) === 'only' ? { is_deleted: true } : { is_deleted: { $ne: true } }),
@@ -104,13 +109,15 @@ router.get('/timeline', requireAuth, async (req, res) => {
     };
 
     const rawRows = await cacheCol.find(filter).sort({ modified_at: -1 }).limit(4000).toArray();
-    const deviceOnlineMap = await getUserDeviceOnlineMap(userId);
 
     let items = rawRows.map(normalizeAssetForTimeline);
 
     if (kind && kind !== 'all') {
       const k = String(kind).toLowerCase();
       items = items.filter((d) => {
+        if (includeUnclassified && d.media_kind === 'other' && !d.media_kind_explicit && d.encryption_version && d.encryption_version !== 'legacy') {
+          return true;
+        }
         if (k === 'media') return d.media_kind === 'photo' || d.media_kind === 'video';
         return d.media_kind === k;
       });
@@ -171,10 +178,12 @@ router.get('/timeline', requireAuth, async (req, res) => {
 router.get('/timeline/months', requireAuth, async (req, res) => {
   try {
     const userId = req.session.userId;
+    const deviceOnlineMap = await getUserDeviceOnlineMap(userId);
+    const ownerFilter = buildUserCacheOwnerFilter(userId, Array.from(deviceOnlineMap.keys()));
     const cacheCol = await col('file_metadata_cache');
     const rawRows = await cacheCol
       .find({
-        user_id: userId,
+        ...ownerFilter,
         is_dir: false,
         is_deleted: { $ne: true },
         is_archived: { $ne: true },
@@ -198,6 +207,59 @@ router.get('/timeline/months', requireAuth, async (req, res) => {
     return res.json({ months, total: items.length });
   } catch (err) {
     return res.status(500).json({ error: err.message || 'Failed to load timeline months' });
+  }
+});
+
+// POST /api/photos/backfill-kinds — Persist client-decrypted zero-knowledge media kind & capture dates
+router.post('/backfill-kinds', requireAuth, async (req, res) => {
+  try {
+    const userId = req.session.userId;
+    const updates = Array.isArray(req.body?.updates) ? req.body.updates : [];
+    if (updates.length === 0) return res.json({ ok: true, updated: 0 });
+
+    const deviceOnlineMap = await getUserDeviceOnlineMap(userId);
+    const ownerFilter = buildUserCacheOwnerFilter(userId, Array.from(deviceOnlineMap.keys()));
+    const cacheCol = await col('file_metadata_cache');
+    const tzOffsetMinutes = req.body?.tzOffsetMinutes ?? null;
+    const ops = [];
+
+    for (const u of updates.slice(0, 200)) {
+      const entryId = String(u?.entryId || '').trim();
+      const mk = String(u?.mediaKind || '').toLowerCase();
+      if (!entryId || !['photo', 'video', 'document', 'other'].includes(mk)) continue;
+      const setFields = {
+        user_id: userId,
+        media_kind: mk,
+        media_kind_explicit: true,
+        updated_at: new Date(),
+      };
+      if (u?.takenAt) {
+        const safe = sanitizeCaptureDate(u.takenAt);
+        const buckets = extractDateBuckets(safe, tzOffsetMinutes);
+        setFields.taken_at = safe;
+        setFields.capture_year = buckets.year;
+        setFields.capture_month = buckets.month;
+        setFields.capture_day = buckets.day;
+      }
+      if (u?.isScreenshot !== undefined) setFields.is_screenshot = Boolean(u.isScreenshot);
+      if (Number(u?.width) > 0) setFields.width = Math.trunc(Number(u.width));
+      if (Number(u?.height) > 0) setFields.height = Math.trunc(Number(u.height));
+      if (Number(u?.durationMs) >= 0) setFields.duration_ms = Math.trunc(Number(u.durationMs));
+      ops.push({
+        updateOne: {
+          filter: { ...ownerFilter, entry_id: entryId },
+          update: { $set: setFields },
+        },
+      });
+    }
+
+    if (ops.length > 0) {
+      await cacheCol.bulkWrite(ops, { ordered: false });
+      await invalidateUserPhotoCaches(userId);
+    }
+    return res.json({ ok: true, updated: ops.length });
+  } catch (err) {
+    return res.status(500).json({ error: err.message || 'Failed to backfill media kinds' });
   }
 });
 
@@ -304,8 +366,10 @@ router.get('/collections', requireAuth, async (req, res) => {
       getUserDeviceOnlineMap(userId),
     ]);
 
+    const ownerFilter = buildUserCacheOwnerFilter(userId, Array.from(deviceOnlineMap.keys()));
+
     const allFiles = deduplicateAssetRows(
-      await cacheCol.find({ user_id: userId, is_dir: false }).toArray()
+      await cacheCol.find({ ...ownerFilter, is_dir: false }).toArray()
     ).map(normalizeAssetForTimeline);
 
     const activeFiles = allFiles.filter((d) => !d.is_deleted && !d.is_archived);
@@ -459,9 +523,11 @@ router.get('/collections/:id/items', requireAuth, async (req, res) => {
     }
 
     const cacheCol = await col('file_metadata_cache');
+    const deviceOnlineMap = await getUserDeviceOnlineMap(userId);
+    const ownerFilter = buildUserCacheOwnerFilter(userId, Array.from(deviceOnlineMap.keys()));
     const docs = deduplicateAssetRows(
       await cacheCol
-        .find({ user_id: userId, entry_id: { $in: entryIds }, is_deleted: { $ne: true } })
+        .find({ ...ownerFilter, entry_id: { $in: entryIds }, is_deleted: { $ne: true } })
         .toArray()
     ).map(normalizeAssetForTimeline);
 
@@ -477,7 +543,6 @@ router.get('/collections/:id/items', requireAuth, async (req, res) => {
     const offset = Math.max(0, Number(parsedCursor?.offset) || 0);
     const slice = docs.slice(offset, offset + limitNum);
     const hasMore = offset + slice.length < docs.length;
-    const deviceOnlineMap = await getUserDeviceOnlineMap(userId);
 
     return res.json({
       album: {
@@ -613,9 +678,17 @@ router.post('/memories/refresh', requireAuth, async (req, res) => {
       forceRefresh: true,
     });
     const deviceOnlineMap = await getUserDeviceOnlineMap(userId);
+    const mapGroup = (arr = [], prop) =>
+      arr.map((g) => ({
+        ...g,
+        coverItem: g.coverItem ? mapDocWithDeviceMap(g.coverItem, deviceOnlineMap) : null,
+        [prop]: Array.isArray(g[prop]) ? g[prop].map((d) => mapDocWithDeviceMap(d, deviceOnlineMap)) : [],
+      }));
     return res.json({
       ok: true,
       ...data,
+      onThisDay: mapGroup(data.onThisDay, 'items'),
+      monthly: mapGroup(data.monthly, 'sampleItems'),
       recentHighlights: (data.recentHighlights || []).map((d) => mapDocWithDeviceMap(d, deviceOnlineMap)),
     });
   } catch (err) {

@@ -599,40 +599,45 @@ object LocalVaultCrypto {
     ): ByteArray {
         if (vaultId.isNotBlank() && keyWrapNonce.isNotBlank()) {
             val vEntry = activeVaultKeys[vaultId]
-                ?: throw IllegalStateException("Vault compartment '$vaultId' is locked; enter your Long Master Password")
             val uid = activeUserId.ifBlank { userIdHint }
-            require(uid.isNotBlank()) { "Active user ID missing for v3 FEK unwrap" }
-            val primaryFmt = encryptionVersion.ifBlank { E2EE_VERSION_V3 }
-            val fallbackFmt = if (primaryFmt == E2EE_VERSION_V3) E2EE_VERSION_V2 else E2EE_VERSION_V3
-            return try {
-                unwrapFekWithVaultKey(
-                    vaultKey = vEntry.first,
-                    wrappedFileKey = wrappedFekB64,
-                    keyWrapNonce = keyWrapNonce,
-                    userId = uid,
-                    vaultId = vaultId,
-                    fileId = fileId,
-                    keyVersion = vaultKeyVersion,
-                    encryptionVersion = primaryFmt,
-                )
-            } catch (_: Throwable) {
-                unwrapFekWithVaultKey(
-                    vaultKey = vEntry.first,
-                    wrappedFileKey = wrappedFekB64,
-                    keyWrapNonce = keyWrapNonce,
-                    userId = uid,
-                    vaultId = vaultId,
-                    fileId = fileId,
-                    keyVersion = vaultKeyVersion,
-                    encryptionVersion = fallbackFmt,
-                )
+            if (vEntry != null && uid.isNotBlank()) {
+                val primaryFmt = encryptionVersion.ifBlank { E2EE_VERSION_V3 }
+                val fallbackFmt = if (primaryFmt == E2EE_VERSION_V3) E2EE_VERSION_V2 else E2EE_VERSION_V3
+                val verCandidates = listOf(vaultKeyVersion, keyVersion, 1).distinct()
+                for (vTry in verCandidates) {
+                    for (fmtTry in listOf(primaryFmt, fallbackFmt)) {
+                        try {
+                            return unwrapFekWithVaultKey(
+                                vaultKey = vEntry.first,
+                                wrappedFileKey = wrappedFekB64,
+                                keyWrapNonce = keyWrapNonce,
+                                userId = uid,
+                                vaultId = vaultId,
+                                fileId = fileId,
+                                keyVersion = vTry,
+                                encryptionVersion = fmtTry,
+                            )
+                        } catch (_: Throwable) {
+                            // Try next candidate
+                        }
+                    }
+                }
             }
         }
         val effectiveVrk = vrk ?: activeVrk
             ?: throw IllegalStateException("Cloudora encryption keys are locked")
         val wrapKey = deriveSubkey(effectiveVrk, 4L, "CLDRFEKW")
         return try {
-            aeadDecrypt(wrapKey, wrappedFekB64, "fek:$fileId:v$keyVersion")
+            val vrkVers = listOf(keyVersion, vaultKeyVersion, 1).distinct()
+            var lastErr: Throwable? = null
+            for (vTry in vrkVers) {
+                try {
+                    return aeadDecrypt(wrapKey, wrappedFekB64, "fek:$fileId:v$vTry")
+                } catch (e: Throwable) {
+                    lastErr = e
+                }
+            }
+            throw lastErr ?: IllegalStateException("Key unwrap AEAD authentication failed")
         } finally {
             wrapKey.fill(0)
         }

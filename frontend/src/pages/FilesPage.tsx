@@ -146,6 +146,7 @@ export const FilesPage: React.FC<Props> = ({
   const [previewSeekSec, setPreviewSeekSec] = useState(0);
   const [previewText, setPreviewText] = useState<string>('');
   const [downloadQualityTarget, setDownloadQualityTarget] = useState<FileEntry | null>(null);
+  const fullVault = useVault();
   const {
     userId,
     status: vaultStatus,
@@ -1886,7 +1887,22 @@ export const FilesPage: React.FC<Props> = ({
       setActiveSheetIdx(0);
       setSheetError('');
       try {
-        const { blob, isPartialPreview } = await fetchAndDecryptEntry(entry, quality, mode);
+        let decryptedRes: { blob: Blob; isPartialPreview: boolean };
+        try {
+          decryptedRes = await fetchAndDecryptEntry(entry, quality, mode);
+        } catch (primaryErr) {
+          if (!vrk || !entry.entryId || !entry.encryptionVersion || entry.encryptionVersion === 'legacy') {
+            throw primaryErr;
+          }
+          const { decryptEntryForViewer } = await import('../utils/mediaDecrypt');
+          decryptedRes = await decryptEntryForViewer(
+            { ...entry, deviceId: entry.deviceId || deviceId, volumeKey: entry.volumeKey || volumeKey },
+            vrk,
+            fullVault,
+            { quality, mode }
+          );
+        }
+        const { blob, isPartialPreview } = decryptedRes;
         setPreviewIsPartial(isPartialPreview);
         if (isSpreadsheetEntry(entry)) {
           setSheetLoading(true);
@@ -1916,7 +1932,7 @@ export const FilesPage: React.FC<Props> = ({
         setSheetError(err instanceof Error ? err.message : 'Unable to decrypt preview');
       }
     },
-    [fetchAndDecryptEntry, previewBlobUrl]
+    [fetchAndDecryptEntry, previewBlobUrl, vrk, deviceId, volumeKey, fullVault]
   );
 
   const handleOpenEntry = useCallback(

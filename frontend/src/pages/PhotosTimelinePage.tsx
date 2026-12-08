@@ -87,10 +87,22 @@ export const PhotosTimelinePage: React.FC<PhotosTimelinePageProps> = ({
   const lastClickedIdxRef = useRef<number | null>(null);
   const sentinelRef = useRef<HTMLDivElement>(null);
 
+  const inferDecryptedMediaKind = (name?: string, mimeCategory?: string): 'photo' | 'video' | 'document' | 'other' => {
+    const mc = String(mimeCategory || '').toLowerCase();
+    const n = String(name || '').toLowerCase();
+    if (mc === 'image' || mc === 'photo' || /\.(jpe?g|png|webp|gif|heic|heif|avif|bmp|dng|raw)$/.test(n)) return 'photo';
+    if (mc === 'video' || /\.(mp4|mkv|webm|mov|avi|3gp|m4v)$/.test(n)) return 'video';
+    if (mc === 'pdf' || mc === 'text' || mc === 'document' || /\.(pdf|doc|docx|txt|md|csv|xlsx|xls|ppt|pptx)$/.test(n)) {
+      return 'document';
+    }
+    return 'other';
+  };
+
   const decryptItems = useCallback(
-    async (rawList: FileEntry[]): Promise<FileEntry[]> => {
-      if (!vrk) return rawList;
-      return Promise.all(
+    async (rawList: FileEntry[]): Promise<{ items: FileEntry[]; backfilled: boolean }> => {
+      if (!vrk) return { items: rawList, backfilled: false };
+      const backfillUpdates: Array<Record<string, unknown>> = [];
+      const resolved = await Promise.all(
         rawList.map(async (raw) => {
           if (
             raw.encryptedMeta &&
@@ -101,11 +113,25 @@ export const PhotosTimelinePage: React.FC<PhotosTimelinePageProps> = ({
           ) {
             try {
               const meta = await decryptMetadata(vrk, raw.encryptedMeta, raw.entryId);
+              const inferred = inferDecryptedMediaKind(meta.name || raw.name, meta.mimeCategory || raw.mimeCategory);
+              const needsKindBackfill = !raw.mediaKind || raw.mediaKind === 'other';
+              if (needsKindBackfill || (!raw.width && meta.width) || (meta.takenAt && meta.takenAt !== raw.takenAt)) {
+                backfillUpdates.push({
+                  entryId: raw.entryId,
+                  mediaKind: raw.mediaKind && raw.mediaKind !== 'other' ? raw.mediaKind : inferred,
+                  ...(meta.takenAt ? { takenAt: meta.takenAt } : {}),
+                  ...(meta.isScreenshot !== undefined ? { isScreenshot: meta.isScreenshot } : {}),
+                  ...(meta.width ? { width: meta.width } : {}),
+                  ...(meta.height ? { height: meta.height } : {}),
+                  ...(meta.durationMs !== undefined ? { durationMs: meta.durationMs } : {}),
+                });
+              }
               return {
                 ...raw,
                 name: meta.name || raw.name,
                 relativePath: meta.relativePath || raw.relativePath,
                 mimeCategory: meta.mimeCategory || raw.mimeCategory,
+                mediaKind: raw.mediaKind && raw.mediaKind !== 'other' ? raw.mediaKind : inferred,
                 size: meta.size || raw.size,
                 takenAt: raw.takenAt || meta.takenAt || meta.modifiedAt || raw.modifiedAt,
                 modifiedAt: meta.modifiedAt || raw.modifiedAt,
@@ -127,9 +153,28 @@ export const PhotosTimelinePage: React.FC<PhotosTimelinePageProps> = ({
           return raw;
         })
       );
+      if (backfillUpdates.length > 0) {
+        void apiFetch('/api/photos/backfill-kinds', {
+          method: 'POST',
+          body: JSON.stringify({
+            updates: backfillUpdates,
+            tzOffsetMinutes: new Date().getTimezoneOffset(),
+          }),
+        }).catch(() => {});
+      }
+      return { items: resolved, backfilled: backfillUpdates.length > 0 };
     },
     [vrk]
   );
+
+  const loadMonths = useCallback(async () => {
+    try {
+      const resp = await apiFetch<{ months: TimelineMonthBucket[] }>('/api/photos/timeline/months');
+      setMonths(resp.months || []);
+    } catch {
+      // ignore if offline
+    }
+  }, []);
 
   const fetchTimeline = useCallback(
     async (opts: { reset?: boolean; cursor?: string | null; month?: string } = {}) => {
@@ -145,6 +190,7 @@ export const PhotosTimelinePage: React.FC<PhotosTimelinePageProps> = ({
           limit: '60',
           kind: mediaFilter,
           sort: sortOrder,
+          includeUnclassified: '1',
           ...(opts.cursor ? { cursor: opts.cursor } : {}),
           ...(opts.month ? { month: opts.month } : {}),
         });
@@ -154,7 +200,13 @@ export const PhotosTimelinePage: React.FC<PhotosTimelinePageProps> = ({
           hasMore: boolean;
         }>(`/api/photos/timeline?${qs.toString()}`);
 
-        const decrypted = await decryptItems(resp.items || []);
+        const { items: decryptedAll, backfilled } = await decryptItems(resp.items || []);
+        const decrypted = decryptedAll.filter((it) => {
+          const mk = it.mediaKind || inferDecryptedMediaKind(it.name, it.mimeCategory);
+          if (mediaFilter === 'photo') return mk === 'photo';
+          if (mediaFilter === 'video') return mk === 'video';
+          return mk === 'photo' || mk === 'video';
+        });
         setIsOfflineCache(false);
         setNextCursor(resp.nextCursor || null);
         setHasMore(Boolean(resp.hasMore));
@@ -166,6 +218,9 @@ export const PhotosTimelinePage: React.FC<PhotosTimelinePageProps> = ({
           prefetchNearbyThumbnails(decrypted.slice(0, 12), vrk, 12);
           return merged;
         });
+        if (backfilled) {
+          void loadMonths();
+        }
       } catch (err) {
         if (isReset) {
           const cached = await getCachedCatalogSnapshot(`photos:${mediaFilter}:${sortOrder}`);
@@ -182,17 +237,8 @@ export const PhotosTimelinePage: React.FC<PhotosTimelinePageProps> = ({
         setLoadingMore(false);
       }
     },
-    [mediaFilter, sortOrder, decryptItems, vrk]
+    [mediaFilter, sortOrder, decryptItems, vrk, loadMonths]
   );
-
-  const loadMonths = useCallback(async () => {
-    try {
-      const resp = await apiFetch<{ months: TimelineMonthBucket[] }>('/api/photos/timeline/months');
-      setMonths(resp.months || []);
-    } catch {
-      // ignore if offline
-    }
-  }, []);
 
   useEffect(() => {
     fetchTimeline({ reset: true, month: jumpMonth });

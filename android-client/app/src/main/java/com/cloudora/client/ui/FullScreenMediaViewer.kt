@@ -37,6 +37,7 @@ import androidx.compose.ui.window.Dialog
 import androidx.compose.ui.window.DialogProperties
 import coil.compose.AsyncImage
 import coil.request.ImageRequest
+import com.cloudora.client.ClientStreamingVideoPlayer
 import com.cloudora.client.CloudApiClient
 import com.cloudora.client.PhotosApi
 import com.cloudora.client.PhotosCatalogDiskCache
@@ -150,10 +151,15 @@ fun FullScreenMediaViewer(
                         val res = withContext(Dispatchers.IO) {
                             MediaCacheManager.pruneExpired(context.cacheDir)
                             val cached = MediaCacheManager.getCachedFile(context.cacheDir, effDeviceId, item)
-                            val cachedBytes = cached?.let { runCatching { it.readBytes() }.getOrNull() }?.takeIf { it.isNotEmpty() }
-                            if (cachedBytes != null) {
-                                Result.success(cachedBytes)
+                            val validCached = cached?.let { f ->
+                                runCatching { f.readBytes() }.getOrNull()?.takeIf { b ->
+                                    b.isNotEmpty() && BitmapFactory.decodeByteArray(b, 0, b.size) != null
+                                }
+                            }
+                            if (validCached != null) {
+                                Result.success(validCached)
                             } else {
+                                if (cached != null) runCatching { cached.delete() }
                                 CloudApiClient.fetchPreviewBytes(
                                     serverUrl = serverUrl,
                                     cookie = cookie,

@@ -535,6 +535,9 @@ class TransferEngine(
                         put("chunkSha256", chunkSha)
                         if (resolved.encryptionVersion.isNotBlank()) {
                             put("encryptionVersion", resolved.encryptionVersion)
+                            if (resolved.encryptionVersion == "e2ee-v2") {
+                                put("frameSize", 1048576)
+                            }
                         }
                     }
 

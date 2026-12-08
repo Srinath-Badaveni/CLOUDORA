@@ -102,6 +102,20 @@ export async function getCachedEncryptedFile(key: string): Promise<Uint8Array | 
   }
 }
 
+export async function deleteCachedEncryptedFile(key: string): Promise<void> {
+  try {
+    const db = await openDb();
+    await new Promise<void>((resolve) => {
+      const tx = db.transaction(STORE_BLOBS, 'readwrite');
+      tx.objectStore(STORE_BLOBS).delete(key);
+      tx.oncomplete = () => resolve();
+      tx.onerror = () => resolve();
+    });
+  } catch {
+    // non-fatal cache delete failure
+  }
+}
+
 export async function putCachedEncryptedFile(key: string, bytes: Uint8Array): Promise<void> {
   if (bytes.byteLength > 64 * 1024 * 1024) return;
   try {

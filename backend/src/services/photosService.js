@@ -5,6 +5,19 @@ const PHOTO_VAULT_IDS = new Set(['vault_photos', 'photos', 'image', 'photo']);
 const VIDEO_VAULT_IDS = new Set(['vault_videos', 'videos', 'video']);
 const DOC_VAULT_IDS = new Set(['vault_documents', 'documents', 'document', 'pdf', 'text']);
 
+export async function getUserDeviceIds(userId) {
+  const devCol = await col('devices');
+  const devs = await devCol.find({ user_id: userId }).toArray();
+  return devs.map((d) => String(d.id)).filter(Boolean);
+}
+
+export function buildUserCacheOwnerFilter(userId, userDeviceIds = []) {
+  if (Array.isArray(userDeviceIds) && userDeviceIds.length > 0) {
+    return { $or: [{ user_id: userId }, { device_id: { $in: userDeviceIds } }] };
+  }
+  return { user_id: userId };
+}
+
 export function inferMediaKind(doc = {}) {
   const explicit = String(doc.media_kind || '').toLowerCase();
   if (explicit === 'photo' || explicit === 'video' || explicit === 'document' || explicit === 'other') {
@@ -14,6 +27,12 @@ export function inferMediaKind(doc = {}) {
   if (PHOTO_VAULT_IDS.has(vid)) return 'photo';
   if (VIDEO_VAULT_IDS.has(vid)) return 'video';
   if (DOC_VAULT_IDS.has(vid)) return 'document';
+  if (doc.drive_head_id || doc.video_cache_file_id || doc.video_cache_key || doc.b2_head_key || doc.duration_ms > 0) {
+    return 'video';
+  }
+  if (doc.drive_thumb_id || doc.thumb_pack_drive_id || doc.has_thumbnail) {
+    return 'photo';
+  }
   const rel = String(doc.relative_path || doc.name || '').toLowerCase();
   if (/\.(jpg|jpeg|png|webp|gif|heic|heif|avif|bmp)$/.test(rel)) return 'photo';
   if (/\.(mp4|mkv|webm|mov|avi|3gp|m4v)$/.test(rel)) return 'video';
@@ -198,10 +217,13 @@ export async function buildMemoriesForUser(userId, { monthDayOverride = null, fo
     }
   }
 
+  const userDeviceIds = await getUserDeviceIds(userId);
+  const ownerFilter = buildUserCacheOwnerFilter(userId, userDeviceIds);
+
   const cacheCol = await col('file_metadata_cache');
   const rawDocs = await cacheCol
     .find({
-      user_id: userId,
+      ...ownerFilter,
       is_dir: false,
       is_deleted: { $ne: true },
       is_archived: { $ne: true },
@@ -342,10 +364,13 @@ export async function buildYearlyHighlightsForUser(userId, targetYear, { forceRe
   }
 
   const { excludedDates, excludedEntryIds, excludedHashes } = await getExcludedEntrySetForUser(userId);
+  const userDeviceIds = await getUserDeviceIds(userId);
+  const ownerFilter = buildUserCacheOwnerFilter(userId, userDeviceIds);
+
   const cacheCol = await col('file_metadata_cache');
   const rawDocs = await cacheCol
     .find({
-      user_id: userId,
+      ...ownerFilter,
       is_dir: false,
       is_deleted: { $ne: true },
       is_archived: { $ne: true },

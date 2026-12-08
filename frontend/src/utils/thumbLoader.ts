@@ -1,7 +1,9 @@
 import { apiFetch } from '../api/client';
 import { decryptThumbnail } from '../crypto/e2ee';
 import { FileEntry } from '../types';
+import { downloadFromDriveDirect } from './googleDriveClient';
 import { getCachedThumbnail, putCachedThumbnail } from './localMediaCache';
+import { decryptEntryForViewer, VaultKeyAccess } from './mediaDecrypt';
 
 const MAX_MEM_URLS = 400;
 const MAX_CONCURRENT = 6;
@@ -76,15 +78,13 @@ async function fetchThumbCipherWithRetry(
       }>(`/api/files/thumbnail?${qs}`, { signal });
 
       if (resp.provider === 'gdrive' && resp.downloadUrl && resp.accessToken) {
-        const headers: Record<string, string> = { Authorization: `Bearer ${resp.accessToken}` };
-        const byteLen = Number(resp.byteLength || 0);
-        if (byteLen > 0) {
-          const start = Math.max(0, Number(resp.byteOffset || 0));
-          headers.Range = `bytes=${start}-${start + byteLen - 1}`;
-        }
-        const driveResp = await fetch(resp.downloadUrl, { headers, signal });
-        if (!driveResp.ok) throw new Error(`Drive thumb HTTP ${driveResp.status}`);
-        return await driveResp.text();
+        const bytes = await downloadFromDriveDirect(
+          resp.downloadUrl,
+          resp.accessToken,
+          Math.max(0, Number(resp.byteOffset || 0)),
+          Math.max(0, Number(resp.byteLength || 0))
+        );
+        return new TextDecoder().decode(bytes);
       }
       if (resp.encryptedThumb) return resp.encryptedThumb;
       return null;
@@ -101,10 +101,51 @@ async function fetchThumbCipherWithRetry(
   return null;
 }
 
+function isImageEntryForThumbFallback(entry: FileEntry): boolean {
+  if (entry.mediaKind === 'video' || entry.mimeCategory === 'video') return false;
+  const isImage =
+    entry.mediaKind === 'photo' ||
+    entry.mimeCategory === 'image' ||
+    /\.(jpe?g|png|webp|gif|bmp|avif|heic|heif)$/i.test(entry.name || '');
+  return isImage && (entry.size || 0) <= 14 * 1024 * 1024;
+}
+
+async function generateThumbFromDecryptedBlob(blob: Blob): Promise<Blob | null> {
+  try {
+    const bmp = await createImageBitmap(blob);
+    const maxDim = 280;
+    const scale = Math.min(1, maxDim / Math.max(bmp.width || 1, bmp.height || 1));
+    const canvas = document.createElement('canvas');
+    canvas.width = Math.max(1, Math.round(bmp.width * scale));
+    canvas.height = Math.max(1, Math.round(bmp.height * scale));
+    const ctx = canvas.getContext('2d');
+    if (!ctx) {
+      bmp.close();
+      return blob;
+    }
+    ctx.drawImage(bmp, 0, 0, canvas.width, canvas.height);
+    bmp.close();
+    const out = await new Promise<Blob | null>((res) => {
+      canvas.toBlob(
+        (b) => {
+          if (b) return res(b);
+          canvas.toBlob((jb) => res(jb), 'image/jpeg', 0.78);
+        },
+        'image/webp',
+        0.78
+      );
+    });
+    return out || blob;
+  } catch {
+    return blob;
+  }
+}
+
 export async function loadDecryptedThumbnail(
   entry: FileEntry,
   vrk: Uint8Array | null,
-  signal?: AbortSignal
+  signal?: AbortSignal,
+  vaultCtx?: VaultKeyAccess
 ): Promise<string | null> {
   if (!entry.entryId || !entry.deviceId || !vrk) return null;
   const key = thumbCacheKey(entry);
@@ -127,13 +168,26 @@ export async function loadDecryptedThumbnail(
     try {
       if (signal?.aborted) return null;
       const cipher = await fetchThumbCipherWithRetry(entry.deviceId!, entry.volumeKey, entry.entryId!, signal);
-      if (!cipher || signal?.aborted) return null;
-      const plainBytes = await decryptThumbnail(vrk, cipher, entry.entryId!);
-      const blob = new Blob([new Uint8Array(plainBytes)], { type: 'image/jpeg' });
-      await putCachedThumbnail(key, blob);
-      const url = URL.createObjectURL(blob);
-      putMemUrl(key, url);
-      return url;
+      if (cipher && !signal?.aborted) {
+        const plainBytes = await decryptThumbnail(vrk, cipher, entry.entryId!);
+        const blob = new Blob([new Uint8Array(plainBytes)], { type: 'image/jpeg' });
+        await putCachedThumbnail(key, blob);
+        const url = URL.createObjectURL(blob);
+        putMemUrl(key, url);
+        return url;
+      }
+
+      // On-demand fallback for E2EE images missing a pre-stored thumbnail (matches Files tab)
+      if (!signal?.aborted && vaultCtx && isImageEntryForThumbFallback(entry)) {
+        const { blob } = await decryptEntryForViewer(entry, vrk, vaultCtx);
+        if (signal?.aborted) return null;
+        const resized = (await generateThumbFromDecryptedBlob(blob)) || blob;
+        await putCachedThumbnail(key, resized);
+        const url = URL.createObjectURL(resized);
+        putMemUrl(key, url);
+        return url;
+      }
+      return null;
     } catch {
       return null;
     } finally {

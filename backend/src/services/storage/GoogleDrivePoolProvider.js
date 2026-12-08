@@ -408,7 +408,7 @@ export async function mintDriveDownloadTicket(accountDoc, driveFileId) {
     email: accountDoc.email || '',
     driveFileId: String(driveFileId),
     accessToken,
-    downloadUrl: `${GOOGLE_DRIVE_API}/files/${encodeURIComponent(String(driveFileId))}?alt=media`,
+    downloadUrl: `${GOOGLE_DRIVE_API}/files/${encodeURIComponent(String(driveFileId))}?alt=media&acknowledgeAbuse=true`,
   };
 }
 

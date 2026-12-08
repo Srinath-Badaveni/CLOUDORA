@@ -70,14 +70,41 @@ export async function downloadFromDriveDirect(
   if (accessToken) {
     headers.Authorization = `Bearer ${accessToken}`;
   }
-  if (byteLength > 0) {
-    headers.Range = `bytes=${byteOffset}-${byteOffset + byteLength - 1}`;
+  const rangeHdr = byteLength > 0 ? `bytes=${byteOffset}-${byteOffset + byteLength - 1}` : '';
+  if (rangeHdr) {
+    headers.Range = rangeHdr;
   }
-  const resp = await fetch(downloadUrl, { method: 'GET', headers });
-  if (!resp.ok && resp.status !== 206) {
-    throw new Error(`Google Drive direct fetch failed (${resp.status})`);
+
+  let directStatus = 0;
+  try {
+    const resp = await fetch(downloadUrl, { method: 'GET', headers });
+    if (resp.ok || resp.status === 206) {
+      return new Uint8Array(await resp.arrayBuffer());
+    }
+    directStatus = resp.status;
+  } catch {
+    directStatus = 0;
   }
-  return new Uint8Array(await resp.arrayBuffer());
+
+  // Fallback to authenticated server Drive proxy when Google Drive returns 401/403 (or CORS failure)
+  const fileMatch = /\/files\/([^/?]+)/.exec(downloadUrl);
+  if (fileMatch && (directStatus === 403 || directStatus === 401 || directStatus === 0)) {
+    const driveFileId = decodeURIComponent(fileMatch[1]);
+    const proxyResp = await fetch(
+      `/api/transfers/drive-proxy?driveFileId=${encodeURIComponent(driveFileId)}`,
+      {
+        method: 'GET',
+        credentials: 'include',
+        headers: rangeHdr ? { Range: rangeHdr } : {},
+      }
+    );
+    if (proxyResp.ok || proxyResp.status === 206) {
+      return new Uint8Array(await proxyResp.arrayBuffer());
+    }
+    throw new Error(`Google Drive proxy failed (${proxyResp.status})`);
+  }
+
+  throw new Error(`Google Drive direct fetch failed (${directStatus || 'network'})`);
 }
 
 const activeStagePulls = new Map<

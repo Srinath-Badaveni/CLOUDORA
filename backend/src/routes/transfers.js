@@ -2119,6 +2119,79 @@ router.put('/video-cache/proxy-upload', requireAuth, async (req, res) => {
 });
 router.get('/b2/stream-plan', requireAuth, handleStreamPlan);
 router.get('/video-cache/stream-plan', requireAuth, handleStreamPlan);
+router.get('/drive-proxy', requireAuth, async (req, res) => {
+  try {
+    const userId = String(req.session.userId || '');
+    const driveFileId = String(req.query.driveFileId || '').trim();
+    if (!driveFileId) {
+      return res.status(400).json({ error: 'driveFileId is required' });
+    }
+    const cacheCol = await col('file_metadata_cache');
+    const drivesCol = await col('google_drive_accounts');
+    const doc = await cacheCol.findOne({
+      user_id: userId,
+      $or: [
+        { drive_file_id: driveFileId },
+        { video_cache_file_id: driveFileId },
+        { drive_head_id: driveFileId },
+        { thumb_pack_drive_id: driveFileId },
+        { drive_thumb_id: driveFileId },
+      ],
+    });
+    let candidateAccIds = [];
+    if (doc) {
+      for (const id of [doc.drive_thumb_account_id, doc.video_cache_account_id, doc.drive_account_id]) {
+        if (id && !candidateAccIds.includes(id)) candidateAccIds.push(id);
+      }
+    } else {
+      const jobsCol = await col('delivery_jobs');
+      const job = await jobsCol.findOne({ user_id: userId, drive_file_id: driveFileId });
+      if (job?.drive_account_id) candidateAccIds.push(job.drive_account_id);
+    }
+
+    const allUserAccounts = await drivesCol.find({ user_id: userId }).toArray();
+    if (allUserAccounts.length === 0) {
+      return res.status(404).json({ error: 'No Google Drive accounts linked' });
+    }
+    const orderedAccounts = [
+      ...candidateAccIds
+        .map((id) => allUserAccounts.find((a) => a.id === id))
+        .filter((a) => a && a.enabled !== false),
+      ...allUserAccounts.filter((a) => a.enabled !== false && !candidateAccIds.includes(a.id)),
+    ];
+
+    const rangeHdr = req.headers.range ? String(req.headers.range) : '';
+    let lastStatus = 502;
+    for (const acc of orderedAccounts) {
+      const ticket = await mintDriveDownloadTicket(acc, driveFileId).catch(() => null);
+      if (!ticket?.downloadUrl || !ticket?.accessToken) continue;
+      const upstream = await fetch(ticket.downloadUrl, {
+        headers: {
+          Authorization: `Bearer ${ticket.accessToken}`,
+          ...(rangeHdr ? { Range: rangeHdr } : {}),
+        },
+      }).catch(() => null);
+      if (!upstream) continue;
+      if (upstream.ok || upstream.status === 206) {
+        res.status(upstream.status);
+        res.setHeader('Content-Type', upstream.headers.get('content-type') || 'application/octet-stream');
+        res.setHeader('Cache-Control', 'no-store');
+        const cl = upstream.headers.get('content-length');
+        const cr = upstream.headers.get('content-range');
+        if (cl) res.setHeader('Content-Length', cl);
+        if (cr) res.setHeader('Content-Range', cr);
+        if (!upstream.body) return res.end();
+        const { Readable } = await import('stream');
+        return Readable.fromWeb(upstream.body).pipe(res);
+      }
+      lastStatus = upstream.status;
+      if (upstream.status !== 401 && upstream.status !== 403 && upstream.status !== 404) break;
+    }
+    return res.status(lastStatus).json({ error: `Google Drive proxy failed (${lastStatus})` });
+  } catch (err) {
+    return res.status(500).json({ error: err.message || 'Drive proxy download failed' });
+  }
+});
 router.post('/b2/stage-done', requireAuth, handleStageDone);
 router.post('/video-cache/stage-done', requireAuth, handleStageDone);
 

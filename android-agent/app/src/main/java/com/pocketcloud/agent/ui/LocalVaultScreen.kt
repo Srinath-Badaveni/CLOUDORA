@@ -288,59 +288,82 @@ fun LocalVaultScreen(
             val outFile = File(previewDir, safeName)
             if (outFile.exists() && outFile.length() > 0L) return@withContext outFile
 
-            val opened = adapters[item.volumeKey]?.openVaultFileInputStream(item.entryId)
-                ?: adapters.values.firstNotNullOfOrNull { it.openVaultFileInputStream(item.entryId) }
-                ?: runCatching { adapters[item.volumeKey]?.openFileInputStream(".cloudora-vault/${item.entryId}.clde3") }.getOrNull()
-                ?: runCatching { adapters[item.volumeKey]?.openFileInputStream(".cloudora-vault/${item.entryId}.clde2") }.getOrNull()
-                ?: runCatching { adapters[item.volumeKey]?.openFileInputStream(".cloudora-vault/${item.entryId}.clde") }.getOrNull()
-            if (opened != null) {
-                val (_, cipherIn) = opened
-                cipherIn.use { input ->
-                    outFile.outputStream().use { output ->
-                        val isSecretStream = item.streamHeader.isNotBlank() && item.encryptionVersion != "e2ee-v2"
-                        if (isSecretStream) {
-                            LocalVaultCrypto.decryptFileStream(
-                                vrk = activeVrk,
-                                wrappedFekB64 = item.wrappedFek,
-                                streamHeaderB64 = item.streamHeader,
-                                fileId = item.entryId,
-                                keyVersion = item.keyVersion,
-                                cipherIn = input,
-                                plainOut = output,
-                                vaultId = item.vaultId,
-                                keyWrapNonce = item.keyWrapNonce,
-                                vaultKeyVersion = item.vaultKeyVersion,
-                                userIdHint = item.userId,
-                                encryptionVersion = item.encryptionVersion,
-                            )
-                        } else {
-                            LocalVaultCrypto.decryptV2FileStream(
-                                vrk = activeVrk,
-                                wrappedFekB64 = item.wrappedFek,
-                                fileId = item.entryId,
-                                keyVersion = item.keyVersion,
-                                cipherIn = input,
-                                plainOut = output,
-                                vaultId = item.vaultId,
-                                keyWrapNonce = item.keyWrapNonce,
-                                vaultKeyVersion = item.vaultKeyVersion,
-                                userIdHint = item.userId,
-                                encryptionVersion = item.encryptionVersion,
-                            )
+            val tmpOut = File(previewDir, "${safeName}.tmp_${System.nanoTime()}")
+            try {
+                val plainIndexed = com.pocketcloud.agent.security.PlainIndexStore.lookup(context, item.entryId)
+                val plainRelCandidate = plainIndexed?.optString("plainRelPath", "")?.takeIf { it.isNotBlank() }
+                    ?: item.relativePath.takeIf { !it.startsWith(".cloudora-vault/") && !it.endsWith(".clde2") && !it.endsWith(".clde3") && !it.endsWith(".clde") }
+                val plainVolCandidate = plainIndexed?.optString("volumeKey", "")?.takeIf { it.isNotBlank() } ?: item.volumeKey
+
+                val plainOpened = if (!plainRelCandidate.isNullOrBlank()) {
+                    runCatching { adapters[plainVolCandidate]?.openFileInputStream(plainRelCandidate) }.getOrNull()
+                        ?: adapters.values.firstNotNullOfOrNull { runCatching { it.openFileInputStream(plainRelCandidate) }.getOrNull() }
+                } else null
+
+                if (plainOpened != null) {
+                    plainOpened.second.use { input ->
+                        tmpOut.outputStream().use { output ->
+                            input.copyTo(output, bufferSize = 64 * 1024)
+                            output.flush()
+                        }
+                    }
+                } else {
+                    val opened = adapters[item.volumeKey]?.openVaultFileInputStream(item.entryId)
+                        ?: adapters.values.firstNotNullOfOrNull { it.openVaultFileInputStream(item.entryId) }
+                        ?: runCatching { adapters[item.volumeKey]?.openFileInputStream(".cloudora-vault/${item.entryId}.clde3") }.getOrNull()
+                        ?: runCatching { adapters[item.volumeKey]?.openFileInputStream(".cloudora-vault/${item.entryId}.clde2") }.getOrNull()
+                        ?: runCatching { adapters[item.volumeKey]?.openFileInputStream(".cloudora-vault/${item.entryId}.clde") }.getOrNull()
+                        ?: throw IllegalStateException("File not found on ${item.volumeKey} (${item.relativePath})")
+
+                    val (_, cipherIn) = opened
+                    cipherIn.use { input ->
+                        tmpOut.outputStream().use { output ->
+                            val isSecretStream = item.streamHeader.isNotBlank() && item.encryptionVersion != "e2ee-v2"
+                            if (isSecretStream) {
+                                LocalVaultCrypto.decryptFileStream(
+                                    vrk = activeVrk,
+                                    wrappedFekB64 = item.wrappedFek,
+                                    streamHeaderB64 = item.streamHeader,
+                                    fileId = item.entryId,
+                                    keyVersion = item.keyVersion,
+                                    cipherIn = input,
+                                    plainOut = output,
+                                    vaultId = item.vaultId,
+                                    keyWrapNonce = item.keyWrapNonce,
+                                    vaultKeyVersion = item.vaultKeyVersion,
+                                    userIdHint = item.userId,
+                                    encryptionVersion = item.encryptionVersion,
+                                )
+                            } else {
+                                LocalVaultCrypto.decryptV2FileStream(
+                                    vrk = activeVrk,
+                                    wrappedFekB64 = item.wrappedFek,
+                                    fileId = item.entryId,
+                                    keyVersion = item.keyVersion,
+                                    cipherIn = input,
+                                    plainOut = output,
+                                    vaultId = item.vaultId,
+                                    keyWrapNonce = item.keyWrapNonce,
+                                    vaultKeyVersion = item.vaultKeyVersion,
+                                    userIdHint = item.userId,
+                                    encryptionVersion = item.encryptionVersion,
+                                )
+                            }
+                            output.flush()
                         }
                     }
                 }
-            } else {
-                val plainOpened = runCatching { adapters[item.volumeKey]?.openFileInputStream(item.relativePath) }.getOrNull()
-                    ?: adapters.values.firstNotNullOfOrNull { runCatching { it.openFileInputStream(item.relativePath) }.getOrNull() }
-                    ?: throw IllegalStateException("File not found on ${item.volumeKey} (${item.relativePath})")
-                plainOpened.second.use { input ->
-                    outFile.outputStream().use { output ->
-                        input.copyTo(output, bufferSize = 64 * 1024)
-                    }
+                if (tmpOut.length() <= 0L) throw IllegalStateException("Decrypted file is empty")
+                if (outFile.exists()) outFile.delete()
+                if (!tmpOut.renameTo(outFile)) {
+                    tmpOut.copyTo(outFile, overwrite = true)
+                    tmpOut.delete()
                 }
+                outFile
+            } catch (err: Throwable) {
+                runCatching { tmpOut.delete() }
+                throw err
             }
-            outFile
         }
 
     suspend fun loadOrCreateGridThumb(item: VaultFileEntry, activeVrk: ByteArray): ImageBitmap? =
@@ -1409,6 +1432,7 @@ private fun VaultVideoPlayer(
     filePath: String,
     isActivePage: Boolean,
 ) {
+    val ctx = LocalContext.current
     var videoViewRef by remember { mutableStateOf<VideoView?>(null) }
     var mediaPlayerRef by remember { mutableStateOf<MediaPlayer?>(null) }
     var isPlaying by remember { mutableStateOf(false) }
@@ -1417,6 +1441,7 @@ private fun VaultVideoPlayer(
     var currentMs by remember { mutableIntStateOf(0) }
     var isSeeking by remember { mutableStateOf(false) }
     var showControls by remember { mutableStateOf(true) }
+    var playbackError by remember(filePath) { mutableStateOf<String?>(null) }
 
     LaunchedEffect(isActivePage, videoViewRef) {
         val vv = videoViewRef ?: return@LaunchedEffect
@@ -1445,43 +1470,86 @@ private fun VaultVideoPlayer(
             ) { showControls = !showControls },
         contentAlignment = Alignment.Center,
     ) {
-        AndroidView(
-            factory = { ctx ->
-                FrameLayout(ctx).apply {
-                    layoutParams = ViewGroup.LayoutParams(
-                        ViewGroup.LayoutParams.MATCH_PARENT,
-                        ViewGroup.LayoutParams.MATCH_PARENT,
-                    )
-                    val vv = VideoView(ctx).apply {
-                        layoutParams = FrameLayout.LayoutParams(
+        if (playbackError != null) {
+            Column(
+                modifier = Modifier.padding(24.dp),
+                horizontalAlignment = Alignment.CenterHorizontally,
+                verticalArrangement = Arrangement.spacedBy(12.dp),
+            ) {
+                Text(
+                    playbackError ?: "Unable to play video in built-in player",
+                    color = Color.White,
+                    style = MaterialTheme.typography.bodyMedium,
+                )
+                CloudoraButton(
+                    text = "Open in External Player",
+                    onClick = {
+                        runCatching {
+                            val file = File(filePath)
+                            val uri = FileProvider.getUriForFile(ctx, "${BuildConfig.APPLICATION_ID}.fileprovider", file)
+                            val ext = file.name.substringAfterLast('.', "").lowercase()
+                            val mime = MimeTypeMap.getSingleton().getMimeTypeFromExtension(ext) ?: "video/*"
+                            val intent = Intent(Intent.ACTION_VIEW).apply {
+                                setDataAndType(uri, mime)
+                                addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
+                            }
+                            ctx.startActivity(Intent.createChooser(intent, "Play video"))
+                        }
+                    },
+                )
+            }
+        } else {
+            AndroidView(
+                factory = { viewCtx ->
+                    FrameLayout(viewCtx).apply {
+                        layoutParams = ViewGroup.LayoutParams(
                             ViewGroup.LayoutParams.MATCH_PARENT,
                             ViewGroup.LayoutParams.MATCH_PARENT,
-                            android.view.Gravity.CENTER,
                         )
-                        setVideoPath(filePath)
-                        setOnPreparedListener { mp ->
-                            mediaPlayerRef = mp
-                            mp.isLooping = false
-                            durationMs = mp.duration.coerceAtLeast(0)
-                            if (isActivePage) {
-                                start()
-                                isPlaying = true
+                        val vv = VideoView(viewCtx).apply {
+                            layoutParams = FrameLayout.LayoutParams(
+                                ViewGroup.LayoutParams.MATCH_PARENT,
+                                ViewGroup.LayoutParams.MATCH_PARENT,
+                                android.view.Gravity.CENTER,
+                            )
+                            setOnErrorListener { _, what, extra ->
+                                playbackError = "Codec/player error ($what/$extra)"
+                                isPlaying = false
+                                true
+                            }
+                            setOnPreparedListener { mp ->
+                                mediaPlayerRef = mp
+                                mp.isLooping = false
+                                durationMs = mp.duration.coerceAtLeast(0)
+                                if (isActivePage) {
+                                    start()
+                                    isPlaying = true
+                                }
+                            }
+                            setOnCompletionListener {
+                                isPlaying = false
+                                currentMs = durationMs
+                                showControls = true
+                            }
+                            val file = File(filePath)
+                            val contentUri = runCatching {
+                                FileProvider.getUriForFile(viewCtx, "${BuildConfig.APPLICATION_ID}.fileprovider", file)
+                            }.getOrNull()
+                            if (contentUri != null) {
+                                setVideoURI(contentUri)
+                            } else {
+                                setVideoPath(filePath)
                             }
                         }
-                        setOnCompletionListener {
-                            isPlaying = false
-                            currentMs = durationMs
-                            showControls = true
-                        }
+                        videoViewRef = vv
+                        addView(vv)
                     }
-                    videoViewRef = vv
-                    addView(vv)
-                }
-            },
-            modifier = Modifier.fillMaxSize(),
-        )
+                },
+                modifier = Modifier.fillMaxSize(),
+            )
+        }
 
-        if (showControls) {
+        if (playbackError == null && showControls) {
             Column(
                 modifier = Modifier
                     .align(Alignment.BottomCenter)

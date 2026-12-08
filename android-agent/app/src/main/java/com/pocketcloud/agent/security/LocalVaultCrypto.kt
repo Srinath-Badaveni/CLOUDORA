@@ -280,6 +280,7 @@ object LocalVaultCrypto {
                 keyVersion = keyVersion,
                 cipherIn = cipherIn,
                 plainOut = plainOut,
+                fallbackKeyVersion = vaultKeyVersion,
             )
         } finally {
             fek.fill(0)
@@ -292,11 +293,14 @@ object LocalVaultCrypto {
         keyVersion: Int,
         cipherIn: InputStream,
         plainOut: OutputStream,
+        fallbackKeyVersion: Int = keyVersion,
     ) {
         val npub = AEAD.XCHACHA20POLY1305_IETF_NPUBBYTES
         val overhead = npub + AEAD.XCHACHA20POLY1305_IETF_ABYTES
         val maxCipherChunk = (1024 * 1024) + overhead
         val buf = ByteArray(maxCipherChunk)
+        val versionCandidates = listOf(keyVersion, fallbackKeyVersion, 1).distinct()
+        var activeVer = keyVersion
         var chunkIdx = 0
         while (true) {
             var readTotal = 0
@@ -311,18 +315,27 @@ object LocalVaultCrypto {
             val ct = buf.copyOfRange(npub, readTotal)
             val plain = ByteArray(ct.size - AEAD.XCHACHA20POLY1305_IETF_ABYTES)
             val plainLen = longArrayOf(0L)
-            val ad = "v2:$fileId:v$keyVersion:$chunkIdx".toByteArray(Charsets.UTF_8)
-            val ok = sodium.cryptoAeadXChaCha20Poly1305IetfDecrypt(
-                plain,
-                plainLen,
-                null,
-                ct,
-                ct.size.toLong(),
-                ad,
-                ad.size.toLong(),
-                nonce,
-                fek,
-            )
+            var ok = false
+            val tryVersions = if (chunkIdx == 0) versionCandidates else listOf(activeVer)
+            for (vTry in tryVersions) {
+                val ad = "v2:$fileId:v$vTry:$chunkIdx".toByteArray(Charsets.UTF_8)
+                if (sodium.cryptoAeadXChaCha20Poly1305IetfDecrypt(
+                        plain,
+                        plainLen,
+                        null,
+                        ct,
+                        ct.size.toLong(),
+                        ad,
+                        ad.size.toLong(),
+                        nonce,
+                        fek,
+                    )
+                ) {
+                    activeVer = vTry
+                    ok = true
+                    break
+                }
+            }
             check(ok) { "Authentication failed on v2 chunk $chunkIdx" }
             plainOut.write(plain, 0, plainLen[0].toInt())
             chunkIdx++

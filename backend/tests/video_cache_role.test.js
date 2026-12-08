@@ -236,8 +236,13 @@ async function runTests() {
     assert.equal(stdPlan.stageUrl, '');
     assert.equal(stdPlan.headProvider, 'gdrive');
     assert.ok(stdPlan.headTailUrl.includes('drive_vc_file_123'));
+    assert.ok(stdPlan.headTailUrl.includes('acknowledgeAbuse=true'));
     assert.equal(stdPlan.headAccessToken, 'mock-drive-vc-token');
     assert.equal(stageRpcTriggered, false, 'Standard playback must not stage from Agent when video_cache exists');
+
+    // Verify drive-proxy validation (requires auth + driveFileId)
+    const badProxyRes = await fetch(`${baseUrl}/api/transfers/drive-proxy`, { headers: { Cookie: cookie } });
+    assert.equal(badProxyRes.status, 400);
 
     // 7. Request explicit quality=original -> allowed to fetch full version (cloud_cache_key or Agent stage)
     const origPlanRes = await fetch(

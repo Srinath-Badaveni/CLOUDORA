@@ -73,14 +73,16 @@ class TransferEngine(
         encryptionVersion: String,
         vaultId: String,
         keyWrapNonce: String,
+        userIdHint: String = "",
     ): Boolean {
         val vrk = resolveVrk() ?: return false
         if (vrk.isEmpty()) return false
         if (encryptionVersion == "e2ee-v3" || (vaultId.isNotBlank() && keyWrapNonce.isNotBlank())) {
+            val effectiveUserId = LocalVaultCrypto.activeUserId.ifBlank { userIdHint }
             return vaultId.isNotBlank() &&
                 keyWrapNonce.isNotBlank() &&
                 LocalVaultCrypto.activeVaultKeys.containsKey(vaultId) &&
-                LocalVaultCrypto.activeUserId.isNotBlank()
+                effectiveUserId.isNotBlank()
         }
         return true
     }
@@ -311,7 +313,7 @@ class TransferEngine(
 
         if (
             vrk != null &&
-            canDecryptHierarchyEntry(state.encryptionVersion, state.vaultId, state.keyWrapNonce) &&
+            canDecryptHierarchyEntry(state.encryptionVersion, state.vaultId, state.keyWrapNonce, state.userId) &&
             state.fileId.isNotBlank() &&
             state.wrappedFek.isNotBlank() &&
             state.encryptedMeta.isNotBlank()
@@ -366,10 +368,10 @@ class TransferEngine(
                 destDir.findFile(originalName)?.delete()
                 val ext = originalName.substringAfterLast('.', "").lowercase()
                 val mimeType = MimeTypeMap.getSingleton().getMimeTypeFromExtension(ext) ?: "application/octet-stream"
-                moveTempDocToTarget(adapter, tempPlainDoc, destDir, originalName, mimeType)
+                val savedName = moveTempDocToTarget(adapter, tempPlainDoc, destDir, originalName, mimeType)
                 runCatching { state.tempDoc.delete() }
-                val finalRelPath = if (targetFolder.isBlank()) originalName else "$targetFolder/$originalName"
-                decryptedName = originalName
+                val finalRelPath = if (targetFolder.isBlank()) savedName else "$targetFolder/$savedName"
+                decryptedName = savedName
                 decryptedRel = finalRelPath
                 savePlainIndexEntry(
                     fileId = state.fileId,
@@ -383,7 +385,8 @@ class TransferEngine(
                     keyWrapNonce = state.keyWrapNonce,
                     userId = state.userId.ifBlank { LocalVaultCrypto.activeUserId },
                 )
-            } catch (_: Throwable) {
+            } catch (err: Throwable) {
+                android.util.Log.w("TransferEngine", "Upload local plaintext save failed for ${state.fileId}: ${err.message}", err)
                 // Keep verified encrypted upload in .cloudora-vault if local key is stale/mismatched
                 runCatching { tempPlainDoc.delete() }
             }
@@ -1274,7 +1277,7 @@ class TransferEngine(
         targetDir: androidx.documentfile.provider.DocumentFile,
         finalName: String,
         mimeType: String,
-    ) {
+    ): String {
         val finalDoc = targetDir.createFile(mimeType, finalName)
             ?: throw IllegalStateException("Cannot create final file $finalName")
         context.contentResolver.openInputStream(tempDoc.uri)?.use { input ->
@@ -1283,6 +1286,7 @@ class TransferEngine(
             }
         } ?: throw IllegalStateException("Failed to finalize file from temp document")
         runCatching { tempDoc.delete() }
+        return finalDoc.name ?: finalName
     }
 
     private fun resolveTargetFolderFromMeta(meta: JSONObject): String {
@@ -1408,7 +1412,7 @@ class TransferEngine(
             val vrk = resolveVrk()
             if (
                 vrk != null &&
-                canDecryptHierarchyEntry(encryptionVersion, vaultId, keyWrapNonce) &&
+                canDecryptHierarchyEntry(encryptionVersion, vaultId, keyWrapNonce, userId) &&
                 wrappedFek.isNotBlank() &&
                 encryptedMeta.isNotBlank()
             ) {
@@ -1476,10 +1480,10 @@ class TransferEngine(
                     val mime = MimeTypeMap.getSingleton().getMimeTypeFromExtension(ext) ?: "application/octet-stream"
                     val destDir = adapter.resolveDirectory(targetFolder)
                     destDir.findFile(originalName)?.delete()
-                    moveTempDocToTarget(adapter, tempPlainDoc, destDir, originalName, mime)
+                    val savedName = moveTempDocToTarget(adapter, tempPlainDoc, destDir, originalName, mime)
                     tempCipherDoc.delete()
 
-                    val finalRelPath = if (targetFolder.isBlank()) originalName else "$targetFolder/$originalName"
+                    val finalRelPath = if (targetFolder.isBlank()) savedName else "$targetFolder/$savedName"
                     savePlainIndexEntry(
                         fileId = fileId,
                         volumeKey = volumeKey,
@@ -1496,7 +1500,7 @@ class TransferEngine(
                         TransferRecordUi(
                             transferId = jobId,
                             direction = "download",
-                            fileName = originalName,
+                            fileName = savedName,
                             volumeKey = volumeKey,
                             bytesTransferred = received,
                             totalSize = received,
@@ -1505,7 +1509,8 @@ class TransferEngine(
                         )
                     )
                     finalRelPath
-                }.getOrElse {
+                }.getOrElse { err ->
+                    android.util.Log.w("TransferEngine", "Delivery local plaintext save failed for $fileId: ${err.message}", err)
                     runCatching { tempPlainDoc.delete() }
                     null
                 }

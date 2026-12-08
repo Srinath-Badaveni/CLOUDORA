@@ -84,12 +84,12 @@ fun CloudoraButton(
                     horizontalArrangement = Arrangement.spacedBy(CloudoraSpacing.xs),
                 ) {
                     if (leadingIcon != null) {
-                        Icon(leadingIcon, contentDescription = null, tint = Color.White, modifier = Modifier.size(18.dp))
+                        Icon(leadingIcon, contentDescription = null, tint = palette.onAccent, modifier = Modifier.size(18.dp))
                     }
                     Text(
                         text = text,
                         style = MaterialTheme.typography.labelLarge,
-                        color = Color.White,
+                        color = palette.onAccent,
                         maxLines = 1,
                         overflow = TextOverflow.Ellipsis,
                     )

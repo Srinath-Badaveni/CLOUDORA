@@ -38,6 +38,7 @@ import {
   wrapFileKey,
   zeroizeBytes,
 } from '../crypto/e2ee';
+import { extractPhotoUploadMetadata } from '../utils/exif';
 import {
   decodeHeadTailBundle,
   encodeHeadTailBundle,
@@ -502,6 +503,7 @@ export const FilesPage: React.FC<Props> = ({
         : subFolder;
       const relPath = effectiveParentPath ? `${effectiveParentPath}/${job.file.name}` : job.file.name;
       const parentId = effectiveParentPath ? await computeBlindIndex(vrk, effectiveParentPath) : 'root';
+      const photoMeta = await extractPhotoUploadMetadata(job.file);
       const encryptedMeta = await encryptMetadata(
         vrk,
         {
@@ -511,6 +513,17 @@ export const FilesPage: React.FC<Props> = ({
           mimeCategory: mimeCat,
           size: job.file.size,
           modifiedAt: new Date(job.file.lastModified || Date.now()).toISOString(),
+          ...(photoMeta.takenAt ? { takenAt: photoMeta.takenAt } : {}),
+          uploadedAt: new Date().toISOString(),
+          ...(photoMeta.width ? { width: photoMeta.width } : {}),
+          ...(photoMeta.height ? { height: photoMeta.height } : {}),
+          ...(photoMeta.cameraMake ? { cameraMake: photoMeta.cameraMake } : {}),
+          ...(photoMeta.cameraModel ? { cameraModel: photoMeta.cameraModel } : {}),
+          ...(photoMeta.gpsLat !== undefined ? { gpsLat: photoMeta.gpsLat } : {}),
+          ...(photoMeta.gpsLon !== undefined ? { gpsLon: photoMeta.gpsLon } : {}),
+          ...(photoMeta.locationLabel ? { locationLabel: photoMeta.locationLabel } : {}),
+          ...(photoMeta.blurDataUrl ? { blurDataUrl: photoMeta.blurDataUrl } : {}),
+          ...(photoMeta.isScreenshot ? { isScreenshot: true } : {}),
         },
         fileId
       );
@@ -719,6 +732,12 @@ export const FilesPage: React.FC<Props> = ({
               encryptedSize: totalCipherLen,
               plainSha256,
               mimeCategory: mimeCat,
+              mediaKind: mimeCat === 'image' ? 'photo' : mimeCat === 'video' ? 'video' : mimeCat === 'document' ? 'document' : 'other',
+              ...(photoMeta.takenAt ? { takenAt: photoMeta.takenAt } : {}),
+              ...(photoMeta.isScreenshot ? { isScreenshot: true } : {}),
+              ...(photoMeta.width ? { width: photoMeta.width } : {}),
+              ...(photoMeta.height ? { height: photoMeta.height } : {}),
+              tzOffsetMinutes: new Date().getTimezoneOffset(),
               onlineDirectProbe: isOnlineFallback,
               idempotencyKey: `${deviceId}:${volumeKey}:${relPath}:${job.file.size}`,
             }),

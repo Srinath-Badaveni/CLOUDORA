@@ -1,15 +1,24 @@
 import React, { Suspense, lazy, useCallback, useEffect, useState } from 'react';
 import {
-  ArrowUpDown, ChevronLeft, ChevronRight, Clock, Cloud, Download, FolderOpen, Home,
-  LayoutDashboard, Lock, LogOut, Moon, RefreshCw, Search, Settings, Share2, ShieldCheck,
-  Smartphone, Sun, Upload, User as UserIcon, Wifi, WifiOff,
+  ArrowUpDown, ChevronLeft, ChevronRight, Clock, Cloud, Download, FolderOpen,
+  Image, Layers, LayoutDashboard, Library, Lock, LogOut, Moon, RefreshCw, Search, Settings, Share2, ShieldCheck,
+  Smartphone, Sparkles, Sun, Upload, Wifi, WifiOff,
 } from 'lucide-react';
 import { apiFetch } from './api/client';
 import { Button, IconButton } from './components/Button';
 import { Card, StatusPill } from './components/Card';
+import { AddToAlbumModal } from './components/AddToAlbumModal';
 import { CommandPalette } from './components/CommandPalette';
+import { EmptyState } from './components/EmptyState';
+import { PhotoViewerModal } from './components/PhotoViewerModal';
 import { Skeleton } from './components/Skeleton';
-import { decryptMetadata } from './crypto/e2ee';
+import {
+  createZeroKnowledgeShare,
+  decryptMetadata,
+  unwrapFekWithVaultKey,
+  unwrapFileKey,
+  zeroizeBytes,
+} from './crypto/e2ee';
 import { useVault, VaultProvider } from './crypto/vaultContext';
 import { usePwa } from './hooks/usePwa';
 import { AuthPage } from './pages/AuthPage';
@@ -20,6 +29,12 @@ import { Device, FileEntry, TransferRecord, User } from './types';
 // Route-level code splitting
 const DashboardPage = lazy(() => import('./pages/DashboardPage').then((m) => ({ default: m.DashboardPage })));
 const FilesPage = lazy(() => import('./pages/FilesPage').then((m) => ({ default: m.FilesPage })));
+const PhotosTimelinePage = lazy(() => import('./pages/PhotosTimelinePage').then((m) => ({ default: m.PhotosTimelinePage })));
+const CollectionsPage = lazy(() => import('./pages/CollectionsPage').then((m) => ({ default: m.CollectionsPage })));
+const MemoriesPage = lazy(() => import('./pages/MemoriesPage').then((m) => ({ default: m.MemoriesPage })));
+const YearlyHighlightsPage = lazy(() => import('./pages/YearlyHighlightsPage').then((m) => ({ default: m.YearlyHighlightsPage })));
+const SearchPage = lazy(() => import('./pages/SearchPage').then((m) => ({ default: m.SearchPage })));
+const LibraryPage = lazy(() => import('./pages/LibraryPage').then((m) => ({ default: m.LibraryPage })));
 const TransfersPage = lazy(() => import('./pages/TransfersPage').then((m) => ({ default: m.TransfersPage })));
 const CloudServicesPage = lazy(() => import('./pages/CloudServicesPage').then((m) => ({ default: m.CloudServicesPage })));
 const SharesPage = lazy(() => import('./pages/SharesPage').then((m) => ({ default: m.SharesPage })));
@@ -27,11 +42,16 @@ const DevicesPage = lazy(() => import('./pages/DevicesPage').then((m) => ({ defa
 const SettingsPage = lazy(() => import('./pages/SettingsPage').then((m) => ({ default: m.SettingsPage })));
 
 type Tab =
+  | 'photos'
+  | 'collections'
+  | 'memories'
+  | 'search'
+  | 'library'
+  | 'highlights'
   | 'dashboard'
   | 'files'
   | 'internal'
   | 'microsd'
-  | 'photos'
   | 'videos'
   | 'documents'
   | 'recent'
@@ -43,11 +63,16 @@ type Tab =
   | 'profile';
 
 const TAB_TITLES: Record<Tab, string> = {
+  photos: 'Photos',
+  collections: 'Collections',
+  memories: 'Memories',
+  search: 'Search',
+  library: 'Library',
+  highlights: 'Yearly Highlights',
   dashboard: 'Overview',
   files: 'My Files',
   internal: 'Internal Storage',
   microsd: 'SD Card',
-  photos: 'Photos',
   videos: 'Videos',
   documents: 'Documents',
   recent: 'Recent Files',
@@ -58,6 +83,17 @@ const TAB_TITLES: Record<Tab, string> = {
   settings: 'Settings',
   profile: 'Account & Device',
 };
+
+const VALID_TABS = new Set<string>(Object.keys(TAB_TITLES));
+function readTabFromUrl(): Tab {
+  try {
+    const raw = new URLSearchParams(window.location.search).get('tab');
+    if (raw && VALID_TABS.has(raw)) return raw as Tab;
+  } catch {
+    // ignore
+  }
+  return 'photos';
+}
 
 const PageFallback: React.FC = () => (
   <Card>
@@ -134,12 +170,38 @@ export const App: React.FC = () => {
   }
   const [user, setUser] = useState<User | null>(null);
   const [checkingAuth, setCheckingAuth] = useState(true);
-  const [tab, setTab] = useState<Tab>('dashboard');
+  const [tab, setTabState] = useState<Tab>(() => readTabFromUrl());
   const [railCollapsed, setRailCollapsed] = useState(false);
   const [cmdOpen, setCmdOpen] = useState(false);
   const [avatarMenuOpen, setAvatarMenuOpen] = useState(false);
+  const [online, setOnline] = useState<boolean>(() => (typeof navigator !== 'undefined' ? navigator.onLine : true));
   const [themeMode, setThemeMode] = useState<ThemeMode>(() => getInitialThemeMode());
   const [pendingCmdAction, setPendingCmdAction] = useState<{ type: 'upload' | 'new-folder'; nonce: number } | null>(null);
+
+  const setTab = useCallback((next: Tab) => {
+    setTabState(next);
+    try {
+      const url = new URL(window.location.href);
+      url.searchParams.set('tab', next);
+      window.history.pushState({ tab: next }, '', `${url.pathname}${url.search}${url.hash}`);
+    } catch {
+      // ignore history errors
+    }
+  }, []);
+
+  useEffect(() => {
+    const onPop = () => setTabState(readTabFromUrl());
+    const onOnline = () => setOnline(true);
+    const onOffline = () => setOnline(false);
+    window.addEventListener('popstate', onPop);
+    window.addEventListener('online', onOnline);
+    window.addEventListener('offline', onOffline);
+    return () => {
+      window.removeEventListener('popstate', onPop);
+      window.removeEventListener('online', onOnline);
+      window.removeEventListener('offline', onOffline);
+    };
+  }, []);
 
   const [devices, setDevices] = useState<Device[]>([]);
   const [recentFiles, setRecentFiles] = useState<(FileEntry & { deviceName?: string })[]>([]);
@@ -167,11 +229,26 @@ export const App: React.FC = () => {
       if ((e.metaKey || e.ctrlKey) && e.key.toLowerCase() === 'k') {
         e.preventDefault();
         setCmdOpen((o) => !o);
+        return;
+      }
+      if (e.altKey && !e.ctrlKey && !e.metaKey) {
+        const map: Record<string, Tab> = {
+          '1': 'photos',
+          '2': 'collections',
+          '3': 'memories',
+          '4': 'search',
+          '5': 'library',
+        };
+        const target = map[e.key];
+        if (target) {
+          e.preventDefault();
+          setTab(target);
+        }
       }
     };
     window.addEventListener('keydown', onKeyDown);
     return () => window.removeEventListener('keydown', onKeyDown);
-  }, []);
+  }, [setTab]);
 
   const loadData = useCallback(async () => {
     try {
@@ -265,6 +342,7 @@ export const App: React.FC = () => {
         devices={devices}
         recentFiles={recentFiles}
         transfers={transfers}
+        online={online}
         filesTarget={filesTarget}
         setFilesTarget={setFilesTarget}
         loadData={loadData}
@@ -279,7 +357,7 @@ interface AppAuthedProps {
   user: User;
   setUser: React.Dispatch<React.SetStateAction<User | null>>;
   tab: Tab;
-  setTab: React.Dispatch<React.SetStateAction<Tab>>;
+  setTab: (next: Tab) => void;
   railCollapsed: boolean;
   setRailCollapsed: React.Dispatch<React.SetStateAction<boolean>>;
   cmdOpen: boolean;
@@ -294,6 +372,7 @@ interface AppAuthedProps {
   devices: Device[];
   recentFiles: (FileEntry & { deviceName?: string })[];
   transfers: TransferRecord[];
+  online: boolean;
   filesTarget: { deviceId?: string; volume: 'internal' | 'microsd' };
   setFilesTarget: React.Dispatch<React.SetStateAction<{ deviceId?: string; volume: 'internal' | 'microsd' }>>;
   loadData: () => Promise<void>;
@@ -319,14 +398,86 @@ const AppAuthed: React.FC<AppAuthedProps> = ({
   devices,
   recentFiles,
   transfers,
+  online,
   filesTarget,
   setFilesTarget,
   loadData,
   handleLogout,
   pwa,
 }) => {
-  const { vrk } = useVault();
+  const vault = useVault();
+  const { vrk } = vault;
   const [resolvedRecentFiles, setResolvedRecentFiles] = useState<(FileEntry & { deviceName?: string })[]>(recentFiles);
+  const [viewerState, setViewerState] = useState<{ entry: FileEntry; items: FileEntry[] } | null>(null);
+  const [photosRefreshNonce, setPhotosRefreshNonce] = useState(0);
+  const [albumPickerIds, setAlbumPickerIds] = useState<string[] | null>(null);
+  const [shareStatusMsg, setShareStatusMsg] = useState<string | null>(null);
+
+  const handleShareMediaEntry = useCallback(
+    async (f: FileEntry) => {
+      if (!vrk || !f.entryId || !f.wrappedFek) {
+        setShareStatusMsg('Unlock your Vault in Settings to create zero-knowledge share links.');
+        return;
+      }
+      try {
+        const keyVer = f.keyVersion || 1;
+        let fek: Uint8Array;
+        if (f.vaultId && f.keyWrapNonce && vault.userId) {
+          const vKey = vault.getVaultKeyById(f.vaultId, f.vaultKeyVersion || keyVer);
+          if (vKey) {
+            try {
+              fek = await unwrapFekWithVaultKey({
+                vaultKey: vKey,
+                wrappedFileKey: f.wrappedFek,
+                keyWrapNonce: f.keyWrapNonce,
+                userId: vault.userId,
+                vaultId: f.vaultId,
+                fileId: f.entryId,
+                keyVersion: f.vaultKeyVersion || keyVer,
+                encryptionVersion: f.encryptionVersion || 'e2ee-v3',
+              });
+            } finally {
+              zeroizeBytes(vKey);
+            }
+          } else {
+            fek = await unwrapFileKey(vrk, f.wrappedFek, f.entryId, keyVer);
+          }
+        } else {
+          fek = await unwrapFileKey(vrk, f.wrappedFek, f.entryId, keyVer);
+        }
+        const zk = await createZeroKnowledgeShare(
+          fek,
+          { name: f.name || 'Encrypted file', mimeCategory: f.mimeCategory || 'image', size: f.size },
+          f.streamHeader || '',
+          f.entryId,
+          keyVer
+        );
+        zeroizeBytes(fek);
+        const res = await apiFetch<{ token: string }>('/api/files/share', {
+          method: 'POST',
+          body: JSON.stringify({
+            deviceId: f.deviceId || devices[0]?.id || '',
+            volumeKey: f.volumeKey,
+            fileId: f.entryId,
+            wrappedShareFek: zk.wrappedShareFek,
+            encryptedShareMeta: zk.encryptedShareMeta,
+            kdfSalt: zk.kdfSalt,
+            authVerifier: zk.authVerifier,
+            expiresInHours: 24,
+          }),
+        });
+        const frag = zk.shareSecretB64 ? `#k=${zk.shareSecretB64}` : '';
+        const url = `${window.location.origin}/#/share/${res.token}${frag}`;
+        if (navigator.clipboard) {
+          await navigator.clipboard.writeText(url);
+        }
+        setShareStatusMsg(`Share link copied: ${url}`);
+      } catch (err) {
+        setShareStatusMsg(err instanceof Error ? err.message : 'Failed to create share link');
+      }
+    },
+    [vrk, vault, devices]
+  );
 
   useEffect(() => {
     let cancelled = false;
@@ -367,15 +518,16 @@ const AppAuthed: React.FC<AppAuthedProps> = ({
   }, [recentFiles, vrk]);
 
   const navItems: { id: Tab; label: string; icon: React.ReactNode }[] = [
-    { id: 'dashboard', label: 'Overview', icon: <LayoutDashboard size={18} strokeWidth={1.75} /> },
-    { id: 'files', label: 'My Files', icon: <FolderOpen size={18} strokeWidth={1.75} /> },
-    { id: 'recent', label: 'Recent', icon: <Clock size={18} strokeWidth={1.75} /> },
-    { id: 'transfers', label: 'Uploads', icon: <ArrowUpDown size={18} strokeWidth={1.75} /> },
-    { id: 'cloud', label: 'Cloud Services', icon: <Cloud size={18} strokeWidth={1.75} /> },
-    { id: 'shares', label: 'Shared', icon: <Share2 size={18} strokeWidth={1.75} /> },
-    { id: 'devices', label: 'Devices', icon: <Smartphone size={18} strokeWidth={1.75} /> },
-    { id: 'settings', label: 'Settings', icon: <Settings size={18} strokeWidth={1.75} /> },
+    { id: 'photos', label: 'Photos', icon: <Image size={18} strokeWidth={1.75} /> },
+    { id: 'collections', label: 'Collections', icon: <Layers size={18} strokeWidth={1.75} /> },
+    { id: 'memories', label: 'Memories', icon: <Clock size={18} strokeWidth={1.75} /> },
+    { id: 'search', label: 'Search', icon: <Search size={18} strokeWidth={1.75} /> },
+    { id: 'library', label: 'Library', icon: <Library size={18} strokeWidth={1.75} /> },
   ];
+
+  const isLibrarySubRoute = (
+    ['files', 'internal', 'microsd', 'videos', 'documents', 'recent', 'transfers', 'cloud', 'shares', 'devices', 'settings', 'dashboard', 'highlights', 'profile'] as Tab[]
+  ).includes(tab);
 
   const primaryDevice = devices.find((d) => d.status !== 'revoked') || devices[0];
   const themeLabel = themeMode === 'system' ? 'System' : themeMode === 'light' ? 'Light' : 'Dark';
@@ -392,6 +544,7 @@ const AppAuthed: React.FC<AppAuthedProps> = ({
           {!railCollapsed && (
             <IconButton
               variant="ghost"
+              className="c-rail__collapse-btn"
               aria-label="Collapse sidebar"
               onClick={() => setRailCollapsed(true)}
               style={{ width: 32, height: 32 }}
@@ -412,20 +565,23 @@ const AppAuthed: React.FC<AppAuthedProps> = ({
           </IconButton>
         )}
 
-        {navItems.map((item) => (
-          <button
-            key={item.id}
-            type="button"
-            title={railCollapsed ? item.label : undefined}
-            aria-label={item.label}
-            aria-current={tab === item.id ? 'page' : undefined}
-            className={`c-rail__item ${tab === item.id ? 'is-active' : ''}`}
-            onClick={() => setTab(item.id)}
-          >
-            {item.icon}
-            {!railCollapsed && <span>{item.label}</span>}
-          </button>
-        ))}
+        {navItems.map((item) => {
+          const active = tab === item.id || (item.id === 'library' && isLibrarySubRoute);
+          return (
+            <button
+              key={item.id}
+              type="button"
+              title={railCollapsed ? item.label : undefined}
+              aria-label={item.label}
+              aria-current={active ? 'page' : undefined}
+              className={`c-rail__item ${active ? 'is-active' : ''}`}
+              onClick={() => setTab(item.id)}
+            >
+              {item.icon}
+              {!railCollapsed && <span className="c-rail__label">{item.label}</span>}
+            </button>
+          );
+        })}
 
         <div style={{ flex: 1 }} />
 
@@ -509,6 +665,12 @@ const AppAuthed: React.FC<AppAuthedProps> = ({
             >
               {themeMode === 'light' ? <Sun size={16} strokeWidth={1.75} /> : <Moon size={16} strokeWidth={1.75} />}
             </IconButton>
+
+            {!online && (
+              <StatusPill tone="warn" dot>
+                Offline
+              </StatusPill>
+            )}
 
             <E2eeStatusPill />
 
@@ -599,9 +761,14 @@ const AppAuthed: React.FC<AppAuthedProps> = ({
             <span style={{ fontSize: 'var(--text-base)' }}>{TAB_TITLES[tab]}</span>
           </div>
           <div style={{ display: 'flex', alignItems: 'center', gap: 8 }}>
-            <IconButton aria-label="Search" onClick={() => setCmdOpen(true)} style={{ width: 36, height: 36 }}>
+            <IconButton aria-label="Search" onClick={() => setTab('search')} style={{ width: 36, height: 36 }}>
               <Search size={16} strokeWidth={1.75} />
             </IconButton>
+            {!online && (
+              <StatusPill tone="warn" dot>
+                Offline
+              </StatusPill>
+            )}
             <E2eeStatusPill />
 
             {primaryDevice && (
@@ -676,7 +843,55 @@ const AppAuthed: React.FC<AppAuthedProps> = ({
 
             {tab === 'internal' && <FilesPage devices={devices} initialVolume="internal" title="Internal Storage" pendingCommandAction={pendingCmdAction} />}
             {tab === 'microsd' && <FilesPage devices={devices} initialVolume="microsd" title="Portable microSD" pendingCommandAction={pendingCmdAction} />}
-            {tab === 'photos' && <FilesPage devices={devices} categoryFilter="image" title="Photos" pendingCommandAction={pendingCmdAction} />}
+            {tab === 'photos' && (
+              <PhotosTimelinePage
+                refreshNonce={photosRefreshNonce}
+                onOpenViewer={(entry, list) => setViewerState({ entry, items: list })}
+                onAddToAlbum={(ids) => setAlbumPickerIds(ids)}
+                onShareEntry={handleShareMediaEntry}
+                onUploadClick={() => {
+                  setTab('files');
+                  setPendingCmdAction({ type: 'upload', nonce: Date.now() });
+                }}
+              />
+            )}
+            {tab === 'collections' && (
+              <CollectionsPage
+                refreshNonce={photosRefreshNonce}
+                onOpenViewer={(entry, list) => setViewerState({ entry, items: list })}
+                onAddToAlbum={(ids) => setAlbumPickerIds(ids)}
+                onShareEntry={handleShareMediaEntry}
+              />
+            )}
+            {tab === 'memories' && (
+              <MemoriesPage
+                onOpenViewer={(entry, list) => setViewerState({ entry, items: list })}
+                onOpenHighlights={() => setTab('highlights')}
+                onShareEntry={handleShareMediaEntry}
+              />
+            )}
+            {tab === 'search' && (
+              <SearchPage onOpenViewer={(entry, list) => setViewerState({ entry, items: list })} />
+            )}
+            {tab === 'library' && (
+              <LibraryPage
+                devices={devices}
+                transfers={transfers}
+                online={online}
+                onNavigate={(sub) => setTab(sub)}
+                onUploadClick={() => {
+                  setTab('files');
+                  setPendingCmdAction({ type: 'upload', nonce: Date.now() });
+                }}
+              />
+            )}
+            {tab === 'highlights' && (
+              <YearlyHighlightsPage
+                onOpenViewer={(entry, list) => setViewerState({ entry, items: list })}
+                onShareEntry={handleShareMediaEntry}
+                onBack={() => setTab('memories')}
+              />
+            )}
             {tab === 'videos' && <FilesPage devices={devices} categoryFilter="video" title="Videos" pendingCommandAction={pendingCmdAction} />}
             {tab === 'documents' && <FilesPage devices={devices} categoryFilter="document" title="Documents" pendingCommandAction={pendingCmdAction} />}
 
@@ -723,17 +938,10 @@ const AppAuthed: React.FC<AppAuthedProps> = ({
         </main>
       </div>
 
-      {/* Mobile Bottom Nav with Floating Pill Indicator */}
+      {/* Mobile Bottom Nav with 5 Primary Sections */}
       <nav className="c-mobile-nav" aria-label="Mobile navigation">
-        {[
-          { id: 'dashboard' as Tab, label: 'Home', icon: <Home size={19} strokeWidth={1.75} /> },
-          { id: 'files' as Tab, label: 'Files', icon: <FolderOpen size={19} strokeWidth={1.75} /> },
-          { id: 'transfers' as Tab, label: 'Uploads', icon: <ArrowUpDown size={19} strokeWidth={1.75} /> },
-          { id: 'cloud' as Tab, label: 'Cloud', icon: <Cloud size={19} strokeWidth={1.75} /> },
-          { id: 'shares' as Tab, label: 'Shared', icon: <Share2 size={19} strokeWidth={1.75} /> },
-          { id: 'profile' as Tab, label: 'Profile', icon: <UserIcon size={19} strokeWidth={1.75} /> },
-        ].map((item) => {
-          const active = tab === item.id;
+        {navItems.map((item) => {
+          const active = tab === item.id || (item.id === 'library' && isLibrarySubRoute);
           return (
             <button
               key={item.id}
@@ -748,6 +956,52 @@ const AppAuthed: React.FC<AppAuthedProps> = ({
           );
         })}
       </nav>
+
+      {viewerState && (
+        <PhotoViewerModal
+          items={viewerState.items}
+          initialEntry={viewerState.entry}
+          onClose={() => setViewerState(null)}
+          onItemUpdated={(updated) => {
+            setViewerState((cur) =>
+              cur
+                ? {
+                    entry: updated,
+                    items: cur.items.map((i) => (i.entryId === updated.entryId ? updated : i)),
+                  }
+                : null
+            );
+            setPhotosRefreshNonce((n) => n + 1);
+          }}
+          onItemRemoved={() => {
+            setPhotosRefreshNonce((n) => n + 1);
+          }}
+          onAddToAlbum={(ids) => setAlbumPickerIds(ids)}
+          onShareEntry={handleShareMediaEntry}
+        />
+      )}
+
+      {albumPickerIds && (
+        <AddToAlbumModal
+          entryIds={albumPickerIds}
+          onClose={() => setAlbumPickerIds(null)}
+          onAdded={(title) => {
+            setPhotosRefreshNonce((n) => n + 1);
+            setShareStatusMsg(`Added ${albumPickerIds.length} item(s) to "${title}"`);
+          }}
+        />
+      )}
+
+      {shareStatusMsg && (
+        <div className="c-toast-stack">
+          <div className="c-toast">
+            <span style={{ fontSize: 'var(--text-xs)', wordBreak: 'break-all' }}>{shareStatusMsg}</span>
+            <Button variant="ghost" size="sm" onClick={() => setShareStatusMsg(null)}>
+              Dismiss
+            </Button>
+          </div>
+        </div>
+      )}
 
       <CommandPalette
         open={cmdOpen}

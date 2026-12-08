@@ -6,44 +6,46 @@ import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
 
 /**
- * Cloudora "Aurora Liquid Glass" palette tokens.
+ * Cloudora Monochrome Minimalist palette tokens (aligned with Web tokens.ts).
  */
 object CloudoraColors {
-    // Dark theme
-    val BgDark = Color(0xFF080B16)
-    val SurfaceDark = Color(0x8C19203A)      // rgba(25, 32, 58, 0.55)
-    val Surface2Dark = Color(0xA6222B4C)     // elevated translucent glass
-    val Surface3Dark = Color(0xCC2E3964)     // selected / floating glass
-    val BorderDark = Color(0x1FFFFFFF)       // rgba(255, 255, 255, 0.12)
-    val AccentDark = Color(0xFF818CF8)       // Primary Indigo
-    val SecondaryDark = Color(0xFFA78BFA)    // Secondary Violet
-    val Accent2Dark = Color(0xFF22D3EE)      // Cyan Accent
-    val TextDark = Color(0xFFF8FAFC)
-    val MutedDark = Color(0xFF94A3B8)
-    val OkDark = Color(0xFF34D399)
-    val OkSoftDark = Color(0x2434D399)
-    val WarnDark = Color(0xFFFBBF24)
-    val WarnSoftDark = Color(0x24FBBF24)
-    val DangerDark = Color(0xFFFB7185)
-    val DangerSoftDark = Color(0x24FB7185)
+    // Dark theme (Obsidian / Crisp White)
+    val BgDark = Color(0xFF09090B)
+    val SurfaceDark = Color(0xFF111114)
+    val Surface2Dark = Color(0xFF18181C)
+    val Surface3Dark = Color(0xFF232329)
+    val BorderDark = Color(0x1CFFFFFF)       // rgba(255, 255, 255, 0.11)
+    val AccentDark = Color(0xFFFAFAFA)       // High-contrast crisp white action
+    val OnAccentDark = Color(0xFF09090B)
+    val SecondaryDark = Color(0xFFD4D4D8)
+    val Accent2Dark = Color(0xFFE4E4E7)
+    val TextDark = Color(0xFFFAFAFA)
+    val MutedDark = Color(0xFF9CA3AF)
+    val OkDark = Color(0xFF22C55E)
+    val OkSoftDark = Color(0x2422C55E)
+    val WarnDark = Color(0xFFEAB308)
+    val WarnSoftDark = Color(0x24EAB308)
+    val DangerDark = Color(0xFFEF4444)
+    val DangerSoftDark = Color(0x24EF4444)
 
-    // Light theme
-    val BgLight = Color(0xFFF5F8FF)
-    val SurfaceLight = Color(0x94FFFFFF)     // rgba(255, 255, 255, 0.58)
-    val Surface2Light = Color(0xBAFFFFFF)    // elevated translucent glass
-    val Surface3Light = Color(0xE0EEF2FF)    // selected / floating glass
-    val BorderLight = Color(0xB3FFFFFF)      // rgba(255, 255, 255, 0.70)
-    val AccentLight = Color(0xFF6366F1)      // Primary Indigo
-    val SecondaryLight = Color(0xFF8B5CF6)   // Secondary Violet
-    val Accent2Light = Color(0xFF0891B2)     // Cyan Accent
-    val TextLight = Color(0xFF0F172A)
-    val MutedLight = Color(0xFF64748B)
-    val OkLight = Color(0xFF059669)
-    val OkSoftLight = Color(0x1F059669)
+    // Light theme (Pure White / Charcoal Ink)
+    val BgLight = Color(0xFFFFFFFF)
+    val SurfaceLight = Color(0xFFFAFAFA)
+    val Surface2Light = Color(0xFFF4F4F5)
+    val Surface3Light = Color(0xFFE4E4E7)
+    val BorderLight = Color(0x1A09090B)      // rgba(9, 9, 11, 0.10)
+    val AccentLight = Color(0xFF09090B)      // High-contrast obsidian action
+    val OnAccentLight = Color(0xFFFFFFFF)
+    val SecondaryLight = Color(0xFF3F3F46)
+    val Accent2Light = Color(0xFF18181B)
+    val TextLight = Color(0xFF09090B)
+    val MutedLight = Color(0xFF52525B)
+    val OkLight = Color(0xFF16A34A)
+    val OkSoftLight = Color(0x1F16A34A)
     val WarnLight = Color(0xFFB45309)
-    val WarnSoftLight = Color(0x24D97706)
-    val DangerLight = Color(0xFFE11D48)
-    val DangerSoftLight = Color(0x1FE11D48)
+    val WarnSoftLight = Color(0x1FB45309)
+    val DangerLight = Color(0xFFDC2626)
+    val DangerSoftLight = Color(0x1FDC2626)
 }
 
 @Immutable
@@ -55,6 +57,7 @@ data class CloudoraPalette(
     val surface3: Color,
     val border: Color,
     val accent: Color,
+    val onAccent: Color,
     val secondary: Color,
     val accent2: Color,
     val text: Color,
@@ -67,16 +70,16 @@ data class CloudoraPalette(
     val dangerSoft: Color,
 ) {
     val accentGradient: Brush
-        get() = Brush.linearGradient(listOf(accent, secondary))
+        get() = Brush.linearGradient(listOf(accent, accent))
 
     val auroraGradient: Brush
-        get() = Brush.linearGradient(listOf(accent, secondary, accent2))
+        get() = Brush.linearGradient(listOf(accent, secondary))
 
     val accentSoft: Color
-        get() = accent.copy(alpha = if (isDark) 0.20f else 0.14f)
+        get() = if (isDark) Color(0x1FFFFFFF) else Color(0x1409090B)
 
     val highlightBorder: Color
-        get() = if (isDark) Color(0x24FFFFFF) else Color(0xCCFFFFFF)
+        get() = border
 }
 
 val DarkCloudoraPalette = CloudoraPalette(
@@ -87,6 +90,7 @@ val DarkCloudoraPalette = CloudoraPalette(
     surface3 = CloudoraColors.Surface3Dark,
     border = CloudoraColors.BorderDark,
     accent = CloudoraColors.AccentDark,
+    onAccent = CloudoraColors.OnAccentDark,
     secondary = CloudoraColors.SecondaryDark,
     accent2 = CloudoraColors.Accent2Dark,
     text = CloudoraColors.TextDark,
@@ -107,6 +111,7 @@ val LightCloudoraPalette = CloudoraPalette(
     surface3 = CloudoraColors.Surface3Light,
     border = CloudoraColors.BorderLight,
     accent = CloudoraColors.AccentLight,
+    onAccent = CloudoraColors.OnAccentLight,
     secondary = CloudoraColors.SecondaryLight,
     accent2 = CloudoraColors.Accent2Light,
     text = CloudoraColors.TextLight,

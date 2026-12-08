@@ -55,6 +55,16 @@ import androidx.work.PeriodicWorkRequestBuilder
 import androidx.work.WorkInfo
 import androidx.work.WorkManager
 import com.cloudora.client.ui.CloudViewModel
+import com.cloudora.client.ui.CollectionsScreen
+import com.cloudora.client.ui.FullScreenMediaViewer
+import com.cloudora.client.ui.GalleryPlaceholderSection
+import com.cloudora.client.ui.LibraryHubScreen
+import com.cloudora.client.ui.LibraryRoute
+import com.cloudora.client.ui.LibrarySubPageHeader
+import com.cloudora.client.ui.MemoriesScreen
+import com.cloudora.client.ui.PhotosTimelineScreen
+import com.cloudora.client.ui.SearchScreen
+import com.cloudora.client.ui.YearlyHighlightsScreen
 import com.cloudora.client.ui.components.*
 import com.cloudora.client.ui.theme.CloudoraSpacing
 import com.cloudora.client.ui.theme.CloudoraTheme
@@ -577,6 +587,7 @@ class MainActivity : ComponentActivity() {
                 var serverUrl by remember { mutableStateOf(prefs.getServerUrl()) }
                 var cookie by remember { mutableStateOf(prefs.getCookie()?.takeIf { it.isNotBlank() }) }
                 var selectedTab by remember { mutableIntStateOf(0) }
+                var libraryRoute by remember { mutableStateOf(LibraryRoute.Hub) }
 
                 if (cookie == null || !serverUrl.startsWith("http")) {
                     AuroraBackground(modifier = Modifier.fillMaxSize()) {
@@ -606,6 +617,8 @@ class MainActivity : ComponentActivity() {
                 var previewLoading by remember { mutableStateOf(false) }
                 var previewError by remember { mutableStateOf<String?>(null) }
                 var downloadPrompt by remember { mutableStateOf<RemoteEntryDto?>(null) }
+                var mediaViewerState by remember { mutableStateOf<Pair<RemoteEntryDto, List<RemoteEntryDto>>?>(null) }
+                var pendingAlbumAddItems by remember { mutableStateOf<List<RemoteEntryDto>>(emptyList()) }
 
                 LaunchedEffect(cookie, serverUrl) {
                     val ck = cookie
@@ -724,10 +737,21 @@ class MainActivity : ComponentActivity() {
 
                 val tabStateHolder = rememberSaveableStateHolder()
 
-                BackHandler(enabled = selectedTab != 0 || cloudState.currentPath.isNotEmpty()) {
-                    if (selectedTab == 4) {
-                        selectedTab = 2
-                    } else if (selectedTab == 1 && cloudState.currentPath.isNotEmpty()) {
+                BackHandler(
+                    enabled = selectedTab != 0 ||
+                        (selectedTab == 4 && libraryRoute != LibraryRoute.Hub) ||
+                        cloudState.currentPath.isNotEmpty()
+                ) {
+                    if (selectedTab == 4 && libraryRoute == LibraryRoute.Files && cloudState.currentPath.isNotEmpty()) {
+                        cloudViewModel.navigatePath(
+                            cloudState.currentPath.substringBeforeLast('/', ""),
+                            serverUrl,
+                            cookie ?: "",
+                            prefs,
+                        )
+                    } else if (selectedTab == 4 && libraryRoute != LibraryRoute.Hub) {
+                        libraryRoute = if (libraryRoute == LibraryRoute.Progress) LibraryRoute.Backup else LibraryRoute.Hub
+                    } else if (selectedTab == 0 && cloudState.currentPath.isNotEmpty()) {
                         cloudViewModel.navigatePath(
                             cloudState.currentPath.substringBeforeLast('/', ""),
                             serverUrl,
@@ -742,24 +766,31 @@ class MainActivity : ComponentActivity() {
                 AuroraBackground(modifier = Modifier.fillMaxSize()) {
                 Scaffold(
                     containerColor = Color.Transparent,
+                    contentWindowInsets = WindowInsets.safeDrawing.only(WindowInsetsSides.Top + WindowInsetsSides.Horizontal),
                     bottomBar = {
-                        CloudoraCurvedDock(
+                        CloudoraBottomNav(
                             items = listOf(
-                                DockWheelItem(0, "Home", Icons.Rounded.Home),
-                                DockWheelItem(1, "Files", Icons.Rounded.FolderOpen),
-                                DockWheelItem(2, "Backup", Icons.Rounded.CloudUpload),
-                                DockWheelItem(3, "Profile", Icons.Rounded.Person),
+                                DockWheelItem(0, "Photos", Icons.Rounded.PhotoLibrary),
+                                DockWheelItem(1, "Collections", Icons.Rounded.CollectionsBookmark),
+                                DockWheelItem(2, "Memories", Icons.Rounded.History),
+                                DockWheelItem(3, "Search", Icons.Rounded.Search),
+                                DockWheelItem(4, "Library", Icons.Rounded.Folder),
                             ),
-                            selectedId = if (selectedTab == 4) 2 else selectedTab,
-                            onSelect = { tabId -> selectedTab = tabId },
+                            selectedId = selectedTab,
+                            onSelect = { tabId ->
+                                if (tabId == 4 && selectedTab == 4) {
+                                    libraryRoute = LibraryRoute.Hub
+                                }
+                                selectedTab = tabId
+                            },
                         )
                     },
                 ) { padding ->
                     AnimatedContent(
                         targetState = selectedTab,
                         transitionSpec = {
-                            (fadeIn(tween(220)) + slideInVertically(tween(220)) { it / 28 })
-                                .togetherWith(fadeOut(tween(150)))
+                            (fadeIn(tween(180)) + slideInVertically(tween(180)) { it / 32 })
+                                .togetherWith(fadeOut(tween(120)))
                         },
                         modifier = Modifier.padding(padding).fillMaxSize(),
                         label = "clientTabTransition",
@@ -767,77 +798,30 @@ class MainActivity : ComponentActivity() {
                         tabStateHolder.SaveableStateProvider(tab) {
                             when (tab) {
                             0 -> {
-                                HomeDashboardScreen(
-                                    userEmail = prefs.getEmail(),
-                                    devices = cloudState.devices,
-                                    selectedDeviceId = cloudState.activeDeviceId,
-                                    entries = cloudState.entries,
-                                    backupEnabled = prefs.isBackupEnabled(),
-                                    backupSummary = prefs.getSummary(),
+                                PhotosTimelineScreen(
+                                    serverUrl = serverUrl,
+                                    cookie = cookie ?: "",
+                                    deviceId = cloudState.activeDeviceId,
                                     uploadStatus = uploadBannerState,
-                                    onOpenFiles = { cat, vol ->
-                                        if (vol != cloudState.activeVolume) {
-                                            cloudViewModel.selectVolume(vol, serverUrl, cookie ?: "", prefs)
-                                        }
-                                        if (cat != cloudState.activeCategory) {
-                                            cloudViewModel.selectCategory(cat, serverUrl, cookie ?: "", prefs)
-                                        }
+                                    refreshNonce = folderVersion,
+                                    onOpenViewer = { entry, list -> mediaViewerState = entry to list },
+                                    onAddToAlbum = { picked ->
+                                        pendingAlbumAddItems = picked
                                         selectedTab = 1
                                     },
                                     onUploadClick = {
                                         pendingUploadTarget = Triple(cloudState.activeDeviceId, cloudState.activeVolume, cloudState.currentPath)
-                                        onUploadCompleteCallback = { cloudViewModel.reloadCloud(serverUrl, cookie, prefs) }
-                                        nativeUploadPicker.launch(arrayOf("*/*"))
-                                    },
-                                    onOpenBackup = { selectedTab = 2 },
-                                    onOpenProfile = { selectedTab = 3 },
-                                    onOpenProgress = { selectedTab = 4 },
-                                    onRefresh = { cloudViewModel.reloadCloud(serverUrl, cookie, prefs, forceRefresh = true) },
-                                )
-                            }
-                            1 -> {
-                                NativeCloudBrowserScreen(
-                                    serverUrl = serverUrl,
-                                    cookie = cookie ?: "",
-                                    devices = cloudState.devices,
-                                    selectedDeviceId = cloudState.activeDeviceId,
-                                    onSelectDevice = { cloudViewModel.selectDevice(it, serverUrl, cookie ?: "", prefs) },
-                                    volumeKey = cloudState.activeVolume,
-                                    onSelectVolume = { cloudViewModel.selectVolume(it, serverUrl, cookie ?: "", prefs) },
-                                    currentPath = cloudState.currentPath,
-                                    onNavigatePath = { cloudViewModel.navigatePath(it, serverUrl, cookie ?: "", prefs) },
-                                    category = cloudState.activeCategory,
-                                    onSelectCategory = { cloudViewModel.selectCategory(it, serverUrl, cookie ?: "", prefs) },
-                                    entries = cloudState.entries,
-                                    stale = cloudState.stale,
-                                    loading = cloudState.loading,
-                                    error = cloudState.error,
-                                    uploadStatus = uploadBannerState,
-                                    onRefresh = { cloudViewModel.reloadCloud(serverUrl, cookie, prefs, forceRefresh = true) },
-                                    onUploadClick = {
-                                        pendingUploadTarget = Triple(cloudState.activeDeviceId, cloudState.activeVolume, cloudState.currentPath)
-                                        onUploadCompleteCallback = { cloudViewModel.reloadCloud(serverUrl, cookie, prefs) }
-                                        nativeUploadPicker.launch(arrayOf("*/*"))
-                                    },
-                                    onUploadFolderClick = {
-                                        pendingUploadTarget = Triple(cloudState.activeDeviceId, cloudState.activeVolume, cloudState.currentPath)
-                                        onUploadCompleteCallback = { cloudViewModel.reloadCloud(serverUrl, cookie, prefs) }
-                                        cloudFolderUploadPicker.launch(null)
-                                    },
-                                    onOpenProgress = { selectedTab = 4 },
-                                    onCreateFolder = { name ->
-                                        val ck = cookie ?: return@NativeCloudBrowserScreen
-                                        lifecycleScope.launch(Dispatchers.IO) {
-                                            CloudApiClient.createFolder(serverUrl, ck, cloudState.activeDeviceId, cloudState.activeVolume, cloudState.currentPath, name)
-                                            withContext(Dispatchers.Main) { cloudViewModel.reloadCloud(serverUrl, ck, prefs) }
+                                        onUploadCompleteCallback = {
+                                            folderVersion++
+                                            cloudViewModel.reloadCloud(serverUrl, cookie, prefs)
                                         }
+                                        nativeUploadPicker.launch(arrayOf("image/*", "video/*"))
                                     },
-                                    onPreview = { item -> openPreviewItem(item) },
-                                    onDownload = { item -> downloadPrompt = item },
-                                    onShare = { item ->
-                                        val ck = cookie ?: return@NativeCloudBrowserScreen
+                                    onShareEntry = { item ->
+                                        val ck = cookie ?: return@PhotosTimelineScreen
+                                        val targetDev = item.deviceId.ifBlank { cloudState.activeDeviceId }
                                         lifecycleScope.launch(Dispatchers.IO) {
-                                            val res = CloudApiClient.createEncryptedShare(serverUrl, ck, cloudState.activeDeviceId, cloudState.activeVolume, item.relativePath, item.name)
+                                            val res = CloudApiClient.createEncryptedShare(serverUrl, ck, targetDev, item.volumeKey, item.relativePath, item.name)
                                             withContext(Dispatchers.Main) {
                                                 res.onSuccess { (url, pass) ->
                                                     val sendIntent = Intent(Intent.ACTION_SEND).apply {
@@ -849,142 +833,301 @@ class MainActivity : ComponentActivity() {
                                             }
                                         }
                                     },
-                                    onRename = { item, newName ->
-                                        val ck = cookie ?: return@NativeCloudBrowserScreen
-                                        lifecycleScope.launch(Dispatchers.IO) {
-                                            CloudApiClient.renameEntry(serverUrl, ck, cloudState.activeDeviceId, cloudState.activeVolume, item.relativePath, newName)
-                                            withContext(Dispatchers.Main) { cloudViewModel.reloadCloud(serverUrl, ck, prefs) }
-                                        }
-                                    },
-                                    onDelete = { item ->
-                                        val ck = cookie ?: return@NativeCloudBrowserScreen
-                                        lifecycleScope.launch(Dispatchers.IO) {
-                                            CloudApiClient.deleteEntry(
-                                                serverUrl,
-                                                ck,
-                                                cloudState.activeDeviceId,
-                                                cloudState.activeVolume,
-                                                item.relativePath,
-                                                entryId = item.entryId,
-                                                encryptionVersion = item.encryptionVersion,
-                                            )
-                                            withContext(Dispatchers.Main) { cloudViewModel.reloadCloud(serverUrl, ck, prefs) }
-                                        }
-                                    },
                                 )
                             }
-                            2 -> {
-                                var backupSubTab by remember { mutableIntStateOf(0) }
-                                Column(modifier = Modifier.fillMaxSize()) {
-                                    Row(
-                                        modifier = Modifier
-                                            .fillMaxWidth()
-                                            .padding(horizontal = 16.dp, vertical = 6.dp),
-                                        horizontalArrangement = Arrangement.spacedBy(8.dp),
-                                    ) {
-                                        FilterChip(
-                                            selected = backupSubTab == 0,
-                                            onClick = { backupSubTab = 0 },
-                                            label = { Text("Auto Backup") },
-                                        )
-                                        FilterChip(
-                                            selected = backupSubTab == 1,
-                                            onClick = { backupSubTab = 1 },
-                                            label = { Text("Cloud Services") },
-                                        )
-                                    }
-                                    if (backupSubTab == 0) {
-                                        AutoBackupTab(
-                                            prefs = prefs,
-                                            devices = cloudState.devices,
-                                            isSignedIn = cookie != null,
-                                            folderVersion = folderVersion,
-                                            onDevicesLoaded = { list, newCookie ->
-                                                cloudViewModel.updateDevices(list)
-                                                cookie = newCookie
-                                            },
-                                            onPickFolder = { backupFolderPicker.launch(null) },
-                                            onClearFolders = {
-                                                prefs.clearSourceUris()
-                                                folderVersion++
-                                            },
-                                            onSchedule = { enabled ->
-                                                val wm = WorkManager.getInstance(this@MainActivity)
-                                                if (enabled) {
-                                                    val c = Constraints.Builder().setRequiredNetworkType(NetworkType.CONNECTED).build()
-                                                    val req = PeriodicWorkRequestBuilder<FolderBackupWorker>(15, TimeUnit.MINUTES)
-                                                        .setConstraints(c)
-                                                        .addTag("cloudora_backup_now")
-                                                        .build()
-                                                    wm.enqueueUniquePeriodicWork("cloudora_client_backup", ExistingPeriodicWorkPolicy.UPDATE, req)
-                                                } else {
-                                                    wm.cancelUniqueWork("cloudora_client_backup")
+                            1 -> CollectionsScreen(
+                                serverUrl = serverUrl,
+                                cookie = cookie ?: "",
+                                deviceId = cloudState.activeDeviceId,
+                                pendingAddItems = pendingAlbumAddItems,
+                                onClearPendingAdd = { pendingAlbumAddItems = emptyList() },
+                                onOpenViewer = { entry, list -> mediaViewerState = entry to list },
+                            )
+                            2 -> MemoriesScreen(
+                                serverUrl = serverUrl,
+                                cookie = cookie ?: "",
+                                deviceId = cloudState.activeDeviceId,
+                                onOpenViewer = { entry, list -> mediaViewerState = entry to list },
+                                onOpenHighlights = {
+                                    selectedTab = 4
+                                    libraryRoute = LibraryRoute.Highlights
+                                },
+                            )
+                            3 -> SearchScreen(
+                                serverUrl = serverUrl,
+                                cookie = cookie ?: "",
+                                deviceId = cloudState.activeDeviceId,
+                                onOpenViewer = { entry, list -> mediaViewerState = entry to list },
+                            )
+                            4 -> Column(modifier = Modifier.fillMaxSize()) {
+                                if (libraryRoute != LibraryRoute.Hub) {
+                                    LibrarySubPageHeader(
+                                        title = when (libraryRoute) {
+                                            LibraryRoute.Files -> "My Files"
+                                            LibraryRoute.Backup -> "Auto Backup"
+                                            LibraryRoute.CloudServices -> "Cloud Services"
+                                            LibraryRoute.Progress -> "Upload Progress"
+                                            LibraryRoute.Overview -> "Storage Overview"
+                                            LibraryRoute.Profile -> "Account & Updates"
+                                            LibraryRoute.Highlights -> "Yearly Highlights"
+                                            LibraryRoute.Hub -> "Library"
+                                        },
+                                        onBack = {
+                                            libraryRoute = if (libraryRoute == LibraryRoute.Progress) LibraryRoute.Backup else LibraryRoute.Hub
+                                        },
+                                    )
+                                }
+                                when (libraryRoute) {
+                                    LibraryRoute.Hub -> LibraryHubScreen(
+                                        serverUrl = serverUrl,
+                                        cookie = cookie ?: "",
+                                        devices = cloudState.devices,
+                                        backupEnabled = prefs.isBackupEnabled(),
+                                        backupSummary = prefs.getSummary(),
+                                        uploadStatus = uploadBannerState,
+                                        onNavigate = { route -> libraryRoute = route },
+                                        onUploadClick = {
+                                            pendingUploadTarget = Triple(cloudState.activeDeviceId, cloudState.activeVolume, cloudState.currentPath)
+                                            onUploadCompleteCallback = { cloudViewModel.reloadCloud(serverUrl, cookie, prefs) }
+                                            nativeUploadPicker.launch(arrayOf("*/*"))
+                                        },
+                                    )
+                                    LibraryRoute.Overview -> HomeDashboardScreen(
+                                        userEmail = prefs.getEmail(),
+                                        devices = cloudState.devices,
+                                        selectedDeviceId = cloudState.activeDeviceId,
+                                        entries = cloudState.entries,
+                                        backupEnabled = prefs.isBackupEnabled(),
+                                        backupSummary = prefs.getSummary(),
+                                        uploadStatus = uploadBannerState,
+                                        onOpenFiles = { cat, vol ->
+                                            if (vol != cloudState.activeVolume) {
+                                                cloudViewModel.selectVolume(vol, serverUrl, cookie ?: "", prefs)
+                                            }
+                                            if (cat != cloudState.activeCategory) {
+                                                cloudViewModel.selectCategory(cat, serverUrl, cookie ?: "", prefs)
+                                            }
+                                            libraryRoute = LibraryRoute.Files
+                                        },
+                                        onUploadClick = {
+                                            pendingUploadTarget = Triple(cloudState.activeDeviceId, cloudState.activeVolume, cloudState.currentPath)
+                                            onUploadCompleteCallback = { cloudViewModel.reloadCloud(serverUrl, cookie, prefs) }
+                                            nativeUploadPicker.launch(arrayOf("*/*"))
+                                        },
+                                        onOpenBackup = { libraryRoute = LibraryRoute.Backup },
+                                        onOpenProfile = { libraryRoute = LibraryRoute.Profile },
+                                        onOpenProgress = { libraryRoute = LibraryRoute.Progress },
+                                        onRefresh = { cloudViewModel.reloadCloud(serverUrl, cookie, prefs, forceRefresh = true) },
+                                    )
+                                    LibraryRoute.Files -> NativeCloudBrowserScreen(
+                                        serverUrl = serverUrl,
+                                        cookie = cookie ?: "",
+                                        devices = cloudState.devices,
+                                        selectedDeviceId = cloudState.activeDeviceId,
+                                        onSelectDevice = { cloudViewModel.selectDevice(it, serverUrl, cookie ?: "", prefs) },
+                                        volumeKey = cloudState.activeVolume,
+                                        onSelectVolume = { cloudViewModel.selectVolume(it, serverUrl, cookie ?: "", prefs) },
+                                        currentPath = cloudState.currentPath,
+                                        onNavigatePath = { cloudViewModel.navigatePath(it, serverUrl, cookie ?: "", prefs) },
+                                        category = cloudState.activeCategory,
+                                        onSelectCategory = { cloudViewModel.selectCategory(it, serverUrl, cookie ?: "", prefs) },
+                                        entries = cloudState.entries,
+                                        stale = cloudState.stale,
+                                        loading = cloudState.loading,
+                                        error = cloudState.error,
+                                        uploadStatus = uploadBannerState,
+                                        onRefresh = { cloudViewModel.reloadCloud(serverUrl, cookie, prefs, forceRefresh = true) },
+                                        onUploadClick = {
+                                            pendingUploadTarget = Triple(cloudState.activeDeviceId, cloudState.activeVolume, cloudState.currentPath)
+                                            onUploadCompleteCallback = { cloudViewModel.reloadCloud(serverUrl, cookie, prefs) }
+                                            nativeUploadPicker.launch(arrayOf("*/*"))
+                                        },
+                                        onUploadFolderClick = {
+                                            pendingUploadTarget = Triple(cloudState.activeDeviceId, cloudState.activeVolume, cloudState.currentPath)
+                                            onUploadCompleteCallback = { cloudViewModel.reloadCloud(serverUrl, cookie, prefs) }
+                                            cloudFolderUploadPicker.launch(null)
+                                        },
+                                        onOpenProgress = { libraryRoute = LibraryRoute.Progress },
+                                        onCreateFolder = { name ->
+                                            val ck = cookie ?: return@NativeCloudBrowserScreen
+                                            lifecycleScope.launch(Dispatchers.IO) {
+                                                CloudApiClient.createFolder(serverUrl, ck, cloudState.activeDeviceId, cloudState.activeVolume, cloudState.currentPath, name)
+                                                withContext(Dispatchers.Main) { cloudViewModel.reloadCloud(serverUrl, ck, prefs) }
+                                            }
+                                        },
+                                        onPreview = { item -> openPreviewItem(item) },
+                                        onDownload = { item -> downloadPrompt = item },
+                                        onShare = { item ->
+                                            val ck = cookie ?: return@NativeCloudBrowserScreen
+                                            lifecycleScope.launch(Dispatchers.IO) {
+                                                val res = CloudApiClient.createEncryptedShare(serverUrl, ck, cloudState.activeDeviceId, cloudState.activeVolume, item.relativePath, item.name)
+                                                withContext(Dispatchers.Main) {
+                                                    res.onSuccess { (url, pass) ->
+                                                        val sendIntent = Intent(Intent.ACTION_SEND).apply {
+                                                            type = "text/plain"
+                                                            putExtra(Intent.EXTRA_TEXT, "Cloudora Encrypted Share\nFile: ${item.name}\nLink: $url\nPasscode: $pass")
+                                                        }
+                                                        startActivity(Intent.createChooser(sendIntent, "Share Encrypted Link"))
+                                                    }
                                                 }
-                                            },
-                                            onBackupNow = {
+                                            }
+                                        },
+                                        onRename = { item, newName ->
+                                            val ck = cookie ?: return@NativeCloudBrowserScreen
+                                            lifecycleScope.launch(Dispatchers.IO) {
+                                                CloudApiClient.renameEntry(serverUrl, ck, cloudState.activeDeviceId, cloudState.activeVolume, item.relativePath, newName)
+                                                withContext(Dispatchers.Main) { cloudViewModel.reloadCloud(serverUrl, ck, prefs) }
+                                            }
+                                        },
+                                        onDelete = { item ->
+                                            val ck = cookie ?: return@NativeCloudBrowserScreen
+                                            lifecycleScope.launch(Dispatchers.IO) {
+                                                CloudApiClient.deleteEntry(
+                                                    serverUrl,
+                                                    ck,
+                                                    cloudState.activeDeviceId,
+                                                    cloudState.activeVolume,
+                                                    item.relativePath,
+                                                    entryId = item.entryId,
+                                                    encryptionVersion = item.encryptionVersion,
+                                                )
+                                                withContext(Dispatchers.Main) { cloudViewModel.reloadCloud(serverUrl, ck, prefs) }
+                                            }
+                                        },
+                                    )
+                                    LibraryRoute.Backup -> AutoBackupTab(
+                                        prefs = prefs,
+                                        devices = cloudState.devices,
+                                        isSignedIn = cookie != null,
+                                        folderVersion = folderVersion,
+                                        onDevicesLoaded = { list, newCookie ->
+                                            cloudViewModel.updateDevices(list)
+                                            cookie = newCookie
+                                        },
+                                        onPickFolder = { backupFolderPicker.launch(null) },
+                                        onClearFolders = {
+                                            prefs.clearSourceUris()
+                                            folderVersion++
+                                        },
+                                        onSchedule = { enabled ->
+                                            val wm = WorkManager.getInstance(this@MainActivity)
+                                            if (enabled) {
                                                 val c = Constraints.Builder().setRequiredNetworkType(NetworkType.CONNECTED).build()
-                                                val req = OneTimeWorkRequestBuilder<FolderBackupWorker>()
+                                                val req = PeriodicWorkRequestBuilder<FolderBackupWorker>(15, TimeUnit.MINUTES)
                                                     .setConstraints(c)
                                                     .addTag("cloudora_backup_now")
                                                     .build()
-                                                WorkManager.getInstance(this@MainActivity).enqueue(req)
-                                                selectedTab = 4
-                                            },
-                                            onOpenProgress = { selectedTab = 4 },
-                                        )
-                                    } else {
-                                        NativeCloudServicesScreen(
-                                            serverUrl = serverUrl,
-                                            cookie = cookie,
-                                        )
-                                    }
+                                                wm.enqueueUniquePeriodicWork("cloudora_client_backup", ExistingPeriodicWorkPolicy.UPDATE, req)
+                                            } else {
+                                                wm.cancelUniqueWork("cloudora_client_backup")
+                                            }
+                                        },
+                                        onBackupNow = {
+                                            val c = Constraints.Builder().setRequiredNetworkType(NetworkType.CONNECTED).build()
+                                            val req = OneTimeWorkRequestBuilder<FolderBackupWorker>()
+                                                .setConstraints(c)
+                                                .addTag("cloudora_backup_now")
+                                                .build()
+                                            WorkManager.getInstance(this@MainActivity).enqueue(req)
+                                            libraryRoute = LibraryRoute.Progress
+                                        },
+                                        onOpenProgress = { libraryRoute = LibraryRoute.Progress },
+                                    )
+                                    LibraryRoute.CloudServices -> NativeCloudServicesScreen(
+                                        serverUrl = serverUrl,
+                                        cookie = cookie,
+                                    )
+                                    LibraryRoute.Progress -> BackupProgressScreen(
+                                        onBack = { libraryRoute = LibraryRoute.Backup },
+                                        onBackupNow = {
+                                            val c = Constraints.Builder().setRequiredNetworkType(NetworkType.CONNECTED).build()
+                                            val req = OneTimeWorkRequestBuilder<FolderBackupWorker>()
+                                                .setConstraints(c)
+                                                .addTag("cloudora_backup_now")
+                                                .build()
+                                            WorkManager.getInstance(this@MainActivity).enqueue(req)
+                                        },
+                                    )
+                                    LibraryRoute.Highlights -> YearlyHighlightsScreen(
+                                        serverUrl = serverUrl,
+                                        cookie = cookie ?: "",
+                                        deviceId = cloudState.activeDeviceId,
+                                        onOpenViewer = { entry, list -> mediaViewerState = entry to list },
+                                    )
+                                    LibraryRoute.Profile -> ServerSetupTab(
+                                        currentUrl = serverUrl,
+                                        isSignedIn = cookie != null,
+                                        devices = cloudState.devices,
+                                        selectedDeviceId = cloudState.activeDeviceId,
+                                        volumeKey = cloudState.activeVolume,
+                                        onRefreshStatus = {
+                                            val ck = cookie
+                                            if (ck != null && serverUrl.startsWith("http")) {
+                                                cloudViewModel.reloadCloud(serverUrl, ck, prefs, forceRefresh = true)
+                                            }
+                                        },
+                                        updateState = updateUiState,
+                                        themePref = themePref,
+                                        onSelectTheme = { next ->
+                                            themePref = next
+                                            prefs.setThemePreference(next.name)
+                                        },
+                                        onCheckForUpdates = { checkForAppUpdates(manual = true) },
+                                        onOpenUpdateDialog = { updateUiState = updateUiState.copy(showDialog = true) },
+                                        onSave = { url ->
+                                            prefs.setServerUrl(url)
+                                            serverUrl = prefs.getServerUrl()
+                                            selectedTab = 0
+                                        },
+                                        onSignOut = {
+                                            prefs.saveSession(prefs.getEmail(), "")
+                                            cookie = null
+                                        },
+                                    )
                                 }
                             }
-                            4 -> BackupProgressScreen(
-                                onBack = { selectedTab = 2 },
-                                onBackupNow = {
-                                    val c = Constraints.Builder().setRequiredNetworkType(NetworkType.CONNECTED).build()
-                                    val req = OneTimeWorkRequestBuilder<FolderBackupWorker>()
-                                        .setConstraints(c)
-                                        .addTag("cloudora_backup_now")
-                                        .build()
-                                    WorkManager.getInstance(this@MainActivity).enqueue(req)
-                                },
-                            )
-                            3 -> ServerSetupTab(
-                                currentUrl = serverUrl,
-                                isSignedIn = cookie != null,
-                                devices = cloudState.devices,
-                                selectedDeviceId = cloudState.activeDeviceId,
-                                volumeKey = cloudState.activeVolume,
-                                onRefreshStatus = {
-                                    val ck = cookie
-                                    if (ck != null && serverUrl.startsWith("http")) {
-                                        cloudViewModel.reloadCloud(serverUrl, ck, prefs, forceRefresh = true)
-                                    }
-                                },
-                                updateState = updateUiState,
-                                themePref = themePref,
-                                onSelectTheme = { next ->
-                                    themePref = next
-                                    prefs.setThemePreference(next.name)
-                                },
-                                onCheckForUpdates = { checkForAppUpdates(manual = true) },
-                                onOpenUpdateDialog = { updateUiState = updateUiState.copy(showDialog = true) },
-                                onSave = { url ->
-                                    prefs.setServerUrl(url)
-                                    serverUrl = prefs.getServerUrl()
-                                    selectedTab = 0
-                                },
-                                onSignOut = {
-                                    prefs.saveSession(prefs.getEmail(), "")
-                                    cookie = null
-                                },
-                            )
                             }
                         }
                     }
                 }
+                }
+
+                mediaViewerState?.let { (initial, list) ->
+                    FullScreenMediaViewer(
+                        items = list,
+                        initialEntry = initial,
+                        serverUrl = serverUrl,
+                        cookie = cookie ?: "",
+                        defaultDeviceId = cloudState.activeDeviceId,
+                        onDismiss = { mediaViewerState = null },
+                        onDownload = { entry ->
+                            mediaViewerState = null
+                            downloadPrompt = entry
+                        },
+                        onShare = { item ->
+                            val ck = cookie ?: return@FullScreenMediaViewer
+                            val targetDev = item.deviceId.ifBlank { cloudState.activeDeviceId }
+                            lifecycleScope.launch(Dispatchers.IO) {
+                                val res = CloudApiClient.createEncryptedShare(serverUrl, ck, targetDev, item.volumeKey, item.relativePath, item.name)
+                                withContext(Dispatchers.Main) {
+                                    res.onSuccess { (url, pass) ->
+                                        val sendIntent = Intent(Intent.ACTION_SEND).apply {
+                                            type = "text/plain"
+                                            putExtra(Intent.EXTRA_TEXT, "Cloudora Encrypted Share\nFile: ${item.name}\nLink: $url\nPasscode: $pass")
+                                        }
+                                        startActivity(Intent.createChooser(sendIntent, "Share Encrypted Link"))
+                                    }
+                                }
+                            }
+                        },
+                        onAddToAlbum = { entry ->
+                            mediaViewerState = null
+                            pendingAlbumAddItems = listOf(entry)
+                            selectedTab = 1
+                        },
+                        onItemMutated = { folderVersion++ },
+                        onItemDeleted = { folderVersion++ },
+                    )
                 }
 
                 previewEntry?.let { entry ->

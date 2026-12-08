@@ -25,6 +25,12 @@ import {
   mintDriveDownloadTicket,
 } from '../services/storage/GoogleDrivePoolProvider.js';
 import { TigrisStorageProvider } from '../services/storage/TigrisStorageProvider.js';
+import {
+  extractDateBuckets,
+  inferMediaKind,
+  invalidateUserPhotoCaches,
+  sanitizeCaptureDate,
+} from '../services/photosService.js';
 import { logAudit } from '../utils/audit.js';
 import { isDeviceConnected, sendDeviceRpc } from '../ws/agentHub.js';
 import { MSG } from '../ws/protocol.js';
@@ -181,6 +187,13 @@ router.post('/jobs', requireAuth, async (req, res) => {
       allowEmergencyFallback = false,
       pinnedImportant = false,
       onlineDirectProbe = false,
+      takenAt,
+      mediaKind,
+      isScreenshot = false,
+      width,
+      height,
+      durationMs,
+      tzOffsetMinutes,
     } = req.body || {};
 
     if (!destDeviceId || !fileId || !wrappedFek || !encryptedMeta) {
@@ -403,6 +416,13 @@ router.post('/jobs', requireAuth, async (req, res) => {
       plain_size: Number(plainSize || 0),
       encrypted_size: Number(encryptedSize || 0),
       plain_sha256: String(plainSha256 || '').toLowerCase(),
+      ...(takenAt ? { taken_at: String(takenAt) } : {}),
+      ...(mediaKind ? { media_kind: String(mediaKind) } : {}),
+      ...(isScreenshot ? { is_screenshot: true } : {}),
+      ...(width ? { width: Number(width) } : {}),
+      ...(height ? { height: Number(height) } : {}),
+      ...(durationMs !== undefined ? { duration_ms: Number(durationMs) } : {}),
+      ...(tzOffsetMinutes !== undefined ? { tz_offset_minutes: Number(tzOffsetMinutes) } : {}),
       mime_category: String(mimeCategory || 'file'),
       status: 'UPLOADING_TO_STAGING',
       retry_count: 0,
@@ -583,6 +603,26 @@ router.post('/jobs/:id/staged', requireAuth, async (req, res) => {
             stream_header: job.stream_header || '',
             encrypted_meta: job.encrypted_meta,
             cached_at: now,
+            uploaded_at: now,
+            ...(() => {
+              const taken = sanitizeCaptureDate(job.taken_at || now, now);
+              const buckets = extractDateBuckets(taken, job.tz_offset_minutes);
+              return {
+                taken_at: taken,
+                capture_year: buckets.year,
+                capture_month: buckets.month,
+                capture_day: buckets.day,
+                media_kind: inferMediaKind({
+                  media_kind: job.media_kind,
+                  vault_id: job.vault_id,
+                  mime_category: job.mime_category,
+                }),
+                ...(job.is_screenshot ? { is_screenshot: true } : {}),
+                ...(job.width ? { width: Number(job.width) } : {}),
+                ...(job.height ? { height: Number(job.height) } : {}),
+                ...(job.duration_ms !== undefined ? { duration_ms: Number(job.duration_ms) } : {}),
+              };
+            })(),
           },
           $setOnInsert: {
             id: `${job.dest_device_id}:${job.volume_key}:${job.file_id}`,
@@ -604,6 +644,7 @@ router.post('/jobs/:id/staged', requireAuth, async (req, res) => {
         { id: job.dest_device_id },
         { $inc: { catalog_version: 1 } }
       );
+      await invalidateUserPhotoCaches(req.session.userId);
     }
 
     if (destOnline) {
@@ -900,6 +941,7 @@ router.post('/jobs/:id/ack', requireAuthOrAgentDevice, async (req, res) => {
         },
         { upsert: true }
       );
+      await invalidateUserPhotoCaches(req.authUserId || req.session?.userId);
     }
 
     await logAudit({

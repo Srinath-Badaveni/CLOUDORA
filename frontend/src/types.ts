@@ -49,16 +49,19 @@ export interface DeviceKeyPublic {
 
 export interface FileEntry {
   entryId?: string;
+  deviceId?: string;
   parentId?: string;
   name: string;
   relativePath: string;
   volumeKey: 'internal' | 'microsd';
   isDir: boolean;
   size: number;
+  plainSize?: number;
   modifiedAt: string;
   mimeCategory: string;
   available: boolean;
   encryptionVersion?: 'e2ee-v1' | 'e2ee-v2' | 'e2ee-v3' | 'legacy';
+  storageBackend?: string;
   keyVersion?: number;
   vaultKeyVersion?: number;
   wrappedFek?: string | null;
@@ -71,10 +74,130 @@ export interface FileEntry {
   pinnedImportant?: boolean;
   onAgent?: boolean;
   inDrive?: boolean;
+  inCloudCache?: boolean;
+  cloudCacheProvider?: string | null;
+  videoCacheProvider?: string | null;
+  hasVideoCache?: boolean;
   driveFileId?: string | null;
   driveAccountId?: string | null;
   driveHeadId?: string | null;
   thumbInDrive?: boolean;
+  // Photo gallery extensions
+  mediaKind?: 'photo' | 'video' | 'document' | 'other';
+  takenAt?: string;
+  uploadedAt?: string;
+  captureYear?: number;
+  captureMonth?: string;
+  captureDay?: string;
+  isFavorite?: boolean;
+  isArchived?: boolean;
+  isDeleted?: boolean;
+  isScreenshot?: boolean;
+  width?: number;
+  height?: number;
+  durationMs?: number;
+  cameraMake?: string;
+  cameraModel?: string;
+  gpsLat?: number;
+  gpsLon?: number;
+  locationLabel?: string;
+  blurDataUrl?: string;
+}
+
+export interface TimelineMonthBucket {
+  year: number;
+  month: string;
+  count: number;
+  photoCount: number;
+  videoCount: number;
+}
+
+export interface AlbumCollection {
+  id: string;
+  title: string;
+  encryptedTitle?: string | null;
+  sortOrder: string;
+  isExcludedFromMemories: boolean;
+  mediaCount: number;
+  coverItem: FileEntry | null;
+  coverEntryId?: string | null;
+  createdAt?: string;
+  updatedAt?: string;
+}
+
+export interface SmartCollectionsSummary {
+  allPhotos: number;
+  favorites: number;
+  recentlyAdded: number;
+  videos: number;
+  screenshots: number;
+  documents: number;
+  archived: number;
+  trash: number;
+}
+
+export interface MemoryGroup {
+  id: string;
+  kind: 'on_this_day' | 'monthly' | 'travel';
+  title: string;
+  subtitle?: string;
+  year?: number;
+  yearsAgo?: number;
+  month?: string;
+  count?: number;
+  totalCount?: number;
+  photoCount?: number;
+  videoCount?: number;
+  isFavorite?: boolean;
+  isHidden?: boolean;
+  coverItem: FileEntry | null;
+  items?: FileEntry[];
+  sampleItems?: FileEntry[];
+}
+
+export interface MemoryPrefs {
+  disabled: boolean;
+  hiddenMemoryIds: string[];
+  favoriteMemoryIds: string[];
+  excludedDates: string[];
+  excludedCollectionIds: string[];
+}
+
+export interface MemoriesResponse {
+  disabled: boolean;
+  monthDay: string;
+  generatedAt?: string;
+  onThisDay: MemoryGroup[];
+  monthly: MemoryGroup[];
+  recentHighlights: FileEntry[];
+  prefs: MemoryPrefs;
+}
+
+export interface YearlyMonthSummary {
+  month: string;
+  monthIndex: number;
+  photos: number;
+  videos: number;
+  total: number;
+  sampleItems: FileEntry[];
+}
+
+export interface YearlyHighlightsResponse {
+  year: number;
+  title: string;
+  availableYears: number[];
+  isIncompleteYear: boolean;
+  totalPhotos: number;
+  totalVideos: number;
+  totalItems: number;
+  uniqueDays: number;
+  mostActiveMonth: { month: string; photos: number; videos: number; total: number } | null;
+  mostActiveDay: { date: string; count: number } | null;
+  monthlyDistribution: YearlyMonthSummary[];
+  favoriteItems: FileEntry[];
+  highlightItems: FileEntry[];
+  excludedPrivateCount: number;
+  generatedAt: string;
 }
 
 export interface KdfParameters {

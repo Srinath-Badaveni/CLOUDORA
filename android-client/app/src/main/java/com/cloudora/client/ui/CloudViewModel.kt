@@ -271,17 +271,18 @@ fun buildCloudoraImageLoader(context: Context, cookieProvider: () -> String?): I
 
     return ImageLoader.Builder(context.applicationContext)
         .okHttpClient(authedClient)
+        .respectCacheHeaders(false)
         .memoryCache {
             MemoryCache.Builder(context.applicationContext)
-                .maxSizePercent(0.20)
+                .maxSizePercent(0.22)
                 .build()
         }
         .diskCache {
             DiskCache.Builder()
                 .directory(File(context.applicationContext.cacheDir, "cloudora_thumbs"))
-                .maxSizeBytes(48L * 1024L * 1024L)
+                .maxSizeBytes(96L * 1024L * 1024L)
                 .build()
         }
-        .crossfade(150)
+        .crossfade(140)
         .build()
 }

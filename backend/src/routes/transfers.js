@@ -24,6 +24,12 @@ import {
   selectVideoCacheTarget,
 } from '../services/storage/StorageProviderRouter.js';
 import { TigrisStorageProvider } from '../services/storage/TigrisStorageProvider.js';
+import {
+  extractDateBuckets,
+  inferMediaKind,
+  invalidateUserPhotoCaches,
+  sanitizeCaptureDate,
+} from '../services/photosService.js';
 import { logAudit } from '../utils/audit.js';
 import {
   encodeBinaryFrame,
@@ -1210,10 +1216,23 @@ router.post('/upload/finish', requireAuth, async (req, res) => {
               : '',
           encrypted_meta: tr.encrypted_meta,
           cached_at: now,
+          uploaded_at: now,
+          ...(() => {
+            const taken = sanitizeCaptureDate(now);
+            const buckets = extractDateBuckets(taken);
+            return {
+              taken_at: taken,
+              capture_year: buckets.year,
+              capture_month: buckets.month,
+              capture_day: buckets.day,
+              media_kind: inferMediaKind({ vault_id: tr.vault_id, relative_path: completeAck.relativePath }),
+            };
+          })(),
         },
       },
       { upsert: true }
     );
+    await invalidateUserPhotoCaches(req.session.userId);
 
     await transfersCol.updateOne(
       { id: transferId },

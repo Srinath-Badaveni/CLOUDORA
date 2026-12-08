@@ -23,7 +23,8 @@ import { runDeliveryCleanup } from './services/deliveryCleanup.js';
 import fileRoutes from './routes/files.js';
 import healthRoutes from './routes/health.js';
 import keyRoutes from './routes/keys.js';
-import transferRoutes, { streamFileFromDevice } from './routes/transfers.js';
+import photosRoutes from './routes/photos.js';
+import transferRoutes, { streamFileFromDevice, streamFromAnyCloudCache } from './routes/transfers.js';
 import { logAudit } from './utils/audit.js';
 import { closeAllAgents, createAgentWss, getDevicePresence, isDeviceConnected } from './ws/agentHub.js';
 import { closeAllClients, createClientWss } from './ws/clientHub.js';
@@ -124,6 +125,7 @@ export async function createAppServer() {
   app.use('/api/encryption', encryptionRoutes);
   app.use('/api/keys', keyRoutes);
   app.use('/api/files', fileRoutes);
+  app.use('/api/photos', photosRoutes);
   app.use('/api/transfers', transferRoutes);
 
   // Zero-knowledge E2EE share endpoints: server NEVER decrypts filenames or file contents
@@ -186,14 +188,6 @@ export async function createAppServer() {
         return res.status(401).json({ error: 'Invalid share credentials' });
       }
 
-      const sharePresence = getDevicePresence(link.device_id);
-      if (!sharePresence.connected) {
-        return res.status(503).json({
-          error: sharePresence.reason || 'Storage device is offline',
-          code: sharePresence.code,
-        });
-      }
-
       await sharesCol.updateOne({ token: link.token }, { $set: { download_count: (link.download_count || 0) + 1 } });
       await logAudit({
         userId: link.user_id,
@@ -202,6 +196,23 @@ export async function createAppServer() {
         ipAddress: req.ip,
         details: { fileId: link.file_id },
       });
+
+      const servedFromCloud = await streamFromAnyCloudCache({
+        res,
+        userId: link.user_id,
+        deviceId: link.device_id,
+        volumeKey: link.volume_key,
+        fileId: link.file_id,
+      });
+      if (servedFromCloud) return;
+
+      const sharePresence = getDevicePresence(link.device_id);
+      if (!sharePresence.connected) {
+        return res.status(503).json({
+          error: sharePresence.reason || 'Storage device is offline',
+          code: sharePresence.code,
+        });
+      }
 
       const storagePath = link.storage_path || `.cloudora-vault/${link.file_id}.clde`;
       return streamFileFromDevice({

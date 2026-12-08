@@ -16,33 +16,51 @@ function createInMemoryDb() {
     });
 
   const matchComplex = (doc, filter = {}) => {
+    if (filter.$and) {
+      if (!filter.$and.every((sub) => matchComplex(doc, sub))) return false;
+    }
     if (filter.$or) {
-      return filter.$or.some((sub) => matchComplex(doc, sub)) &&
-        matchFilter(doc, Object.fromEntries(Object.entries(filter).filter(([k]) => k !== '$or')));
+      if (!filter.$or.some((sub) => matchComplex(doc, sub))) return false;
     }
     return Object.entries(filter).every(([k, v]) => {
-      if (v && typeof v === 'object' && !(v instanceof Date) && '$regex' in v) {
-        return new RegExp(v.$regex).test(String(doc[k] ?? ''));
+      if (k === '$or' || k === '$and') return true;
+      const val = doc[k];
+      if (v && typeof v === 'object' && !Array.isArray(v) && !(v instanceof Date)) {
+        if ('$regex' in v) {
+          const flags = v.$options || '';
+          return new RegExp(v.$regex, flags).test(String(val ?? ''));
+        }
+        if ('$ne' in v) {
+          if (Array.isArray(val)) return !val.includes(v.$ne);
+          return val !== v.$ne;
+        }
+        if ('$exists' in v) {
+          return v.$exists ? val !== undefined : val === undefined;
+        }
+        if ('$in' in v) {
+          if (!Array.isArray(v.$in)) return false;
+          if (Array.isArray(val)) return val.some((item) => v.$in.includes(item));
+          return v.$in.includes(val);
+        }
+        if ('$nin' in v) {
+          if (!Array.isArray(v.$nin)) return true;
+          if (Array.isArray(val)) return !val.some((item) => v.$nin.includes(item));
+          return !v.$nin.includes(val);
+        }
+        if ('$lt' in v || '$lte' in v || '$gt' in v || '$gte' in v) {
+          const dv = val instanceof Date ? val.getTime() : val;
+          if (dv === undefined || dv === null) return false;
+          if ('$lt' in v && !(dv < (v.$lt instanceof Date ? v.$lt.getTime() : v.$lt))) return false;
+          if ('$lte' in v && !(dv <= (v.$lte instanceof Date ? v.$lte.getTime() : v.$lte))) return false;
+          if ('$gt' in v && !(dv > (v.$gt instanceof Date ? v.$gt.getTime() : v.$gt))) return false;
+          if ('$gte' in v && !(dv >= (v.$gte instanceof Date ? v.$gte.getTime() : v.$gte))) return false;
+          return true;
+        }
       }
-      if (v && typeof v === 'object' && !(v instanceof Date) && '$ne' in v) {
-        return doc[k] !== v.$ne;
+      if (Array.isArray(val) && !Array.isArray(v)) {
+        return val.includes(v);
       }
-      if (v && typeof v === 'object' && !(v instanceof Date) && '$exists' in v) {
-        return v.$exists ? doc[k] !== undefined : doc[k] === undefined;
-      }
-      if (v && typeof v === 'object' && !(v instanceof Date) && '$in' in v) {
-        return Array.isArray(v.$in) && v.$in.includes(doc[k]);
-      }
-      if (v && typeof v === 'object' && !(v instanceof Date) && ('$lt' in v || '$lte' in v || '$gt' in v || '$gte' in v)) {
-        const dv = doc[k] instanceof Date ? doc[k].getTime() : doc[k];
-        if (dv === undefined || dv === null) return false;
-        if ('$lt' in v && !(dv < (v.$lt instanceof Date ? v.$lt.getTime() : v.$lt))) return false;
-        if ('$lte' in v && !(dv <= (v.$lte instanceof Date ? v.$lte.getTime() : v.$lte))) return false;
-        if ('$gt' in v && !(dv > (v.$gt instanceof Date ? v.$gt.getTime() : v.$gt))) return false;
-        if ('$gte' in v && !(dv >= (v.$gte instanceof Date ? v.$gte.getTime() : v.$gte))) return false;
-        return true;
-      }
-      return doc[k] === v;
+      return val === v;
     });
   };
 
@@ -78,8 +96,27 @@ function createInMemoryDb() {
               });
               return cursor;
             },
+            skip(n) {
+              rows = rows.slice(Math.max(0, Number(n) || 0));
+              return cursor;
+            },
             limit(n) {
               rows = rows.slice(0, n);
+              return cursor;
+            },
+            project(spec = {}) {
+              const keys = Object.entries(spec);
+              const includeMode = keys.some(([, v]) => v === 1);
+              rows = rows.map((d) => {
+                if (includeMode) {
+                  const out = {};
+                  for (const [k, v] of keys) if (v === 1 && k in d) out[k] = d[k];
+                  return out;
+                }
+                const out = { ...d };
+                for (const [k, v] of keys) if (v === 0) delete out[k];
+                return out;
+              });
               return cursor;
             },
             toArray: async () => rows,
@@ -244,6 +281,26 @@ export async function initSchema() {
   await db.collection('file_metadata_cache').createIndex({ user_id: 1, drive_account_id: 1, drive_last_accessed_at: 1 });
   await db.collection('file_metadata_cache').createIndex({ user_id: 1, pinned_important: 1 });
   await db.collection('file_metadata_cache').createIndex({ user_id: 1, on_agent: 1 });
+  await db.collection('file_metadata_cache').createIndex({ user_id: 1, is_deleted: 1, is_archived: 1, taken_at: -1 });
+  await db.collection('file_metadata_cache').createIndex({ user_id: 1, media_kind: 1, is_deleted: 1, is_archived: 1, taken_at: -1 });
+  await db.collection('file_metadata_cache').createIndex({ user_id: 1, capture_year: 1, capture_month: 1 });
+  await db.collection('file_metadata_cache').createIndex({ user_id: 1, capture_day: 1 });
+  await db.collection('file_metadata_cache').createIndex({ user_id: 1, is_favorite: 1, is_deleted: 1 });
+
+  await db.collection('file_thumbnails').createIndex({ id: 1 }, { unique: true });
+  await db.collection('pending_agent_deletes').createIndex({ id: 1 }, { unique: true });
+  await db.collection('pending_agent_deletes').createIndex({ device_id: 1 });
+
+  await db.collection('collections').createIndex({ id: 1 }, { unique: true });
+  await db.collection('collections').createIndex({ user_id: 1, updated_at: -1 });
+  await db.collection('collection_items').createIndex({ id: 1 }, { unique: true });
+  await db.collection('collection_items').createIndex({ collection_id: 1, added_at: -1 });
+  await db.collection('collection_items').createIndex({ user_id: 1, entry_id: 1 });
+
+  await db.collection('memory_prefs').createIndex({ user_id: 1 }, { unique: true });
+  await db.collection('memory_cache').createIndex({ id: 1 }, { unique: true });
+  await db.collection('yearly_summaries').createIndex({ id: 1 }, { unique: true });
+  await db.collection('yearly_summaries').createIndex({ user_id: 1, year: -1 });
 
   await db.collection('google_drive_accounts').createIndex({ id: 1 }, { unique: true });
   await db.collection('google_drive_accounts').createIndex({ user_id: 1 });

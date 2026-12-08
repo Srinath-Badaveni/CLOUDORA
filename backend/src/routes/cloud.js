@@ -181,7 +181,7 @@ router.post('/providers/:provider/connect', requireAuth, async (req, res) => {
 
     await cfgCol.updateOne({ id }, updateDoc, { upsert: true });
 
-    await maybeAutoSelectGDrivePrimary(acc.mode);
+    await maybeAutoSelectGDrivePrimary(updateSet.mode || existing?.mode || 'staging');
 
     await logAudit({
       userId: req.session.userId,
@@ -283,7 +283,7 @@ router.delete('/providers/:provider', requireAuthOrAgentDevice, async (req, res)
       },
       { upsert: true }
     );
-    await maybeAutoSelectGDrivePrimary(acc.mode);
+    await maybeAutoSelectGDrivePrimary('disabled');
 
     await logAudit({
       userId,

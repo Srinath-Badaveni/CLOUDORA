@@ -1708,7 +1708,7 @@ private fun formatClientMediaMs(ms: Int): String {
 }
 
 @Composable
-private fun ClientStreamingVideoPlayer(
+internal fun ClientStreamingVideoPlayer(
     entry: RemoteEntryDto,
     serverUrl: String,
     cookie: String,

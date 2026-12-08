@@ -7,23 +7,20 @@ import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
 
 /**
- * Shape tokens: 20dp cards/sheets, 14dp inputs/buttons, full pill for chips.
+ * Restrained gallery shape tokens: 12dp cards/sheets, 8dp controls, full pill for chips.
  */
 val CloudoraShapes = Shapes(
-    extraSmall = RoundedCornerShape(10.dp),
-    small = RoundedCornerShape(14.dp),
-    medium = RoundedCornerShape(20.dp),
-    large = RoundedCornerShape(20.dp),
-    extraLarge = RoundedCornerShape(24.dp),
+    extraSmall = RoundedCornerShape(6.dp),
+    small = RoundedCornerShape(8.dp),
+    medium = RoundedCornerShape(12.dp),
+    large = RoundedCornerShape(14.dp),
+    extraLarge = RoundedCornerShape(16.dp),
 )
 
 val PillShape = RoundedCornerShape(999.dp)
-val ControlShape = RoundedCornerShape(14.dp)
-val CardShape = RoundedCornerShape(20.dp)
+val ControlShape = RoundedCornerShape(8.dp)
+val CardShape = RoundedCornerShape(12.dp)
 
-/**
- * 4pt spacing grid.
- */
 @Immutable
 object CloudoraSpacing {
     val xxs: Dp = 4.dp
@@ -36,6 +33,6 @@ object CloudoraSpacing {
 }
 
 object CloudoraMotion {
-    const val FastMs = 150
-    const val NormalMs = 220
+    const val FastMs = 140
+    const val NormalMs = 200
 }

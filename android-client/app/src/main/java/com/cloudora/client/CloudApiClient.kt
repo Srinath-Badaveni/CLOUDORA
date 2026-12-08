@@ -51,6 +51,26 @@ data class RemoteEntryDto(
     val inDrive: Boolean = false,
     val inCloudCache: Boolean = false,
     val cloudCacheProvider: String = "",
+    val deviceId: String = "",
+    val mediaKind: String = "",
+    val takenAt: String = "",
+    val uploadedAt: String = "",
+    val isFavorite: Boolean = false,
+    val isArchived: Boolean = false,
+    val isDeleted: Boolean = false,
+    val isScreenshot: Boolean = false,
+    val width: Int = 0,
+    val height: Int = 0,
+    val durationMs: Long = 0L,
+    val cameraMake: String = "",
+    val cameraModel: String = "",
+    val gpsLat: Double? = null,
+    val gpsLon: Double? = null,
+    val locationLabel: String = "",
+    val blurDataUrl: String = "",
+    val hasVideoCache: Boolean = false,
+    val videoCacheProvider: String = "",
+    val onAgent: Boolean = true,
 )
 
 object CloudApiClient {
@@ -1495,6 +1515,26 @@ object CloudApiClient {
         val parentId = if (cleanTargetDir.isBlank()) "root" else com.cloudora.client.crypto.E2eeCrypto.computeBlindIndex(vrk, cleanTargetDir)
         val relPath = if (cleanTargetDir.isBlank()) safeName else "$cleanTargetDir/$safeName"
         val mimeCat = inferCategory(safeName)
+        val exifMeta = if (mimeCat == "image" || mimeCat == "video") {
+            PhotosMetadataHelper.extractExifAndBlur(context, sourceUri, safeName, isVideo = mimeCat == "video")
+        } else {
+            ExifExtractResult()
+        }
+        val extraJson = JSONObject().apply {
+            exifMeta.takenAt?.let { put("takenAt", it) }
+            put("uploadedAt", java.time.Instant.now().toString())
+            if (exifMeta.width > 0) put("width", exifMeta.width)
+            if (exifMeta.height > 0) put("height", exifMeta.height)
+            if (exifMeta.cameraMake.isNotBlank()) put("cameraMake", exifMeta.cameraMake)
+            if (exifMeta.cameraModel.isNotBlank()) put("cameraModel", exifMeta.cameraModel)
+            if (exifMeta.gpsLat != null && exifMeta.gpsLon != null) {
+                put("gpsLat", exifMeta.gpsLat)
+                put("gpsLon", exifMeta.gpsLon)
+            }
+            if (exifMeta.locationLabel.isNotBlank()) put("locationLabel", exifMeta.locationLabel)
+            if (exifMeta.blurDataUrl.isNotBlank()) put("blurDataUrl", exifMeta.blurDataUrl)
+            if (exifMeta.isScreenshot) put("isScreenshot", true)
+        }
         val encryptedMeta = com.cloudora.client.crypto.E2eeCrypto.encryptMetadata(
             vrk = vrk,
             name = safeName,
@@ -1504,6 +1544,7 @@ object CloudApiClient {
             size = resolvedTotalSize,
             modifiedAtIso = java.time.Instant.now().toString(),
             entryId = fileId,
+            extraMeta = extraJson,
         )
         val legacyWrappedFek = com.cloudora.client.crypto.E2eeCrypto.wrapFileKey(vrk, fek, fileId, keyVersion)
 
@@ -1599,6 +1640,7 @@ object CloudApiClient {
                 frameSize = stagePlainChunk,
                 integrityHash = fileSha256,
                 onlineDirectProbe = onlineFallback,
+                exifMeta = exifMeta,
             ).getOrThrow()
             if (stagedJobId.isBlank()) {
                 return false
@@ -2223,6 +2265,7 @@ object CloudApiClient {
         frameSize: Int = 0,
         integrityHash: String = "",
         onlineDirectProbe: Boolean = false,
+        exifMeta: ExifExtractResult? = null,
     ): Result<String> = runCatching {
         val base = serverUrl.trim().trimEnd('/')
         val createJson = JSONObject().apply {
@@ -2247,6 +2290,18 @@ object CloudApiClient {
             put("encryptedSize", cipherBytes.size.toLong())
             put("plainSha256", plainSha256)
             put("mimeCategory", mimeCategory)
+            put("mediaKind", when (mimeCategory) {
+                "image" -> "photo"
+                "video" -> "video"
+                "document" -> "document"
+                else -> "other"
+            })
+            if (exifMeta != null) {
+                exifMeta.takenAt?.let { put("takenAt", it) }
+                if (exifMeta.isScreenshot) put("isScreenshot", true)
+                if (exifMeta.width > 0) put("width", exifMeta.width)
+                if (exifMeta.height > 0) put("height", exifMeta.height)
+            }
         }
         val createReq = Request.Builder()
             .url("$base/api/delivery/jobs")

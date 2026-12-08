@@ -13,11 +13,11 @@ enum class ThemePreference { SYSTEM, DARK, LIGHT }
 
 private val DarkMaterialColors = darkColorScheme(
     primary = CloudoraColors.AccentDark,
-    onPrimary = Color.White,
+    onPrimary = CloudoraColors.OnAccentDark,
     primaryContainer = CloudoraColors.Surface3Dark,
     onPrimaryContainer = CloudoraColors.TextDark,
     secondary = CloudoraColors.SecondaryDark,
-    onSecondary = Color.White,
+    onSecondary = CloudoraColors.OnAccentDark,
     secondaryContainer = CloudoraColors.Surface2Dark,
     onSecondaryContainer = CloudoraColors.TextDark,
     tertiary = CloudoraColors.Accent2Dark,
@@ -31,7 +31,7 @@ private val DarkMaterialColors = darkColorScheme(
     surfaceVariant = CloudoraColors.Surface2Dark,
     onSurfaceVariant = CloudoraColors.MutedDark,
     outline = CloudoraColors.BorderDark,
-    outlineVariant = CloudoraColors.BorderDark.copy(alpha = 0.5f),
+    outlineVariant = CloudoraColors.BorderDark.copy(alpha = 0.6f),
     error = CloudoraColors.DangerDark,
     onError = Color.White,
     errorContainer = CloudoraColors.DangerSoftDark,
@@ -40,11 +40,11 @@ private val DarkMaterialColors = darkColorScheme(
 
 private val LightMaterialColors = lightColorScheme(
     primary = CloudoraColors.AccentLight,
-    onPrimary = Color.White,
+    onPrimary = CloudoraColors.OnAccentLight,
     primaryContainer = CloudoraColors.Surface2Light,
     onPrimaryContainer = CloudoraColors.TextLight,
     secondary = CloudoraColors.SecondaryLight,
-    onSecondary = Color.White,
+    onSecondary = CloudoraColors.OnAccentLight,
     secondaryContainer = CloudoraColors.Surface3Light,
     onSecondaryContainer = CloudoraColors.TextLight,
     tertiary = CloudoraColors.Accent2Light,
@@ -73,7 +73,7 @@ object CloudoraTheme {
 }
 
 /**
- * Dynamic color is OFF by default to guarantee brand Ink Violet + Aurora consistency.
+ * Dynamic color is OFF to guarantee monochrome gallery consistency across Android and Web.
  */
 @Composable
 fun CloudoraTheme(

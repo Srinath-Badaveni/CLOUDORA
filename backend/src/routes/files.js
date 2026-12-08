@@ -16,6 +16,12 @@ import {
   selectCloudTargetForPurpose,
 } from "../services/storage/StorageProviderRouter.js";
 import { logAudit } from "../utils/audit.js";
+import {
+  extractDateBuckets,
+  inferMediaKind,
+  invalidateUserPhotoCaches,
+  sanitizeCaptureDate,
+} from "../services/photosService.js";
 import { isDeviceConnected, sendDeviceNotification, sendDeviceRpc } from "../ws/agentHub.js";
 import { broadcastToUser } from "../ws/clientHub.js";
 import { MSG } from "../ws/protocol.js";
@@ -49,9 +55,10 @@ async function assertDeviceOwnership(deviceId, userId) {
   return dev;
 }
 
-function mapCacheRowToDto(r, online) {
+export function mapCacheRowToDto(r, online) {
   return {
     entryId: r.entry_id || r.relative_path || r.id,
+    deviceId: r.device_id,
     parentId: r.parent_id || "root",
     volumeKey: r.volume_key,
     isDir: Boolean(r.is_dir),
@@ -81,6 +88,16 @@ function mapCacheRowToDto(r, online) {
     driveAccountId: r.drive_account_id || null,
     driveHeadId: r.drive_head_id || r.video_cache_file_id || null,
     thumbInDrive: Boolean(r.drive_thumb_id || r.thumb_pack_drive_id),
+    mediaKind: inferMediaKind(r),
+    takenAt: r.taken_at || r.modified_at || r.cached_at || null,
+    uploadedAt: r.uploaded_at || r.cached_at || r.modified_at || null,
+    isFavorite: Boolean(r.is_favorite),
+    isArchived: Boolean(r.is_archived),
+    isDeleted: Boolean(r.is_deleted),
+    isScreenshot: Boolean(r.is_screenshot),
+    width: r.width ? Number(r.width) : undefined,
+    height: r.height ? Number(r.height) : undefined,
+    durationMs: r.duration_ms ? Number(r.duration_ms) : undefined,
     // Legacy read-only fallback fields (never populated for e2ee-v1 entries)
     name: r.encryption_version === "e2ee-v1" ? undefined : r.name,
     relativePath: r.encryption_version === "e2ee-v1" ? undefined : r.relative_path,
@@ -154,9 +171,15 @@ router.get("/list", requireAuth, async (req, res) => {
           ],
         };
 
-    const rows = await cacheCol.find(filter).sort({ is_dir: -1, modified_at: -1 }).toArray();
     const startIdx = (pageNum - 1) * limitNum;
-    const paged = rows.slice(startIdx, startIdx + limitNum).map((r) => mapCacheRowToDto(r, online));
+    const rows = await cacheCol
+      .find(filter)
+      .sort({ is_dir: -1, modified_at: -1 })
+      .skip(startIdx)
+      .limit(limitNum + 1)
+      .toArray();
+    const hasMore = rows.length > limitNum;
+    const paged = (hasMore ? rows.slice(0, limitNum) : rows).map((r) => mapCacheRowToDto(r, online));
 
     return res.json({
       stale: !online,
@@ -167,8 +190,7 @@ router.get("/list", requireAuth, async (req, res) => {
       parentId: String(parentId),
       recursive: isRecursive,
       entries: paged,
-      totalCount: rows.length,
-      hasMore: startIdx + paged.length < rows.length,
+      hasMore,
       volumeStatus: online ? "writable" : "offline",
     });
   } catch (err) {
@@ -631,6 +653,29 @@ router.post("/e2ee/batch", requireAuthOrAgentDevice, async (req, res) => {
               stream_header: String(item?.streamHeader || ""),
               encrypted_meta: encryptedMeta,
               cached_at: now,
+              uploaded_at: item?.uploadedAt ? sanitizeCaptureDate(item.uploadedAt, now) : now,
+              ...(() => {
+                const taken = sanitizeCaptureDate(item?.takenAt || safeMod, safeMod);
+                const buckets = extractDateBuckets(taken, item?.tzOffsetMinutes);
+                return {
+                  taken_at: taken,
+                  capture_year: buckets.year,
+                  capture_month: buckets.month,
+                  capture_day: buckets.day,
+                  media_kind: inferMediaKind({
+                    media_kind: item?.mediaKind,
+                    vault_id: item?.vaultId,
+                    mime_category: item?.mimeCategory,
+                    relative_path: relPath,
+                  }),
+                  ...(item?.width ? { width: Number(item.width) } : {}),
+                  ...(item?.height ? { height: Number(item.height) } : {}),
+                  ...(item?.durationMs !== undefined ? { duration_ms: Number(item.durationMs) } : {}),
+                  ...(item?.isScreenshot !== undefined ? { is_screenshot: Boolean(item.isScreenshot) } : {}),
+                  ...(item?.isFavorite !== undefined ? { is_favorite: Boolean(item.isFavorite) } : {}),
+                  ...(item?.isArchived !== undefined ? { is_archived: Boolean(item.isArchived) } : {}),
+                };
+              })(),
             },
             $unset: { name: "", parent_path: "", mime_category: "" },
           },
@@ -642,6 +687,7 @@ router.post("/e2ee/batch", requireAuthOrAgentDevice, async (req, res) => {
     const registered = ops.length;
     if (registered > 0) {
       await cacheCol.bulkWrite(ops, { ordered: false });
+      await invalidateUserPhotoCaches(req.authUserId);
       const devicesCol = await col("devices");
       await devicesCol.updateOne({ id: String(deviceId) }, { $inc: { catalog_version: 1 } });
       broadcastToUser(req.authUserId, {
@@ -1141,11 +1187,14 @@ router.delete("/", requireAuth, async (req, res) => {
     if (deleteEntryIds.length > 0) {
       const sharesCol = await col("shared_links");
       await sharesCol.deleteMany({ device_id: deviceId, file_id: { $in: deleteEntryIds } });
+      const colItemsCol = await col("collection_items");
+      await colItemsCol.deleteMany({ user_id: req.session.userId, entry_id: { $in: deleteEntryIds } });
       const transfersCol = await col("transfers");
       await transfersCol.deleteMany({ device_id: deviceId, file_id: { $in: deleteEntryIds } });
       const jobsCol = await col("delivery_jobs");
       await jobsCol.deleteMany({ dest_device_id: deviceId, file_id: { $in: deleteEntryIds } });
     }
+    await invalidateUserPhotoCaches(req.session.userId);
 
     const devicesCol = await col("devices");
     await devicesCol.updateOne({ id: deviceId }, { $inc: { catalog_version: 1 } });

@@ -99,9 +99,6 @@ import com.cloudora.client.ui.theme.CloudoraTheme
 import com.cloudora.client.ui.theme.ControlShape
 import com.cloudora.client.ui.theme.PillShape
 
-/**
- * Lightweight Aurora ambient background using static radial gradients (no continuous blur).
- */
 @Composable
 fun AuroraBackground(
     modifier: Modifier = Modifier,
@@ -113,40 +110,80 @@ fun AuroraBackground(
             .fillMaxSize()
             .background(palette.bg),
     ) {
-        Canvas(modifier = Modifier.fillMaxSize()) {
-            val indigoAlpha = if (palette.isDark) 0.22f else 0.14f
-            val violetAlpha = if (palette.isDark) 0.16f else 0.12f
-            val cyanAlpha = if (palette.isDark) 0.14f else 0.12f
-
-            drawCircle(
-                brush = Brush.radialGradient(
-                    colors = listOf(palette.accent.copy(alpha = indigoAlpha), Color.Transparent),
-                    center = Offset(size.width * 0.12f, size.height * 0.08f),
-                    radius = size.maxDimension * 0.55f,
-                ),
-                radius = size.maxDimension * 0.55f,
-                center = Offset(size.width * 0.12f, size.height * 0.08f),
-            )
-            drawCircle(
-                brush = Brush.radialGradient(
-                    colors = listOf(palette.secondary.copy(alpha = violetAlpha), Color.Transparent),
-                    center = Offset(size.width * 0.90f, size.height * 0.16f),
-                    radius = size.maxDimension * 0.48f,
-                ),
-                radius = size.maxDimension * 0.48f,
-                center = Offset(size.width * 0.90f, size.height * 0.16f),
-            )
-            drawCircle(
-                brush = Brush.radialGradient(
-                    colors = listOf(palette.accent2.copy(alpha = cyanAlpha), Color.Transparent),
-                    center = Offset(size.width * 0.85f, size.height * 0.88f),
-                    radius = size.maxDimension * 0.50f,
-                ),
-                radius = size.maxDimension * 0.50f,
-                center = Offset(size.width * 0.85f, size.height * 0.88f),
-            )
-        }
         content()
+    }
+}
+
+@Composable
+fun CloudoraBottomNav(
+    items: List<DockWheelItem>,
+    selectedId: Int,
+    onSelect: (Int) -> Unit,
+    modifier: Modifier = Modifier,
+) {
+    val palette = CloudoraTheme.palette
+    val haptics = LocalHapticFeedback.current
+    Surface(
+        modifier = modifier.fillMaxWidth(),
+        color = palette.surface,
+        tonalElevation = 0.dp,
+        shadowElevation = 0.dp,
+        border = BorderStroke(1.dp, palette.border),
+    ) {
+        Row(
+            modifier = Modifier
+                .fillMaxWidth()
+                .windowInsetsPadding(WindowInsets.navigationBars)
+                .heightIn(min = 60.dp)
+                .padding(horizontal = 4.dp, vertical = 4.dp),
+            horizontalArrangement = Arrangement.SpaceEvenly,
+            verticalAlignment = Alignment.CenterVertically,
+        ) {
+            items.forEach { item ->
+                val isSelected = item.id == selectedId
+                Column(
+                    modifier = Modifier
+                        .weight(1f)
+                        .defaultMinSize(minHeight = 50.dp)
+                        .clip(RoundedCornerShape(10.dp))
+                        .semantics {
+                            contentDescription = item.label
+                            selected = isSelected
+                        }
+                        .clickable(role = Role.Tab) {
+                            haptics.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+                            onSelect(item.id)
+                        }
+                        .padding(horizontal = 2.dp, vertical = 6.dp),
+                    horizontalAlignment = Alignment.CenterHorizontally,
+                    verticalArrangement = Arrangement.Center,
+                ) {
+                    Box(
+                        modifier = Modifier
+                            .clip(PillShape)
+                            .background(if (isSelected) palette.accentSoft else Color.Transparent)
+                            .padding(horizontal = 14.dp, vertical = 3.dp),
+                        contentAlignment = Alignment.Center,
+                    ) {
+                        Icon(
+                            imageVector = item.icon,
+                            contentDescription = null,
+                            tint = if (isSelected) palette.text else palette.muted,
+                            modifier = Modifier.size(21.dp),
+                        )
+                    }
+                    Spacer(Modifier.height(2.dp))
+                    Text(
+                        text = item.label,
+                        style = MaterialTheme.typography.labelSmall,
+                        color = if (isSelected) palette.text else palette.muted,
+                        fontWeight = if (isSelected) FontWeight.SemiBold else FontWeight.Normal,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis,
+                    )
+                }
+            }
+        }
     }
 }
 
@@ -951,12 +988,10 @@ fun DualToneFolderIcon(
         }
         drawPath(
             path = backPath,
-            brush = Brush.linearGradient(listOf(palette.accent, palette.secondary)),
+            color = palette.secondary,
         )
         drawRoundRect(
-            brush = Brush.linearGradient(
-                listOf(palette.accent.copy(alpha = 0.88f), palette.accent2.copy(alpha = 0.78f)),
-            ),
+            color = palette.accent.copy(alpha = 0.88f),
             topLeft = Offset(w * 0.10f, h * 0.34f),
             size = Size(w * 0.80f, h * 0.48f),
             cornerRadius = CornerRadius(w * 0.10f, w * 0.10f),

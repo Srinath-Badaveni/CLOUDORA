@@ -1,6 +1,11 @@
+import { FileEntry } from '../types';
+
 const DB_NAME = 'cloudora-media-cache';
+const DB_VERSION = 2;
 const STORE_THUMBS = 'thumbs';
 const STORE_BLOBS = 'blobs';
+const STORE_CATALOG = 'catalog_snapshots';
+const MAX_THUMB_ENTRIES = 1500;
 const MAX_BLOB_ENTRIES = 120;
 
 let dbPromise: Promise<IDBDatabase> | null = null;
@@ -11,7 +16,7 @@ function openDb(): Promise<IDBDatabase> {
   }
   if (dbPromise) return dbPromise;
   dbPromise = new Promise((resolve, reject) => {
-    const req = indexedDB.open(DB_NAME, 1);
+    const req = indexedDB.open(DB_NAME, DB_VERSION);
     req.onupgradeneeded = () => {
       const db = req.result;
       if (!db.objectStoreNames.contains(STORE_THUMBS)) {
@@ -20,6 +25,9 @@ function openDb(): Promise<IDBDatabase> {
       if (!db.objectStoreNames.contains(STORE_BLOBS)) {
         const store = db.createObjectStore(STORE_BLOBS, { keyPath: 'key' });
         store.createIndex('at', 'at');
+      }
+      if (!db.objectStoreNames.contains(STORE_CATALOG)) {
+        db.createObjectStore(STORE_CATALOG);
       }
     };
     req.onsuccess = () => resolve(req.result);
@@ -34,7 +42,12 @@ export async function getCachedThumbnail(key: string): Promise<Blob | null> {
     return await new Promise((resolve) => {
       const tx = db.transaction(STORE_THUMBS, 'readonly');
       const req = tx.objectStore(STORE_THUMBS).get(key);
-      req.onsuccess = () => resolve(req.result instanceof Blob ? req.result : null);
+      req.onsuccess = () => {
+        const val = req.result;
+        if (val instanceof Blob) return resolve(val);
+        if (val?.blob instanceof Blob) return resolve(val.blob);
+        return resolve(null);
+      };
       req.onerror = () => resolve(null);
     });
   } catch {
@@ -47,7 +60,23 @@ export async function putCachedThumbnail(key: string, blob: Blob): Promise<void>
     const db = await openDb();
     await new Promise<void>((resolve) => {
       const tx = db.transaction(STORE_THUMBS, 'readwrite');
-      tx.objectStore(STORE_THUMBS).put(blob, key);
+      const store = tx.objectStore(STORE_THUMBS);
+      store.put({ blob, at: Date.now() }, key);
+      const countReq = store.count();
+      countReq.onsuccess = () => {
+        if (countReq.result > MAX_THUMB_ENTRIES) {
+          const curReq = store.openCursor();
+          let toDelete = countReq.result - MAX_THUMB_ENTRIES;
+          curReq.onsuccess = () => {
+            const cur = curReq.result;
+            if (cur && toDelete > 0) {
+              cur.delete();
+              toDelete--;
+              cur.continue();
+            }
+          };
+        }
+      };
       tx.oncomplete = () => resolve();
       tx.onerror = () => resolve();
     });
@@ -74,7 +103,6 @@ export async function getCachedEncryptedFile(key: string): Promise<Uint8Array | 
 }
 
 export async function putCachedEncryptedFile(key: string, bytes: Uint8Array): Promise<void> {
-  // Skip caching huge files (> 64 MiB) in IndexedDB to keep browser quota healthy
   if (bytes.byteLength > 64 * 1024 * 1024) return;
   try {
     const db = await openDb();
@@ -89,9 +117,7 @@ export async function putCachedEncryptedFile(key: string, bytes: Uint8Array): Pr
           const curReq = idx.openCursor();
           curReq.onsuccess = () => {
             const cur = curReq.result;
-            if (cur) {
-              store.delete(cur.primaryKey);
-            }
+            if (cur) cur.delete();
           };
         }
       };
@@ -100,5 +126,41 @@ export async function putCachedEncryptedFile(key: string, bytes: Uint8Array): Pr
     });
   } catch {
     // non-fatal cache failure
+  }
+}
+
+export async function getCachedCatalogSnapshot(snapshotKey: string): Promise<FileEntry[] | null> {
+  try {
+    const db = await openDb();
+    return await new Promise((resolve) => {
+      const tx = db.transaction(STORE_CATALOG, 'readonly');
+      const req = tx.objectStore(STORE_CATALOG).get(snapshotKey);
+      req.onsuccess = () => {
+        const val = req.result;
+        resolve(Array.isArray(val?.items) ? (val.items as FileEntry[]) : null);
+      };
+      req.onerror = () => resolve(null);
+    });
+  } catch {
+    return null;
+  }
+}
+
+export async function putCachedCatalogSnapshot(snapshotKey: string, items: FileEntry[]): Promise<void> {
+  try {
+    const db = await openDb();
+    // Strip heavy temporary fields before persisting snapshot
+    const slim = items.slice(0, 2000).map((it) => ({
+      ...it,
+      blurDataUrl: it.blurDataUrl && it.blurDataUrl.length <= 1024 ? it.blurDataUrl : undefined,
+    }));
+    await new Promise<void>((resolve) => {
+      const tx = db.transaction(STORE_CATALOG, 'readwrite');
+      tx.objectStore(STORE_CATALOG).put({ items: slim, at: Date.now() }, snapshotKey);
+      tx.oncomplete = () => resolve();
+      tx.onerror = () => resolve();
+    });
+  } catch {
+    // non-fatal snapshot failure
   }
 }

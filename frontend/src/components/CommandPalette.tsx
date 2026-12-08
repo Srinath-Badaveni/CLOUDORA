@@ -1,7 +1,7 @@
 import React, { useEffect, useMemo, useRef, useState } from 'react';
 import {
-  ArrowUpDown, FolderOpen, FolderPlus, LayoutDashboard, Moon, Search,
-  Settings, Share2, Smartphone, Sun, Upload, X,
+  ArrowUpDown, Clock, Cloud, FolderOpen, FolderPlus, Image, Layers, LayoutDashboard, Library, Moon, Search,
+  Settings, Share2, Smartphone, Sparkles, Sun, Upload, X,
 } from 'lucide-react';
 import { FileEntry } from '../types';
 import { EntryTypeIcon } from './FileCard';
@@ -18,7 +18,22 @@ interface CommandPaletteProps {
   open: boolean;
   onClose: () => void;
   recentFiles: (FileEntry & { deviceName?: string })[];
-  onNavigateTab: (tab: 'dashboard' | 'files' | 'transfers' | 'shares' | 'devices' | 'settings') => void;
+  onNavigateTab: (
+    tab:
+      | 'photos'
+      | 'collections'
+      | 'memories'
+      | 'search'
+      | 'library'
+      | 'highlights'
+      | 'dashboard'
+      | 'files'
+      | 'cloud'
+      | 'transfers'
+      | 'shares'
+      | 'devices'
+      | 'settings'
+  ) => void;
   onTriggerUpload: () => void;
   onTriggerNewFolder: () => void;
   onOpenRecentFile: (file: FileEntry) => void;
@@ -59,11 +74,46 @@ export const CommandPalette: React.FC<CommandPaletteProps> = ({
   const actions: CommandPaletteAction[] = useMemo(
     () => [
       {
-        id: 'go-dashboard',
-        label: 'Go to Dashboard',
-        hint: 'Tab',
-        icon: <LayoutDashboard size={16} strokeWidth={1.75} />,
-        onRun: () => { onNavigateTab('dashboard'); onClose(); },
+        id: 'go-photos',
+        label: 'Go to Photos',
+        hint: '1',
+        icon: <Image size={16} strokeWidth={1.75} />,
+        onRun: () => { onNavigateTab('photos'); onClose(); },
+      },
+      {
+        id: 'go-collections',
+        label: 'Go to Collections & Albums',
+        hint: '2',
+        icon: <Layers size={16} strokeWidth={1.75} />,
+        onRun: () => { onNavigateTab('collections'); onClose(); },
+      },
+      {
+        id: 'go-memories',
+        label: 'Go to Memories',
+        hint: '3',
+        icon: <Clock size={16} strokeWidth={1.75} />,
+        onRun: () => { onNavigateTab('memories'); onClose(); },
+      },
+      {
+        id: 'go-search',
+        label: 'Go to Search',
+        hint: '4',
+        icon: <Search size={16} strokeWidth={1.75} />,
+        onRun: () => { onNavigateTab('search'); onClose(); },
+      },
+      {
+        id: 'go-library',
+        label: 'Go to Library',
+        hint: '5',
+        icon: <Library size={16} strokeWidth={1.75} />,
+        onRun: () => { onNavigateTab('library'); onClose(); },
+      },
+      {
+        id: 'go-highlights',
+        label: 'Go to Yearly Highlights',
+        hint: 'Recap',
+        icon: <Sparkles size={16} strokeWidth={1.75} />,
+        onRun: () => { onNavigateTab('highlights'); onClose(); },
       },
       {
         id: 'go-files',
@@ -71,6 +121,20 @@ export const CommandPalette: React.FC<CommandPaletteProps> = ({
         hint: 'Tab',
         icon: <FolderOpen size={16} strokeWidth={1.75} />,
         onRun: () => { onNavigateTab('files'); onClose(); },
+      },
+      {
+        id: 'go-cloud',
+        label: 'Go to Cloud Services',
+        hint: 'Tab',
+        icon: <Cloud size={16} strokeWidth={1.75} />,
+        onRun: () => { onNavigateTab('cloud'); onClose(); },
+      },
+      {
+        id: 'go-dashboard',
+        label: 'Go to Overview',
+        hint: 'Tab',
+        icon: <LayoutDashboard size={16} strokeWidth={1.75} />,
+        onRun: () => { onNavigateTab('dashboard'); onClose(); },
       },
       {
         id: 'action-upload',

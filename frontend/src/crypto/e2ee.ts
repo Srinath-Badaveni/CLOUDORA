@@ -44,6 +44,18 @@ export interface FileMetadataPlain {
   mimeCategory: string;
   size: number;
   modifiedAt: string;
+  takenAt?: string;
+  uploadedAt?: string;
+  width?: number;
+  height?: number;
+  durationMs?: number;
+  cameraMake?: string;
+  cameraModel?: string;
+  gpsLat?: number;
+  gpsLon?: number;
+  locationLabel?: string;
+  blurDataUrl?: string;
+  isScreenshot?: boolean;
 }
 
 export function toB64(bytes: Uint8Array): string {

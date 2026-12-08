@@ -1247,6 +1247,7 @@ object CloudApiClient {
                                             cIdx++
                                         }
                                     }
+                                    check(decStream.finalized) { "Truncated $encVer stream: missing TAG_FINAL" }
                                 }
                             } ?: throw IllegalStateException("Cannot write destination file")
                             totalPlain
@@ -1370,85 +1371,6 @@ object CloudApiClient {
                     fek.fill(0)
                 }
             }
-            }
-        }
-        val base = serverUrl.trim().trimEnd('/')
-        if (encryptionVersion in setOf("e2ee-v1", "e2ee-v2", "e2ee-v3") && entryId.isNotBlank()) {
-            val ticket = runCatching {
-                resolveOrStageDirectDownload(base, cookie, deviceId, volumeKey, entryId)
-            }.getOrNull()
-            if (ticket != null) {
-                val resolvedPlan = ticket.plan
-                val directDownloadUrl = ticket.downloadUrl
-                val directBearerToken = ticket.accessToken
-                return runCatching {
-                    val dReq = Request.Builder()
-                        .url(directDownloadUrl)
-                        .apply {
-                            if (directBearerToken.isNotBlank()) header("Authorization", "Bearer $directBearerToken")
-                        }
-                        .get()
-                        .build()
-                    streamHttp.newCall(dReq).execute().use { resp ->
-                        if (!resp.isSuccessful) throw IllegalStateException("Google Drive download failed (${resp.code})")
-                        val body = resp.body ?: throw IllegalStateException("Empty Google Drive body")
-                        val encVer = resolvedPlan.optString("encryptionVersion", encryptionVersion)
-                        val wFek = resolvedPlan.optString("wrappedFek", "")
-                        val kVer = resolvedPlan.optInt("keyVersion", 1)
-                        val vkVer = resolvedPlan.optInt("vaultKeyVersion", kVer)
-                        val vId = resolvedPlan.optString("vaultId", "")
-                        val wrapNonce = resolvedPlan.optString("keyWrapNonce", "")
-                        val sHdr = resolvedPlan.optString("streamHeader", "")
-                        val fek = com.cloudora.client.crypto.E2eeCrypto.resolveEntryFek(wFek, entryId, kVer, encVer, vId, wrapNonce, vkVer)
-                        try {
-                            var totalPlain = 0L
-                            context.contentResolver.openOutputStream(destUri)?.use { out ->
-                                if (encVer == "e2ee-v2") {
-                                    val buf = ByteArray(com.cloudora.client.crypto.E2eeCrypto.V2_CIPHER_CHUNK_SIZE)
-                                    var cIdx = 0
-                                    body.byteStream().use { input ->
-                                        while (true) {
-                                            var rTot = 0
-                                            while (rTot < buf.size) {
-                                                val n = input.read(buf, rTot, buf.size - rTot)
-                                                if (n < 0) break
-                                                rTot += n
-                                            }
-                                            if (rTot <= 0) break
-                                            val plain = com.cloudora.client.crypto.E2eeCrypto.decryptV2Chunk(fek, entryId, kVer, cIdx, buf, rTot)
-                                            out.write(plain)
-                                            totalPlain += plain.size
-                                            cIdx++
-                                        }
-                                    }
-                                } else {
-                                    val decStream = com.cloudora.client.crypto.E2eeCrypto.DecryptStream.fromFek(fek, sHdr, entryId, kVer)
-                                    val buf = ByteArray(com.cloudora.client.crypto.E2eeCrypto.PLAIN_CHUNK_SIZE + com.cloudora.client.crypto.E2eeCrypto.SECRETSTREAM_ABYTES)
-                                    var cIdx = 0
-                                    body.byteStream().use { input ->
-                                        while (true) {
-                                            var rTot = 0
-                                            while (rTot < buf.size) {
-                                                val n = input.read(buf, rTot, buf.size - rTot)
-                                                if (n < 0) break
-                                                rTot += n
-                                            }
-                                            if (rTot <= 0) break
-                                            val plain = decStream.decryptChunk(buf, rTot, cIdx)
-                                            out.write(plain)
-                                            totalPlain += plain.size
-                                            cIdx++
-                                        }
-                                    }
-                                    check(decStream.finalized) { "Truncated $encVer stream: missing TAG_FINAL" }
-                                }
-                            } ?: throw IllegalStateException("Cannot write destination file")
-                            totalPlain
-                        } finally {
-                            fek.fill(0)
-                        }
-                    }
-                }
             }
         }
         val url = if (encryptionVersion in setOf("e2ee-v1", "e2ee-v2", "e2ee-v3") && entryId.isNotBlank()) {

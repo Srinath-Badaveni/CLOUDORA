@@ -1002,6 +1002,88 @@ object CloudApiClient {
         }
     }
 
+    private data class DirectCloudTicket(
+        val plan: JSONObject,
+        val mode: String,
+        val downloadUrl: String,
+        val accessToken: String,
+    )
+
+    private fun postResolveSource(
+        base: String,
+        cookie: String,
+        deviceId: String,
+        volumeKey: String,
+        entryId: String,
+    ): JSONObject? {
+        val resReq = Request.Builder()
+            .url("$base/api/transfers/resolve-source")
+            .header("Cookie", cookie)
+            .post(
+                JSONObject().apply {
+                    put("deviceId", deviceId)
+                    put("volumeKey", volumeKey)
+                    put("fileId", entryId)
+                }.toString().toRequestBody("application/json".toMediaType())
+            )
+            .build()
+        return http.newCall(resReq).execute().use { r ->
+            if (r.isSuccessful) JSONObject(r.body?.string() ?: "{}") else null
+        }
+    }
+
+    private fun resolveOrStageDirectDownload(
+        base: String,
+        cookie: String,
+        deviceId: String,
+        volumeKey: String,
+        entryId: String,
+    ): DirectCloudTicket? {
+        val plan = postResolveSource(base, cookie, deviceId, volumeKey, entryId) ?: return null
+        val pMode = plan.optString("mode", "")
+        val pUrl = plan.optString("downloadUrl", "")
+        val pToken = plan.optString("accessToken", "")
+        if (pUrl.isNotBlank() && (pMode == "s3_direct" || (pMode == "gdrive_direct" && pToken.isNotBlank()))) {
+            return DirectCloudTicket(plan, pMode, pUrl, pToken)
+        }
+        if (pMode == "agent_online" && plan.optBoolean("canStageToDrive", false)) {
+            val stageInitReq = Request.Builder()
+                .url("$base/api/transfers/on-demand-stage")
+                .header("Cookie", cookie)
+                .post(
+                    JSONObject().apply {
+                        put("deviceId", deviceId)
+                        put("volumeKey", volumeKey)
+                        put("fileId", entryId)
+                        put("purpose", "agent_retrieve")
+                    }.toString().toRequestBody("application/json".toMediaType())
+                )
+                .build()
+            val initJson = runCatching {
+                http.newCall(stageInitReq).execute().use { r ->
+                    if (r.isSuccessful) JSONObject(r.body?.string() ?: "{}") else null
+                }
+            }.getOrNull() ?: return null
+            if (initJson.optBoolean("isSegmentedWindow", false)) {
+                return null
+            }
+            for (attempt in 0 until 30) {
+                Thread.sleep(1500L)
+                val pollJson = runCatching {
+                    postResolveSource(base, cookie, deviceId, volumeKey, entryId)
+                }.getOrNull()
+                if (pollJson?.optString("mode") == "gdrive_direct") {
+                    val dUrl = pollJson.optString("downloadUrl", "")
+                    val dTok = pollJson.optString("accessToken", "")
+                    if (dUrl.isNotBlank() && dTok.isNotBlank()) {
+                        return DirectCloudTicket(pollJson, "gdrive_direct", dUrl, dTok)
+                    }
+                }
+            }
+        }
+        return null
+    }
+
     fun fetchPreviewBytes(
         serverUrl: String,
         cookie: String,
@@ -1014,49 +1096,31 @@ object CloudApiClient {
         val base = serverUrl.trim().trimEnd('/')
         if (encryptionVersion in setOf("e2ee-v1", "e2ee-v2", "e2ee-v3") && entryId.isNotBlank()) {
             val resolved = runCatching {
-                val resReq = Request.Builder()
-                    .url("$base/api/transfers/resolve-source")
-                    .header("Cookie", cookie)
-                    .post(
-                        JSONObject().apply {
-                            put("deviceId", deviceId)
-                            put("volumeKey", volumeKey)
-                            put("fileId", entryId)
-                        }.toString().toRequestBody("application/json".toMediaType())
-                    )
+                val ticket = resolveOrStageDirectDownload(base, cookie, deviceId, volumeKey, entryId)
+                    ?: return@runCatching null
+                val dReq = Request.Builder()
+                    .url(ticket.downloadUrl)
+                    .apply { if (ticket.accessToken.isNotBlank()) header("Authorization", "Bearer ${ticket.accessToken}") }
+                    .get()
                     .build()
-                val plan = http.newCall(resReq).execute().use { r ->
-                    if (r.isSuccessful) JSONObject(r.body?.string() ?: "{}") else null
+                val rawBytes = streamHttp.newCall(dReq).execute().use { resp ->
+                    if (!resp.isSuccessful) throw IllegalStateException("Cloud preview failed (${resp.code})")
+                    resp.body?.bytes() ?: ByteArray(0)
                 }
-                val pMode = plan?.optString("mode", "").orEmpty()
-                val pUrl = plan?.optString("downloadUrl", "").orEmpty()
-                val pToken = plan?.optString("accessToken", "").orEmpty()
-                if (plan != null && pUrl.isNotBlank() && (pMode == "s3_direct" || (pMode == "gdrive_direct" && pToken.isNotBlank()))) {
-                    val dReq = Request.Builder()
-                        .url(pUrl)
-                        .apply { if (pToken.isNotBlank()) header("Authorization", "Bearer $pToken") }
-                        .get()
-                        .build()
-                    val rawBytes = streamHttp.newCall(dReq).execute().use { resp ->
-                        if (!resp.isSuccessful) throw IllegalStateException("Cloud preview failed (${resp.code})")
-                        resp.body?.bytes() ?: ByteArray(0)
-                    }
-                    val encVer = plan.optString("encryptionVersion", encryptionVersion)
-                    val kVer = plan.optInt("keyVersion", 1)
-                    return@runCatching decryptFetchedE2eeBytes(
-                        rawBytes = rawBytes,
-                        e2eeVer = encVer,
-                        fId = entryId,
-                        wFek = plan.optString("wrappedFek", ""),
-                        sHdr = plan.optString("streamHeader", ""),
-                        kVer = kVer,
-                        vId = plan.optString("vaultId", ""),
-                        wrapNonce = plan.optString("keyWrapNonce", ""),
-                        vkVer = plan.optInt("vaultKeyVersion", kVer),
-                        frameSize = plan.optInt("frameSize", 0),
-                    )
-                }
-                null
+                val encVer = ticket.plan.optString("encryptionVersion", encryptionVersion)
+                val kVer = ticket.plan.optInt("keyVersion", 1)
+                decryptFetchedE2eeBytes(
+                    rawBytes = rawBytes,
+                    e2eeVer = encVer,
+                    fId = entryId,
+                    wFek = ticket.plan.optString("wrappedFek", ""),
+                    sHdr = ticket.plan.optString("streamHeader", ""),
+                    kVer = kVer,
+                    vId = ticket.plan.optString("vaultId", ""),
+                    wrapNonce = ticket.plan.optString("keyWrapNonce", ""),
+                    vkVer = ticket.plan.optInt("vaultKeyVersion", kVer),
+                    frameSize = ticket.plan.optInt("frameSize", 0),
+                )
             }.getOrNull()
             if (resolved != null) return Result.success(resolved)
         }
@@ -1250,75 +1314,13 @@ object CloudApiClient {
         }
         val base = serverUrl.trim().trimEnd('/')
         if (encryptionVersion in setOf("e2ee-v1", "e2ee-v2", "e2ee-v3") && entryId.isNotBlank()) {
-            val resolvedPlan = runCatching {
-                val resReq = Request.Builder()
-                    .url("$base/api/transfers/resolve-source")
-                    .header("Cookie", cookie)
-                    .post(
-                        JSONObject().apply {
-                            put("deviceId", deviceId)
-                            put("volumeKey", volumeKey)
-                            put("fileId", entryId)
-                        }.toString().toRequestBody("application/json".toMediaType())
-                    )
-                    .build()
-                http.newCall(resReq).execute().use { r ->
-                    if (r.isSuccessful) JSONObject(r.body?.string() ?: "{}") else null
-                }
+            val ticket = runCatching {
+                resolveOrStageDirectDownload(base, cookie, deviceId, volumeKey, entryId)
             }.getOrNull()
-
-            val resolvedMode = resolvedPlan?.optString("mode", "").orEmpty()
-            var directDownloadUrl = ""
-            var directBearerToken = ""
-            if (resolvedMode == "gdrive_direct") {
-                directDownloadUrl = resolvedPlan?.optString("downloadUrl", "").orEmpty()
-                directBearerToken = resolvedPlan?.optString("accessToken", "").orEmpty()
-            } else if (resolvedMode == "s3_direct") {
-                directDownloadUrl = resolvedPlan?.optString("downloadUrl", "").orEmpty()
-            } else if (resolvedMode == "agent_online" && resolvedPlan?.optBoolean("canStageToDrive", false) == true) {
-                val stageInitReq = Request.Builder()
-                    .url("$base/api/transfers/on-demand-stage")
-                    .header("Cookie", cookie)
-                    .post(
-                        JSONObject().apply {
-                            put("deviceId", deviceId)
-                            put("volumeKey", volumeKey)
-                            put("fileId", entryId)
-                        }.toString().toRequestBody("application/json".toMediaType())
-                    )
-                    .build()
-                val stagedTriggered = runCatching {
-                    http.newCall(stageInitReq).execute().use { it.isSuccessful }
-                }.getOrDefault(false)
-                if (stagedTriggered) {
-                    for (attempt in 0 until 15) {
-                        Thread.sleep(2000L)
-                        val pollReq = Request.Builder()
-                            .url("$base/api/transfers/resolve-source")
-                            .header("Cookie", cookie)
-                            .post(
-                                JSONObject().apply {
-                                    put("deviceId", deviceId)
-                                    put("volumeKey", volumeKey)
-                                    put("fileId", entryId)
-                                }.toString().toRequestBody("application/json".toMediaType())
-                            )
-                            .build()
-                        val pollJson = runCatching {
-                            http.newCall(pollReq).execute().use { r ->
-                                if (r.isSuccessful) JSONObject(r.body?.string() ?: "{}") else null
-                            }
-                        }.getOrNull()
-                        if (pollJson?.optString("mode") == "gdrive_direct") {
-                            directDownloadUrl = pollJson.optString("downloadUrl", "")
-                            directBearerToken = pollJson.optString("accessToken", "")
-                            break
-                        }
-                    }
-                }
-            }
-
-            if (directDownloadUrl.isNotBlank() && (resolvedMode == "s3_direct" || directBearerToken.isNotBlank()) && resolvedPlan != null) {
+            if (ticket != null) {
+                val resolvedPlan = ticket.plan
+                val directDownloadUrl = ticket.downloadUrl
+                val directBearerToken = ticket.accessToken
                 return runCatching {
                     val dReq = Request.Builder()
                         .url(directDownloadUrl)
@@ -2925,6 +2927,34 @@ object CloudApiClient {
                 val j = JSONObject(resp.body?.string() ?: "{}")
                 throw IllegalStateException(j.optString("error", "Disconnect failed (${resp.code})"))
             }
+        }
+    }
+
+    fun purgeProviderData(serverUrl: String, cookie: String, provider: String): Result<String> = runCatching {
+        val base = serverUrl.trim().trimEnd('/')
+        val req = Request.Builder()
+            .url("$base/api/cloud/providers/${enc(provider)}/purge")
+            .header("Cookie", cookie)
+            .post("{}".toRequestBody("application/json".toMediaType()))
+            .build()
+        http.newCall(req).execute().use { resp ->
+            val j = JSONObject(resp.body?.string() ?: "{}")
+            if (!resp.isSuccessful) throw IllegalStateException(j.optString("error", "Delete failed (${resp.code})"))
+            "Deleted ${j.optInt("deletedCount", 0)} object(s)"
+        }
+    }
+
+    fun purgeDriveAccountData(serverUrl: String, cookie: String, accountId: String): Result<String> = runCatching {
+        val base = serverUrl.trim().trimEnd('/')
+        val req = Request.Builder()
+            .url("$base/api/cloud/google-drive/accounts/${enc(accountId)}/purge")
+            .header("Cookie", cookie)
+            .post("{}".toRequestBody("application/json".toMediaType()))
+            .build()
+        http.newCall(req).execute().use { resp ->
+            val j = JSONObject(resp.body?.string() ?: "{}")
+            if (!resp.isSuccessful) throw IllegalStateException(j.optString("error", "Delete failed (${resp.code})"))
+            "Deleted ${j.optInt("deletedCount", 0)} file(s)"
         }
     }
 

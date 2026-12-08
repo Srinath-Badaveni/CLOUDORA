@@ -263,7 +263,88 @@ try {
   });
   assert.equal(canCacheOnStagingDrive, true);
 
-  console.log('ALL Dedicated Important Role Routing & Isolation Tests PASSED!');
+  // 8. Dedicated 'agent_retrieve' role: isolates retrieval to its dedicated Drive and supports LRU capacity recovery when full
+  const d3Res = await fetch(`${baseUrl}/api/cloud/google-drive/connect-token`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json', Cookie: cookie },
+    body: JSON.stringify({
+      email: 'retrieve_drive@gmail.com',
+      label: 'Agent Retrieve Drive',
+      refreshToken: 'ref_3',
+      mockAccessToken: 'tok_3',
+      mode: 'agent_retrieve',
+      priority: 8,
+      limitBytes: 2048,
+      reservedScratchBytes: 0,
+      skipVerify: true,
+    }),
+  });
+  assert.equal(d3Res.status, 201);
+  const d3Id = (await d3Res.json()).accountId;
+
+  const retrievePick = await pickDriveAccountForWrite(userId, 1024, {
+    purpose: 'agent_retrieve',
+    allowScratchZone: true,
+    allowStagingFallback: true,
+  });
+  assert.equal(retrievePick.ok, true);
+  assert.equal(retrievePick.account.id, d3Id);
+
+  // Fill dedicated agent_retrieve Drive with an unpinned on_agent object (1500B / 2048B limit) -> LRU eviction makes 1600B fit
+  await cacheCol.insertOne({
+    id: `dev1:internal:ret_lru_1`,
+    user_id: userId,
+    device_id: 'dev1',
+    volume_key: 'internal',
+    entry_id: 'ret_lru_1',
+    drive_account_id: d3Id,
+    drive_file_id: 'gd_ret_1',
+    drive_size: 1500,
+    size: 1500,
+    on_agent: true,
+    pinned_important: false,
+    drive_last_accessed_at: new Date(Date.now() - 60_000),
+  });
+  const canFitViaLru = await canPickDriveAccountForWrite(userId, 1600, {
+    purpose: 'agent_retrieve',
+    allowScratchZone: true,
+    allowStagingFallback: true,
+  });
+  assert.equal(canFitViaLru, true);
+
+  // 9. When agent_retrieve is active and full of ONLY pinned_important items, MUST NOT spill to d1 (staging/lru_cache)!
+  await cacheCol.updateOne({ id: 'dev1:internal:ret_lru_1' }, { $set: { pinned_important: true } });
+  const noSpillWhenAgentRetrieveActive = await pickDriveAccountForWrite(userId, 1600, {
+    purpose: 'agent_retrieve',
+    allowScratchZone: true,
+    allowStagingFallback: true,
+  });
+  assert.equal(noSpillWhenAgentRetrieveActive.ok, false);
+
+  // Unpin + test Delete All Data (purge) endpoint on Google Drive account & S3 provider
+  await cacheCol.updateOne({ id: 'dev1:internal:ret_lru_1' }, { $set: { pinned_important: false } });
+  const purgeDriveRes = await fetch(`${baseUrl}/api/cloud/google-drive/accounts/${d3Id}/purge`, {
+    method: 'POST',
+    headers: { Cookie: cookie },
+  });
+  assert.equal(purgeDriveRes.status, 200);
+  const purgeDriveJson = await purgeDriveRes.json();
+  assert.equal(purgeDriveJson.ok, true);
+  assert.equal(purgeDriveJson.deletedCount, 1);
+
+  const purgedDoc = await cacheCol.findOne({ id: 'dev1:internal:ret_lru_1' });
+  assert.equal(purgedDoc.drive_file_id, undefined);
+  assert.equal(purgedDoc.storage_backend, 'agent');
+
+  const purgeS3Res = await fetch(`${baseUrl}/api/cloud/providers/tigris/purge`, {
+    method: 'POST',
+    headers: { Cookie: cookie },
+  });
+  assert.equal(purgeS3Res.status, 200);
+  const purgeS3Json = await purgeS3Res.json();
+  assert.equal(purgeS3Json.ok, true);
+
+  console.log('ALL Dedicated Important & Agent Retrieve Role Routing & Isolation Tests PASSED!');
 } catch (err) {
   console.error('important_role_routing.test.js FAILED:', err);
   process.exitCode = 1;

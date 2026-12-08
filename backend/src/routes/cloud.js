@@ -6,6 +6,7 @@ import { requireAuth, requireAuthOrAgentDevice } from '../middleware/auth.js';
 import {
   buildGoogleAuthUrl,
   connectDriveAccountWithTokens,
+  deleteDriveFile,
   ensureDriveVaultFolder,
   evictOldestDriveObjects,
   exchangeGoogleAuthCode,
@@ -516,9 +517,225 @@ router.post('/google-drive/accounts/:id/evict', requireAuthOrAgentDevice, async 
 
     const resEvict = await evictOldestDriveObjects(userId, accStat, accStat.freeUsableBytes + bytesToFree);
     const summary = await getStagingUsageSummary(userId);
-    return res.json({ ok: true, ...resEvict, gdrive: summary.gdrive });
+    return { ok: true, ...resEvict, gdrive: summary.gdrive };
   } catch (err) {
     return res.status(500).json({ error: err.message || 'LRU eviction failed' });
+  }
+});
+
+// Purge ALL stored data inside a specific S3 cloud provider for this user
+router.post('/providers/:provider/purge', requireAuthOrAgentDevice, async (req, res) => {
+  try {
+    const userId = req.authUserId;
+    const provider = String(req.params.provider || '').trim();
+    if (!VALID_S3_PROVIDERS.has(provider)) {
+      return res.status(400).json({ error: 'Unsupported provider' });
+    }
+    const inst = await getProviderInstanceForUser(userId, provider);
+    const cacheCol = await col('file_metadata_cache');
+    const jobsCol = await col('delivery_jobs');
+
+    const docs = await cacheCol
+      .find({
+        user_id: userId,
+        $or: [
+          { cloud_cache_provider: provider },
+          ...(provider === 'filebase' ? [{ filebase_object_key: { $exists: true, $ne: '' } }] : []),
+          { video_cache_provider: provider },
+          { video_cache_stage_provider: provider },
+          ...(provider === 'b2_emergency'
+            ? [{ b2_head_key: { $exists: true, $ne: '' } }, { b2_stage_key: { $exists: true, $ne: '' } }]
+            : []),
+        ],
+      })
+      .toArray();
+
+    let deletedCount = 0;
+    let deletedBytes = 0;
+    for (const d of docs) {
+      const unsetSet = {};
+      if (d.cloud_cache_provider === provider && d.cloud_cache_key) {
+        if (inst?.isConfigured()) await inst.deleteObject(d.cloud_cache_key).catch(() => {});
+        deletedCount += 1;
+        deletedBytes += Number(d.cloud_cache_size || d.size || 0);
+        Object.assign(unsetSet, { cloud_cache_provider: '', cloud_cache_key: '', cloud_cache_size: '', cloud_cache_last_accessed_at: '' });
+      }
+      if (provider === 'filebase' && d.filebase_object_key) {
+        if (inst?.isConfigured() && d.filebase_object_key !== d.cloud_cache_key) {
+          await inst.deleteObject(d.filebase_object_key).catch(() => {});
+          deletedCount += 1;
+          deletedBytes += Number(d.filebase_size || d.size || 0);
+        }
+        Object.assign(unsetSet, { filebase_object_key: '', filebase_size: '', filebase_last_accessed_at: '' });
+      }
+      if (d.video_cache_provider === provider && d.video_cache_key) {
+        if (inst?.isConfigured()) await inst.deleteObject(d.video_cache_key).catch(() => {});
+        deletedCount += 1;
+        deletedBytes += Number(d.video_cache_size || 0);
+        Object.assign(unsetSet, {
+          video_cache_provider: '',
+          video_cache_key: '',
+          video_cache_size: '',
+          video_cache_chunks: '',
+          video_cache_tail_index: '',
+          video_cache_is_preview: '',
+          video_cache_is_partial_preview: '',
+          video_cache_last_accessed_at: '',
+        });
+      }
+      if (d.video_cache_stage_provider === provider && d.video_cache_stage_key) {
+        if (inst?.isConfigured()) await inst.deleteObject(d.video_cache_stage_key).catch(() => {});
+        deletedCount += 1;
+        Object.assign(unsetSet, { video_cache_stage_provider: '', video_cache_stage_key: '', video_cache_stage_at: '' });
+      }
+      if (provider === 'b2_emergency') {
+        if (d.b2_head_key && d.b2_head_key !== d.video_cache_key && inst?.isConfigured()) {
+          await inst.deleteObject(d.b2_head_key).catch(() => {});
+          deletedCount += 1;
+        }
+        if (d.b2_stage_key && d.b2_stage_key !== d.video_cache_stage_key && inst?.isConfigured()) {
+          await inst.deleteObject(d.b2_stage_key).catch(() => {});
+          deletedCount += 1;
+        }
+        Object.assign(unsetSet, { b2_head_key: '', b2_head_size: '', b2_stage_key: '', b2_stage_at: '' });
+      }
+      if (Object.keys(unsetSet).length > 0) {
+        const hasRemainingCloud = Boolean(
+          d.drive_file_id ||
+            (d.cloud_cache_provider && d.cloud_cache_provider !== provider && d.cloud_cache_key) ||
+            (provider !== 'filebase' && d.filebase_object_key) ||
+            (d.video_cache_provider && d.video_cache_provider !== provider && d.video_cache_key)
+        );
+        await cacheCol.updateOne(
+          { id: d.id },
+          {
+            $unset: unsetSet,
+            $set: { storage_backend: hasRemainingCloud ? 'hybrid' : 'agent', updated_at: new Date() },
+          }
+        );
+      }
+    }
+
+    const jobs = await jobsCol.find({ user_id: userId, provider, object_key: { $exists: true, $ne: '' } }).toArray();
+    for (const j of jobs) {
+      if (inst?.isConfigured() && j.object_key) {
+        await inst.deleteObject(j.object_key).catch(() => {});
+        deletedCount += 1;
+        deletedBytes += Number(j.encrypted_size || 0);
+      }
+      await jobsCol.updateOne(
+        { id: j.id },
+        {
+          $unset: { object_key: '' },
+          $set: { status: 'CANCELLED', cleanup_done: true, updated_at: new Date() },
+        }
+      );
+    }
+
+    await logAudit({
+      userId,
+      eventType: 'CLOUD_PROVIDER_PURGED',
+      ipAddress: req.ip,
+      details: { provider, deletedCount, deletedBytes },
+    });
+
+    const summary = await getStagingUsageSummary(userId);
+    return res.json({ ok: true, provider, deletedCount, deletedBytes, summary });
+  } catch (err) {
+    return res.status(500).json({ error: err.message || 'Failed to delete provider data' });
+  }
+});
+
+// Purge ALL stored data inside a specific Google Drive account for this user
+router.post('/google-drive/accounts/:id/purge', requireAuthOrAgentDevice, async (req, res) => {
+  try {
+    const userId = req.authUserId;
+    const drivesCol = await col('google_drive_accounts');
+    const acc = await drivesCol.findOne({ id: req.params.id, user_id: userId });
+    if (!acc) return res.status(404).json({ error: 'Google Drive account not found' });
+
+    const cacheCol = await col('file_metadata_cache');
+    const jobsCol = await col('delivery_jobs');
+    const docs = await cacheCol
+      .find({
+        user_id: userId,
+        $or: [{ drive_account_id: acc.id }, { video_cache_account_id: acc.id }],
+      })
+      .toArray();
+
+    let deletedCount = 0;
+    let deletedBytes = 0;
+    for (const d of docs) {
+      if (d.is_thumb_pack && d.drive_account_id === acc.id && d.drive_file_id) {
+        await deleteDriveFile(acc, d.drive_file_id).catch(() => {});
+        deletedCount += 1;
+        deletedBytes += Number(d.drive_size || d.size || 0);
+        await cacheCol.deleteOne({ id: d.id });
+        continue;
+      }
+      const unsetSet = {};
+      if (d.drive_account_id === acc.id && d.drive_file_id) {
+        await deleteDriveFile(acc, d.drive_file_id).catch(() => {});
+        deletedCount += 1;
+        deletedBytes += Number(d.drive_size || d.size || 0);
+        Object.assign(unsetSet, { drive_account_id: '', drive_file_id: '', drive_size: '', drive_last_accessed_at: '' });
+      }
+      if (d.video_cache_account_id === acc.id && (d.video_cache_file_id || d.drive_head_id)) {
+        const vcFid = d.video_cache_file_id || d.drive_head_id;
+        await deleteDriveFile(acc, vcFid).catch(() => {});
+        deletedCount += 1;
+        deletedBytes += Number(d.video_cache_size || d.b2_head_size || 0);
+        Object.assign(unsetSet, {
+          video_cache_provider: '',
+          video_cache_account_id: '',
+          video_cache_file_id: '',
+          video_cache_size: '',
+          video_cache_last_accessed_at: '',
+          drive_head_id: '',
+        });
+      }
+      if (Object.keys(unsetSet).length > 0) {
+        const hasRemainingCloud = Boolean(
+          d.cloud_cache_key || d.filebase_object_key || (d.video_cache_key && d.video_cache_provider !== 'gdrive') || d.b2_head_key
+        );
+        await cacheCol.updateOne(
+          { id: d.id },
+          {
+            $unset: unsetSet,
+            $set: { storage_backend: hasRemainingCloud ? 'hybrid' : 'agent', updated_at: new Date() },
+          }
+        );
+      }
+    }
+
+    const jobs = await jobsCol.find({ user_id: userId, provider: 'gdrive', drive_account_id: acc.id }).toArray();
+    for (const j of jobs) {
+      if (j.drive_file_id) {
+        await deleteDriveFile(acc, j.drive_file_id).catch(() => {});
+        deletedCount += 1;
+        deletedBytes += Number(j.encrypted_size || 0);
+      }
+      await jobsCol.updateOne(
+        { id: j.id },
+        {
+          $unset: { drive_file_id: '' },
+          $set: { status: 'CANCELLED', cleanup_done: true, updated_at: new Date() },
+        }
+      );
+    }
+
+    await refreshDriveAccountQuota(acc).catch(() => {});
+    await logAudit({
+      userId,
+      eventType: 'GOOGLE_DRIVE_PURGED',
+      ipAddress: req.ip,
+      details: { accountId: acc.id, email: acc.email, deletedCount, deletedBytes },
+    });
+
+    const summary = await getStagingUsageSummary(userId);
+    return res.json({ ok: true, accountId: acc.id, deletedCount, deletedBytes, gdrive: summary.gdrive });
+  } catch (err) {
+    return res.status(500).json({ error: err.message || 'Failed to delete Google Drive data' });
   }
 });
 

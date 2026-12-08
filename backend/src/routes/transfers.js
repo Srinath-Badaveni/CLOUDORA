@@ -2117,7 +2117,7 @@ router.post('/resolve-source', requireAuth, async (req, res) => {
     if (online) {
       const endpoints = getDeviceDirectEndpoints(String(deviceId));
       const fileSize = Number(cached.size || 0);
-      const effectivePurpose = cached.pinned_important ? 'important' : 'cache';
+      const effectivePurpose = cached.pinned_important ? 'important' : 'agent_retrieve';
       const canWhole = await canPickDriveAccountForWrite(req.session.userId, fileSize, {
         purpose: effectivePurpose,
         allowScratchZone: true,
@@ -2127,12 +2127,14 @@ router.post('/resolve-source', requireAuth, async (req, res) => {
         !canWhole &&
         fileSize > 16 * 1024 * 1024 &&
         ((await canPickDriveAccountForWrite(req.session.userId, Math.min(64 * 1024 * 1024, fileSize), {
-          purpose: 'scratch',
+          purpose: cached.pinned_important ? 'scratch' : 'agent_retrieve',
           allowScratchZone: true,
+          allowStagingFallback: !cached.pinned_important,
         })) ||
           (await canPickDriveAccountForWrite(req.session.userId, 16 * 1024 * 1024, {
-            purpose: 'scratch',
+            purpose: cached.pinned_important ? 'scratch' : 'agent_retrieve',
             allowScratchZone: true,
+            allowStagingFallback: !cached.pinned_important,
           })));
       const canStageToDrive = Boolean(canWhole || canWindow);
       return res.json({
@@ -2194,9 +2196,9 @@ router.post('/on-demand-stage', requireAuth, async (req, res) => {
     const segmentSize = Number(length || 0);
     const neededBytes = segmentSize > 0 ? segmentSize : totalSize;
 
-    // Try fitting whole file first (honors 'important' role if pinned Important; allows 'staging' Drive fallback for temporary non-important pulls)
+    // Try fitting whole file first (honors dedicated 'important' or 'agent_retrieve' role; allows fallback to 'lru_cache'/'staging' only when not dedicated/pinned)
     const isImportantPull = purpose === 'important' || Boolean(cached.pinned_important);
-    const effectivePurpose = isImportantPull ? 'important' : 'cache';
+    const effectivePurpose = isImportantPull ? 'important' : purpose === 'staging' ? 'staging' : 'agent_retrieve';
     let pick = await pickDriveAccountForWrite(req.session.userId, neededBytes, {
       purpose: effectivePurpose,
       allowScratchZone: true,
@@ -2210,8 +2212,9 @@ router.post('/on-demand-stage', requireAuth, async (req, res) => {
       for (const candidateWindow of [64 * 1024 * 1024, 16 * 1024 * 1024]) {
         if (totalSize <= candidateWindow) continue;
         const winPick = await pickDriveAccountForWrite(req.session.userId, candidateWindow, {
-          purpose: 'scratch',
+          purpose: isImportantPull ? 'scratch' : 'agent_retrieve',
           allowScratchZone: true,
+          allowStagingFallback: !isImportantPull,
         });
         if (winPick.ok) {
           pick = winPick;
@@ -2296,6 +2299,7 @@ router.post('/on-demand-complete', requireAuthOrAgentDevice, async (req, res) =>
         { id: `${deviceId}:${volumeKey}:${fileId}` },
         {
           $set: {
+            on_agent: true,
             drive_account_id: String(driveAccountId),
             drive_file_id: String(driveFileId),
             drive_size: Number(size || 0),

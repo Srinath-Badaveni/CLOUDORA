@@ -36,7 +36,7 @@ interface GoogleDriveAccountDto {
   email: string;
   label: string;
   enabled: boolean;
-  mode: 'staging' | 'lru_cache' | 'important_only' | 'video_cache' | 'emergency' | 'disabled';
+  mode: 'staging' | 'lru_cache' | 'important_only' | 'video_cache' | 'agent_retrieve' | 'emergency' | 'disabled';
   priority: number;
   status: string;
   limitBytes: number;
@@ -60,7 +60,7 @@ interface ProviderControlDto {
   hasCustomCredentials: boolean;
   disconnected: boolean;
   enabled: boolean;
-  mode: 'staging' | 'lru_cache' | 'important_only' | 'video_cache' | 'emergency' | 'disabled';
+  mode: 'staging' | 'lru_cache' | 'important_only' | 'video_cache' | 'agent_retrieve' | 'emergency' | 'disabled';
   priority: number;
   budgetBytes: number;
   autoDeleteAfterAck: boolean;
@@ -178,6 +178,7 @@ const MODE_LABELS: Record<string, string> = {
   lru_cache: 'Keep in Cloud + Auto LRU (Pinned Safe)',
   important_only: 'Save Important / Pinned Only (Permanent)',
   video_cache: 'Video Cache (Fast-Start & Streaming)',
+  agent_retrieve: 'Retrieve from Mobile Agent (Auto LRU)',
   emergency: 'Emergency Fallback Only',
   disabled: 'Blocked / Disabled (Never Use)',
 };
@@ -187,6 +188,7 @@ const MODE_SHORT: Record<string, string> = {
   lru_cache: 'Cloud Cache',
   important_only: 'Pinned Safe',
   video_cache: 'Video Cache',
+  agent_retrieve: 'Agent Retrieve',
   emergency: 'Emergency',
   disabled: 'Blocked',
 };
@@ -488,6 +490,23 @@ export const CloudServicesPage: React.FC<Props> = ({ devices, onReload }) => {
     }
   };
 
+  const handlePurgeS3 = async (provider: string) => {
+    const label = PROVIDER_LABELS[provider] || provider;
+    if (!window.confirm(`Delete ALL stored files and cached objects in ${label}? Your phone originals remain untouched.`)) {
+      return;
+    }
+    try {
+      const res = await apiFetch<{ deletedCount: number; deletedBytes: number }>(
+        `/api/cloud/providers/${encodeURIComponent(provider)}/purge`,
+        { method: 'POST' }
+      );
+      showToast(`Deleted ${res.deletedCount || 0} object(s) (${formatBytes(res.deletedBytes || 0)}) from ${label}`, 'ok');
+      await loadCloudState(true);
+    } catch (err: any) {
+      showToast(err?.message || `Failed to delete data from ${label}`, 'danger');
+    }
+  };
+
   const handleTestS3 = async (provider: string) => {
     try {
       await apiFetch(`/api/cloud/providers/${encodeURIComponent(provider)}/test`, { method: 'POST' });
@@ -618,6 +637,22 @@ export const CloudServicesPage: React.FC<Props> = ({ devices, onReload }) => {
       await loadCloudState(true);
     } catch (err: any) {
       showToast(err?.message || 'Failed to disconnect Google Drive', 'danger');
+    }
+  };
+
+  const handlePurgeDrive = async (id: string, email: string) => {
+    if (!window.confirm(`Delete ALL Cloudora files stored in Google Drive (${email})? Your phone originals remain untouched.`)) {
+      return;
+    }
+    try {
+      const res = await apiFetch<{ deletedCount: number; deletedBytes: number }>(
+        `/api/cloud/google-drive/accounts/${encodeURIComponent(id)}/purge`,
+        { method: 'POST' }
+      );
+      showToast(`Deleted ${res.deletedCount || 0} file(s) (${formatBytes(res.deletedBytes || 0)}) from Google Drive`, 'ok');
+      await loadCloudState(true);
+    } catch (err: any) {
+      showToast(err?.message || 'Failed to delete Google Drive data', 'danger');
     }
   };
 
@@ -1277,6 +1312,7 @@ export const CloudServicesPage: React.FC<Props> = ({ devices, onReload }) => {
                 <option value="lru_cache">{MODE_LABELS.lru_cache}</option>
                 <option value="important_only">{MODE_LABELS.important_only}</option>
                 <option value="video_cache">{MODE_LABELS.video_cache}</option>
+                <option value="agent_retrieve">{MODE_LABELS.agent_retrieve}</option>
                 <option value="emergency">{MODE_LABELS.emergency}</option>
                 <option value="disabled">{MODE_LABELS.disabled}</option>
               </select>
@@ -1297,6 +1333,12 @@ export const CloudServicesPage: React.FC<Props> = ({ devices, onReload }) => {
                 <Button variant="secondary" size="sm" onClick={(e) => handleSaveS3Credentials(e, managingS3, true)}>
                   <Play size={13} />
                   <span>Use Server Env</span>
+                </Button>
+              )}
+              {managingS3Ctrl?.configured && (
+                <Button variant="danger" size="sm" onClick={() => handlePurgeS3(managingS3)}>
+                  <Trash2 size={13} />
+                  <span>Delete All Data</span>
                 </Button>
               )}
               {managingS3Ctrl?.enabled && (
@@ -1416,6 +1458,7 @@ export const CloudServicesPage: React.FC<Props> = ({ devices, onReload }) => {
                 <option value="staging">{MODE_LABELS.staging}</option>
                 <option value="important_only">{MODE_LABELS.important_only}</option>
                 <option value="video_cache">{MODE_LABELS.video_cache}</option>
+                <option value="agent_retrieve">{MODE_LABELS.agent_retrieve}</option>
                 <option value="emergency">{MODE_LABELS.emergency}</option>
                 <option value="disabled">{MODE_LABELS.disabled}</option>
               </select>
@@ -1437,6 +1480,10 @@ export const CloudServicesPage: React.FC<Props> = ({ devices, onReload }) => {
               <Button variant="secondary" size="sm" onClick={() => handleEvictDriveLru(managingDriveAcc.id)}>
                 <Trash2 size={13} />
                 <span>Evict 512 MB LRU</span>
+              </Button>
+              <Button variant="danger" size="sm" onClick={() => handlePurgeDrive(managingDriveAcc.id, managingDriveAcc.email)}>
+                <Trash2 size={13} />
+                <span>Delete All Data</span>
               </Button>
               <Button variant="danger" size="sm" onClick={() => handleDisconnectDrive(managingDriveAcc.id)}>
                 <Unplug size={13} />
@@ -1564,6 +1611,7 @@ export const CloudServicesPage: React.FC<Props> = ({ devices, onReload }) => {
                 <option value="staging">{MODE_LABELS.staging}</option>
                 <option value="important_only">{MODE_LABELS.important_only}</option>
                 <option value="video_cache">{MODE_LABELS.video_cache}</option>
+                <option value="agent_retrieve">{MODE_LABELS.agent_retrieve}</option>
               </select>
               <input
                 className="c-input"

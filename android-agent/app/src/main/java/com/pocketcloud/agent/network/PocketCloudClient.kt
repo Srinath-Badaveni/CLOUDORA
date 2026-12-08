@@ -1235,4 +1235,24 @@ class PocketCloudClient(
             }
         }
     }
+
+    fun purgeProviderData(provider: String): Result<String> = runCatching {
+        val enc = URLEncoder.encode(provider, "UTF-8")
+        val body = "{}".toRequestBody("application/json".toMediaType())
+        httpClient.newCall(agentRequest("/api/cloud/providers/$enc/purge").post(body).build()).execute().use { resp ->
+            val j = JSONObject(resp.body?.string() ?: "{}")
+            if (!resp.isSuccessful) throw IllegalStateException(j.optString("error", "Delete failed (${resp.code})"))
+            "Deleted ${j.optInt("deletedCount", 0)} object(s)"
+        }
+    }
+
+    fun purgeDriveAccountData(accountId: String): Result<String> = runCatching {
+        val enc = URLEncoder.encode(accountId, "UTF-8")
+        val body = "{}".toRequestBody("application/json".toMediaType())
+        httpClient.newCall(agentRequest("/api/cloud/google-drive/accounts/$enc/purge").post(body).build()).execute().use { resp ->
+            val j = JSONObject(resp.body?.string() ?: "{}")
+            if (!resp.isSuccessful) throw IllegalStateException(j.optString("error", "Delete failed (${resp.code})"))
+            "Deleted ${j.optInt("deletedCount", 0)} file(s)"
+        }
+    }
 }

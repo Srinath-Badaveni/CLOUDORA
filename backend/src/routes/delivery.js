@@ -818,7 +818,7 @@ router.post('/jobs/:id/ack', requireAuthOrAgentDevice, async (req, res) => {
     if (job.provider === 'gdrive' && job.drive_account_id && driveFileId) {
       const drivesCol = await col('google_drive_accounts');
       const acc = await drivesCol.findOne({ id: job.drive_account_id, user_id: req.authUserId });
-      const keepInCache = Boolean(job.pinned_important) || acc?.mode === 'lru_cache' || acc?.mode === 'important_only';
+      const keepInCache = Boolean(job.pinned_important) || ['lru_cache', 'important_only', 'agent_retrieve'].includes(acc?.mode);
       if (keepInCache && acc && acc.enabled !== false) {
         keptInDriveCache = true;
       } else if (immediateCleanup && acc) {
@@ -829,7 +829,7 @@ router.post('/jobs/:id/ack', requireAuthOrAgentDevice, async (req, res) => {
       const ctrl = controls[job.provider];
       const keepInS3 = Boolean(
         job.object_key &&
-          (Boolean(job.pinned_important) || ['lru_cache', 'important_only'].includes(ctrl?.mode))
+          (Boolean(job.pinned_important) || ['lru_cache', 'important_only', 'agent_retrieve'].includes(ctrl?.mode))
       );
       const shouldClean = !keepInS3 && immediateCleanup && (ctrl?.autoDeleteAfterAck ?? true);
       const provider = (await getProviderInstanceForUser(req.authUserId, job.provider)) || getProvider(job.provider);

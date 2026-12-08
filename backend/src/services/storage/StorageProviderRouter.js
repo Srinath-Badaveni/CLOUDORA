@@ -23,7 +23,7 @@ const ACTIVE_STAGING_STATUSES = [
   'FAILED_RETRYABLE',
 ];
 
-export const VALID_PROVIDER_MODES = ['staging', 'lru_cache', 'important_only', 'video_cache', 'emergency', 'disabled'];
+export const VALID_PROVIDER_MODES = ['staging', 'lru_cache', 'important_only', 'video_cache', 'agent_retrieve', 'emergency', 'disabled'];
 
 function getS3ProviderDefaults() {
   return {
@@ -142,7 +142,7 @@ export async function getUserProviderControlMap(userId) {
       ? 'emergency'
       : def.defaultMode;
     const autoDeleteAfterAck =
-      mode === 'lru_cache' || mode === 'important_only' || mode === 'video_cache'
+      mode === 'lru_cache' || mode === 'important_only' || mode === 'video_cache' || mode === 'agent_retrieve'
         ? false
         : mode === 'staging' || mode === 'emergency'
         ? true
@@ -829,6 +829,15 @@ export async function selectStagingProvider({
       (summary.gdrive?.accounts || []).some(
         (a) => a.enabled && a.status !== 'reauth_required' && a.mode === 'important_only'
       ));
+  const hasDedicatedAgentRetrieve =
+    purpose === 'agent_retrieve' &&
+    (s3CandidatesAll.some((name) => {
+      const c = controls[name];
+      return c && c.enabled && c.configured && !c.disconnected && c.mode === 'agent_retrieve';
+    }) ||
+      (summary.gdrive?.accounts || []).some(
+        (a) => a.enabled && a.status !== 'reauth_required' && a.mode === 'agent_retrieve'
+      ));
 
   const s3Names = s3CandidatesAll.filter((name) => {
     const ctrl = controls[name];
@@ -837,8 +846,11 @@ export async function selectStagingProvider({
     if (purpose === 'important') {
       return hasDedicatedImportant ? ctrl.mode === 'important_only' : ctrl.mode === 'lru_cache';
     }
+    if (purpose === 'agent_retrieve') {
+      return hasDedicatedAgentRetrieve ? ctrl.mode === 'agent_retrieve' : ['lru_cache', 'staging'].includes(ctrl.mode);
+    }
     if (purpose === 'cache') return ctrl.mode === 'lru_cache';
-    if (ctrl.mode === 'important_only') return false;
+    if (ctrl.mode === 'important_only' || ctrl.mode === 'agent_retrieve') return false;
     return ['staging', 'lru_cache'].includes(ctrl.mode);
   });
 
@@ -853,7 +865,7 @@ export async function selectStagingProvider({
     const inst = buildProviderFromCreds(name, controls[name].credentials || null);
     const stats = summary[name] || { budgetBytes: controls[name].budgetBytes, remainingBytes: controls[name].budgetBytes, classARequests: 0, classALimit: 0, classBRequests: 0, classBLimit: 0 };
     const exceedsBudget = size > stats.budgetBytes;
-    const isLru = controls[name].mode === 'lru_cache' || name === 'filebase';
+    const isLru = ['lru_cache', 'agent_retrieve'].includes(controls[name].mode) || name === 'filebase';
     const fitsRemaining = isLru
       ? await canFitS3WithLruEviction(userId, name, size, controls)
       : size <= stats.remainingBytes;
@@ -875,6 +887,9 @@ export async function selectStagingProvider({
     if (!a.enabled || a.status === 'reauth_required') return false;
     if (purpose === 'important') {
       return hasDedicatedImportant ? a.mode === 'important_only' : a.mode === 'lru_cache';
+    }
+    if (purpose === 'agent_retrieve') {
+      return hasDedicatedAgentRetrieve ? a.mode === 'agent_retrieve' : ['lru_cache', 'staging'].includes(a.mode);
     }
     return a.mode === 'lru_cache';
   });
@@ -985,7 +1000,7 @@ export async function selectStagingProvider({
   }
 
   // Fallback to Google Drive Pool if S3 pools are disabled/full and Drive wasn't tried first
-  if (userId && gdriveActive && !tryDriveFirst) {
+  if (userId && gdriveActive && !tryDriveFirst && purpose !== 'agent_retrieve') {
     const pick = await pickDriveAccountForWrite(userId, size, { purpose });
     if (pick.ok) {
       return {
@@ -1082,10 +1097,23 @@ export async function selectCloudTargetForPurpose({ userId, encryptedSize = 0, p
   );
   const hasDedicatedImportant = dedicatedImportantS3.length > 0 || dedicatedImportantDrive.length > 0;
 
+  const dedicatedRetrieveS3 = s3NamesAll.filter((name) => {
+    const c = controls[name];
+    return c && c.enabled && c.configured && !c.disconnected && c.mode === 'agent_retrieve';
+  });
+  const dedicatedRetrieveDrive = (summary.gdrive?.accounts || []).filter(
+    (a) => a.enabled && a.status !== 'reauth_required' && a.mode === 'agent_retrieve'
+  );
+  const hasDedicatedRetrieve = dedicatedRetrieveS3.length > 0 || dedicatedRetrieveDrive.length > 0;
+
   const allowModes =
     purpose === 'important'
       ? hasDedicatedImportant
         ? ['important_only']
+        : ['lru_cache']
+      : purpose === 'agent_retrieve'
+      ? hasDedicatedRetrieve
+        ? ['agent_retrieve']
         : ['lru_cache']
       : ['lru_cache'];
   const eligibleS3 = s3NamesAll.filter((name) => {

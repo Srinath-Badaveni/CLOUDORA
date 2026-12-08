@@ -507,7 +507,7 @@ export async function getUserDrivePoolStats(userId) {
       email: acc.email || 'Google Drive',
       label: acc.label || acc.email || 'Google Drive',
       enabled: acc.enabled !== false,
-      mode: acc.mode || 'lru_cache', // 'staging' | 'lru_cache' | 'important_only' | 'video_cache' | 'emergency' | 'disabled'
+      mode: acc.mode || 'lru_cache', // 'staging' | 'lru_cache' | 'important_only' | 'video_cache' | 'agent_retrieve' | 'emergency' | 'disabled'
       priority: Number(acc.priority ?? 10),
       status: acc.status || 'connected',
       limitBytes,
@@ -555,7 +555,7 @@ export async function evictOldestDriveObjects(userId, accountStat, bytesNeeded, 
     .find({
       user_id: userId,
       $or: [
-        { drive_account_id: accountStat.id, on_agent: true },
+        { drive_account_id: accountStat.id, on_agent: { $ne: false } },
         { video_cache_account_id: accountStat.id },
       ],
     })
@@ -564,7 +564,7 @@ export async function evictOldestDriveObjects(userId, accountStat, bytesNeeded, 
   const evictItems = [];
   for (const d of candidates) {
     if (d.pinned_important || d.is_thumb_pack) continue;
-    if (d.drive_account_id === accountStat.id && d.drive_file_id && d.on_agent === true) {
+    if (d.drive_account_id === accountStat.id && d.drive_file_id && d.on_agent !== false) {
       evictItems.push({
         kind: 'full',
         doc: d,
@@ -661,6 +661,9 @@ async function analyzeDrivePoolForWrite(
   const hasDedicatedImportant = pool.accounts.some(
     (acc) => acc.enabled && acc.mode === 'important_only' && acc.status !== 'reauth_required'
   );
+  const hasDedicatedAgentRetrieve = pool.accounts.some(
+    (acc) => acc.enabled && acc.mode === 'agent_retrieve'
+  );
 
   const filterForModeList = (modes) =>
     pool.accounts.filter((acc) => {
@@ -672,6 +675,13 @@ async function analyzeDrivePoolForWrite(
   let eligible;
   if (purpose === 'important') {
     eligible = filterForModeList(hasDedicatedImportant ? ['important_only'] : ['lru_cache']);
+  } else if (purpose === 'agent_retrieve') {
+    if (hasDedicatedAgentRetrieve) {
+      eligible = filterForModeList(['agent_retrieve']);
+    } else {
+      const lruList = filterForModeList(['lru_cache']);
+      eligible = allowStagingFallback ? [...lruList, ...filterForModeList(['staging'])] : lruList;
+    }
   } else if (purpose === 'cache') {
     const lruList = filterForModeList(['lru_cache']);
     eligible = allowStagingFallback ? [...lruList, ...filterForModeList(['staging'])] : lruList;
@@ -682,9 +692,7 @@ async function analyzeDrivePoolForWrite(
   } else if (purpose === 'scratch') {
     eligible = filterForModeList(['lru_cache', 'staging']);
   } else {
-    eligible = pool.accounts.filter(
-      (acc) => acc.enabled && acc.mode !== 'disabled' && acc.mode !== 'emergency' && acc.status !== 'reauth_required'
-    );
+    eligible = filterForModeList(['staging', 'lru_cache']);
   }
 
   if (eligible.length === 0) {
@@ -696,11 +704,14 @@ async function analyzeDrivePoolForWrite(
       reason:
         purpose === 'important' && hasDedicatedImportant
           ? 'No enabled Google Drive account in the Important role is available'
+          : purpose === 'agent_retrieve' && hasDedicatedAgentRetrieve
+          ? 'No enabled Google Drive account in the Agent Retrieve role is available'
           : 'No enabled Google Drive accounts available for this role',
     };
   }
 
   const roleOrder = (mode) => {
+    if (purpose === 'agent_retrieve') return mode === 'agent_retrieve' ? 0 : mode === 'lru_cache' ? 1 : 2;
     if (purpose === 'cache' && allowStagingFallback) return mode === 'lru_cache' ? 0 : 1;
     return 0;
   };
@@ -728,7 +739,7 @@ async function analyzeDrivePoolForWrite(
     .find({
       user_id: userId,
       $or: [
-        { drive_account_id: { $in: ordered.map((a) => a.id) }, on_agent: true },
+        { drive_account_id: { $in: ordered.map((a) => a.id) }, on_agent: { $ne: false } },
         { video_cache_account_id: { $in: ordered.map((a) => a.id) } },
       ],
     })
@@ -740,7 +751,7 @@ async function analyzeDrivePoolForWrite(
   }
   for (const doc of poolDocs) {
     if (doc.pinned_important || doc.is_thumb_pack) continue;
-    if (doc.drive_file_id && doc.on_agent === true) {
+    if (doc.drive_file_id && doc.on_agent !== false) {
       const entry = evictMetaByAcc.get(doc.drive_account_id);
       if (entry) {
         entry.evictableBytes += Number(doc.drive_size || doc.size || 0);
@@ -864,7 +875,7 @@ export async function connectDriveAccountWithTokens({
     ...(clientSecret ? { sealed_client_secret: sealSecret(clientSecret) } : {}),
     ...(mockAccessToken ? { mock_access_token: mockAccessToken } : {}),
     enabled: true,
-    mode: ['staging', 'lru_cache', 'important_only', 'video_cache', 'emergency', 'disabled'].includes(mode) ? mode : 'lru_cache',
+    mode: ['staging', 'lru_cache', 'important_only', 'video_cache', 'agent_retrieve', 'emergency', 'disabled'].includes(mode) ? mode : 'lru_cache',
     priority: existing?.priority ?? existingCount + 1,
     limit_bytes: Number(limitBytes || config.googleDrive.defaultLimitBytes),
     reserved_scratch_bytes: Number(reservedScratchBytes ?? config.googleDrive.defaultReservedScratchBytes),

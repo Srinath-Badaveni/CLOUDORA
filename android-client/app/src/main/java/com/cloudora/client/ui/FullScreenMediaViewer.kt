@@ -62,6 +62,35 @@ import kotlinx.coroutines.withContext
 import org.json.JSONObject
 import java.net.URLEncoder
 
+private fun isValidImageBytes(bytes: ByteArray): Boolean {
+    if (bytes.isEmpty()) return false
+    return runCatching {
+        val bounds = BitmapFactory.Options().apply { inJustDecodeBounds = true }
+        BitmapFactory.decodeByteArray(bytes, 0, bytes.size, bounds)
+        bounds.outWidth > 0 && bounds.outHeight > 0
+    }.getOrDefault(false)
+}
+
+private fun decodeBoundedPreviewBitmap(bytes: ByteArray, maxDim: Int = 2048): androidx.compose.ui.graphics.ImageBitmap? {
+    if (bytes.isEmpty()) return null
+    return try {
+        val bounds = BitmapFactory.Options().apply { inJustDecodeBounds = true }
+        BitmapFactory.decodeByteArray(bytes, 0, bytes.size, bounds)
+        if (bounds.outWidth <= 0 || bounds.outHeight <= 0) return null
+        var inSample = 1
+        while (bounds.outWidth / inSample > maxDim || bounds.outHeight / inSample > maxDim) {
+            inSample *= 2
+        }
+        val decodeOpts = BitmapFactory.Options().apply {
+            inSampleSize = inSample
+            inPreferredConfig = android.graphics.Bitmap.Config.ARGB_8888
+        }
+        BitmapFactory.decodeByteArray(bytes, 0, bytes.size, decodeOpts)?.asImageBitmap()
+    } catch (_: Throwable) {
+        null
+    }
+}
+
 private fun formatFileSizeReadable(bytes: Long): String {
     if (bytes < 1024L) return "$bytes B"
     val kb = bytes / 1024.0
@@ -178,7 +207,7 @@ fun FullScreenMediaViewer(
                             val cached = MediaCacheManager.getCachedFile(context.cacheDir, effDeviceId, item)
                             val validCached = cached?.let { f ->
                                 runCatching { f.readBytes() }.getOrNull()?.takeIf { b ->
-                                    b.isNotEmpty() && BitmapFactory.decodeByteArray(b, 0, b.size) != null
+                                    isValidImageBytes(b)
                                 }
                             }
                             if (validCached != null) {
@@ -208,7 +237,7 @@ fun FullScreenMediaViewer(
                     }
 
                     val fullBmp = remember(fullBytes) {
-                        fullBytes?.let { runCatching { BitmapFactory.decodeByteArray(it, 0, it.size)?.asImageBitmap() }.getOrNull() }
+                        fullBytes?.let { decodeBoundedPreviewBitmap(it) }
                     }
 
                     Box(

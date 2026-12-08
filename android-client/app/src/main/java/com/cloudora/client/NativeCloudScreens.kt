@@ -1639,7 +1639,24 @@ fun NativePreviewDialog(
                     } else if (error != null) {
                         Text(error, color = palette.danger, style = MaterialTheme.typography.bodyMedium)
                     } else if (bytes != null && isImage) {
-                        val bmp = remember(bytes) { BitmapFactory.decodeByteArray(bytes, 0, bytes.size) }
+                        val bmp = remember(bytes) {
+                            try {
+                                val bounds = BitmapFactory.Options().apply { inJustDecodeBounds = true }
+                                BitmapFactory.decodeByteArray(bytes, 0, bytes.size, bounds)
+                                var sample = 1
+                                while (bounds.outWidth / sample > 2048 || bounds.outHeight / sample > 2048) {
+                                    sample *= 2
+                                }
+                                BitmapFactory.decodeByteArray(
+                                    bytes,
+                                    0,
+                                    bytes.size,
+                                    BitmapFactory.Options().apply { inSampleSize = sample },
+                                )
+                            } catch (_: Throwable) {
+                                null
+                            }
+                        }
                         if (bmp != null) {
                             Image(
                                 bitmap = bmp.asImageBitmap(),
@@ -2197,12 +2214,15 @@ fun NativeCloudServicesScreen(
     var menuExpanded by remember { mutableStateOf(false) }
     var managingProvider by remember { mutableStateOf<CloudApiClient.CloudProviderUsage?>(null) }
     var managingDrive by remember { mutableStateOf<CloudApiClient.GoogleDriveAccountItem?>(null) }
+    var confirmPurgeProvider by remember { mutableStateOf<CloudApiClient.CloudProviderUsage?>(null) }
+    var confirmPurgeDrive by remember { mutableStateOf<CloudApiClient.GoogleDriveAccountItem?>(null) }
 
     fun modeLabel(mode: String): String = when (mode) {
         "staging" -> "Staging Only (Delete After Sync)"
         "lru_cache" -> "Keep in Cloud + Auto LRU (Pinned Safe)"
         "important_only" -> "Save Important / Pinned Only"
         "video_cache" -> "Video Cache (Fast-Start & Streaming)"
+        "agent_retrieve" -> "Retrieve from Mobile Agent (Auto LRU)"
         "emergency" -> "Emergency Fallback Only"
         "disabled" -> "Blocked / Disabled (Never Use)"
         else -> mode
@@ -2213,6 +2233,7 @@ fun NativeCloudServicesScreen(
         "lru_cache" -> "Cloud Cache"
         "important_only" -> "Pinned Safe"
         "video_cache" -> "Video Cache"
+        "agent_retrieve" -> "Agent Retrieve"
         "emergency" -> "Emergency"
         "disabled" -> "Blocked"
         else -> mode
@@ -2258,7 +2279,7 @@ fun NativeCloudServicesScreen(
                         )
                         Spacer(Modifier.height(4.dp))
                         Text("Behavior Role", style = MaterialTheme.typography.labelMedium, color = palette.text)
-                        listOf("staging", "lru_cache", "important_only", "video_cache", "emergency", "disabled").forEach { m ->
+                        listOf("staging", "lru_cache", "important_only", "video_cache", "agent_retrieve", "emergency", "disabled").forEach { m ->
                             val selected = p.mode == m
                             Row(
                                 modifier = Modifier
@@ -2320,6 +2341,17 @@ fun NativeCloudServicesScreen(
                                 }
                             }
                         }
+                        if (p.configured) {
+                            OutlinedButton(
+                                modifier = Modifier.fillMaxWidth(),
+                                onClick = {
+                                    managingProvider = null
+                                    confirmPurgeProvider = p
+                                },
+                            ) {
+                                Text("Delete All Data", color = palette.danger)
+                            }
+                        }
                     }
                 },
                 confirmButton = {
@@ -2340,7 +2372,7 @@ fun NativeCloudServicesScreen(
                             color = palette.muted,
                         )
                         Text("Account Role", style = MaterialTheme.typography.labelMedium, color = palette.text)
-                        listOf("lru_cache", "staging", "important_only", "video_cache", "emergency", "disabled").forEach { m ->
+                        listOf("lru_cache", "staging", "important_only", "video_cache", "agent_retrieve", "emergency", "disabled").forEach { m ->
                             val selected = acc.mode == m
                             Row(
                                 modifier = Modifier
@@ -2428,10 +2460,59 @@ fun NativeCloudServicesScreen(
                                 Text("Disconnect", color = palette.danger)
                             }
                         }
+                        OutlinedButton(
+                            modifier = Modifier.fillMaxWidth(),
+                            onClick = {
+                                managingDrive = null
+                                confirmPurgeDrive = acc
+                            },
+                        ) {
+                            Text("Delete All Data", color = palette.danger)
+                        }
                     }
                 },
                 confirmButton = {
                     TextButton(onClick = { managingDrive = null }) { Text("Close") }
+                },
+            )
+        }
+        confirmPurgeProvider?.let { p ->
+            AlertDialog(
+                onDismissRequest = { confirmPurgeProvider = null },
+                title = { Text("Delete all data in ${p.label}?") },
+                text = { Text("Removes all encrypted files, caches, and staging jobs stored inside ${p.label}. Phone originals remain safe.") },
+                confirmButton = {
+                    TextButton(onClick = {
+                        confirmPurgeProvider = null
+                        scope.launch {
+                            val r = withContext(Dispatchers.IO) { CloudApiClient.purgeProviderData(serverUrl, cookie, p.controlKey) }
+                            actionMsg = r.getOrElse { it.message ?: "Delete failed" }
+                            refresh(silent = true)
+                        }
+                    }) { Text("Delete All", color = palette.danger) }
+                },
+                dismissButton = {
+                    TextButton(onClick = { confirmPurgeProvider = null }) { Text("Cancel") }
+                },
+            )
+        }
+        confirmPurgeDrive?.let { acc ->
+            AlertDialog(
+                onDismissRequest = { confirmPurgeDrive = null },
+                title = { Text("Delete all data in Drive?") },
+                text = { Text("Deletes all Cloudora files saved inside ${acc.email}. Your phone originals remain safe.") },
+                confirmButton = {
+                    TextButton(onClick = {
+                        confirmPurgeDrive = null
+                        scope.launch {
+                            val r = withContext(Dispatchers.IO) { CloudApiClient.purgeDriveAccountData(serverUrl, cookie, acc.id) }
+                            actionMsg = r.getOrElse { it.message ?: "Delete failed" }
+                            refresh(silent = true)
+                        }
+                    }) { Text("Delete All", color = palette.danger) }
+                },
+                dismissButton = {
+                    TextButton(onClick = { confirmPurgeDrive = null }) { Text("Cancel") }
                 },
             )
         }

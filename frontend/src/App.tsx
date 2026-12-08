@@ -511,11 +511,11 @@ const AppAuthed: React.FC<AppAuthedProps> = ({
   }, [recentFiles, vrk]);
 
   const navItems: { id: Tab; label: string; icon: React.ReactNode }[] = [
-    { id: 'photos', label: 'Photos', icon: <Image size={22} strokeWidth={1.85} /> },
-    { id: 'collections', label: 'Collections', icon: <Layers size={22} strokeWidth={1.85} /> },
-    { id: 'memories', label: 'Memories', icon: <Clock size={22} strokeWidth={1.85} /> },
-    { id: 'search', label: 'Search', icon: <Search size={22} strokeWidth={1.85} /> },
-    { id: 'library', label: 'Library', icon: <Library size={22} strokeWidth={1.85} /> },
+    { id: 'photos', label: 'Photos', icon: <Image size={19} strokeWidth={1.8} /> },
+    { id: 'collections', label: 'Collections', icon: <Layers size={19} strokeWidth={1.8} /> },
+    { id: 'memories', label: 'Memories', icon: <Clock size={19} strokeWidth={1.8} /> },
+    { id: 'search', label: 'Search', icon: <Search size={19} strokeWidth={1.8} /> },
+    { id: 'library', label: 'Library', icon: <Library size={19} strokeWidth={1.8} /> },
   ];
 
   const isLibrarySubRoute = (
@@ -893,9 +893,9 @@ const AppAuthed: React.FC<AppAuthedProps> = ({
               aria-label="Back to navigation dock"
               onClick={() => setTab('photos')}
             >
-              <ArrowLeft size={20} strokeWidth={1.85} />
+              <ArrowLeft size={18} strokeWidth={1.8} />
             </button>
-            <Search size={18} strokeWidth={1.85} style={{ color: 'var(--muted)', flexShrink: 0 }} />
+            <Search size={16} strokeWidth={1.8} style={{ color: 'var(--muted)', flexShrink: 0 }} />
             <input
               type="search"
               autoFocus
@@ -911,7 +911,7 @@ const AppAuthed: React.FC<AppAuthedProps> = ({
                 aria-label="Clear search"
                 onClick={() => setDockSearchQuery('')}
               >
-                <X size={18} strokeWidth={1.85} />
+                <X size={16} strokeWidth={1.8} />
               </button>
             )}
           </div>
@@ -942,7 +942,7 @@ const AppAuthed: React.FC<AppAuthedProps> = ({
               className="c-dy-search-orb"
               onClick={() => setTab('search')}
             >
-              <Search size={22} strokeWidth={1.85} />
+              <Search size={19} strokeWidth={1.8} />
             </button>
           </>
         )}

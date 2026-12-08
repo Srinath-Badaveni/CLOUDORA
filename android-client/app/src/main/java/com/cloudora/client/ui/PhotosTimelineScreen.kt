@@ -48,6 +48,7 @@ import com.cloudora.client.RemoteEntryDto
 import com.cloudora.client.TimelineMonthBucketDto
 import com.cloudora.client.ui.components.ButtonVariant
 import com.cloudora.client.ui.components.CloudoraButton
+import com.cloudora.client.ui.components.CloudoraCard
 import com.cloudora.client.ui.components.CloudoraChip
 import com.cloudora.client.ui.components.CloudoraMediaThumbnail
 import com.cloudora.client.ui.components.EmptyState
@@ -411,149 +412,189 @@ fun PhotosTimelineScreen(
             onMeasuredHeightPx = { topChromePx = it },
         ) {
             if (selectedIds.isNotEmpty()) {
-                Surface(
-                    color = palette.surface2,
-                    border = BorderStroke(1.dp, palette.border),
-                    modifier = Modifier.fillMaxWidth(),
+                val allSelected = items.isNotEmpty() && selectedIds.size == items.size
+                val anyPinned = items.any { it.entryId in selectedIds && it.pinnedImportant }
+                CloudoraCard(
+                    elevated = true,
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .padding(horizontal = CloudoraSpacing.md, vertical = CloudoraSpacing.xs),
+                    contentPadding = PaddingValues(horizontal = CloudoraSpacing.sm, vertical = CloudoraSpacing.xs),
                 ) {
                     Row(
-                        modifier = Modifier.fillMaxWidth().padding(horizontal = CloudoraSpacing.sm, vertical = 6.dp),
+                        modifier = Modifier.fillMaxWidth(),
                         verticalAlignment = Alignment.CenterVertically,
                         horizontalArrangement = Arrangement.SpaceBetween,
                     ) {
-                        Row(verticalAlignment = Alignment.CenterVertically) {
-                            IconButton(onClick = { selectedIds = emptySet() }) {
-                                Icon(Icons.Rounded.Close, contentDescription = "Clear selection", tint = palette.text)
-                            }
-                            Text("${selectedIds.size} selected", style = MaterialTheme.typography.titleMedium, fontWeight = FontWeight.SemiBold, color = palette.text)
-                        }
                         Row(
-                            modifier = Modifier.horizontalScroll(rememberScrollState()),
                             verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(4.dp),
                         ) {
                             IconButton(
-                                onClick = {
-                                    val ids = selectedIds.toList()
-                                    items = items.map { if (it.entryId in selectedIds) it.copy(isFavorite = true) else it }
-                                    selectedIds = emptySet()
-                                    scope.launch(Dispatchers.IO) { PhotosApi.batchFlags(serverUrl, cookie, ids, isFavorite = true) }
-                                },
-                                modifier = Modifier.size(40.dp),
+                                onClick = { selectedIds = emptySet() },
+                                modifier = Modifier.size(38.dp),
                             ) {
-                                Icon(Icons.Rounded.FavoriteBorder, contentDescription = "Favorite", tint = palette.text)
+                                Icon(Icons.Rounded.Close, contentDescription = "Clear selection", tint = palette.text)
                             }
-                            IconButton(
-                                onClick = {
-                                    val picked = items.filter { it.entryId in selectedIds }
-                                    selectedIds = emptySet()
-                                    onAddToAlbum(picked)
-                                },
-                                modifier = Modifier.size(40.dp),
-                            ) {
-                                Icon(Icons.Rounded.CreateNewFolder, contentDescription = "Add to album", tint = palette.text)
-                            }
-                            IconButton(
-                                onClick = {
-                                    val picked = items.filter { it.entryId in selectedIds }
-                                    val wantPin = picked.any { !it.pinnedImportant }
-                                    selectedIds = emptySet()
-                                    actionStatus = if (wantPin) "Pinning ${picked.size} Important item(s)..." else "Unpinning ${picked.size} item(s)..."
-                                    scope.launch(Dispatchers.IO) {
-                                        var done = 0
-                                        var lastErr: String? = null
-                                        for (entry in picked) {
-                                            val dev = entry.deviceId.ifBlank { deviceId }
-                                            val vol = entry.volumeKey.ifBlank { "internal" }
-                                            val res = CloudApiClient.toggleImportantPinAndSync(
-                                                serverUrl = serverUrl,
-                                                cookie = cookie,
-                                                deviceId = dev,
-                                                volumeKey = vol,
-                                                entryId = entry.entryId,
-                                                pinnedImportant = wantPin,
-                                            )
-                                            if (res.isSuccess) done++ else lastErr = res.exceptionOrNull()?.message
-                                        }
-                                        withContext(Dispatchers.Main) {
-                                            val doneIds = picked.map { it.entryId }.toSet()
-                                            if (done > 0) {
-                                                items = items.map { if (it.entryId in doneIds) it.copy(pinnedImportant = wantPin) else it }
-                                            }
-                                            actionStatus = if (done > 0) {
-                                                if (wantPin) "Pinned $done item(s) Important" else "Unpinned $done item(s)"
-                                            } else {
-                                                lastErr ?: "Pin Important failed"
-                                            }
-                                        }
-                                    }
-                                },
-                                modifier = Modifier.size(40.dp),
-                            ) {
-                                Icon(Icons.Rounded.Star, contentDescription = "Pin Important", tint = palette.text)
-                            }
-                            IconButton(
-                                onClick = {
-                                    val picked = items.filter { it.entryId in selectedIds }
-                                    selectedIds = emptySet()
-                                    actionStatus = "Saving ${picked.size} item(s) to Cloud LRU..."
-                                    scope.launch(Dispatchers.IO) {
-                                        val first = picked.firstOrNull()
-                                        val dev = first?.deviceId?.ifBlank { deviceId } ?: deviceId
-                                        val vol = first?.volumeKey?.ifBlank { "internal" } ?: "internal"
-                                        val res = CloudApiClient.saveFilesToCloudLru(
+                            Text(
+                                "${selectedIds.size} selected",
+                                style = MaterialTheme.typography.titleMedium,
+                                fontWeight = FontWeight.Bold,
+                                color = palette.text,
+                            )
+                        }
+                        CloudoraChip(
+                            label = if (allSelected) "None" else "All",
+                            selected = allSelected,
+                            leadingIcon = Icons.Rounded.SelectAll,
+                            onClick = {
+                                selectedIds = if (allSelected) emptySet() else items.map { it.entryId }.toSet()
+                            },
+                        )
+                    }
+                    Spacer(Modifier.height(6.dp))
+                    Row(
+                        modifier = Modifier.fillMaxWidth().horizontalScroll(rememberScrollState()),
+                        horizontalArrangement = Arrangement.spacedBy(6.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                    ) {
+                        CloudoraChip(
+                            label = if (anyPinned) "Unpin" else "Pin Important",
+                            selected = anyPinned,
+                            leadingIcon = if (anyPinned) Icons.Rounded.Star else Icons.Rounded.StarBorder,
+                            onClick = {
+                                val picked = items.filter { it.entryId in selectedIds }
+                                val wantPin = picked.any { !it.pinnedImportant }
+                                selectedIds = emptySet()
+                                actionStatus = if (wantPin) "Pinning ${picked.size} item(s) as Important in Cloud..." else "Unpinning ${picked.size} item(s)..."
+                                scope.launch(Dispatchers.IO) {
+                                    var done = 0
+                                    var lastErr: String? = null
+                                    for (entry in picked) {
+                                        val dev = entry.deviceId.ifBlank { deviceId }
+                                        val vol = entry.volumeKey.ifBlank { "internal" }
+                                        val res = CloudApiClient.toggleImportantPinAndSync(
                                             serverUrl = serverUrl,
                                             cookie = cookie,
                                             deviceId = dev,
                                             volumeKey = vol,
-                                            items = picked,
+                                            entryId = entry.entryId,
+                                            pinnedImportant = wantPin,
                                         )
-                                        withContext(Dispatchers.Main) {
-                                            if (res.isSuccess) {
-                                                val doneIds = picked.map { it.entryId }.toSet()
-                                                items = items.map { if (it.entryId in doneIds) it.copy(inCloudCache = true) else it }
-                                            }
-                                            actionStatus = res.getOrElse { it.message ?: "Save to Cloud failed" }
+                                        if (res.isSuccess) done++ else lastErr = res.exceptionOrNull()?.message
+                                    }
+                                    withContext(Dispatchers.Main) {
+                                        val doneIds = picked.map { it.entryId }.toSet()
+                                        if (done > 0) {
+                                            items = items.map { if (it.entryId in doneIds) it.copy(pinnedImportant = wantPin) else it }
+                                        }
+                                        actionStatus = if (done > 0) {
+                                            if (wantPin) "Pinned $done item(s) Important (protected in Cloud)" else "Unpinned $done item(s)"
+                                        } else {
+                                            lastErr ?: "Pin Important failed"
                                         }
                                     }
-                                },
-                                modifier = Modifier.size(40.dp),
-                            ) {
-                                Icon(Icons.Rounded.CloudUpload, contentDescription = "Save to Cloud LRU", tint = palette.text)
-                            }
-                            IconButton(
-                                onClick = {
-                                    val ids = selectedIds.toList()
-                                    items = items.filterNot { it.entryId in selectedIds }
-                                    selectedIds = emptySet()
-                                    scope.launch(Dispatchers.IO) { PhotosApi.batchFlags(serverUrl, cookie, ids, isArchived = true) }
-                                },
-                                modifier = Modifier.size(40.dp),
-                            ) {
-                                Icon(Icons.Rounded.Archive, contentDescription = "Archive", tint = palette.text)
-                            }
-                            if (selectedIds.size == 1) {
-                                IconButton(
-                                    onClick = {
-                                        val single = items.firstOrNull { it.entryId in selectedIds }
-                                        if (single != null) onShareEntry(single)
-                                    },
-                                    modifier = Modifier.size(40.dp),
-                                ) {
-                                    Icon(Icons.Rounded.Share, contentDescription = "Share", tint = palette.text)
                                 }
-                            }
-                            IconButton(
+                            },
+                        )
+                        CloudoraChip(
+                            label = "Save to Cloud",
+                            selected = false,
+                            leadingIcon = Icons.Rounded.CloudUpload,
+                            onClick = {
+                                val picked = items.filter { it.entryId in selectedIds }
+                                selectedIds = emptySet()
+                                actionStatus = "Saving ${picked.size} item(s) to Cloud cache..."
+                                scope.launch(Dispatchers.IO) {
+                                    val groups = picked.groupBy {
+                                        it.deviceId.ifBlank { deviceId } to it.volumeKey.ifBlank { "internal" }
+                                    }
+                                    var lastMsg: String? = null
+                                    var anyOk = false
+                                    var anyErr: String? = null
+                                    for ((key, grp) in groups) {
+                                        val res = CloudApiClient.saveFilesToCloudLru(
+                                            serverUrl = serverUrl,
+                                            cookie = cookie,
+                                            deviceId = key.first,
+                                            volumeKey = key.second,
+                                            items = grp,
+                                        )
+                                        res.onSuccess { msg ->
+                                            anyOk = true
+                                            lastMsg = msg
+                                        }.onFailure { err ->
+                                            anyErr = err.message
+                                        }
+                                    }
+                                    withContext(Dispatchers.Main) {
+                                        if (anyOk) {
+                                            val doneIds = picked.map { it.entryId }.toSet()
+                                            items = items.map { if (it.entryId in doneIds) it.copy(inCloudCache = true) else it }
+                                        }
+                                        actionStatus = when {
+                                            anyOk -> lastMsg ?: "Saved ${picked.size} item(s) to Cloud cache"
+                                            else -> anyErr ?: "Save to Cloud failed"
+                                        }
+                                    }
+                                }
+                            },
+                        )
+                        CloudoraChip(
+                            label = "Favorite",
+                            selected = false,
+                            leadingIcon = Icons.Rounded.FavoriteBorder,
+                            onClick = {
+                                val ids = selectedIds.toList()
+                                items = items.map { if (it.entryId in selectedIds) it.copy(isFavorite = true) else it }
+                                selectedIds = emptySet()
+                                scope.launch(Dispatchers.IO) { PhotosApi.batchFlags(serverUrl, cookie, ids, isFavorite = true) }
+                            },
+                        )
+                        CloudoraChip(
+                            label = "Album",
+                            selected = false,
+                            leadingIcon = Icons.Rounded.CreateNewFolder,
+                            onClick = {
+                                val picked = items.filter { it.entryId in selectedIds }
+                                selectedIds = emptySet()
+                                onAddToAlbum(picked)
+                            },
+                        )
+                        if (selectedIds.size == 1) {
+                            CloudoraChip(
+                                label = "Share",
+                                selected = false,
+                                leadingIcon = Icons.Rounded.Share,
                                 onClick = {
-                                    val ids = selectedIds.toList()
-                                    items = items.filterNot { it.entryId in selectedIds }
+                                    val single = items.firstOrNull { it.entryId in selectedIds }
                                     selectedIds = emptySet()
-                                    scope.launch(Dispatchers.IO) { PhotosApi.batchFlags(serverUrl, cookie, ids, isDeleted = true) }
+                                    if (single != null) onShareEntry(single)
                                 },
-                                modifier = Modifier.size(40.dp),
-                            ) {
-                                Icon(Icons.Rounded.DeleteOutline, contentDescription = "Move to Trash", tint = palette.danger)
-                            }
+                            )
                         }
+                        CloudoraChip(
+                            label = "Archive",
+                            selected = false,
+                            leadingIcon = Icons.Rounded.Archive,
+                            onClick = {
+                                val ids = selectedIds.toList()
+                                items = items.filterNot { it.entryId in selectedIds }
+                                selectedIds = emptySet()
+                                scope.launch(Dispatchers.IO) { PhotosApi.batchFlags(serverUrl, cookie, ids, isArchived = true) }
+                            },
+                        )
+                        CloudoraChip(
+                            label = "Trash",
+                            selected = false,
+                            leadingIcon = Icons.Rounded.DeleteOutline,
+                            onClick = {
+                                val ids = selectedIds.toList()
+                                items = items.filterNot { it.entryId in selectedIds }
+                                selectedIds = emptySet()
+                                scope.launch(Dispatchers.IO) { PhotosApi.batchFlags(serverUrl, cookie, ids, isDeleted = true) }
+                            },
+                        )
                     }
                 }
             } else {

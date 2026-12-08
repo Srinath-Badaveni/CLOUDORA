@@ -1009,80 +1009,92 @@ fun NativeCloudBrowserScreen(
                     verticalArrangement = Arrangement.spacedBy(CloudoraSpacing.sm),
                 ) {
                     if (selectionMode) {
+                        val allSelected = filtered.isNotEmpty() && selectedPaths.size == filtered.size
+                        val selectedFiles = filtered.filter { it.relativePath in selectedPaths && !it.isDir }
+                        val pinnableFiles = selectedFiles.filter { it.entryId.isNotBlank() }
+                        val firstSelected = filtered.firstOrNull { it.relativePath in selectedPaths }
+                        val wantPin = pinnableFiles.any { !it.pinnedImportant }
                         CloudoraCard(elevated = true, contentPadding = PaddingValues(horizontal = CloudoraSpacing.sm, vertical = CloudoraSpacing.xs)) {
                             Row(
                                 modifier = Modifier.fillMaxWidth(),
                                 verticalAlignment = Alignment.CenterVertically,
                                 horizontalArrangement = Arrangement.SpaceBetween,
                             ) {
-                                Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                                    IconButton(onClick = { selectedPaths = emptySet() }) {
+                                Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(4.dp)) {
+                                    IconButton(
+                                        onClick = { selectedPaths = emptySet() },
+                                        modifier = Modifier.size(38.dp),
+                                    ) {
                                         Icon(Icons.Rounded.Close, contentDescription = "Clear selection", tint = palette.text)
                                     }
                                     Text(
                                         "${selectedPaths.size} selected",
                                         style = MaterialTheme.typography.titleMedium.merge(TabularStyle),
+                                        fontWeight = FontWeight.Bold,
                                         color = palette.text,
                                     )
                                 }
-                                Row(horizontalArrangement = Arrangement.spacedBy(4.dp)) {
-                                    IconButton(onClick = {
-                                        selectedPaths = if (selectedPaths.size == filtered.size) emptySet()
-                                        else filtered.map { it.relativePath }.toSet()
-                                    }) {
-                                        Icon(Icons.Rounded.SelectAll, contentDescription = "Select all", tint = palette.text)
-                                    }
-                                    val firstSelected = filtered.firstOrNull { it.relativePath in selectedPaths }
-                                    if (selectedPaths.size == 1 && firstSelected != null && !firstSelected.isDir) {
-                                        IconButton(onClick = {
-                                            onShare(firstSelected)
+                                CloudoraChip(
+                                    label = if (allSelected) "None" else "All",
+                                    selected = allSelected,
+                                    leadingIcon = Icons.Rounded.SelectAll,
+                                    onClick = {
+                                        selectedPaths = if (allSelected) emptySet() else filtered.map { it.relativePath }.toSet()
+                                    },
+                                )
+                            }
+                            Spacer(Modifier.height(6.dp))
+                            Row(
+                                modifier = Modifier.fillMaxWidth().horizontalScroll(rememberScrollState()),
+                                horizontalArrangement = Arrangement.spacedBy(6.dp),
+                                verticalAlignment = Alignment.CenterVertically,
+                            ) {
+                                if (pinnableFiles.isNotEmpty() && cookie.isNotBlank() && activeDevice != null) {
+                                    CloudoraChip(
+                                        label = if (wantPin) "Pin Important" else "Unpin",
+                                        selected = !wantPin,
+                                        leadingIcon = if (wantPin) Icons.Rounded.StarBorder else Icons.Rounded.Star,
+                                        onClick = {
                                             selectedPaths = emptySet()
-                                        }) {
-                                            Icon(Icons.Rounded.Share, contentDescription = "Share", tint = palette.accent2)
-                                        }
-                                    }
-                                    val selectedFiles = filtered.filter { it.relativePath in selectedPaths && !it.isDir }
-                                    if (selectedFiles.isNotEmpty() && cookie.isNotBlank() && activeDevice != null) {
-                                        val pinnableFiles = selectedFiles.filter { it.entryId.isNotBlank() }
-                                        if (pinnableFiles.isNotEmpty()) {
-                                            IconButton(onClick = {
-                                                selectedPaths = emptySet()
-                                                val wantPin = pinnableFiles.any { !it.pinnedImportant }
-                                                filebasePinMsg = if (wantPin) {
-                                                    "Pinning ${pinnableFiles.size} Important file(s) to Drive..."
-                                                } else {
-                                                    "Unpinning ${pinnableFiles.size} file(s)..."
-                                                }
-                                                pinScope.launch(Dispatchers.IO) {
-                                                    var done = 0
-                                                    var lastErr: String? = null
-                                                    for (f in pinnableFiles) {
-                                                        val r = CloudApiClient.toggleImportantPinAndSync(
-                                                            serverUrl = serverUrl,
-                                                            cookie = cookie,
-                                                            deviceId = activeDevice.id,
-                                                            volumeKey = f.volumeKey.ifBlank { volumeKey },
-                                                            entryId = f.entryId,
-                                                            pinnedImportant = wantPin,
-                                                        )
-                                                        if (r.isSuccess) done++ else lastErr = r.exceptionOrNull()?.message
-                                                    }
-                                                    withContext(Dispatchers.Main) {
-                                                        filebasePinMsg = if (done > 0) {
-                                                            if (wantPin) "Pinned $done file(s) Important (Protected in Drive)" else "Unpinned $done file(s)"
-                                                        } else {
-                                                            lastErr ?: "Pin Important failed"
-                                                        }
-                                                        onRefresh()
-                                                    }
-                                                }
-                                            }) {
-                                                Icon(Icons.Rounded.Star, contentDescription = "Pin Important", tint = palette.ok)
+                                            filebasePinMsg = if (wantPin) {
+                                                "Pinning ${pinnableFiles.size} file(s) as Important in Cloud..."
+                                            } else {
+                                                "Unpinning ${pinnableFiles.size} file(s)..."
                                             }
-                                        }
-                                        IconButton(onClick = {
+                                            pinScope.launch(Dispatchers.IO) {
+                                                var done = 0
+                                                var lastErr: String? = null
+                                                for (f in pinnableFiles) {
+                                                    val r = CloudApiClient.toggleImportantPinAndSync(
+                                                        serverUrl = serverUrl,
+                                                        cookie = cookie,
+                                                        deviceId = activeDevice.id,
+                                                        volumeKey = f.volumeKey.ifBlank { volumeKey },
+                                                        entryId = f.entryId,
+                                                        pinnedImportant = wantPin,
+                                                    )
+                                                    if (r.isSuccess) done++ else lastErr = r.exceptionOrNull()?.message
+                                                }
+                                                withContext(Dispatchers.Main) {
+                                                    filebasePinMsg = if (done > 0) {
+                                                        if (wantPin) "Pinned $done file(s) Important (Protected in Drive)" else "Unpinned $done file(s)"
+                                                    } else {
+                                                        lastErr ?: "Pin Important failed"
+                                                    }
+                                                    onRefresh()
+                                                }
+                                            }
+                                        },
+                                    )
+                                }
+                                if (selectedFiles.isNotEmpty() && cookie.isNotBlank() && activeDevice != null) {
+                                    CloudoraChip(
+                                        label = "Save to Cloud",
+                                        selected = false,
+                                        leadingIcon = Icons.Rounded.CloudUpload,
+                                        onClick = {
                                             selectedPaths = emptySet()
-                                            filebasePinMsg = "Saving ${selectedFiles.size} file(s) to Cloud LRU..."
+                                            filebasePinMsg = "Saving ${selectedFiles.size} file(s) to Cloud cache..."
                                             pinScope.launch(Dispatchers.IO) {
                                                 val res = CloudApiClient.saveFilesToCloudLru(
                                                     serverUrl = serverUrl,
@@ -1092,23 +1104,34 @@ fun NativeCloudBrowserScreen(
                                                     items = selectedFiles,
                                                 )
                                                 withContext(Dispatchers.Main) {
-                                                    filebasePinMsg = res.getOrElse { it.message ?: "Save to Cloud LRU failed" }
+                                                    filebasePinMsg = res.getOrElse { it.message ?: "Save to Cloud failed" }
                                                     onRefresh()
                                                 }
                                             }
-                                        }) {
-                                            Icon(Icons.Rounded.Cloud, contentDescription = "Save to Cloud LRU", tint = palette.accent)
-                                        }
-                                    }
-                                    IconButton(
-                                        enabled = isOnline,
+                                        },
+                                    )
+                                }
+                                if (selectedPaths.size == 1 && firstSelected != null && !firstSelected.isDir) {
+                                    CloudoraChip(
+                                        label = "Share",
+                                        selected = false,
+                                        leadingIcon = Icons.Rounded.Share,
+                                        onClick = {
+                                            onShare(firstSelected)
+                                            selectedPaths = emptySet()
+                                        },
+                                    )
+                                }
+                                if (isOnline) {
+                                    CloudoraChip(
+                                        label = "Delete",
+                                        selected = false,
+                                        leadingIcon = Icons.Rounded.DeleteOutline,
                                         onClick = {
                                             filtered.filter { it.relativePath in selectedPaths }.forEach(onDelete)
                                             selectedPaths = emptySet()
                                         },
-                                    ) {
-                                        Icon(Icons.Rounded.Delete, contentDescription = "Delete selected", tint = palette.danger)
-                                    }
+                                    )
                                 }
                             }
                         }
@@ -1292,7 +1315,8 @@ fun NativeCloudBrowserScreen(
                 if (target.entryId.isNotBlank() && cookie.isNotBlank() && activeDevice != null) {
                     SheetActionRow(
                         icon = Icons.Rounded.Star,
-                        label = if (target.pinnedImportant) "Unpin Important" else "Pin Important (Keep Protected)",
+                        label = if (target.pinnedImportant) "Unpin Important" else "Pin Important in Cloud",
+                        subtitle = "Protect from auto-cleanup & keep in Drive",
                     ) {
                         sheetTarget = null
                         val wantPin = !target.pinnedImportant
@@ -1312,9 +1336,13 @@ fun NativeCloudBrowserScreen(
                             }
                         }
                     }
-                    SheetActionRow(icon = Icons.Rounded.Cloud, label = "Save to Cloud LRU") {
+                    SheetActionRow(
+                        icon = Icons.Rounded.CloudUpload,
+                        label = "Save to Cloud Cache",
+                        subtitle = "Store encrypted copy in Cloud for offline access",
+                    ) {
                         sheetTarget = null
-                        filebasePinMsg = "Saving ${target.name} to Cloud LRU..."
+                        filebasePinMsg = "Saving ${target.name} to Cloud cache..."
                         pinScope.launch(Dispatchers.IO) {
                             val res = CloudApiClient.saveFilesToCloudLru(
                                 serverUrl = serverUrl,
@@ -1324,7 +1352,7 @@ fun NativeCloudBrowserScreen(
                                 items = listOf(target),
                             )
                             withContext(Dispatchers.Main) {
-                                filebasePinMsg = res.getOrElse { it.message ?: "Save to Cloud LRU failed" }
+                                filebasePinMsg = res.getOrElse { it.message ?: "Save to Cloud failed" }
                                 onRefresh()
                             }
                         }
@@ -1462,6 +1490,7 @@ fun NativeCloudBrowserScreen(
 private fun SheetActionRow(
     icon: androidx.compose.ui.graphics.vector.ImageVector,
     label: String,
+    subtitle: String? = null,
     danger: Boolean = false,
     onClick: () -> Unit,
 ) {
@@ -1478,11 +1507,22 @@ private fun SheetActionRow(
             horizontalArrangement = Arrangement.spacedBy(CloudoraSpacing.sm),
         ) {
             Icon(icon, contentDescription = null, tint = if (danger) palette.danger else palette.accent)
-            Text(
-                text = label,
-                style = MaterialTheme.typography.bodyMedium,
-                color = if (danger) palette.danger else palette.text,
-            )
+            Column(modifier = Modifier.weight(1f)) {
+                Text(
+                    text = label,
+                    style = MaterialTheme.typography.bodyMedium,
+                    color = if (danger) palette.danger else palette.text,
+                )
+                if (!subtitle.isNullOrBlank()) {
+                    Text(
+                        text = subtitle,
+                        style = MaterialTheme.typography.labelSmall,
+                        color = palette.muted,
+                        maxLines = 2,
+                        overflow = TextOverflow.Ellipsis,
+                    )
+                }
+            }
         }
     }
 }

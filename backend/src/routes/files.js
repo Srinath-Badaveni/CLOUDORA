@@ -13,6 +13,7 @@ import {
 import {
   evictOldestS3CacheObjects,
   getProviderInstanceForUser,
+  isDocInDedicatedImportantStorage,
   selectCloudTargetForPurpose,
 } from "../services/storage/StorageProviderRouter.js";
 import { logAudit } from "../utils/audit.js";
@@ -762,7 +763,8 @@ async function pushDocToPermittedCloud({ userId, deviceId, volumeKey, doc, purpo
   const provName = target.providerName;
   const inst = target.provider;
   await evictOldestS3CacheObjects(userId, provName, docSize);
-  const objectKey = `cache/${userId}/${deviceId}/${entryId.replace(/[^A-Za-z0-9_-]/g, "")}.clde`;
+  const keyPrefix = purpose === "important" ? "important" : "cache";
+  const objectKey = `${keyPrefix}/${userId}/${deviceId}/${entryId.replace(/[^A-Za-z0-9_-]/g, "")}.clde`;
 
   if (!isDeviceConnected(String(deviceId))) {
     await cacheCol.updateOne(
@@ -902,11 +904,16 @@ router.patch("/:entryId/pin", requireAuth, async (req, res) => {
 
     const wantPinned = Boolean(pinnedImportant);
     const alreadyInCloud = Boolean(doc.drive_file_id || doc.cloud_cache_key || doc.filebase_object_key);
+    const { hasDedicatedImportant, inDedicatedImportant } = await isDocInDedicatedImportantStorage(
+      req.session.userId,
+      doc
+    );
+    const alreadyStoredForPin = hasDedicatedImportant ? inDedicatedImportant : alreadyInCloud;
     let driveStageSession = null;
     let pushedProvider = doc.cloud_cache_provider || (doc.drive_file_id ? "gdrive" : null);
-    let pushStatus = alreadyInCloud ? "already_in_cloud" : "unpinned";
+    let pushStatus = alreadyStoredForPin ? "already_in_cloud" : "unpinned";
 
-    if (wantPinned && !alreadyInCloud) {
+    if (wantPinned && !alreadyStoredForPin) {
       const pushRes = await pushDocToPermittedCloud({
         userId: req.session.userId,
         deviceId: String(deviceId),
@@ -928,7 +935,7 @@ router.patch("/:entryId/pin", requireAuth, async (req, res) => {
       {
         $set: {
           pinned_important: wantPinned,
-          ...(wantPinned && !alreadyInCloud && pushStatus === "queued_for_agent" ? { pin_pending_stage: true } : { pin_pending_stage: false }),
+          ...(wantPinned && !alreadyStoredForPin && pushStatus === "queued_for_agent" ? { pin_pending_stage: true } : { pin_pending_stage: false }),
           ...(doc.drive_file_id ? { drive_last_accessed_at: new Date() } : {}),
           ...(doc.cloud_cache_key || doc.filebase_object_key ? { cloud_cache_last_accessed_at: new Date() } : {}),
         },
@@ -946,7 +953,7 @@ router.patch("/:entryId/pin", requireAuth, async (req, res) => {
       inCloudCache: alreadyInCloud || pushStatus === "stored_in_cloud",
       provider: pushedProvider,
       status: pushStatus,
-      needsAgentSync: wantPinned && !alreadyInCloud && pushStatus === "queued_for_agent",
+      needsAgentSync: wantPinned && !alreadyStoredForPin && pushStatus === "queued_for_agent",
       driveStageSession,
     });
   } catch (err) {

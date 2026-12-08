@@ -663,19 +663,31 @@ export async function pickDriveAccountForWrite(
   const pool = await getUserDrivePoolStats(userId);
   const size = Math.max(0, Number(bytesNeeded) || 0);
 
+  const hasDedicatedImportant = pool.accounts.some(
+    (acc) => acc.enabled && acc.mode === 'important_only' && acc.status !== 'reauth_required'
+  );
+
   const eligible = pool.accounts.filter((acc) => {
     if (!acc.enabled || acc.mode === 'disabled') return false;
     if (acc.status === 'reauth_required') return false;
-    if (purpose === 'important') return ['lru_cache', 'important_only'].includes(acc.mode);
+    if (purpose === 'important') {
+      return hasDedicatedImportant ? acc.mode === 'important_only' : acc.mode === 'lru_cache';
+    }
     if (purpose === 'cache') return acc.mode === 'lru_cache';
     if (purpose === 'video_cache') return acc.mode === 'video_cache';
     if (purpose === 'staging') return ['staging', 'lru_cache'].includes(acc.mode);
-    if (purpose === 'scratch') return ['lru_cache', 'staging', 'important_only'].includes(acc.mode);
+    if (purpose === 'scratch') return ['lru_cache', 'staging'].includes(acc.mode);
     return acc.mode !== 'emergency';
   });
 
   if (eligible.length === 0) {
-    return { ok: false, reason: 'No enabled Google Drive accounts available for this role' };
+    return {
+      ok: false,
+      reason:
+        purpose === 'important' && hasDedicatedImportant
+          ? 'No enabled Google Drive account in the Important role is available'
+          : 'No enabled Google Drive accounts available for this role',
+    };
   }
 
   const ordered = [...eligible].sort((a, b) => {

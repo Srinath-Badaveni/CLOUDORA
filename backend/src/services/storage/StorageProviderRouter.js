@@ -820,11 +820,23 @@ export async function selectStagingProvider({
 
   // Strict permission filtering: use ONLY providers permitted for this operation (never hardcoded video->B2 or Filebase rules)
   const s3CandidatesAll = ['tigris', 'dbbyte', 'filebase', 'b2_emergency'];
+  const hasDedicatedImportant =
+    purpose === 'important' &&
+    (s3CandidatesAll.some((name) => {
+      const c = controls[name];
+      return c && c.enabled && c.configured && !c.disconnected && c.mode === 'important_only';
+    }) ||
+      (summary.gdrive?.accounts || []).some(
+        (a) => a.enabled && a.status !== 'reauth_required' && a.mode === 'important_only'
+      ));
+
   const s3Names = s3CandidatesAll.filter((name) => {
     const ctrl = controls[name];
     if (!ctrl || !ctrl.enabled || !ctrl.configured || ctrl.disconnected) return false;
     if (ctrl.mode === 'disabled' || ctrl.mode === 'emergency') return false;
-    if (purpose === 'important') return ['important_only', 'lru_cache'].includes(ctrl.mode);
+    if (purpose === 'important') {
+      return hasDedicatedImportant ? ctrl.mode === 'important_only' : ctrl.mode === 'lru_cache';
+    }
     if (purpose === 'cache') return ctrl.mode === 'lru_cache';
     if (ctrl.mode === 'important_only') return false;
     return ['staging', 'lru_cache'].includes(ctrl.mode);
@@ -858,17 +870,24 @@ export async function selectStagingProvider({
     return { ok, inst, exceedsBudget, reason };
   };
 
-  // Prioritize ALL clouds explicitly assigned the 'lru_cache' role before ephemeral 'staging'-only clouds
-  const gdriveLruAccounts = (summary.gdrive?.accounts || []).filter(
-    (a) => a.enabled && a.status !== 'reauth_required' && a.mode === 'lru_cache'
-  );
-  const s3LruNames = s3Names.filter((n) => controls[n].mode === 'lru_cache');
-  const tryDriveLruFirst =
+  // Dedicated 'important_only' role MUST take strict precedence and never fall back to 'lru_cache' when configured.
+  const gdriveRoleAccounts = (summary.gdrive?.accounts || []).filter((a) => {
+    if (!a.enabled || a.status === 'reauth_required') return false;
+    if (purpose === 'important') {
+      return hasDedicatedImportant ? a.mode === 'important_only' : a.mode === 'lru_cache';
+    }
+    return a.mode === 'lru_cache';
+  });
+  const s3PriorityPoolNames =
+    purpose === 'important' && hasDedicatedImportant
+      ? s3Names.filter((n) => controls[n].mode === 'important_only')
+      : s3Names.filter((n) => controls[n].mode === 'lru_cache');
+  const tryDrivePoolFirst =
     userId &&
-    gdriveLruAccounts.length > 0 &&
-    (rawPrimary === 'gdrive' || !s3LruNames.includes(rawPrimary));
+    gdriveRoleAccounts.length > 0 &&
+    (rawPrimary === 'gdrive' || !s3PriorityPoolNames.includes(rawPrimary));
 
-  if (tryDriveLruFirst) {
+  if (tryDrivePoolFirst) {
     const pick = await pickDriveAccountForWrite(userId, size, {
       purpose: purpose === 'important' ? 'important' : 'cache',
       allowScratchZone: purpose === 'scratch',
@@ -888,19 +907,19 @@ export async function selectStagingProvider({
     }
   }
 
-  for (const name of s3LruNames) {
+  for (const name of s3PriorityPoolNames) {
     const res = await evalS3Candidate(name);
     if (res.ok) {
       return {
         ok: true,
         providerName: name,
         provider: res.inst,
-        reason: `${labels[name]} Cloud LRU selected`,
+        reason: hasDedicatedImportant ? `${labels[name]} Important Role selected` : `${labels[name]} Cloud LRU selected`,
       };
     }
   }
 
-  if (!tryDriveLruFirst && userId && gdriveLruAccounts.length > 0) {
+  if (!tryDrivePoolFirst && userId && gdriveRoleAccounts.length > 0) {
     const pick = await pickDriveAccountForWrite(userId, size, {
       purpose: purpose === 'important' ? 'important' : 'cache',
       allowScratchZone: purpose === 'scratch',
@@ -1012,10 +1031,40 @@ export async function selectStagingProvider({
 }
 
 /**
+ * Checks whether the user configured dedicated 'important_only' cloud role(s),
+ * and whether a file doc is already stored in one of those dedicated Important targets.
+ */
+export async function isDocInDedicatedImportantStorage(userId, doc) {
+  const summary = await getStagingUsageSummary(userId);
+  const controls = summary.providerControls;
+  const dedicatedS3 = new Set(
+    ['tigris', 'dbbyte', 'filebase', 'b2_emergency'].filter((name) => {
+      const c = controls[name];
+      return c && c.enabled && c.configured && !c.disconnected && c.mode === 'important_only';
+    })
+  );
+  const dedicatedDriveIds = new Set(
+    (summary.gdrive?.accounts || [])
+      .filter((a) => a.enabled && a.status !== 'reauth_required' && a.mode === 'important_only')
+      .map((a) => a.id)
+  );
+  const hasDedicatedImportant = dedicatedS3.size > 0 || dedicatedDriveIds.size > 0;
+  if (!hasDedicatedImportant || !doc) {
+    return { hasDedicatedImportant, inDedicatedImportant: false };
+  }
+  const s3Prov = doc.cloud_cache_provider || (doc.filebase_object_key ? 'filebase' : '');
+  const inS3Important = Boolean((doc.cloud_cache_key || doc.filebase_object_key) && s3Prov && dedicatedS3.has(s3Prov));
+  const inDriveImportant = Boolean(doc.drive_file_id && doc.drive_account_id && dedicatedDriveIds.has(doc.drive_account_id));
+  return {
+    hasDedicatedImportant,
+    inDedicatedImportant: inS3Important || inDriveImportant,
+  };
+}
+
+/**
  * Selects the target cloud ONLY from services the user explicitly permitted for:
- *  - 'cache' (Save to Cloud LRU): requires role 'lru_cache'
- *  - 'important' (Pin Important): requires role 'important_only' or 'lru_cache'
- * Strictly obeys Primary Target & Priority across Google Drive, Tigris, DBByte, Filebase, and B2.
+ *  - 'cache' (Save to Cloud LRU): strictly uses 'lru_cache' role
+ *  - 'important' (Pin Important): uses ONLY dedicated 'important_only' role if any is enabled; falls back to 'lru_cache' only when no 'important_only' service exists.
  */
 export async function selectCloudTargetForPurpose({ userId, encryptedSize = 0, purpose = 'cache' }) {
   const summary = await getStagingUsageSummary(userId);
@@ -1023,8 +1072,23 @@ export async function selectCloudTargetForPurpose({ userId, encryptedSize = 0, p
   const rawPrimary = summary.routing?.primaryProvider || 'tigris';
   const size = Math.max(0, Number(encryptedSize) || 0);
 
-  const allowModes = purpose === 'important' ? ['important_only', 'lru_cache'] : ['lru_cache'];
-  const eligibleS3 = ['tigris', 'dbbyte', 'filebase', 'b2_emergency'].filter((name) => {
+  const s3NamesAll = ['tigris', 'dbbyte', 'filebase', 'b2_emergency'];
+  const dedicatedImportantS3 = s3NamesAll.filter((name) => {
+    const c = controls[name];
+    return c && c.enabled && c.configured && !c.disconnected && c.mode === 'important_only';
+  });
+  const dedicatedImportantDrive = (summary.gdrive?.accounts || []).filter(
+    (a) => a.enabled && a.status !== 'reauth_required' && a.mode === 'important_only'
+  );
+  const hasDedicatedImportant = dedicatedImportantS3.length > 0 || dedicatedImportantDrive.length > 0;
+
+  const allowModes =
+    purpose === 'important'
+      ? hasDedicatedImportant
+        ? ['important_only']
+        : ['lru_cache']
+      : ['lru_cache'];
+  const eligibleS3 = s3NamesAll.filter((name) => {
     const c = controls[name];
     return c && c.enabled && c.configured && !c.disconnected && allowModes.includes(c.mode);
   });
@@ -1071,7 +1135,9 @@ export async function selectCloudTargetForPurpose({ userId, encryptedSize = 0, p
     ok: false,
     reason:
       purpose === 'important'
-        ? 'No Cloud Service has "Save Important / Pinned Only" or "Keep in Cloud + Auto LRU" enabled.'
+        ? hasDedicatedImportant
+          ? 'Dedicated "Save Important / Pinned Only" cloud storage is full or unavailable.'
+          : 'No Cloud Service has "Save Important / Pinned Only" or "Keep in Cloud + Auto LRU" enabled.'
         : 'No Cloud Service has "Keep in Cloud + Auto LRU" enabled.',
   };
 }

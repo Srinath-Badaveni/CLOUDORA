@@ -498,9 +498,14 @@ export function createAgentWss() {
               const queuedCloudDocs = await cacheCol
                 .find({
                   device_id: deviceId,
-                  drive_file_id: { $exists: false },
-                  cloud_cache_key: { $exists: false },
-                  $or: [{ pin_pending_stage: true }, { fetch_when_online: true }],
+                  $or: [
+                    { pin_pending_stage: true },
+                    {
+                      fetch_when_online: true,
+                      drive_file_id: { $exists: false },
+                      cloud_cache_key: { $exists: false },
+                    },
+                  ],
                 })
                 .limit(20)
                 .toArray();
@@ -539,7 +544,8 @@ export function createAgentWss() {
                 } else if (tgt.provider) {
                   try {
                     await evictOldestS3CacheObjects(device.user_id, tgt.providerName, Number(qDoc.size || 0));
-                    const objectKey = `cache/${device.user_id}/${deviceId}/${eid.replace(/[^A-Za-z0-9_-]/g, '')}.clde`;
+                    const keyPrefix = purpose === 'important' ? 'important' : 'cache';
+                    const objectKey = `${keyPrefix}/${device.user_id}/${deviceId}/${eid.replace(/[^A-Za-z0-9_-]/g, '')}.clde`;
                     const uploadUrl = await tgt.provider.presignUpload({
                       objectKey,
                       expiresSec: 900,

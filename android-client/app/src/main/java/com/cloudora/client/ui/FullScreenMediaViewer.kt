@@ -588,7 +588,7 @@ fun FullScreenMediaViewer(
                         )
                     }
                     Text(
-                        text = "Pin Important keeps files protected in Google Drive (never auto-removed). Save to Cloud uploads an encrypted copy to Cloud cache for offline access when your phone/agent is offline.",
+                        text = "Pin Important saves only to your dedicated Important Cloud role (never auto-removed). Save to Cloud uploads an encrypted copy to your LRU Cloud Cache for offline access.",
                         style = MaterialTheme.typography.bodySmall,
                         color = palette.muted,
                     )

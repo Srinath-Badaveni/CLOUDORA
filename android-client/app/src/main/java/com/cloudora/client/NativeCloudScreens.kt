@@ -1316,7 +1316,7 @@ fun NativeCloudBrowserScreen(
                     SheetActionRow(
                         icon = Icons.Rounded.Star,
                         label = if (target.pinnedImportant) "Unpin Important" else "Pin Important in Cloud",
-                        subtitle = "Protect from auto-cleanup & keep in Drive",
+                        subtitle = "Saves to dedicated Important role (never auto-removed)",
                     ) {
                         sheetTarget = null
                         val wantPin = !target.pinnedImportant
@@ -1339,7 +1339,7 @@ fun NativeCloudBrowserScreen(
                     SheetActionRow(
                         icon = Icons.Rounded.CloudUpload,
                         label = "Save to Cloud Cache",
-                        subtitle = "Store encrypted copy in Cloud for offline access",
+                        subtitle = "Saves encrypted copy to Cloud LRU pool for offline access",
                     ) {
                         sheetTarget = null
                         filebasePinMsg = "Saving ${target.name} to Cloud cache..."

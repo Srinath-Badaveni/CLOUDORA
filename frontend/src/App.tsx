@@ -511,11 +511,11 @@ const AppAuthed: React.FC<AppAuthedProps> = ({
   }, [recentFiles, vrk]);
 
   const navItems: { id: Tab; label: string; icon: React.ReactNode }[] = [
-    { id: 'photos', label: 'Photos', icon: <Image size={18} strokeWidth={1.75} /> },
-    { id: 'collections', label: 'Collections', icon: <Layers size={18} strokeWidth={1.75} /> },
-    { id: 'memories', label: 'Memories', icon: <Clock size={18} strokeWidth={1.75} /> },
-    { id: 'search', label: 'Search', icon: <Search size={18} strokeWidth={1.75} /> },
-    { id: 'library', label: 'Library', icon: <Library size={18} strokeWidth={1.75} /> },
+    { id: 'photos', label: 'Photos', icon: <Image size={22} strokeWidth={1.85} /> },
+    { id: 'collections', label: 'Collections', icon: <Layers size={22} strokeWidth={1.85} /> },
+    { id: 'memories', label: 'Memories', icon: <Clock size={22} strokeWidth={1.85} /> },
+    { id: 'search', label: 'Search', icon: <Search size={22} strokeWidth={1.85} /> },
+    { id: 'library', label: 'Library', icon: <Library size={22} strokeWidth={1.85} /> },
   ];
 
   const isLibrarySubRoute = (
@@ -881,9 +881,10 @@ const AppAuthed: React.FC<AppAuthedProps> = ({
           </Suspense>
         </main>
         </div>
+      </div>
 
-        {/* Persistent Solid Floating Dynamic Island Bottom Bar (bounded below scroll area so no data scrolls behind it) */}
-        <nav className="c-bottom-dock c-mobile-nav" aria-label="Primary navigation">
+      {/* True Floating Dynamic Island Navigation (no parent strip; floats centered over full-screen site) */}
+      <nav className="c-dy-dock" aria-label="Primary navigation">
         {tab === 'search' ? (
           <div className="c-dy-search-bar">
             <button
@@ -892,14 +893,14 @@ const AppAuthed: React.FC<AppAuthedProps> = ({
               aria-label="Back to navigation dock"
               onClick={() => setTab('photos')}
             >
-              <ArrowLeft size={18} strokeWidth={1.75} />
+              <ArrowLeft size={20} strokeWidth={1.85} />
             </button>
-            <Search size={16} strokeWidth={1.75} style={{ color: 'var(--muted)', flexShrink: 0 }} />
+            <Search size={18} strokeWidth={1.85} style={{ color: 'var(--muted)', flexShrink: 0 }} />
             <input
               type="search"
               autoFocus
               className="c-dy-search-input"
-              placeholder="Search photos, 2026-08, videos…"
+              placeholder="Search photos, PDFs, docs, videos, 2026-08…"
               value={dockSearchQuery}
               onChange={(e) => setDockSearchQuery(e.target.value)}
             />
@@ -910,12 +911,12 @@ const AppAuthed: React.FC<AppAuthedProps> = ({
                 aria-label="Clear search"
                 onClick={() => setDockSearchQuery('')}
               >
-                <X size={16} strokeWidth={1.75} />
+                <X size={18} strokeWidth={1.85} />
               </button>
             )}
           </div>
         ) : (
-          <div className="c-dy-dock">
+          <>
             <div className="c-dy-island">
               {navItems
                 .filter((i) => i.id !== 'search')
@@ -941,12 +942,11 @@ const AppAuthed: React.FC<AppAuthedProps> = ({
               className="c-dy-search-orb"
               onClick={() => setTab('search')}
             >
-              <Search size={20} strokeWidth={1.75} />
+              <Search size={22} strokeWidth={1.85} />
             </button>
-          </div>
+          </>
         )}
       </nav>
-      </div>
 
       {viewerState && (
         <PhotoViewerModal

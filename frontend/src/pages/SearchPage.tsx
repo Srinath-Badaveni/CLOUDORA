@@ -1,8 +1,8 @@
 import React, { useCallback, useEffect, useMemo, useState } from 'react';
-import { RotateCcw, Search, SlidersHorizontal, X } from 'lucide-react';
+import { ChevronDown, ChevronUp, RotateCcw, Search, SlidersHorizontal, Star, Smartphone } from 'lucide-react';
 import { apiFetch } from '../api/client';
 import { Button } from '../components/Button';
-import { Card, StatusPill } from '../components/Card';
+import { Card } from '../components/Card';
 import { EmptyState } from '../components/EmptyState';
 import { PhotoTile } from '../components/PhotoTile';
 import { Skeleton } from '../components/Skeleton';
@@ -34,6 +34,7 @@ export const SearchPage: React.FC<SearchPageProps> = ({
   const [selectedAlbumId, setSelectedAlbumId] = useState('');
   const [fromDate, setFromDate] = useState('');
   const [toDate, setToDate] = useState('');
+  const [filtersOpen, setFiltersOpen] = useState(false);
 
   const [allItems, setAllItems] = useState<FileEntry[]>([]);
   const [albums, setAlbums] = useState<AlbumCollection[]>([]);
@@ -159,35 +160,34 @@ export const SearchPage: React.FC<SearchPageProps> = ({
     return Array.from(new Set(months.map((m) => m.year))).sort((a, b) => b - a);
   }, [months]);
 
-  const filtered = useMemo(() => {
-    const q = query.trim().toLowerCase();
-    const albumSet = selectedAlbumId ? albumEntryMap[selectedAlbumId] : null;
-    const fromMs = fromDate ? new Date(`${fromDate}T00:00:00Z`).getTime() : null;
-    const toMs = toDate ? new Date(`${toDate}T23:59:59Z`).getTime() : null;
-
-    return allItems.filter((item) => {
-      if (kindFilter !== 'all' && item.mediaKind !== kindFilter) return false;
-      if (favOnly && !item.isFavorite) return false;
-      if (screenshotOnly && !item.isScreenshot) return false;
-      if (albumSet && (!item.entryId || !albumSet.has(item.entryId))) return false;
-
-      const tsMs = new Date(item.takenAt || item.modifiedAt).getTime();
-      if (fromMs && Number.isFinite(tsMs) && tsMs < fromMs) return false;
-      if (toMs && Number.isFinite(tsMs) && tsMs > toMs) return false;
-
-      if (!q) return true;
+  // Pre-compute normalized search haystacks and per-kind totals once per loaded index
+  // so typing in the bottom floating search bar stays instant across all items.
+  const { indexedItems, kindCounts } = useMemo(() => {
+    const counts = { all: 0, photo: 0, video: 0, document: 0, other: 0 };
+    const indexed = allItems.map((item) => {
+      const kind = inferSearchMediaKind(item.name, item.mimeCategory, item.mediaKind);
+      counts.all += 1;
+      counts[kind] += 1;
       const extMatch = (item.name || '').toLowerCase().match(/\.([a-z0-9]{1,8})$/);
-      const hay = [
+      const takenIso = item.takenAt || item.modifiedAt || '';
+      let monthText = '';
+      if (item.takenAt) {
+        const dt = new Date(item.takenAt);
+        if (Number.isFinite(dt.getTime())) {
+          monthText = dt.toLocaleDateString(undefined, { month: 'long', year: 'numeric' });
+        }
+      }
+      const haystack = [
         item.name || '',
         item.relativePath || '',
         extMatch ? extMatch[1] : '',
-        item.mediaKind || '',
+        kind,
         item.mimeCategory || '',
-        item.mediaKind === 'document' ? 'doc docs pdf document' : '',
+        kind === 'document' ? 'doc docs pdf document' : '',
         item.captureMonth || '',
         String(item.captureYear || ''),
-        item.takenAt ? item.takenAt.slice(0, 10) : '',
-        item.takenAt ? new Date(item.takenAt).toLocaleDateString(undefined, { month: 'long', year: 'numeric' }) : '',
+        takenIso.slice(0, 10),
+        monthText,
         item.isFavorite ? 'favorites favorite' : '',
         item.isScreenshot ? 'screenshot screenshots' : '',
         item.locationLabel || '',
@@ -195,9 +195,31 @@ export const SearchPage: React.FC<SearchPageProps> = ({
       ]
         .join(' ')
         .toLowerCase();
-      return hay.includes(q);
+      const tsMs = takenIso ? new Date(takenIso).getTime() : NaN;
+      return { item, kind, tsMs, haystack };
     });
-  }, [allItems, query, kindFilter, favOnly, screenshotOnly, selectedAlbumId, albumEntryMap, fromDate, toDate]);
+    return { indexedItems: indexed, kindCounts: counts };
+  }, [allItems]);
+
+  const filtered = useMemo(() => {
+    const tokens = query.trim().toLowerCase().split(/\s+/).filter(Boolean);
+    const albumSet = selectedAlbumId ? albumEntryMap[selectedAlbumId] : null;
+    const fromMs = fromDate ? new Date(`${fromDate}T00:00:00Z`).getTime() : null;
+    const toMs = toDate ? new Date(`${toDate}T23:59:59Z`).getTime() : null;
+
+    const results: FileEntry[] = [];
+    for (const row of indexedItems) {
+      if (kindFilter !== 'all' && row.kind !== kindFilter) continue;
+      if (favOnly && !row.item.isFavorite) continue;
+      if (screenshotOnly && !row.item.isScreenshot) continue;
+      if (albumSet && (!row.item.entryId || !albumSet.has(row.item.entryId))) continue;
+      if (fromMs && Number.isFinite(row.tsMs) && row.tsMs < fromMs) continue;
+      if (toMs && Number.isFinite(row.tsMs) && row.tsMs > toMs) continue;
+      if (tokens.length > 0 && !tokens.every((tok) => row.haystack.includes(tok))) continue;
+      results.push(row.item);
+    }
+    return results;
+  }, [indexedItems, query, kindFilter, favOnly, screenshotOnly, selectedAlbumId, albumEntryMap, fromDate, toDate]);
 
   const resetFilters = () => {
     setQuery('');
@@ -209,146 +231,156 @@ export const SearchPage: React.FC<SearchPageProps> = ({
     setToDate('');
   };
 
+  const advancedCount =
+    (selectedAlbumId ? 1 : 0) + (fromDate ? 1 : 0) + (toDate ? 1 : 0);
+
   const hasActiveFilters =
     Boolean(query.trim()) ||
     kindFilter !== 'all' ||
     favOnly ||
     screenshotOnly ||
-    Boolean(selectedAlbumId) ||
-    Boolean(fromDate) ||
-    Boolean(toDate);
+    advancedCount > 0;
 
   return (
-    <div style={{ display: 'flex', flexDirection: 'column', gap: 16 }}>
-      {/* Search Bar (hidden on mobile when Dynamic Island search bar is synced) */}
-      <div className={`c-search ${externalQuery !== undefined ? 'c-search--hide-mobile' : ''}`}>
-        <Search size={16} className="c-search__icon" />
-        <input
-          className="c-input c-search__input"
-          placeholder="Search photos, PDFs, docs, videos, 2026-08, favorites…"
-          value={query}
-          onChange={(e) => setQuery(e.target.value)}
-        />
-        {query && (
-          <button type="button" className="c-search__clear" aria-label="Clear search" onClick={() => setQuery('')}>
-            <X size={14} />
-          </button>
-        )}
-      </div>
-
-      {/* Combinable Filters */}
-      <Card variant="compact" style={{ display: 'flex', flexDirection: 'column', gap: 10 }}>
-        <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', flexWrap: 'wrap', gap: 8 }}>
-          <span style={{ display: 'inline-flex', alignItems: 'center', gap: 6, fontSize: 'var(--text-xs)', color: 'var(--muted)' }}>
-            <SlidersHorizontal size={13} /> Combinable Filters
-          </span>
-          {hasActiveFilters && (
-            <Button variant="ghost" size="sm" onClick={resetFilters}>
-              <RotateCcw size={13} /> Reset Filters
-            </Button>
-          )}
-        </div>
-
-        <div style={{ display: 'flex', flexWrap: 'wrap', gap: 6, alignItems: 'center' }}>
-          {(['all', 'photo', 'video', 'document', 'other'] as const).map((k) => (
-            <button
-              key={k}
-              type="button"
-              className={`c-chip ${kindFilter === k ? 'is-active' : ''}`}
-              onClick={() => setKindFilter(k)}
-            >
-              {k === 'all'
-                ? 'All Types'
-                : k === 'photo'
-                ? 'Photos'
-                : k === 'video'
-                ? 'Videos'
-                : k === 'document'
-                ? 'Docs & PDFs'
-                : 'Other Files'}
-            </button>
-          ))}
+    <div style={{ display: 'flex', flexDirection: 'column', gap: 12 }}>
+      {/* Single-Row Optimized Filter Bar (search input lives exclusively in the floating bottom bar) */}
+      <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 10, flexWrap: 'wrap' }}>
+        <div className="c-scroll-row" style={{ gap: 6, flex: 1, minWidth: 0, paddingBottom: 2 }}>
+          {(
+            [
+              ['all', 'All'],
+              ['photo', 'Photos'],
+              ['video', 'Videos'],
+              ['document', 'Docs & PDFs'],
+              ['other', 'Other'],
+            ] as const
+          ).map(([k, label]) => {
+            const count = kindCounts[k];
+            if (k !== 'all' && count === 0 && kindFilter !== k) return null;
+            return (
+              <button
+                key={k}
+                type="button"
+                className={`c-chip ${kindFilter === k ? 'is-active' : ''}`}
+                onClick={() => setKindFilter(k)}
+              >
+                <span>{label}</span>
+                {!loading && <span style={{ opacity: 0.72, fontSize: 11 }}>{count}</span>}
+              </button>
+            );
+          })}
           <button
             type="button"
             className={`c-chip ${favOnly ? 'is-active' : ''}`}
             onClick={() => setFavOnly((f) => !f)}
           >
-            Favorites
+            <Star size={12} strokeWidth={2} />
+            <span>Favorites</span>
           </button>
           <button
             type="button"
             className={`c-chip ${screenshotOnly ? 'is-active' : ''}`}
             onClick={() => setScreenshotOnly((s) => !s)}
           >
-            Screenshots
+            <Smartphone size={12} strokeWidth={2} />
+            <span>Screenshots</span>
           </button>
         </div>
 
-        <div style={{ display: 'flex', flexWrap: 'wrap', gap: 8, alignItems: 'center' }}>
-          {albums.length > 0 && (
-            <select
-              aria-label="Filter by album"
-              className="c-select"
-              style={{ width: 'auto', minHeight: 34, padding: '4px 10px', fontSize: 'var(--text-xs)' }}
-              value={selectedAlbumId}
-              onChange={(e) => setSelectedAlbumId(e.target.value)}
+        <div style={{ display: 'flex', alignItems: 'center', gap: 6, flexShrink: 0 }}>
+          <span style={{ fontSize: 'var(--text-xs)', color: 'var(--muted)', paddingInline: 4 }}>
+            {loading ? 'Indexing…' : `${filtered.length} ${filtered.length === 1 ? 'item' : 'items'}`}
+          </span>
+          <button
+            type="button"
+            className={`c-chip ${filtersOpen || advancedCount > 0 ? 'is-active' : ''}`}
+            aria-expanded={filtersOpen}
+            onClick={() => setFiltersOpen((o) => !o)}
+          >
+            <SlidersHorizontal size={12} strokeWidth={2} />
+            <span>{advancedCount > 0 ? `More (${advancedCount})` : 'Date & Album'}</span>
+            {filtersOpen ? <ChevronUp size={12} /> : <ChevronDown size={12} />}
+          </button>
+          {hasActiveFilters && (
+            <button
+              type="button"
+              className="c-chip"
+              title="Reset all filters"
+              onClick={resetFilters}
+              style={{ color: 'var(--accent)' }}
             >
-              <option value="">All Albums</option>
-              {albums.map((a) => (
-                <option key={a.id} value={a.id}>
-                  {a.title} ({a.mediaCount})
-                </option>
-              ))}
-            </select>
+              <RotateCcw size={12} />
+              <span>Reset</span>
+            </button>
           )}
-          <input
-            type="date"
-            aria-label="From date"
-            className="c-input"
-            style={{ width: 'auto', minHeight: 34, padding: '4px 10px', fontSize: 'var(--text-xs)' }}
-            value={fromDate}
-            onChange={(e) => setFromDate(e.target.value)}
-          />
-          <span style={{ color: 'var(--muted)', fontSize: 'var(--text-xs)' }}>to</span>
-          <input
-            type="date"
-            aria-label="To date"
-            className="c-input"
-            style={{ width: 'auto', minHeight: 34, padding: '4px 10px', fontSize: 'var(--text-xs)' }}
-            value={toDate}
-            onChange={(e) => setToDate(e.target.value)}
-          />
         </div>
-      </Card>
-
-      {/* Instant Suggestions */}
-      {!query && (
-        <div className="c-scroll-row" style={{ gap: 6 }}>
-          {years.slice(0, 5).map((y) => (
-            <button key={y} type="button" className="c-chip" onClick={() => setQuery(String(y))}>
-              {y}
-            </button>
-          ))}
-          {months.slice(0, 4).map((m) => (
-            <button key={m.month} type="button" className="c-chip" onClick={() => setQuery(m.month)}>
-              {m.month}
-            </button>
-          ))}
-          {albums.slice(0, 4).map((a) => (
-            <button key={a.id} type="button" className="c-chip" onClick={() => setSelectedAlbumId(a.id)}>
-              Album: {a.title}
-            </button>
-          ))}
-        </div>
-      )}
-
-      {/* Results Header */}
-      <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center' }}>
-        <span style={{ fontSize: 'var(--text-xs)', color: 'var(--muted)' }}>
-          {filtered.length} matching item{filtered.length === 1 ? '' : 's'}
-        </span>
-        {selectedAlbumId && <StatusPill tone="muted">Filtered by album</StatusPill>}
       </div>
+
+      {/* Collapsible Advanced Filters + Quick Date Jumps */}
+      {filtersOpen && (
+        <Card variant="compact" style={{ display: 'flex', flexDirection: 'column', gap: 10 }}>
+          <div style={{ display: 'flex', flexWrap: 'wrap', gap: 8, alignItems: 'center' }}>
+            {albums.length > 0 && (
+              <select
+                aria-label="Filter by album"
+                className="c-select"
+                style={{ width: 'auto', minHeight: 34, padding: '4px 10px', fontSize: 'var(--text-xs)' }}
+                value={selectedAlbumId}
+                onChange={(e) => setSelectedAlbumId(e.target.value)}
+              >
+                <option value="">All Albums</option>
+                {albums.map((a) => (
+                  <option key={a.id} value={a.id}>
+                    {a.title} ({a.mediaCount})
+                  </option>
+                ))}
+              </select>
+            )}
+            <input
+              type="date"
+              aria-label="From date"
+              className="c-input"
+              style={{ width: 'auto', minHeight: 34, padding: '4px 10px', fontSize: 'var(--text-xs)' }}
+              value={fromDate}
+              onChange={(e) => setFromDate(e.target.value)}
+            />
+            <span style={{ color: 'var(--muted)', fontSize: 'var(--text-xs)' }}>to</span>
+            <input
+              type="date"
+              aria-label="To date"
+              className="c-input"
+              style={{ width: 'auto', minHeight: 34, padding: '4px 10px', fontSize: 'var(--text-xs)' }}
+              value={toDate}
+              onChange={(e) => setToDate(e.target.value)}
+            />
+          </div>
+
+          {(years.length > 0 || months.length > 0) && (
+            <div className="c-scroll-row" style={{ gap: 6 }}>
+              {years.slice(0, 5).map((y) => (
+                <button
+                  key={y}
+                  type="button"
+                  className={`c-chip ${query.trim() === String(y) ? 'is-active' : ''}`}
+                  onClick={() => setQuery(query.trim() === String(y) ? '' : String(y))}
+                >
+                  {y}
+                </button>
+              ))}
+              {months.slice(0, 6).map((m) => (
+                <button
+                  key={m.month}
+                  type="button"
+                  className={`c-chip ${query.trim() === m.month ? 'is-active' : ''}`}
+                  onClick={() => setQuery(query.trim() === m.month ? '' : m.month)}
+                >
+                  {m.month}
+                </button>
+              ))}
+            </div>
+          )}
+        </Card>
+      )}
 
       {loading ? (
         <div className="c-photo-grid">

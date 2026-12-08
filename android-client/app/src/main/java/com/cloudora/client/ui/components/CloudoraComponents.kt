@@ -192,15 +192,22 @@ fun CloudoraCard(
     content: @Composable ColumnScope.() -> Unit,
 ) {
     val palette = CloudoraTheme.palette
+    val borderBrush = Brush.verticalGradient(listOf(palette.highlightBorder, palette.border))
+    val sheenBrush = Brush.verticalGradient(listOf(palette.glassSheenTop, palette.glassSheenBottom))
     Surface(
         modifier = modifier,
         shape = CardShape,
-        color = if (elevated) palette.surface2 else palette.surface,
-        border = BorderStroke(1.dp, palette.border),
+        color = if (elevated) palette.glassElevated else palette.glassSurface,
+        border = BorderStroke(1.dp, borderBrush),
         tonalElevation = 0.dp,
-        shadowElevation = 0.dp,
+        shadowElevation = if (elevated) 8.dp else 3.dp,
     ) {
-        Column(modifier = Modifier.padding(contentPadding), content = content)
+        Column(
+            modifier = Modifier
+                .background(sheenBrush)
+                .padding(contentPadding),
+            content = content,
+        )
     }
 }
 

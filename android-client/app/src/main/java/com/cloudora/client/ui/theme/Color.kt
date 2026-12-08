@@ -76,16 +76,22 @@ data class CloudoraPalette(
         get() = Brush.linearGradient(listOf(accent, secondary))
 
     val accentSoft: Color
-        get() = if (isDark) Color(0x1FFFFFFF) else Color(0x1409090B)
+        get() = if (isDark) Color(0x24FFFFFF) else Color(0x1809090B)
 
     val highlightBorder: Color
-        get() = if (isDark) Color(0x33FFFFFF) else Color(0x1FFFFFFF)
+        get() = if (isDark) Color(0x52FFFFFF) else Color(0xD9FFFFFF)
 
     val glassSurface: Color
-        get() = if (isDark) Color(0xD9131317) else Color(0xE0FAFAFC)
+        get() = if (isDark) Color(0x9E141418) else Color(0xB5FFFFFF)
 
     val glassElevated: Color
-        get() = if (isDark) Color(0xE61A1A20) else Color(0xEBFFFFFF)
+        get() = if (isDark) Color(0xBA1A1A20) else Color(0xCCFFFFFF)
+
+    val glassSheenTop: Color
+        get() = if (isDark) Color(0x26FFFFFF) else Color(0x99FFFFFF)
+
+    val glassSheenBottom: Color
+        get() = if (isDark) Color(0x05FFFFFF) else Color(0x26FFFFFF)
 }
 
 val DarkCloudoraPalette = CloudoraPalette(

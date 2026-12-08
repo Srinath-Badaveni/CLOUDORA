@@ -5,17 +5,21 @@ import android.provider.Settings
 import android.view.HapticFeedbackConstants
 import androidx.compose.animation.AnimatedContent
 import androidx.compose.animation.AnimatedVisibility
+import androidx.compose.animation.SizeTransform
 import androidx.compose.animation.animateColorAsState
+import androidx.compose.animation.animateContentSize
 import androidx.compose.animation.core.Animatable
 import androidx.compose.animation.core.FastOutSlowInEasing
 import androidx.compose.animation.core.Spring
 import androidx.compose.animation.core.animateFloatAsState
 import androidx.compose.animation.core.spring
 import androidx.compose.animation.core.tween
+import androidx.compose.animation.expandHorizontally
 import androidx.compose.animation.fadeIn
 import androidx.compose.animation.fadeOut
 import androidx.compose.animation.scaleIn
 import androidx.compose.animation.scaleOut
+import androidx.compose.animation.shrinkHorizontally
 import androidx.compose.animation.togetherWith
 import androidx.compose.animation.slideInVertically
 import androidx.compose.animation.slideOutVertically
@@ -60,6 +64,8 @@ import androidx.compose.ui.draw.shadow
 import androidx.compose.ui.geometry.CornerRadius
 import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.geometry.Size
+import androidx.compose.ui.focus.FocusRequester
+import androidx.compose.ui.focus.focusRequester
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.Outline
@@ -75,7 +81,9 @@ import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.input.pointer.util.VelocityTracker
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalDensity
+import androidx.compose.ui.platform.LocalFocusManager
 import androidx.compose.ui.platform.LocalHapticFeedback
+import androidx.compose.ui.platform.LocalSoftwareKeyboardController
 import androidx.compose.ui.platform.LocalView
 import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.semantics.contentDescription
@@ -89,6 +97,7 @@ import androidx.compose.ui.unit.Density
 import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.LayoutDirection
 import androidx.compose.ui.unit.dp
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 import kotlin.math.PI
 import kotlin.math.abs
@@ -132,6 +141,9 @@ fun CloudoraBottomNav(
 ) {
     val palette = CloudoraTheme.palette
     val haptics = LocalHapticFeedback.current
+    val focusManager = LocalFocusManager.current
+    val keyboardController = LocalSoftwareKeyboardController.current
+    val searchFocusRequester = remember { FocusRequester() }
     val navItems = remember(items, searchTabId) { items.filter { it.id != searchTabId } }
     val searchItem = remember(items, searchTabId) { items.firstOrNull { it.id == searchTabId } }
     val searchExpanded = selectedId == searchTabId && onSearchQueryChange != null
@@ -140,8 +152,26 @@ fun CloudoraBottomNav(
         listOf(
             palette.highlightBorder,
             palette.border,
+            palette.highlightBorder.copy(alpha = 0.42f),
         )
     )
+    val islandSheen = Brush.verticalGradient(
+        listOf(
+            palette.glassSheenTop,
+            palette.glassSheenBottom,
+        )
+    )
+
+    LaunchedEffect(searchExpanded) {
+        if (searchExpanded) {
+            delay(110)
+            runCatching { searchFocusRequester.requestFocus() }
+            keyboardController?.show()
+        } else {
+            focusManager.clearFocus(force = true)
+            keyboardController?.hide()
+        }
+    }
 
     Box(
         modifier = modifier
@@ -150,20 +180,36 @@ fun CloudoraBottomNav(
                 Brush.verticalGradient(
                     listOf(
                         Color.Transparent,
-                        palette.bg.copy(alpha = 0.55f),
-                        palette.bg.copy(alpha = 0.88f),
+                        palette.bg.copy(alpha = 0.16f),
+                        palette.bg.copy(alpha = 0.36f),
                     )
                 )
             )
-            .windowInsetsPadding(WindowInsets.navigationBars)
+            .navigationBarsPadding()
+            .imePadding()
             .padding(horizontal = 14.dp, vertical = 10.dp),
         contentAlignment = Alignment.Center,
     ) {
         AnimatedContent(
             targetState = searchExpanded,
             transitionSpec = {
-                (fadeIn(tween(180)) + scaleIn(initialScale = 0.94f, animationSpec = spring(stiffness = Spring.StiffnessMediumLow)))
-                    .togetherWith(fadeOut(tween(120)) + scaleOut(targetScale = 0.94f))
+                if (targetState) {
+                    (expandHorizontally(
+                        expandFrom = Alignment.End,
+                        animationSpec = spring(dampingRatio = Spring.DampingRatioLowBouncy, stiffness = Spring.StiffnessMediumLow),
+                    ) + fadeIn(tween(180))) togetherWith (shrinkHorizontally(
+                        shrinkTowards = Alignment.Start,
+                        animationSpec = tween(140),
+                    ) + fadeOut(tween(120)))
+                } else {
+                    (expandHorizontally(
+                        expandFrom = Alignment.Start,
+                        animationSpec = spring(dampingRatio = Spring.DampingRatioLowBouncy, stiffness = Spring.StiffnessMediumLow),
+                    ) + fadeIn(tween(180))) togetherWith (shrinkHorizontally(
+                        shrinkTowards = Alignment.End,
+                        animationSpec = tween(150),
+                    ) + fadeOut(tween(120)))
+                }.using(SizeTransform(clip = false))
             },
             label = "dyIslandMorph",
         ) { expanded ->
@@ -172,8 +218,8 @@ fun CloudoraBottomNav(
                 Surface(
                     shape = islandShape,
                     color = palette.glassElevated,
-                    border = BorderStroke(1.dp, islandBorder),
-                    shadowElevation = 14.dp,
+                    border = BorderStroke(1.2.dp, islandBorder),
+                    shadowElevation = 18.dp,
                     modifier = Modifier
                         .fillMaxWidth()
                         .widthIn(max = 520.dp)
@@ -182,6 +228,7 @@ fun CloudoraBottomNav(
                     Row(
                         modifier = Modifier
                             .fillMaxSize()
+                            .background(islandSheen)
                             .padding(horizontal = 8.dp),
                         verticalAlignment = Alignment.CenterVertically,
                         horizontalArrangement = Arrangement.spacedBy(8.dp),
@@ -193,6 +240,8 @@ fun CloudoraBottomNav(
                                 .background(palette.accentSoft)
                                 .clickable {
                                     haptics.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+                                    focusManager.clearFocus(force = true)
+                                    keyboardController?.hide()
                                     onSelect(navItems.firstOrNull()?.id ?: 0)
                                 },
                             contentAlignment = Alignment.Center,
@@ -236,7 +285,15 @@ fun CloudoraBottomNav(
                                     fontWeight = FontWeight.Medium,
                                 ),
                                 keyboardOptions = KeyboardOptions(imeAction = ImeAction.Search),
-                                modifier = Modifier.fillMaxWidth(),
+                                keyboardActions = KeyboardActions(
+                                    onSearch = {
+                                        focusManager.clearFocus(force = true)
+                                        keyboardController?.hide()
+                                    }
+                                ),
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .focusRequester(searchFocusRequester),
                             )
                         }
 
@@ -269,8 +326,8 @@ fun CloudoraBottomNav(
                     Surface(
                         shape = islandShape,
                         color = palette.glassSurface,
-                        border = BorderStroke(1.dp, islandBorder),
-                        shadowElevation = 14.dp,
+                        border = BorderStroke(1.2.dp, islandBorder),
+                        shadowElevation = 18.dp,
                         modifier = Modifier
                             .weight(1f)
                             .height(62.dp),
@@ -278,6 +335,7 @@ fun CloudoraBottomNav(
                         Row(
                             modifier = Modifier
                                 .fillMaxSize()
+                                .background(islandSheen)
                                 .padding(horizontal = 6.dp, vertical = 5.dp),
                             horizontalArrangement = Arrangement.SpaceEvenly,
                             verticalAlignment = Alignment.CenterVertically,
@@ -285,7 +343,7 @@ fun CloudoraBottomNav(
                             navItems.forEach { item ->
                                 val isSelected = item.id == selectedId
                                 val pillBg by animateColorAsState(
-                                    targetValue = if (isSelected) palette.accent else Color.Transparent,
+                                    targetValue = if (isSelected) palette.accent.copy(alpha = 0.92f) else Color.Transparent,
                                     animationSpec = tween(180),
                                     label = "islandPillBg",
                                 )
@@ -346,9 +404,9 @@ fun CloudoraBottomNav(
                         val isSearchSelected = selectedId == searchItem.id
                         Surface(
                             shape = CircleShape,
-                            color = if (isSearchSelected) palette.accent else palette.glassSurface,
-                            border = BorderStroke(1.dp, islandBorder),
-                            shadowElevation = 14.dp,
+                            color = if (isSearchSelected) palette.accent.copy(alpha = 0.94f) else palette.glassSurface,
+                            border = BorderStroke(1.2.dp, islandBorder),
+                            shadowElevation = 18.dp,
                             modifier = Modifier
                                 .size(60.dp)
                                 .clip(CircleShape)
@@ -361,7 +419,12 @@ fun CloudoraBottomNav(
                                     onSelect(searchItem.id)
                                 },
                         ) {
-                            Box(contentAlignment = Alignment.Center) {
+                            Box(
+                                modifier = Modifier
+                                    .fillMaxSize()
+                                    .then(if (!isSearchSelected) Modifier.background(islandSheen) else Modifier),
+                                contentAlignment = Alignment.Center,
+                            ) {
                                 Icon(
                                     imageVector = searchItem.icon,
                                     contentDescription = searchItem.label,
@@ -389,12 +452,13 @@ fun GlassCard(
     val borderBrush = Brush.verticalGradient(
         listOf(palette.highlightBorder, palette.border),
     )
+    val sheenBrush = Brush.verticalGradient(listOf(palette.glassSheenTop, palette.glassSheenBottom))
     val bg = if (elevated) palette.glassElevated else palette.glassSurface
     Surface(
         shape = CardShape,
         color = bg,
         border = BorderStroke(1.dp, borderBrush),
-        shadowElevation = if (elevated) 8.dp else 3.dp,
+        shadowElevation = if (elevated) 10.dp else 4.dp,
         tonalElevation = 0.dp,
         modifier = modifier
             .fillMaxWidth()
@@ -402,7 +466,12 @@ fun GlassCard(
                 if (onClick != null) Modifier.clip(CardShape).clickable(onClick = onClick) else Modifier
             ),
     ) {
-        Column(modifier = Modifier.padding(contentPadding), content = content)
+        Column(
+            modifier = Modifier
+                .background(sheenBrush)
+                .padding(contentPadding),
+            content = content,
+        )
     }
 }
 

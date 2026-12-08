@@ -33,6 +33,7 @@ import com.cloudora.client.SmartCollectionsDto
 import com.cloudora.client.ui.components.ButtonVariant
 import com.cloudora.client.ui.components.CloudoraButton
 import com.cloudora.client.ui.components.CloudoraCard
+import com.cloudora.client.ui.components.rememberCloudoraBottomBarInset
 import com.cloudora.client.ui.components.CloudoraMediaThumbnail
 import com.cloudora.client.ui.components.EmptyState
 import com.cloudora.client.ui.theme.CloudoraSpacing
@@ -238,6 +239,8 @@ fun CollectionsScreen(
         )
     }
 
+    val bottomInset = rememberCloudoraBottomBarInset()
+
     if (activeSmartKey != null || activeAlbum != null) {
         val headerTitle = activeAlbum?.title ?: when (activeSmartKey) {
             "favorites" -> "Favorites"
@@ -285,11 +288,11 @@ fun CollectionsScreen(
             }
 
             if (detailLoading) {
-                Box(modifier = Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
+                Box(modifier = Modifier.fillMaxSize().padding(bottom = bottomInset), contentAlignment = Alignment.Center) {
                     CircularProgressIndicator(color = palette.accent)
                 }
             } else if (detailItems.isEmpty()) {
-                Box(modifier = Modifier.fillMaxSize().padding(CloudoraSpacing.lg), contentAlignment = Alignment.Center) {
+                Box(modifier = Modifier.fillMaxSize().padding(CloudoraSpacing.lg).padding(bottom = bottomInset), contentAlignment = Alignment.Center) {
                     EmptyState(
                         icon = Icons.Rounded.CollectionsBookmark,
                         title = "No items in $headerTitle",
@@ -299,7 +302,7 @@ fun CollectionsScreen(
             } else {
                 LazyVerticalGrid(
                     columns = GridCells.Fixed(3),
-                    contentPadding = PaddingValues(bottom = 112.dp),
+                    contentPadding = PaddingValues(bottom = bottomInset),
                     horizontalArrangement = Arrangement.spacedBy(2.dp),
                     verticalArrangement = Arrangement.spacedBy(2.dp),
                     modifier = Modifier.fillMaxSize(),
@@ -353,7 +356,7 @@ fun CollectionsScreen(
     LazyVerticalGrid(
         columns = GridCells.Fixed(2),
         modifier = modifier.fillMaxSize().padding(horizontal = CloudoraSpacing.md),
-        contentPadding = PaddingValues(top = CloudoraSpacing.md, bottom = 112.dp),
+        contentPadding = PaddingValues(top = CloudoraSpacing.md, bottom = bottomInset),
         horizontalArrangement = Arrangement.spacedBy(CloudoraSpacing.sm),
         verticalArrangement = Arrangement.spacedBy(CloudoraSpacing.sm),
     ) {

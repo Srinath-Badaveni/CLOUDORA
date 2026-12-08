@@ -1313,10 +1313,11 @@ class MainActivity : ComponentActivity() {
 
         val targetDeviceName = devices.firstOrNull { it.id == selectedDev }?.deviceName ?: selectedDev.ifBlank { "Not selected" }
         val volLabel = if (volume == "microsd") "SD Card" else "Internal Storage"
+        val bottomInset = rememberCloudoraBottomBarInset()
 
         LazyColumn(
             modifier = Modifier.fillMaxSize().padding(horizontal = CloudoraSpacing.md),
-            contentPadding = PaddingValues(top = 0.dp, bottom = 104.dp),
+            contentPadding = PaddingValues(top = 0.dp, bottom = bottomInset),
             verticalArrangement = Arrangement.spacedBy(CloudoraSpacing.sm),
         ) {
             item {
@@ -1878,10 +1879,11 @@ class MainActivity : ComponentActivity() {
         val progress by UploadProgressTracker.state.collectAsStateWithLifecycle()
         val overallPct = (progress.overallProgress * 100f).toInt().coerceIn(0, 100)
         val filePct = (progress.fileProgress * 100f).toInt().coerceIn(0, 100)
+        val bottomInset = rememberCloudoraBottomBarInset()
 
         LazyColumn(
             modifier = Modifier.fillMaxSize().padding(horizontal = CloudoraSpacing.md),
-            contentPadding = PaddingValues(top = 0.dp, bottom = 104.dp),
+            contentPadding = PaddingValues(top = 0.dp, bottom = bottomInset),
             verticalArrangement = Arrangement.spacedBy(CloudoraSpacing.sm),
         ) {
             item {
@@ -2181,10 +2183,11 @@ class MainActivity : ComponentActivity() {
         val dlName = remember(folderVersion, dlUri) {
             dlUri?.let { DocumentFile.fromTreeUri(this@MainActivity, it)?.name ?: it.lastPathSegment }
         }
+        val bottomInset = rememberCloudoraBottomBarInset()
 
         LazyColumn(
             modifier = Modifier.fillMaxSize().padding(horizontal = CloudoraSpacing.md),
-            contentPadding = PaddingValues(top = 0.dp, bottom = 104.dp),
+            contentPadding = PaddingValues(top = 0.dp, bottom = bottomInset),
             verticalArrangement = Arrangement.spacedBy(CloudoraSpacing.sm),
         ) {
             item {

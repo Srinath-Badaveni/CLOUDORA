@@ -130,6 +130,14 @@ fun AuroraBackground(
 }
 
 @Composable
+fun rememberCloudoraBottomBarInset(extraPadding: Dp = 16.dp): Dp {
+    val navBottom = WindowInsets.navigationBars.asPaddingValues().calculateBottomPadding()
+    val imeBottom = WindowInsets.ime.asPaddingValues().calculateBottomPadding()
+    val baseInset = if (imeBottom > navBottom) imeBottom else navBottom
+    return baseInset + 84.dp + extraPadding
+}
+
+@Composable
 fun CloudoraBottomNav(
     items: List<DockWheelItem>,
     selectedId: Int,

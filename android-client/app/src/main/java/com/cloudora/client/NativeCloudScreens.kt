@@ -347,10 +347,11 @@ fun HomeDashboardScreen(
     val usedPct = if (totalBytes > 0) ((usedBytes * 100) / totalBytes).toInt().coerceIn(0, 100) else 0
     val displayName = userEmail.substringBefore('@').ifBlank { "Cloudora" }.replaceFirstChar { it.uppercase() }
     val recentFiles = remember(entries) { entries.filter { !it.isDir }.take(6) }
+    val bottomInset = rememberCloudoraBottomBarInset()
 
     LazyColumn(
         modifier = Modifier.fillMaxSize().padding(horizontal = CloudoraSpacing.md),
-        contentPadding = PaddingValues(top = 4.dp, bottom = 20.dp),
+        contentPadding = PaddingValues(top = 4.dp, bottom = bottomInset),
         verticalArrangement = Arrangement.spacedBy(CloudoraSpacing.md),
     ) {
         // Top Header: Branding, Greeting & Profile Avatar
@@ -1043,44 +1044,53 @@ fun NativeCloudBrowserScreen(
             }
 
             // Content Area: Skeleton / Empty / Grid / List
+            val bottomInset = rememberCloudoraBottomBarInset()
             if (loading) {
-                LazyColumn(verticalArrangement = Arrangement.spacedBy(CloudoraSpacing.xs)) {
+                LazyColumn(
+                    verticalArrangement = Arrangement.spacedBy(CloudoraSpacing.xs),
+                    contentPadding = PaddingValues(bottom = bottomInset),
+                ) {
                     items(7) {
                         ShimmerBox(modifier = Modifier.fillMaxWidth().height(60.dp))
                     }
                 }
             } else if (filtered.isEmpty()) {
-                EmptyState(
-                    icon = Icons.Rounded.FolderOpen,
-                    title = "No files found",
-                    description = if (search.isNotBlank()) "Try clearing your search filter." else "Upload photos, videos, or documents to store them on your Redmi.",
-                    action = if (isOnline) {
-                        {
-                            Row(horizontalArrangement = Arrangement.spacedBy(CloudoraSpacing.xs)) {
-                                CloudoraButton(
-                                    text = "Upload Files",
-                                    onClick = onUploadClick,
-                                    leadingIcon = Icons.Rounded.CloudUpload,
-                                )
-                                if (onUploadFolderClick != null) {
+                Box(
+                    modifier = Modifier.fillMaxSize().padding(bottom = bottomInset),
+                    contentAlignment = Alignment.Center,
+                ) {
+                    EmptyState(
+                        icon = Icons.Rounded.FolderOpen,
+                        title = "No files found",
+                        description = if (search.isNotBlank()) "Try clearing your search filter." else "Upload photos, videos, or documents to store them on your Redmi.",
+                        action = if (isOnline) {
+                            {
+                                Row(horizontalArrangement = Arrangement.spacedBy(CloudoraSpacing.xs)) {
                                     CloudoraButton(
-                                        text = "Upload Folder",
-                                        variant = ButtonVariant.Secondary,
-                                        onClick = onUploadFolderClick,
-                                        leadingIcon = Icons.Rounded.FolderOpen,
+                                        text = "Upload Files",
+                                        onClick = onUploadClick,
+                                        leadingIcon = Icons.Rounded.CloudUpload,
                                     )
+                                    if (onUploadFolderClick != null) {
+                                        CloudoraButton(
+                                            text = "Upload Folder",
+                                            variant = ButtonVariant.Secondary,
+                                            onClick = onUploadFolderClick,
+                                            leadingIcon = Icons.Rounded.FolderOpen,
+                                        )
+                                    }
                                 }
                             }
-                        }
-                    } else null,
-                )
+                        } else null,
+                    )
+                }
             } else if (isGrid) {
                 LazyVerticalGrid(
                     state = gridState,
                     columns = GridCells.Adaptive(minSize = 156.dp),
                     verticalArrangement = Arrangement.spacedBy(CloudoraSpacing.sm),
                     horizontalArrangement = Arrangement.spacedBy(CloudoraSpacing.sm),
-                    contentPadding = PaddingValues(bottom = 112.dp),
+                    contentPadding = PaddingValues(bottom = bottomInset),
                 ) {
                     val sections = dateSections
                     if (sections != null) {
@@ -1167,7 +1177,7 @@ fun NativeCloudBrowserScreen(
                 LazyColumn(
                     state = listState,
                     verticalArrangement = Arrangement.spacedBy(CloudoraSpacing.xs),
-                    contentPadding = PaddingValues(bottom = 112.dp),
+                    contentPadding = PaddingValues(bottom = bottomInset),
                 ) {
                     val sections = dateSections
                     if (sections != null) {
@@ -2343,9 +2353,11 @@ fun NativeCloudServicesScreen(
         }
     }
 
+    val bottomInset = rememberCloudoraBottomBarInset()
+
     LazyColumn(
         modifier = Modifier.fillMaxSize().padding(horizontal = CloudoraSpacing.md),
-        contentPadding = PaddingValues(top = 4.dp, bottom = CloudoraSpacing.md),
+        contentPadding = PaddingValues(top = 4.dp, bottom = bottomInset),
         verticalArrangement = Arrangement.spacedBy(CloudoraSpacing.xs),
     ) {
         // Slim Header + Overflow Cleanup Menu

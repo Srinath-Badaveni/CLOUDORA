@@ -49,6 +49,7 @@ import com.cloudora.client.ui.components.CloudoraMediaThumbnail
 import com.cloudora.client.ui.components.EmptyState
 import com.cloudora.client.ui.components.StatusPill
 import com.cloudora.client.ui.components.StatusTone
+import com.cloudora.client.ui.components.rememberCloudoraBottomBarInset
 import com.cloudora.client.ui.theme.CloudoraSpacing
 import com.cloudora.client.ui.theme.CloudoraTheme
 import com.cloudora.client.ui.theme.ControlShape
@@ -218,6 +219,8 @@ fun PhotosTimelineScreen(
         }
     }
 
+    val bottomInset = rememberCloudoraBottomBarInset()
+
     Column(modifier = modifier.fillMaxSize()) {
         // Minimal Monochrome Top Bar / Multi-select Action Bar
         if (selectedIds.isNotEmpty()) {
@@ -369,12 +372,12 @@ fun PhotosTimelineScreen(
 
         when {
             loading -> {
-                Box(modifier = Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
+                Box(modifier = Modifier.fillMaxSize().padding(bottom = bottomInset), contentAlignment = Alignment.Center) {
                     CircularProgressIndicator(color = palette.accent, strokeWidth = 2.5.dp)
                 }
             }
             error != null -> {
-                Box(modifier = Modifier.fillMaxSize().padding(CloudoraSpacing.lg), contentAlignment = Alignment.Center) {
+                Box(modifier = Modifier.fillMaxSize().padding(CloudoraSpacing.lg).padding(bottom = bottomInset), contentAlignment = Alignment.Center) {
                     EmptyState(
                         icon = Icons.Rounded.CloudOff,
                         title = "Unable to load Photos",
@@ -384,7 +387,7 @@ fun PhotosTimelineScreen(
                 }
             }
             items.isEmpty() -> {
-                Box(modifier = Modifier.fillMaxSize().padding(CloudoraSpacing.lg), contentAlignment = Alignment.Center) {
+                Box(modifier = Modifier.fillMaxSize().padding(CloudoraSpacing.lg).padding(bottom = bottomInset), contentAlignment = Alignment.Center) {
                     EmptyState(
                         icon = Icons.Rounded.PhotoLibrary,
                         title = "No photos yet",
@@ -398,7 +401,7 @@ fun PhotosTimelineScreen(
                     columns = GridCells.Fixed(colCount),
                     state = gridState,
                     modifier = Modifier.fillMaxSize(),
-                    contentPadding = PaddingValues(bottom = 112.dp),
+                    contentPadding = PaddingValues(bottom = bottomInset),
                     horizontalArrangement = Arrangement.spacedBy(2.dp),
                     verticalArrangement = Arrangement.spacedBy(2.dp),
                 ) {

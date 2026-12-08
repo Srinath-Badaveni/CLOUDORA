@@ -29,6 +29,7 @@ import com.cloudora.client.ui.components.CloudoraChip
 import com.cloudora.client.ui.components.CloudoraMediaThumbnail
 import com.cloudora.client.ui.components.EmptyState
 import com.cloudora.client.ui.components.SearchField
+import com.cloudora.client.ui.components.rememberCloudoraBottomBarInset
 import com.cloudora.client.ui.theme.CloudoraSpacing
 import com.cloudora.client.ui.theme.CloudoraTheme
 import kotlinx.coroutines.Dispatchers
@@ -114,6 +115,7 @@ fun SearchScreen(
     }
 
     val hasFilters = query.isNotBlank() || kindFilter != "all" || favOnly || screenshotOnly || selectedAlbumId.isNotBlank()
+    val bottomInset = rememberCloudoraBottomBarInset()
 
     Column(modifier = modifier.fillMaxSize()) {
         Row(
@@ -177,11 +179,11 @@ fun SearchScreen(
         )
 
         if (loading) {
-            Box(modifier = Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
+            Box(modifier = Modifier.fillMaxSize().padding(bottom = bottomInset), contentAlignment = Alignment.Center) {
                 CircularProgressIndicator(color = palette.accent)
             }
         } else if (filtered.isEmpty()) {
-            Box(modifier = Modifier.fillMaxSize().padding(CloudoraSpacing.lg), contentAlignment = Alignment.Center) {
+            Box(modifier = Modifier.fillMaxSize().padding(CloudoraSpacing.lg).padding(bottom = bottomInset), contentAlignment = Alignment.Center) {
                 EmptyState(
                     icon = Icons.Rounded.Search,
                     title = "No matching media",
@@ -206,7 +208,7 @@ fun SearchScreen(
         } else {
             LazyVerticalGrid(
                 columns = GridCells.Fixed(3),
-                contentPadding = PaddingValues(bottom = 112.dp),
+                contentPadding = PaddingValues(bottom = bottomInset),
                 horizontalArrangement = Arrangement.spacedBy(2.dp),
                 verticalArrangement = Arrangement.spacedBy(2.dp),
                 modifier = Modifier.fillMaxSize(),

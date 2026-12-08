@@ -24,6 +24,7 @@ import com.cloudora.client.ui.components.CloudoraCard
 import com.cloudora.client.ui.components.EmptyState
 import com.cloudora.client.ui.components.StatusPill
 import com.cloudora.client.ui.components.StatusTone
+import com.cloudora.client.ui.components.rememberCloudoraBottomBarInset
 import com.cloudora.client.ui.theme.CloudoraSpacing
 import com.cloudora.client.ui.theme.CloudoraTheme
 import com.cloudora.client.ui.theme.ControlShape
@@ -89,11 +90,13 @@ fun LibraryHubScreen(
         LibraryDest(LibraryRoute.Profile, "Account, Theme & Updates", "Server URL, E2EE status, APK updates, sign out", Icons.Rounded.Settings),
     )
 
+    val bottomInset = rememberCloudoraBottomBarInset()
+
     LazyColumn(
         modifier = modifier
             .fillMaxSize()
             .padding(horizontal = CloudoraSpacing.md),
-        contentPadding = PaddingValues(top = CloudoraSpacing.sm, bottom = 112.dp),
+        contentPadding = PaddingValues(top = CloudoraSpacing.sm, bottom = bottomInset),
         verticalArrangement = Arrangement.spacedBy(CloudoraSpacing.sm),
     ) {
         item {

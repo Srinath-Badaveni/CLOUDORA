@@ -570,8 +570,10 @@ fun LocalVaultScreen(
     }
 
     if (vrk == null) {
+        val bottomInset = rememberCloudoraBottomBarInset()
         LazyColumn(
-            modifier = Modifier.fillMaxSize().padding(CloudoraSpacing.md),
+            modifier = Modifier.fillMaxSize().padding(horizontal = CloudoraSpacing.md),
+            contentPadding = PaddingValues(top = CloudoraSpacing.md, bottom = bottomInset),
             verticalArrangement = Arrangement.spacedBy(CloudoraSpacing.sm),
         ) {
             item {
@@ -979,9 +981,16 @@ fun LocalVaultScreen(
         }
     }
 
+    val bottomInset = rememberCloudoraBottomBarInset()
     LazyVerticalGrid(
         columns = if (isGridView) GridCells.Fixed(4) else GridCells.Fixed(1),
-        modifier = Modifier.fillMaxSize().padding(horizontal = if (isGridView) 6.dp else CloudoraSpacing.md, vertical = CloudoraSpacing.sm),
+        modifier = Modifier.fillMaxSize(),
+        contentPadding = PaddingValues(
+            start = if (isGridView) 6.dp else CloudoraSpacing.md,
+            end = if (isGridView) 6.dp else CloudoraSpacing.md,
+            top = CloudoraSpacing.sm,
+            bottom = bottomInset,
+        ),
         verticalArrangement = Arrangement.spacedBy(if (isGridView) 4.dp else CloudoraSpacing.sm),
         horizontalArrangement = Arrangement.spacedBy(if (isGridView) 4.dp else CloudoraSpacing.sm),
     ) {
@@ -1043,10 +1052,10 @@ fun LocalVaultScreen(
                             "audio" to "Audio",
                             "archive" to "Archives",
                         ).forEach { (key, label) ->
-                            FilterChip(
+                            CloudoraChip(
+                                label = label,
                                 selected = selectedCategory == key,
                                 onClick = { selectedCategory = key },
-                                label = { Text(label) },
                             )
                         }
                     }
@@ -1061,13 +1070,14 @@ fun LocalVaultScreen(
                             "7d" to "7 Days",
                             "30d" to "30 Days",
                         ).forEach { (key, label) ->
-                            FilterChip(
+                            CloudoraChip(
+                                label = label,
                                 selected = dateFilter == key,
                                 onClick = { dateFilter = key },
-                                label = { Text(label) },
                             )
                         }
-                        FilterChip(
+                        CloudoraChip(
+                            label = if (dateFilter == "exact" && exactDateStr.isNotBlank()) exactDateStr else "Pick Date",
                             selected = dateFilter == "exact",
                             onClick = {
                                 val cal = Calendar.getInstance()
@@ -1082,9 +1092,9 @@ fun LocalVaultScreen(
                                     cal.get(Calendar.DAY_OF_MONTH),
                                 ).show()
                             },
-                            label = { Text(if (dateFilter == "exact" && exactDateStr.isNotBlank()) exactDateStr else "Pick Date") },
                         )
-                        FilterChip(
+                        CloudoraChip(
+                            label = "Sort: ${sortMode.replaceFirstChar { it.uppercase() }}",
                             selected = false,
                             onClick = {
                                 sortMode = when (sortMode) {
@@ -1093,7 +1103,6 @@ fun LocalVaultScreen(
                                     else -> "newest"
                                 }
                             },
-                            label = { Text("Sort: ${sortMode.replaceFirstChar { it.uppercase() }}") },
                         )
                     }
                 }

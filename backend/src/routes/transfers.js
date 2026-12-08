@@ -36,13 +36,17 @@ import {
 import { recordFlowLog } from '../services/flowLogger.js';
 import { logAudit } from '../utils/audit.js';
 import {
+  buildStageFlightKey,
+  completeStageFlightByRequestId,
   encodeBinaryFrame,
+  failStageFlightByRequestId,
   getActiveDownloadCount,
   getDeviceAgentPubKey,
   getDeviceDirectEndpoints,
   getDevicePresence,
   getOnDemandStageOutcome,
   isDeviceConnected,
+  runSingleFlightStage,
   setOnDemandStageOutcome,
   registerDownloadStream,
   sendBinaryToDevice,
@@ -315,6 +319,19 @@ export async function streamFromAnyCloudCache({ res, userId, deviceId, volumeKey
           await cacheCol.updateOne({ id: doc.id }, { $set: { drive_last_accessed_at: new Date() } }).catch(() => {});
           return true;
         }
+        if (gdResp.status === 404 || gdResp.status === 410) {
+          const hasOtherCloud = Boolean(doc.cloud_cache_key || doc.filebase_object_key || doc.video_cache_key || doc.video_cache_file_id);
+          await cacheCol.updateOne(
+            { id: doc.id },
+            {
+              $unset: { drive_account_id: '', drive_file_id: '', drive_size: '', drive_last_accessed_at: '' },
+              $set: {
+                storage_backend: hasOtherCloud ? 'hybrid' : 'agent',
+                ...(doc.pinned_important ? { pin_pending_stage: true } : {}),
+              },
+            }
+          ).catch(() => {});
+        }
       }
     } catch {
       // Fall through to S3 cache / device
@@ -344,6 +361,25 @@ export async function streamFromAnyCloudCache({ res, userId, deviceId, volumeKey
         )
         .catch(() => {});
       return true;
+    }
+    if (s3Resp.status === 404 || s3Resp.status === 410) {
+      const hasDrive = Boolean(doc.drive_file_id);
+      await cacheCol.updateOne(
+        { id: doc.id },
+        {
+          $unset: {
+            cloud_cache_provider: '',
+            cloud_cache_key: '',
+            cloud_cache_size: '',
+            cloud_cache_last_accessed_at: '',
+            ...(provName === 'filebase' ? { filebase_object_key: '', filebase_size: '', filebase_last_accessed_at: '' } : {}),
+          },
+          $set: {
+            storage_backend: hasDrive ? 'hybrid' : 'agent',
+            ...(doc.pinned_important ? { pin_pending_stage: true } : {}),
+          },
+        }
+      ).catch(() => {});
     }
     return false;
   } catch {
@@ -2243,12 +2279,11 @@ router.post('/on-demand-stage', requireAuth, async (req, res) => {
       offset = 0,
       length = 0,
       purpose = 'cache',
+      forceRestage = false,
+      missingOnCloud = false,
     } = req.body || {};
     if (!deviceId || !fileId) {
       return res.status(400).json({ error: 'deviceId and fileId are required' });
-    }
-    if (!isDeviceConnected(String(deviceId))) {
-      return res.status(503).json({ error: 'Agent phone is offline' });
     }
     const cacheCol = await col('file_metadata_cache');
     const cached =
@@ -2258,97 +2293,283 @@ router.post('/on-demand-stage', requireAuth, async (req, res) => {
 
     const totalSize = Number(cached.size || 0);
     const segmentSize = Number(length || 0);
-    const neededBytes = segmentSize > 0 ? segmentSize : totalSize;
-
-    // Select target across Google Drive OR S3 providers strictly honoring user's settings, priority & dedicated roles
+    const effectiveVol = cached.volume_key || volumeKey;
     const isImportantPull = purpose === 'important' || Boolean(cached.pinned_important);
-    let pick = await selectAgentRetrieveTarget({
-      userId: req.session.userId,
-      encryptedSize: neededBytes,
-      isImportant: isImportantPull,
-      allowStagingFallback: !isImportantPull,
-    });
 
-    // Sliding-Window Fallback for Drive if full file > free + scratch space
-    let isSegmentedWindow = false;
-    let effectiveLength = segmentSize;
-    if (!pick.ok && segmentSize === 0 && totalSize > 16 * 1024 * 1024) {
-      for (const candidateWindow of [64 * 1024 * 1024, 16 * 1024 * 1024]) {
-        if (totalSize <= candidateWindow) continue;
-        const winPick = await pickDriveAccountForWrite(req.session.userId, candidateWindow, {
-          purpose: isImportantPull ? 'scratch' : 'agent_retrieve',
-          allowScratchZone: true,
-          allowStagingFallback: !isImportantPull,
-        });
-        if (winPick.ok) {
-          pick = {
+    if (forceRestage && missingOnCloud) {
+      await cacheCol.updateOne(
+        { id: cached.id },
+        {
+          $unset: {
+            drive_account_id: '',
+            drive_file_id: '',
+            drive_size: '',
+            drive_last_accessed_at: '',
+            cloud_cache_provider: '',
+            cloud_cache_key: '',
+            cloud_cache_size: '',
+            cloud_cache_last_accessed_at: '',
+            filebase_object_key: '',
+            filebase_size: '',
+            filebase_last_accessed_at: '',
+          },
+          $set: {
+            storage_backend: 'agent',
+            ...(cached.pinned_important ? { pin_pending_stage: true } : {}),
+            catalog_bumped_at: new Date(),
+          },
+        }
+      ).catch(() => {});
+    }
+
+    // Fast path: if file is already staged/cached in Cloud and caller did not ask to force-restage,
+    // return a fresh direct download ticket immediately without uploading from Agent again.
+    if (!forceRestage && segmentSize === 0 && Number(offset || 0) === 0) {
+      if (cached.drive_account_id && cached.drive_file_id) {
+        const drivesCol = await col('google_drive_accounts');
+        const acc = await drivesCol.findOne({ id: cached.drive_account_id, user_id: req.session.userId });
+        if (acc && acc.enabled !== false && acc.mode !== 'disabled' && acc.status !== 'reauth_required') {
+          const ticket = await mintDriveDownloadTicket(acc, cached.drive_file_id);
+          const readyReqId = crypto.randomUUID();
+          const accLabel = acc.email || acc.label || acc.id;
+          setOnDemandStageOutcome(readyReqId, {
+            status: 'ready',
+            mode: 'gdrive_direct',
+            provider: 'gdrive',
+            accountLabel: accLabel,
+            role: acc.mode || 'agent_retrieve',
+            downloadUrl: ticket.downloadUrl,
+            accessToken: ticket.accessToken,
+            driveFileId: ticket.driveFileId,
+          });
+          return res.status(200).json({
             ok: true,
-            providerName: 'gdrive',
-            driveAccount: winPick.account,
-            role: winPick.account.mode,
-            accountLabel: winPick.account.email || winPick.account.label || 'Google Drive',
-          };
-          isSegmentedWindow = true;
-          effectiveLength = candidateWindow;
-          break;
+            alreadyReady: true,
+            requestId: readyReqId,
+            mode: 'gdrive_direct',
+            provider: 'gdrive',
+            accountLabel: accLabel,
+            role: acc.mode || 'agent_retrieve',
+            driveAccountId: ticket.accountId,
+            driveFileId: ticket.driveFileId,
+            downloadUrl: ticket.downloadUrl,
+            accessToken: ticket.accessToken,
+            isSegmentedWindow: false,
+            offset: 0,
+            length: 0,
+            totalSize,
+          });
+        }
+      }
+      const cacheS3ProvName = cached.cloud_cache_provider || (cached.filebase_object_key ? 'filebase' : '');
+      const cacheS3Key = cached.cloud_cache_key || cached.filebase_object_key || '';
+      if (cacheS3ProvName && cacheS3Key) {
+        const s3Prov = await getEnabledProviderForUser(req.session.userId, cacheS3ProvName);
+        if (s3Prov) {
+          const s3Ctrls = await getUserProviderControlMap(req.session.userId).catch(() => ({}));
+          const s3Role = s3Ctrls[cacheS3ProvName]?.mode || 'agent_retrieve';
+          const dlUrl = await s3Prov.presignDownload({ objectKey: cacheS3Key, expiresSec: 900 });
+          const readyReqId = crypto.randomUUID();
+          setOnDemandStageOutcome(readyReqId, {
+            status: 'ready',
+            mode: 's3_direct',
+            provider: cacheS3ProvName,
+            accountLabel: cacheS3ProvName,
+            role: s3Role,
+            downloadUrl: dlUrl,
+            accessToken: '',
+          });
+          return res.status(200).json({
+            ok: true,
+            alreadyReady: true,
+            requestId: readyReqId,
+            mode: 's3_direct',
+            provider: cacheS3ProvName,
+            accountLabel: cacheS3ProvName,
+            role: s3Role,
+            objectKey: cacheS3Key,
+            downloadUrl: dlUrl,
+            accessToken: '',
+            isSegmentedWindow: false,
+            offset: 0,
+            length: 0,
+            totalSize,
+          });
         }
       }
     }
 
-    if (!pick.ok) {
-      recordFlowLog({
-        userId: req.session.userId,
-        direction: 'agent_to_cloud',
-        stage: 'on_demand_retrieve',
-        provider: isImportantPull ? 'important_only' : 'agent_retrieve',
-        accountLabel: '',
-        role: isImportantPull ? 'important_only' : 'agent_retrieve',
-        deviceId: String(deviceId),
-        fileId: String(fileId),
-        sizeBytes: neededBytes,
-        status: 'failed',
-        detail: `[INSUFFICIENT_CLOUD_STORAGE] ${pick.reason}`,
-      }).catch(() => {});
-      return res.status(507).json({ error: pick.reason, code: 'INSUFFICIENT_CLOUD_STORAGE' });
+    if (!isDeviceConnected(String(deviceId))) {
+      return res.status(503).json({ error: 'Agent phone is offline', code: 'DEVICE_NOT_CONNECTED' });
     }
 
-    const reqId = crypto.randomUUID();
-    const targetName = isSegmentedWindow
-      ? `${cached.entry_id}_seg_${Number(offset)}.part`
-      : `${cached.entry_id}.clde3`;
-    const sizeToStage = effectiveLength > 0 ? effectiveLength : totalSize;
-
-    setOnDemandStageOutcome(reqId, {
-      status: 'pending',
-      provider: pick.providerName,
-      accountLabel: pick.accountLabel || pick.providerName,
-      role: pick.role || (isImportantPull ? 'important_only' : 'agent_retrieve'),
+    const flightKey = buildStageFlightKey({
+      deviceId: String(deviceId),
+      volumeKey: effectiveVol,
       fileId: cached.entry_id,
-      fileName: cached.entry_id,
+      offset: Number(offset || 0),
+      length: segmentSize,
+      purpose: isImportantPull ? 'important' : 'retrieve',
     });
 
-    if (pick.providerName === 'gdrive' && pick.driveAccount) {
-      const session = await initiateDriveResumableUpload({
-        accountDoc: pick.driveAccount._doc,
-        fileName: targetName,
-        sizeBytes: sizeToStage,
-        origin: String(req.headers.origin || ''),
+    const stageResult = await runSingleFlightStage(flightKey, async ({ registerRequestId }) => {
+      const neededBytes = segmentSize > 0 ? segmentSize : totalSize;
+
+      // Select target across Google Drive OR S3 providers strictly honoring user's settings, priority & dedicated roles
+      let pick = await selectAgentRetrieveTarget({
+        userId: req.session.userId,
+        encryptedSize: neededBytes,
+        isImportant: isImportantPull,
+        allowStagingFallback: !isImportantPull,
       });
 
+      // Sliding-Window Fallback for Drive if full file > free + scratch space
+      let isSegmentedWindow = false;
+      let effectiveLength = segmentSize;
+      if (!pick.ok && segmentSize === 0 && totalSize > 16 * 1024 * 1024) {
+        for (const candidateWindow of [64 * 1024 * 1024, 16 * 1024 * 1024]) {
+          if (totalSize <= candidateWindow) continue;
+          const winPick = await pickDriveAccountForWrite(req.session.userId, candidateWindow, {
+            purpose: isImportantPull ? 'scratch' : 'agent_retrieve',
+            allowScratchZone: true,
+            allowStagingFallback: !isImportantPull,
+          });
+          if (winPick.ok) {
+            pick = {
+              ok: true,
+              providerName: 'gdrive',
+              driveAccount: winPick.account,
+              role: winPick.account.mode,
+              accountLabel: winPick.account.email || winPick.account.label || 'Google Drive',
+            };
+            isSegmentedWindow = true;
+            effectiveLength = candidateWindow;
+            break;
+          }
+        }
+      }
+
+      if (!pick.ok) {
+        recordFlowLog({
+          userId: req.session.userId,
+          direction: 'agent_to_cloud',
+          stage: 'on_demand_retrieve',
+          provider: isImportantPull ? 'important_only' : 'agent_retrieve',
+          accountLabel: '',
+          role: isImportantPull ? 'important_only' : 'agent_retrieve',
+          deviceId: String(deviceId),
+          fileId: String(fileId),
+          sizeBytes: neededBytes,
+          status: 'failed',
+          detail: `[INSUFFICIENT_CLOUD_STORAGE] ${pick.reason}`,
+        }).catch(() => {});
+        throw Object.assign(new Error(pick.reason), { status: 507, code: 'INSUFFICIENT_CLOUD_STORAGE' });
+      }
+
+      const reqId = crypto.randomUUID();
+      const targetName = isSegmentedWindow
+        ? `${cached.entry_id}_seg_${Number(offset)}.part`
+        : `${cached.entry_id}.clde3`;
+      const sizeToStage = effectiveLength > 0 ? effectiveLength : totalSize;
+
+      registerRequestId(reqId, String(deviceId), String(req.session.userId));
+      setOnDemandStageOutcome(reqId, {
+        status: 'pending',
+        provider: pick.providerName,
+        accountLabel: pick.accountLabel || pick.providerName,
+        role: pick.role || (isImportantPull ? 'important_only' : 'agent_retrieve'),
+        fileId: cached.entry_id,
+        fileName: cached.entry_id,
+      });
+
+      if (pick.providerName === 'gdrive' && pick.driveAccount) {
+        const session = await initiateDriveResumableUpload({
+          accountDoc: pick.driveAccount._doc,
+          fileName: targetName,
+          sizeBytes: sizeToStage,
+          origin: String(req.headers.origin || ''),
+        });
+
+        const sent = sendDeviceNotification(String(deviceId), {
+          type: MSG.STAGE_TO_DRIVE_ON_DEMAND,
+          requestId: reqId,
+          uploadKind: 'gdrive',
+          provider: 'gdrive',
+          volumeKey: effectiveVol,
+          fileId: cached.entry_id,
+          relativePath: cached.relative_path || `.cloudora-vault/${cached.entry_id}.clde3`,
+          driveAccountId: session.accountId,
+          sessionUri: session.sessionUri,
+          accessToken: session.accessToken,
+          offset: Number(offset || 0),
+          length: effectiveLength,
+          isSegmentedWindow,
+          forceRestage: Boolean(forceRestage),
+          encryptionVersion: cached.encryption_version || '',
+          wrappedFek: cached.wrapped_fek || '',
+          keyVersion: cached.key_version || 1,
+          vaultId: cached.vault_id || '',
+          vaultKeyVersion: cached.vault_key_version || cached.key_version || 1,
+          keyWrapNonce: cached.key_wrap_nonce || '',
+          userId: String(req.session.userId),
+        });
+        if (!sent) {
+          setOnDemandStageOutcome(reqId, { status: 'error', error: 'Agent disconnected before staging began' });
+          recordFlowLog({
+            userId: req.session.userId,
+            direction: 'agent_to_cloud',
+            stage: 'on_demand_retrieve',
+            provider: 'gdrive',
+            accountLabel: pick.accountLabel || '',
+            role: pick.role || 'agent_retrieve',
+            deviceId: String(deviceId),
+            fileId: String(fileId),
+            status: 'failed',
+            detail: '[DEVICE_NOT_CONNECTED] Failed to reach Agent socket',
+          }).catch(() => {});
+          throw Object.assign(new Error('Agent device is offline or unreachable over WebSocket'), {
+            status: 503,
+            code: 'DEVICE_NOT_CONNECTED',
+          });
+        }
+
+        return {
+          ok: true,
+          requestId: reqId,
+          provider: 'gdrive',
+          accountLabel: pick.accountLabel,
+          role: pick.role,
+          driveAccountId: session.accountId,
+          isSegmentedWindow,
+          offset: Number(offset || 0),
+          length: effectiveLength,
+          totalSize,
+        };
+      }
+
+      // S3 provider (Tigris / DBByte / Filebase / B2)
+      await evictOldestS3CacheObjects(req.session.userId, pick.providerName, sizeToStage);
+      const keyFolder = isImportantPull ? 'important' : pick.role === 'agent_retrieve' ? 'retrieve' : 'cache';
+      const objectKey = `${keyFolder}/${req.session.userId}/${deviceId}/${targetName}`;
+      const putUrl = await pick.provider.presignUpload({
+        objectKey,
+        expiresSec: 900,
+        contentLength: sizeToStage,
+      });
       const sent = sendDeviceNotification(String(deviceId), {
         type: MSG.STAGE_TO_DRIVE_ON_DEMAND,
         requestId: reqId,
-        uploadKind: 'gdrive',
-        provider: 'gdrive',
-        volumeKey: cached.volume_key || volumeKey,
+        uploadKind: 's3',
+        provider: pick.providerName,
+        objectKey,
+        uploadUrl: putUrl,
+        volumeKey: effectiveVol,
         fileId: cached.entry_id,
         relativePath: cached.relative_path || `.cloudora-vault/${cached.entry_id}.clde3`,
-        driveAccountId: session.accountId,
-        sessionUri: session.sessionUri,
-        accessToken: session.accessToken,
         offset: Number(offset || 0),
         length: effectiveLength,
         isSegmentedWindow,
+        forceRestage: Boolean(forceRestage),
         encryptionVersion: cached.encryption_version || '',
         wrappedFek: cached.wrapped_fek || '',
         keyVersion: cached.key_version || 1,
@@ -2358,82 +2579,32 @@ router.post('/on-demand-stage', requireAuth, async (req, res) => {
         userId: String(req.session.userId),
       });
       if (!sent) {
-        setOnDemandStageOutcome(reqId, { status: 'error', error: 'Agent disconnected before staging began' });
-        recordFlowLog({
-          userId: req.session.userId,
-          direction: 'agent_to_cloud',
-          stage: 'on_demand_retrieve',
-          provider: 'gdrive',
-          accountLabel: pick.accountLabel || '',
-          role: pick.role || 'agent_retrieve',
-          deviceId: String(deviceId),
-          fileId: String(fileId),
-          status: 'failed',
-          detail: '[DEVICE_NOT_CONNECTED] Failed to reach Agent socket',
-        }).catch(() => {});
-        return res.status(503).json({ error: 'Agent device is offline or unreachable over WebSocket', code: 'DEVICE_NOT_CONNECTED' });
+        throw Object.assign(new Error('Failed to contact Agent socket'), {
+          status: 503,
+          code: 'DEVICE_NOT_CONNECTED',
+        });
       }
 
-      return res.status(202).json({
+      return {
         ok: true,
         requestId: reqId,
-        provider: 'gdrive',
+        provider: pick.providerName,
         accountLabel: pick.accountLabel,
         role: pick.role,
-        driveAccountId: session.accountId,
+        objectKey,
         isSegmentedWindow,
         offset: Number(offset || 0),
         length: effectiveLength,
         totalSize,
-      });
-    }
+      };
+    });
 
-    // S3 provider (Tigris / DBByte / Filebase / B2)
-    await evictOldestS3CacheObjects(req.session.userId, pick.providerName, sizeToStage);
-    const keyFolder = isImportantPull ? 'important' : pick.role === 'agent_retrieve' ? 'retrieve' : 'cache';
-    const objectKey = `${keyFolder}/${req.session.userId}/${deviceId}/${targetName}`;
-    const putUrl = await pick.provider.presignUpload({
-      objectKey,
-      expiresSec: 900,
-      contentLength: sizeToStage,
-    });
-    const sent = sendDeviceNotification(String(deviceId), {
-      type: MSG.STAGE_TO_DRIVE_ON_DEMAND,
-      requestId: reqId,
-      uploadKind: 's3',
-      provider: pick.providerName,
-      objectKey,
-      uploadUrl: putUrl,
-      volumeKey: cached.volume_key || volumeKey,
-      fileId: cached.entry_id,
-      relativePath: cached.relative_path || `.cloudora-vault/${cached.entry_id}.clde3`,
-      offset: Number(offset || 0),
-      length: effectiveLength,
-      isSegmentedWindow,
-      encryptionVersion: cached.encryption_version || '',
-      wrappedFek: cached.wrapped_fek || '',
-      keyVersion: cached.key_version || 1,
-      vaultId: cached.vault_id || '',
-      vaultKeyVersion: cached.vault_key_version || cached.key_version || 1,
-      keyWrapNonce: cached.key_wrap_nonce || '',
-      userId: String(req.session.userId),
-    });
-    if (!sent) return res.status(503).json({ error: 'Failed to contact Agent socket' });
-
-    return res.status(202).json({
-      ok: true,
-      requestId: reqId,
-      provider: pick.providerName,
-      accountLabel: pick.accountLabel,
-      role: pick.role,
-      objectKey,
-      isSegmentedWindow,
-      offset: Number(offset || 0),
-      length: effectiveLength,
-      totalSize,
-    });
+    return res.status(202).json(stageResult);
   } catch (err) {
-    return res.status(err.status || 500).json({ error: err.message || 'Failed to trigger on-demand cloud push' });
+    return res.status(err.status || 500).json({
+      error: err.message || 'Failed to trigger on-demand cloud push',
+      ...(err.code ? { code: err.code } : {}),
+    });
   }
 });
 
@@ -2538,6 +2709,7 @@ router.post('/on-demand-complete', requireAuthOrAgentDevice, async (req, res) =>
         downloadUrl: dlUrl,
         accessToken: '',
       });
+      completeStageFlightByRequestId(requestId);
       return res.json({ ok: true, mode: 's3_direct', provider: String(provider), downloadUrl: dlUrl, objectKey: String(objectKey) });
     }
 
@@ -2612,6 +2784,7 @@ router.post('/on-demand-complete', requireAuthOrAgentDevice, async (req, res) =>
       downloadUrl: ticket.downloadUrl,
       accessToken: ticket.accessToken,
     });
+    completeStageFlightByRequestId(requestId);
 
     return res.json({ ok: true, mode: 'gdrive_direct', provider: 'gdrive', downloadUrl: ticket.downloadUrl, driveFileId: ticket.driveFileId });
   } catch (err) {

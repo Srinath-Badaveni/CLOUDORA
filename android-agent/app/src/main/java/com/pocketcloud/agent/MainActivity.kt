@@ -26,9 +26,13 @@ import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.WindowInsets
+import androidx.compose.foundation.layout.WindowInsetsSides
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.only
 import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.safeDrawing
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
@@ -61,9 +65,11 @@ import com.pocketcloud.agent.service.BackupWorker
 import com.pocketcloud.agent.storage.SafStorageAdapter
 import com.pocketcloud.agent.transfer.TransferEngine
 import com.pocketcloud.agent.ui.*
+import com.pocketcloud.agent.ui.components.CloudoraBottomNav
 import com.pocketcloud.agent.ui.components.CloudoraBottomSheet
-import com.pocketcloud.agent.ui.components.CloudoraCurvedDock
 import com.pocketcloud.agent.ui.components.DockWheelItem
+import com.pocketcloud.agent.ui.components.SegmentedControl
+import com.pocketcloud.agent.ui.components.SegmentedOption
 import com.pocketcloud.agent.ui.theme.CloudoraTheme
 import com.pocketcloud.agent.ui.theme.ThemePreference
 import com.pocketcloud.agent.update.AppUpdateDialog
@@ -333,20 +339,14 @@ class MainActivity : ComponentActivity() {
                     selectedTab = 0
                 }
 
+                Box(
+                    modifier = Modifier
+                        .fillMaxSize()
+                        .background(palette.bg),
+                ) {
                 Scaffold(
-                    containerColor = palette.bg,
-                    bottomBar = {
-                        CloudoraCurvedDock(
-                            items = listOf(
-                                DockWheelItem(0, "Dash", Icons.Rounded.Home),
-                                DockWheelItem(1, "Storage", Icons.Rounded.Folder),
-                                DockWheelItem(2, "Service", Icons.Rounded.Settings),
-                                DockWheelItem(3, "Clouds", Icons.Rounded.Cloud),
-                            ),
-                            selectedId = selectedTab,
-                            onSelect = { tabId -> selectedTab = tabId },
-                        )
-                    },
+                    containerColor = Color.Transparent,
+                    contentWindowInsets = WindowInsets.safeDrawing.only(WindowInsetsSides.Top + WindowInsetsSides.Horizontal),
                 ) { padding ->
                     AnimatedContent(
                         targetState = selectedTab,
@@ -360,23 +360,17 @@ class MainActivity : ComponentActivity() {
                         tabStateHolder.SaveableStateProvider(tab) {
                             when (tab) {
                             0 -> Column(modifier = Modifier.fillMaxSize()) {
-                                Row(
+                                SegmentedControl(
+                                    selected = dashSubTab,
+                                    options = listOf(
+                                        SegmentedOption(0, "Overview"),
+                                        SegmentedOption(1, "Transfers (${transfers.size})"),
+                                    ),
+                                    onSelect = { dashSubTab = it },
                                     modifier = Modifier
                                         .fillMaxWidth()
-                                        .padding(horizontal = 16.dp, vertical = 8.dp),
-                                    horizontalArrangement = Arrangement.spacedBy(8.dp),
-                                ) {
-                                    FilterChip(
-                                        selected = dashSubTab == 0,
-                                        onClick = { dashSubTab = 0 },
-                                        label = { Text("Overview") },
-                                    )
-                                    FilterChip(
-                                        selected = dashSubTab == 1,
-                                        onClick = { dashSubTab = 1 },
-                                        label = { Text("Transfers (${transfers.size})") },
-                                    )
-                                }
+                                        .padding(horizontal = 16.dp, vertical = 10.dp),
+                                )
                                 if (dashSubTab == 0) {
                                     DashboardScreen(
                                         state = uiState,
@@ -437,23 +431,17 @@ class MainActivity : ComponentActivity() {
                                 )
                             }
                             2 -> Column(modifier = Modifier.fillMaxSize()) {
-                                Row(
+                                SegmentedControl(
+                                    selected = settingsSubTab,
+                                    options = listOf(
+                                        SegmentedOption(0, "Service & App"),
+                                        SegmentedOption(1, "Device Pairing"),
+                                    ),
+                                    onSelect = { settingsSubTab = it },
                                     modifier = Modifier
                                         .fillMaxWidth()
-                                        .padding(horizontal = 16.dp, vertical = 8.dp),
-                                    horizontalArrangement = Arrangement.spacedBy(8.dp),
-                                ) {
-                                    FilterChip(
-                                        selected = settingsSubTab == 0,
-                                        onClick = { settingsSubTab = 0 },
-                                        label = { Text("Service & App") },
-                                    )
-                                    FilterChip(
-                                        selected = settingsSubTab == 1,
-                                        onClick = { settingsSubTab = 1 },
-                                        label = { Text("Device Pairing") },
-                                    )
-                                }
+                                        .padding(horizontal = 16.dp, vertical = 10.dp),
+                                )
                                 if (settingsSubTab == 0) {
                                     ServiceScreen(
                                         state = uiState,
@@ -540,6 +528,18 @@ class MainActivity : ComponentActivity() {
                         }
                     }
                 }
+                }
+                CloudoraBottomNav(
+                    items = listOf(
+                        DockWheelItem(0, "Dash", Icons.Rounded.Home),
+                        DockWheelItem(1, "Storage", Icons.Rounded.Folder),
+                        DockWheelItem(2, "Service", Icons.Rounded.Settings),
+                        DockWheelItem(3, "Clouds", Icons.Rounded.Cloud),
+                    ),
+                    selectedId = selectedTab,
+                    onSelect = { tabId -> selectedTab = tabId },
+                    modifier = Modifier.align(Alignment.BottomCenter),
+                )
                 }
             }
         }

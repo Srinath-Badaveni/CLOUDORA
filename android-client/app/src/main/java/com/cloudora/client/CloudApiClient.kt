@@ -1034,6 +1034,8 @@ object CloudApiClient {
         }
     }
 
+    private val inFlightStageTickets = java.util.concurrent.ConcurrentHashMap<String, java.util.concurrent.CompletableFuture<DirectCloudTicket?>>()
+
     internal fun resolveOrStageDirectDownload(
         base: String,
         cookie: String,
@@ -1043,7 +1045,53 @@ object CloudApiClient {
         shouldCancel: () -> Boolean = { false },
         maxWaitAttempts: Int = 60,
         skipCloudCache: Boolean = false,
+        forceRestage: Boolean = false,
         onDiagnostic: ((String) -> Unit)? = null,
+    ): DirectCloudTicket? {
+        val flightKey = "$deviceId:$volumeKey:$entryId:$forceRestage"
+        val existing = inFlightStageTickets[flightKey]
+        if (existing != null && !shouldCancel()) {
+            return runCatching { existing.get() }.getOrNull()
+        }
+        val myFuture = java.util.concurrent.CompletableFuture<DirectCloudTicket?>()
+        val raced = inFlightStageTickets.putIfAbsent(flightKey, myFuture)
+        if (raced != null && !shouldCancel()) {
+            return runCatching { raced.get() }.getOrNull()
+        }
+        try {
+            val resolved = resolveOrStageDirectDownloadInternal(
+                base = base,
+                cookie = cookie,
+                deviceId = deviceId,
+                volumeKey = volumeKey,
+                entryId = entryId,
+                shouldCancel = shouldCancel,
+                maxWaitAttempts = maxWaitAttempts,
+                skipCloudCache = skipCloudCache,
+                forceRestage = forceRestage,
+                onDiagnostic = onDiagnostic,
+            )
+            myFuture.complete(resolved)
+            return resolved
+        } catch (t: Throwable) {
+            myFuture.completeExceptionally(t)
+            throw t
+        } finally {
+            inFlightStageTickets.remove(flightKey, myFuture)
+        }
+    }
+
+    private fun resolveOrStageDirectDownloadInternal(
+        base: String,
+        cookie: String,
+        deviceId: String,
+        volumeKey: String,
+        entryId: String,
+        shouldCancel: () -> Boolean,
+        maxWaitAttempts: Int,
+        skipCloudCache: Boolean,
+        forceRestage: Boolean,
+        onDiagnostic: ((String) -> Unit)?,
     ): DirectCloudTicket? {
         val plan = postResolveSource(base, cookie, deviceId, volumeKey, entryId, skipCloudCache = skipCloudCache) ?: run {
             onDiagnostic?.invoke("Source resolve failed or unreachable")
@@ -1073,6 +1121,10 @@ object CloudApiClient {
                         put("volumeKey", volumeKey)
                         put("fileId", entryId)
                         put("purpose", "agent_retrieve")
+                        if (forceRestage) {
+                            put("forceRestage", true)
+                            put("missingOnCloud", true)
+                        }
                     }.toString().toRequestBody("application/json".toMediaType())
                 )
                 .build()
@@ -1088,6 +1140,14 @@ object CloudApiClient {
                 onDiagnostic?.invoke("Cloud stage request failed: ${it.message ?: "network error"}")
                 null
             } ?: return null
+            if (initJson.optBoolean("alreadyReady", false)) {
+                val iUrl = initJson.optString("downloadUrl", "")
+                val iTok = initJson.optString("accessToken", "")
+                val iMode = initJson.optString("mode", "gdrive_direct")
+                if (iUrl.isNotBlank() && (iMode == "s3_direct" || iTok.isNotBlank())) {
+                    return DirectCloudTicket(plan, iMode, iUrl, iTok)
+                }
+            }
             if (initJson.optBoolean("isSegmentedWindow", false)) {
                 onDiagnostic?.invoke("File exceeds full cloud slot (segmented window)")
                 return null
@@ -1122,16 +1182,17 @@ object CloudApiClient {
                             return DirectCloudTicket(freshPlan, sMode, sUrl, sTok)
                         }
                     }
-                }
-                val pollJson = runCatching {
-                    postResolveSource(base, cookie, deviceId, volumeKey, entryId)
-                }.getOrNull()
-                val pollMode = pollJson?.optString("mode", "").orEmpty()
-                if (pollMode == "gdrive_direct" || pollMode == "s3_direct") {
-                    val dUrl = pollJson?.optString("downloadUrl", "").orEmpty()
-                    val dTok = pollJson?.optString("accessToken", "").orEmpty()
-                    if (dUrl.isNotBlank() && (pollMode == "s3_direct" || dTok.isNotBlank())) {
-                        return DirectCloudTicket(pollJson!!, pollMode, dUrl, dTok)
+                } else {
+                    val pollJson = runCatching {
+                        postResolveSource(base, cookie, deviceId, volumeKey, entryId)
+                    }.getOrNull()
+                    val pollMode = pollJson?.optString("mode", "").orEmpty()
+                    if (pollMode == "gdrive_direct" || pollMode == "s3_direct") {
+                        val dUrl = pollJson?.optString("downloadUrl", "").orEmpty()
+                        val dTok = pollJson?.optString("accessToken", "").orEmpty()
+                        if (dUrl.isNotBlank() && (pollMode == "s3_direct" || dTok.isNotBlank())) {
+                            return DirectCloudTicket(pollJson!!, pollMode, dUrl, dTok)
+                        }
                     }
                 }
             }
@@ -1170,6 +1231,34 @@ object CloudApiClient {
         val base = serverUrl.trim().trimEnd('/')
         var cloudDiagnostic: String? = null
         if (encryptionVersion != "legacy" && entryId.isNotBlank()) {
+            val fetchPreviewFromTicket: (DirectCloudTicket) -> ByteArray = { t ->
+                val dReq = Request.Builder()
+                    .url(t.downloadUrl)
+                    .apply { if (t.accessToken.isNotBlank()) header("Authorization", "Bearer ${t.accessToken}") }
+                    .get()
+                    .build()
+                val rawBytes = streamHttp.newCall(dReq).execute().use { resp ->
+                    if (!resp.isSuccessful) {
+                        val errRaw = runCatching { resp.body?.string() }.getOrNull().orEmpty()
+                        throw IllegalStateException(formatHttpDiagnostic("Cloud Preview Failed (${t.mode})", resp.code, errRaw))
+                    }
+                    resp.body?.bytes() ?: ByteArray(0)
+                }
+                val encVer = t.plan.optString("encryptionVersion", encryptionVersion)
+                val kVer = t.plan.optInt("keyVersion", 1)
+                decryptFetchedE2eeBytes(
+                    rawBytes = rawBytes,
+                    e2eeVer = encVer,
+                    fId = entryId,
+                    wFek = t.plan.optString("wrappedFek", ""),
+                    sHdr = t.plan.optString("streamHeader", ""),
+                    kVer = kVer,
+                    vId = t.plan.optString("vaultId", ""),
+                    wrapNonce = t.plan.optString("keyWrapNonce", ""),
+                    vkVer = t.plan.optInt("vaultKeyVersion", kVer),
+                    frameSize = t.plan.optInt("frameSize", 0),
+                )
+            }
             val resolvedRes = runCatching {
                 val ticket = resolveOrStageDirectDownload(
                     base = base,
@@ -1177,35 +1266,29 @@ object CloudApiClient {
                     deviceId = deviceId,
                     volumeKey = volumeKey,
                     entryId = entryId,
-                    maxWaitAttempts = 25,
+                    maxWaitAttempts = 60,
                     onDiagnostic = { diag -> cloudDiagnostic = diag },
                 ) ?: return@runCatching null
-                val dReq = Request.Builder()
-                    .url(ticket.downloadUrl)
-                    .apply { if (ticket.accessToken.isNotBlank()) header("Authorization", "Bearer ${ticket.accessToken}") }
-                    .get()
-                    .build()
-                val rawBytes = streamHttp.newCall(dReq).execute().use { resp ->
-                    if (!resp.isSuccessful) {
-                        val errRaw = runCatching { resp.body?.string() }.getOrNull().orEmpty()
-                        throw IllegalStateException(formatHttpDiagnostic("Cloud Preview Failed (${ticket.mode})", resp.code, errRaw))
+                runCatching { fetchPreviewFromTicket(ticket) }.getOrElse { firstErr ->
+                    val errMsg = firstErr.message ?: ""
+                    val missingOnCloud = errMsg.contains("(404)") || errMsg.contains("(410)")
+                    if (missingOnCloud) {
+                        val restageTicket = resolveOrStageDirectDownload(
+                            base = base,
+                            cookie = cookie,
+                            deviceId = deviceId,
+                            volumeKey = volumeKey,
+                            entryId = entryId,
+                            maxWaitAttempts = 60,
+                            skipCloudCache = true,
+                            forceRestage = true,
+                            onDiagnostic = { diag -> cloudDiagnostic = diag },
+                        ) ?: throw firstErr
+                        fetchPreviewFromTicket(restageTicket)
+                    } else {
+                        throw firstErr
                     }
-                    resp.body?.bytes() ?: ByteArray(0)
                 }
-                val encVer = ticket.plan.optString("encryptionVersion", encryptionVersion)
-                val kVer = ticket.plan.optInt("keyVersion", 1)
-                decryptFetchedE2eeBytes(
-                    rawBytes = rawBytes,
-                    e2eeVer = encVer,
-                    fId = entryId,
-                    wFek = ticket.plan.optString("wrappedFek", ""),
-                    sHdr = ticket.plan.optString("streamHeader", ""),
-                    kVer = kVer,
-                    vId = ticket.plan.optString("vaultId", ""),
-                    wrapNonce = ticket.plan.optString("keyWrapNonce", ""),
-                    vkVer = ticket.plan.optInt("vaultKeyVersion", kVer),
-                    frameSize = ticket.plan.optInt("frameSize", 0),
-                )
             }
             resolvedRes.onSuccess { bytes ->
                 if (bytes != null) return Result.success(bytes)
@@ -1352,9 +1435,18 @@ object CloudApiClient {
                         }
                     }
                 }
-                runCatching { fetchAndDecryptFromTicket(ticket) }.getOrElse {
-                    val freshTicket = resolveOrStageDirectDownload(base, cookie, deviceId, volumeKey, entryId, skipCloudCache = true)
-                        ?: throw it
+                runCatching { fetchAndDecryptFromTicket(ticket) }.getOrElse { err ->
+                    val msg = err.message ?: ""
+                    val missingOnCloud = msg.contains("(404)") || msg.contains("(410)") || msg.contains("Truncated")
+                    val freshTicket = resolveOrStageDirectDownload(
+                        base = base,
+                        cookie = cookie,
+                        deviceId = deviceId,
+                        volumeKey = volumeKey,
+                        entryId = entryId,
+                        skipCloudCache = missingOnCloud,
+                        forceRestage = missingOnCloud,
+                    ) ?: throw err
                     fetchAndDecryptFromTicket(freshTicket)
                 }
             }
@@ -1809,16 +1901,14 @@ object CloudApiClient {
             return UploadOutcome(resumedFromBytes = 0L, sha256 = fileSha256)
         }
 
-        // Option 2: Zero-Render Online Uploads OR any enabled Cloud LRU role -> upload to Cloud first
+        // Option 2: Zero-Render Online Uploads -> upload to Cloud first only when explicitly enabled
         val useCloudStage = runCatching {
             val uReq = Request.Builder().url("$base/api/delivery/usage").header("Cookie", cookie).get().build()
             http.newCall(uReq).execute().use { resp ->
                 if (!resp.isSuccessful) true
                 else {
                     val rt = JSONObject(resp.body?.string() ?: "{}").optJSONObject("routing")
-                    val zeroRender = rt?.optBoolean("zeroRenderOnlineUploads", true) ?: true
-                    val hasLru = rt?.optBoolean("hasLruCacheProvider", false) ?: false
-                    zeroRender || hasLru
+                    rt?.optBoolean("zeroRenderOnlineUploads", true) ?: true
                 }
             }
         }.getOrDefault(true)

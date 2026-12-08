@@ -63,6 +63,7 @@ class PocketCloudClient(
     private val socketLock = Any()
     private val lastHeartbeatAckMs = java.util.concurrent.atomic.AtomicLong(0L)
     private val activeDeliveryJobs = java.util.concurrent.ConcurrentHashMap.newKeySet<String>()
+    private val activeStageRequests = java.util.concurrent.ConcurrentHashMap.newKeySet<String>()
     private val agentBoxKeyPair = com.pocketcloud.agent.security.LocalVaultCrypto.generateBoxKeyPair()
     private var heartbeatJob: Job? = null
     private var reconnectJob: Job? = null
@@ -553,40 +554,48 @@ class PocketCloudClient(
             }
 
             Protocol.STAGE_TO_DRIVE_ON_DEMAND -> {
+                val reqId = msg.optString("requestId", requestId)
+                if (reqId.isNotBlank() && !activeStageRequests.add(reqId)) {
+                    return
+                }
                 scope.launch(Dispatchers.IO) {
-                    val reqId = msg.optString("requestId", requestId)
-                    val reply = runCatching {
-                        transferEngine.stageCipherFileToDriveOnDemand(
-                            creds = creds,
-                            httpClient = transferHttpClient,
-                            volumeKey = msg.optString("volumeKey", "internal"),
-                            fileId = msg.getString("fileId"),
-                            relPath = msg.optString("relativePath", ""),
-                            requestId = reqId,
-                            driveAccountId = msg.optString("driveAccountId", ""),
-                            sessionUri = msg.optString("sessionUri", ""),
-                            offset = msg.optLong("offset", 0L),
-                            windowLength = msg.optLong("length", 0L),
-                            isSegmentedWindow = msg.optBoolean("isSegmentedWindow", false),
-                            uploadKind = msg.optString("uploadKind", "gdrive"),
-                            provider = msg.optString("provider", "gdrive"),
-                            uploadUrl = msg.optString("uploadUrl", ""),
-                            objectKey = msg.optString("objectKey", ""),
-                            wrappedFekHint = msg.optString("wrappedFek", ""),
-                            keyVersionHint = msg.optInt("keyVersion", 1),
-                            encryptionVersionHint = msg.optString("encryptionVersion", ""),
-                            vaultIdHint = msg.optString("vaultId", ""),
-                            vaultKeyVersionHint = msg.optInt("vaultKeyVersion", msg.optInt("keyVersion", 1)),
-                            keyWrapNonceHint = msg.optString("keyWrapNonce", ""),
-                            userIdHint = msg.optString("userId", ""),
-                        )
-                        JSONObject().apply {
-                            put("protocolVersion", Protocol.VERSION)
-                            put("type", Protocol.STAGE_TO_DRIVE_RESULT)
-                            put("requestId", reqId)
-                            put("status", "ok")
-                        }
-                    }.getOrElse { errorReply(Protocol.STAGE_TO_DRIVE_RESULT, reqId, it) }
+                    val reply = try {
+                        runCatching {
+                            transferEngine.stageCipherFileToDriveOnDemand(
+                                creds = creds,
+                                httpClient = transferHttpClient,
+                                volumeKey = msg.optString("volumeKey", "internal"),
+                                fileId = msg.getString("fileId"),
+                                relPath = msg.optString("relativePath", ""),
+                                requestId = reqId,
+                                driveAccountId = msg.optString("driveAccountId", ""),
+                                sessionUri = msg.optString("sessionUri", ""),
+                                offset = msg.optLong("offset", 0L),
+                                windowLength = msg.optLong("length", 0L),
+                                isSegmentedWindow = msg.optBoolean("isSegmentedWindow", false),
+                                uploadKind = msg.optString("uploadKind", "gdrive"),
+                                provider = msg.optString("provider", "gdrive"),
+                                uploadUrl = msg.optString("uploadUrl", ""),
+                                objectKey = msg.optString("objectKey", ""),
+                                forceRestage = msg.optBoolean("forceRestage", false),
+                                wrappedFekHint = msg.optString("wrappedFek", ""),
+                                keyVersionHint = msg.optInt("keyVersion", 1),
+                                encryptionVersionHint = msg.optString("encryptionVersion", ""),
+                                vaultIdHint = msg.optString("vaultId", ""),
+                                vaultKeyVersionHint = msg.optInt("vaultKeyVersion", msg.optInt("keyVersion", 1)),
+                                keyWrapNonceHint = msg.optString("keyWrapNonce", ""),
+                                userIdHint = msg.optString("userId", ""),
+                            )
+                            JSONObject().apply {
+                                put("protocolVersion", Protocol.VERSION)
+                                put("type", Protocol.STAGE_TO_DRIVE_RESULT)
+                                put("requestId", reqId)
+                                put("status", "ok")
+                            }
+                        }.getOrElse { errorReply(Protocol.STAGE_TO_DRIVE_RESULT, reqId, it) }
+                    } finally {
+                        if (reqId.isNotBlank()) activeStageRequests.remove(reqId)
+                    }
                     ws.send(reply.toString())
                 }
             }

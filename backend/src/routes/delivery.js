@@ -15,6 +15,7 @@ import {
   getProviderInstanceForUser,
   getStagingUsageSummary,
   getUserProviderControlMap,
+  getZeroRenderOnlineUploads,
   selectStagingProvider,
   setPrimaryStagingProvider,
   setZeroRenderOnlineUploads,
@@ -280,6 +281,13 @@ router.post('/jobs', requireAuth, async (req, res) => {
     }
 
     const destOnline = isDeviceConnected(String(destDeviceId));
+    if (onlineDirectProbe && destOnline && !(await getZeroRenderOnlineUploads())) {
+      return res.status(200).json({
+        waiting: true,
+        fallbackToRelay: true,
+        reason: 'Online uploads restricted to direct Agent relay (Zero-Render Cloud disabled)',
+      });
+    }
     const selection = await selectStagingProvider({
       userId: req.session.userId,
       encryptedSize: Number(encryptedSize),
@@ -1311,6 +1319,13 @@ router.post('/jobs/initiate-batch', requireAuth, async (req, res) => {
     }
     await assertUserOwnsDevice(req.session.userId, destDeviceId);
     const destOnline = isDeviceConnected(String(destDeviceId));
+    if (onlineDirectProbe && destOnline && !(await getZeroRenderOnlineUploads())) {
+      return res.status(200).json({
+        waiting: true,
+        fallbackToRelay: true,
+        reason: 'Online uploads restricted to direct Agent relay (Zero-Render Cloud disabled)',
+      });
+    }
     const selection = await selectStagingProvider({
       userId: req.session.userId,
       encryptedSize: Number(totalEncryptedSize || 0),

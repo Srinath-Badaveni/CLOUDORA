@@ -842,13 +842,11 @@ export const FilesPage: React.FC<Props> = ({
         return;
       }
 
-      // Option 2: Zero-Render Online Uploads OR any enabled Cloud LRU role -> upload into Cloud first
+      // Option 2: Zero-Render Online Uploads -> upload into Cloud first only when explicitly enabled
       const routingUsage = await apiFetch<{
         routing?: { zeroRenderOnlineUploads?: boolean; hasLruCacheProvider?: boolean };
       }>('/api/delivery/usage').catch(() => null);
-      const useCloudUpload =
-        routingUsage?.routing?.zeroRenderOnlineUploads !== false ||
-        Boolean(routingUsage?.routing?.hasLruCacheProvider);
+      const useCloudUpload = routingUsage?.routing?.zeroRenderOnlineUploads !== false;
       if (useCloudUpload) {
         const directOk = await stageViaCloud(true).catch(() => false);
         if (directOk) return;
@@ -1441,17 +1439,36 @@ export const FilesPage: React.FC<Props> = ({
       }).catch(() => null);
 
       let directCloudCipher: Uint8Array | null = null;
+      let vidCloudMissing = false;
       if (cloudPlan?.mode === 'gdrive_direct' && cloudPlan.downloadUrl && cloudPlan.accessToken) {
-        directCloudCipher = await downloadFromDriveDirect(cloudPlan.downloadUrl, cloudPlan.accessToken).catch(() => null);
+        directCloudCipher = await downloadFromDriveDirect(cloudPlan.downloadUrl, cloudPlan.accessToken).catch((err: any) => {
+          const msg = String(err?.message || '');
+          vidCloudMissing = msg.includes('(404)') || msg.includes('(410)');
+          return null;
+        });
       } else if (cloudPlan?.mode === 's3_direct' && cloudPlan.downloadUrl) {
         const s3Resp = await fetch(cloudPlan.downloadUrl).catch(() => null);
         if (s3Resp && s3Resp.ok) {
           directCloudCipher = new Uint8Array(await s3Resp.arrayBuffer());
+        } else if (s3Resp && (s3Resp.status === 404 || s3Resp.status === 410)) {
+          vidCloudMissing = true;
         }
       } else if (cloudPlan?.mode === 'agent_online' && cloudPlan.canStageToDrive) {
         const ready = await triggerOnDemandDrivePull(deviceId, volumeKey, entry.entryId).catch(() => null);
         if (ready) {
           directCloudCipher = await downloadFromDriveDirect(ready.downloadUrl, ready.accessToken).catch(() => null);
+        }
+      }
+      if (!directCloudCipher && vidCloudMissing) {
+        const restagePlan = await apiFetch<typeof cloudPlan>('/api/transfers/resolve-source', {
+          method: 'POST',
+          body: JSON.stringify({ deviceId, volumeKey, fileId: entry.entryId, skipCloudCache: true }),
+        }).catch(() => null);
+        if (restagePlan?.mode === 'agent_online' && restagePlan.canStageToDrive) {
+          const ready = await triggerOnDemandDrivePull(deviceId, volumeKey, entry.entryId, 0, 0, true).catch(() => null);
+          if (ready) {
+            directCloudCipher = await downloadFromDriveDirect(ready.downloadUrl, ready.accessToken).catch(() => null);
+          }
         }
       }
       if (directCloudCipher) {
@@ -1704,11 +1721,20 @@ export const FilesPage: React.FC<Props> = ({
           body: JSON.stringify({ deviceId, volumeKey, fileId: entry.entryId }),
         }).catch(() => null);
 
+        let dlCloudMissing = false;
         if (plan?.mode === 'gdrive_direct' && plan.downloadUrl && plan.accessToken) {
-          cipherBytes = await downloadFromDriveDirect(plan.downloadUrl, plan.accessToken);
+          cipherBytes = await downloadFromDriveDirect(plan.downloadUrl, plan.accessToken).catch((err: any) => {
+            const msg = String(err?.message || '');
+            dlCloudMissing = msg.includes('(404)') || msg.includes('(410)');
+            return null;
+          });
         } else if (plan?.mode === 's3_direct' && plan.downloadUrl) {
-          const s3Resp = await fetch(plan.downloadUrl);
-          if (s3Resp.ok) cipherBytes = new Uint8Array(await s3Resp.arrayBuffer());
+          const s3Resp = await fetch(plan.downloadUrl).catch(() => null);
+          if (s3Resp?.ok) {
+            cipherBytes = new Uint8Array(await s3Resp.arrayBuffer());
+          } else if (s3Resp && (s3Resp.status === 404 || s3Resp.status === 410)) {
+            dlCloudMissing = true;
+          }
         } else if (plan?.mode === 'agent_online' && plan.canStageToDrive) {
           try {
             showToast(`Pulling ${entry.name} via Google Drive (0 Render bandwidth)...`, 'info');
@@ -1716,6 +1742,22 @@ export const FilesPage: React.FC<Props> = ({
             cipherBytes = await downloadFromDriveDirect(ready.downloadUrl, ready.accessToken);
           } catch {
             // Fallback seamlessly to standard online stream if on-demand Drive staging fails
+          }
+        }
+
+        if (!cipherBytes && dlCloudMissing) {
+          const restagePlan = await apiFetch<typeof plan>('/api/transfers/resolve-source', {
+            method: 'POST',
+            body: JSON.stringify({ deviceId, volumeKey, fileId: entry.entryId, skipCloudCache: true }),
+          }).catch(() => null);
+          if (restagePlan?.mode === 'agent_online' && restagePlan.canStageToDrive) {
+            try {
+              showToast(`Cloud copy deleted — re-uploading ${entry.name} from Agent...`, 'info');
+              const ready = await triggerOnDemandDrivePull(deviceId, volumeKey, entry.entryId, 0, 0, true);
+              cipherBytes = await downloadFromDriveDirect(ready.downloadUrl, ready.accessToken);
+            } catch {
+              // Fall through to standard relay
+            }
           }
         }
 
@@ -2108,9 +2150,6 @@ export const FilesPage: React.FC<Props> = ({
         okCount += 1;
         lastStatus = res.status || '';
         lastProvider = res.provider || lastProvider;
-        if (wantPin && res.needsAgentSync && isOnline) {
-          triggerOnDemandDrivePull(deviceId, f.volumeKey || volumeKey, f.entryId!).catch(() => {});
-        }
       }
       showToast(
         wantPin
@@ -3206,9 +3245,6 @@ export const FilesPage: React.FC<Props> = ({
                               body: JSON.stringify({ deviceId, volumeKey, pinnedImportant: nextPin }),
                             }
                           );
-                          if (nextPin && pinRes.needsAgentSync && isOnline) {
-                            triggerOnDemandDrivePull(deviceId, volumeKey, e.entryId!).catch(() => {});
-                          }
                           showToast(
                             nextPin
                               ? pinRes.status === 'syncing_to_cloud'

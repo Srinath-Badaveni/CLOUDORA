@@ -227,6 +227,8 @@ class E2eeVideoStreamProxy(
                             true
                         } else if (!stopped.get() && writtenBytes.get() == 0L) {
                             runCatching { file.delete() }
+                            val firstMsg = firstAttempt.exceptionOrNull()?.message ?: ""
+                            val missingOnCloud = firstMsg.contains("(404)") || firstMsg.contains("(410)") || firstMsg.contains("Truncated")
                             val retryTicket = runCatching {
                                 CloudApiClient.resolveOrStageDirectDownload(
                                     base = base,
@@ -236,7 +238,8 @@ class E2eeVideoStreamProxy(
                                     entryId = entryId,
                                     shouldCancel = { stopped.get() },
                                     maxWaitAttempts = 60,
-                                    skipCloudCache = true,
+                                    skipCloudCache = missingOnCloud,
+                                    forceRestage = missingOnCloud,
                                 )
                             }.getOrNull()
                             retryTicket != null && runCatching { streamFromCloudTicket(retryTicket) }.isSuccess

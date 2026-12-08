@@ -21,6 +21,101 @@ const activeAgents = new Map();
 const pendingRpcs = new Map();
 const activeDownloads = new Map();
 const onDemandStageOutcomes = new Map();
+const STAGE_FLIGHT_TTL_MS = 180000;
+const activeStageFlights = new Map();
+const requestIdToFlightKey = new Map();
+
+export function buildStageFlightKey({
+  deviceId,
+  volumeKey = 'internal',
+  fileId,
+  offset = 0,
+  length = 0,
+  purpose = 'retrieve',
+}) {
+  const bucket = purpose === 'important' ? 'important' : 'retrieve';
+  return `${String(deviceId)}:${String(volumeKey || 'internal')}:${String(fileId)}:${Number(offset || 0)}:${Number(length || 0)}:${bucket}`;
+}
+
+export function clearStageFlight(flightKey) {
+  const entry = activeStageFlights.get(flightKey);
+  if (!entry) return;
+  activeStageFlights.delete(flightKey);
+  if (entry.requestId) {
+    requestIdToFlightKey.delete(String(entry.requestId));
+  }
+}
+
+export function completeStageFlightByRequestId(requestId) {
+  if (!requestId) return;
+  const fk = requestIdToFlightKey.get(String(requestId));
+  if (fk) clearStageFlight(fk);
+}
+
+export function failStageFlightByRequestId(requestId) {
+  completeStageFlightByRequestId(requestId);
+}
+
+export function isStageFlightActive(flightKey) {
+  const existing = activeStageFlights.get(flightKey);
+  if (!existing) return false;
+  if (Date.now() - existing.createdAt >= STAGE_FLIGHT_TTL_MS) {
+    clearStageFlight(flightKey);
+    return false;
+  }
+  return true;
+}
+
+export async function runSingleFlightStage(flightKey, initFn) {
+  const now = Date.now();
+  const existing = activeStageFlights.get(flightKey);
+  if (existing && now - existing.createdAt < STAGE_FLIGHT_TTL_MS) {
+    const firstResult = await existing.promise;
+    return firstResult && typeof firstResult === 'object'
+      ? { ...firstResult, deduplicated: true }
+      : { ok: true, deduplicated: true };
+  }
+  if (existing) {
+    clearStageFlight(flightKey);
+  }
+
+  let flightEntry;
+  const promise = (async () => {
+    try {
+      return await initFn({
+        registerRequestId: (reqId, deviceId, userId = '') => {
+          if (!reqId) return;
+          const rid = String(reqId);
+          flightEntry.requestId = rid;
+          if (deviceId) flightEntry.deviceId = String(deviceId);
+          if (userId) flightEntry.userId = String(userId);
+          requestIdToFlightKey.set(rid, flightKey);
+        },
+        release: () => {
+          if (activeStageFlights.get(flightKey) === flightEntry) {
+            clearStageFlight(flightKey);
+          }
+        },
+      });
+    } catch (err) {
+      if (activeStageFlights.get(flightKey) === flightEntry) {
+        clearStageFlight(flightKey);
+      }
+      throw err;
+    }
+  })();
+
+  flightEntry = {
+    key: flightKey,
+    createdAt: now,
+    requestId: null,
+    deviceId: '',
+    userId: '',
+    promise,
+  };
+  activeStageFlights.set(flightKey, flightEntry);
+  return promise;
+}
 
 export function setOnDemandStageOutcome(requestId, outcome) {
   if (!requestId) return;
@@ -570,6 +665,15 @@ export function createAgentWss() {
                 if (!tgt.ok) continue;
                 const eid = String(qDoc.entry_id || qDoc.id);
                 const vol = String(qDoc.volume_key || 'internal');
+                const flightKey = buildStageFlightKey({
+                  deviceId,
+                  volumeKey: vol,
+                  fileId: eid,
+                  offset: 0,
+                  length: 0,
+                  purpose: purpose === 'important' ? 'important' : 'retrieve',
+                });
+                if (isStageFlightActive(flightKey)) continue;
                 const reqId = crypto.randomUUID();
                 const flowStage = purpose === 'important' ? 'pin_important' : 'save_to_cloud';
                 const encHints = {
@@ -584,86 +688,102 @@ export function createAgentWss() {
 
                 if (tgt.providerName === 'gdrive' && tgt.driveAccount) {
                   try {
-                    const accLabel = tgt.driveAccount.email || tgt.driveAccount.label || tgt.driveAccount.id;
-                    const sess = await initiateDriveResumableUpload({
-                      accountDoc: tgt.driveAccount._doc,
-                      fileName: `${eid}.clde3`,
-                      sizeBytes: Number(qDoc.size || 0),
+                    await runSingleFlightStage(flightKey, async ({ registerRequestId, release }) => {
+                      try {
+                        const accLabel = tgt.driveAccount.email || tgt.driveAccount.label || tgt.driveAccount.id;
+                        const sess = await initiateDriveResumableUpload({
+                          accountDoc: tgt.driveAccount._doc,
+                          fileName: `${eid}.clde3`,
+                          sizeBytes: Number(qDoc.size || 0),
+                        });
+                        registerRequestId(reqId, deviceId, device.user_id);
+                        setOnDemandStageOutcome(reqId, {
+                          status: 'pending',
+                          stage: flowStage,
+                          provider: 'gdrive',
+                          accountLabel: accLabel,
+                          role: tgt.driveAccount.mode || (purpose === 'important' ? 'important_only' : 'lru_cache'),
+                          fileId: eid,
+                          fileName: eid,
+                        });
+                        const rpcRes = await sendDeviceRpc(
+                          deviceId,
+                          {
+                            type: MSG.STAGE_TO_DRIVE_ON_DEMAND,
+                            requestId: reqId,
+                            uploadKind: 'gdrive',
+                            provider: 'gdrive',
+                            volumeKey: vol,
+                            fileId: eid,
+                            relativePath: qDoc.relative_path || `.cloudora-vault/${eid}.clde3`,
+                            driveAccountId: sess.accountId,
+                            sessionUri: sess.sessionUri,
+                            accessToken: sess.accessToken,
+                            offset: 0,
+                            length: 0,
+                            isSegmentedWindow: false,
+                            ...encHints,
+                          },
+                          120000
+                        );
+                        if (rpcRes?.status === 'error') {
+                          throw new Error(rpcRes.error || 'Google Drive upload failed on Agent');
+                        }
+                        return { ok: true, requestId: reqId };
+                      } finally {
+                        release();
+                      }
                     });
-                    setOnDemandStageOutcome(reqId, {
-                      status: 'pending',
-                      stage: flowStage,
-                      provider: 'gdrive',
-                      accountLabel: accLabel,
-                      role: tgt.driveAccount.mode || (purpose === 'important' ? 'important_only' : 'lru_cache'),
-                      fileId: eid,
-                      fileName: eid,
-                    });
-                    const rpcRes = await sendDeviceRpc(
-                      deviceId,
-                      {
-                        type: MSG.STAGE_TO_DRIVE_ON_DEMAND,
-                        requestId: reqId,
-                        uploadKind: 'gdrive',
-                        provider: 'gdrive',
-                        volumeKey: vol,
-                        fileId: eid,
-                        relativePath: qDoc.relative_path || `.cloudora-vault/${eid}.clde3`,
-                        driveAccountId: sess.accountId,
-                        sessionUri: sess.sessionUri,
-                        accessToken: sess.accessToken,
-                        offset: 0,
-                        length: 0,
-                        isSegmentedWindow: false,
-                        ...encHints,
-                      },
-                      120000
-                    );
-                    if (rpcRes?.status === 'error') {
-                      throw new Error(rpcRes.error || 'Google Drive upload failed on Agent');
-                    }
                   } catch { /* keep flags for retry on next reconnect */ }
                 } else if (tgt.provider) {
                   try {
-                    await evictOldestS3CacheObjects(device.user_id, tgt.providerName, Number(qDoc.size || 0));
-                    const keyPrefix = purpose === 'important' ? 'important' : 'cache';
-                    const objectKey = `${keyPrefix}/${device.user_id}/${deviceId}/${eid.replace(/[^A-Za-z0-9_-]/g, '')}.clde`;
-                    const uploadUrl = await tgt.provider.presignUpload({
-                      objectKey,
-                      expiresSec: 900,
-                      contentLength: Number(qDoc.size || 0),
+                    await runSingleFlightStage(flightKey, async ({ registerRequestId, release }) => {
+                      try {
+                        await evictOldestS3CacheObjects(device.user_id, tgt.providerName, Number(qDoc.size || 0));
+                        const keyPrefix = purpose === 'important' ? 'important' : 'cache';
+                        const objectKey = `${keyPrefix}/${device.user_id}/${deviceId}/${eid.replace(/[^A-Za-z0-9_-]/g, '')}.clde`;
+                        const uploadUrl = await tgt.provider.presignUpload({
+                          objectKey,
+                          expiresSec: 900,
+                          contentLength: Number(qDoc.size || 0),
+                        });
+                        registerRequestId(reqId, deviceId, device.user_id);
+                        setOnDemandStageOutcome(reqId, {
+                          status: 'pending',
+                          stage: flowStage,
+                          provider: tgt.providerName,
+                          accountLabel: tgt.providerName,
+                          role: purpose === 'important' ? 'important_only' : 'lru_cache',
+                          fileId: eid,
+                          fileName: eid,
+                        });
+                        const rpcRes = await sendDeviceRpc(
+                          deviceId,
+                          {
+                            type: MSG.STAGE_TO_DRIVE_ON_DEMAND,
+                            requestId: reqId,
+                            uploadKind: 's3',
+                            provider: tgt.providerName,
+                            objectKey,
+                            uploadUrl,
+                            volumeKey: vol,
+                            fileId: eid,
+                            relativePath: qDoc.relative_path || `.cloudora-vault/${eid}.clde3`,
+                            offset: 0,
+                            length: 0,
+                            isSegmentedWindow: false,
+                            ...encHints,
+                          },
+                          120000
+                        );
+                        if (rpcRes?.status === 'error') {
+                          throw new Error(rpcRes.error || `${tgt.providerName} upload failed on Agent`);
+                        }
+                        return { ok: true, requestId: reqId };
+                      } finally {
+                        release();
+                      }
                     });
-                    setOnDemandStageOutcome(reqId, {
-                      status: 'pending',
-                      stage: flowStage,
-                      provider: tgt.providerName,
-                      accountLabel: tgt.providerName,
-                      role: purpose === 'important' ? 'important_only' : 'lru_cache',
-                      fileId: eid,
-                      fileName: eid,
-                    });
-                    const rpcRes = await sendDeviceRpc(
-                      deviceId,
-                      {
-                        type: MSG.STAGE_TO_DRIVE_ON_DEMAND,
-                        requestId: reqId,
-                        uploadKind: 's3',
-                        provider: tgt.providerName,
-                        objectKey,
-                        uploadUrl,
-                        volumeKey: vol,
-                        fileId: eid,
-                        relativePath: qDoc.relative_path || `.cloudora-vault/${eid}.clde3`,
-                        offset: 0,
-                        length: 0,
-                        isSegmentedWindow: false,
-                        ...encHints,
-                      },
-                      120000
-                    );
-                    if (rpcRes?.status === 'error') {
-                      throw new Error(rpcRes.error || `${tgt.providerName} upload failed on Agent`);
-                    }
                   } catch { /* keep flags for retry on next reconnect */ }
                 }
               }
@@ -890,6 +1010,7 @@ export function createAgentWss() {
 
       if (msg.type === MSG.STAGE_TO_DRIVE_RESULT && msg.requestId) {
         if (msg.status === 'error') {
+          failStageFlightByRequestId(msg.requestId);
           const prev = onDemandStageOutcomes.get(String(msg.requestId)) || {};
           const errMsg = String(msg.error || 'Agent cloud staging failed');
           setOnDemandStageOutcome(String(msg.requestId), {
@@ -916,6 +1037,8 @@ export function createAgentWss() {
             status: 'failed',
             detail: errMsg,
           }).catch(() => {});
+        } else {
+          completeStageFlightByRequestId(msg.requestId);
         }
       }
 
@@ -945,6 +1068,24 @@ export function createAgentWss() {
         const current = activeAgents.get(authedDeviceId);
         if (current && current.connectionId === connectionId && current.ws === ws) {
           activeAgents.delete(authedDeviceId);
+          for (const [fk, fEntry] of activeStageFlights.entries()) {
+            if (fEntry.deviceId === authedDeviceId) {
+              clearStageFlight(fk);
+              if (fEntry.requestId) {
+                const prev = onDemandStageOutcomes.get(fEntry.requestId) || {};
+                const discErr = 'Agent disconnected before cloud upload finished';
+                setOnDemandStageOutcome(fEntry.requestId, { ...prev, status: 'error', error: discErr });
+                if (authedUserId) {
+                  broadcastToUser(authedUserId, {
+                    type: 'STAGE_TO_DRIVE_FAILED',
+                    requestId: fEntry.requestId,
+                    deviceId: authedDeviceId,
+                    error: discErr,
+                  });
+                }
+              }
+            }
+          }
           const reason = reasonBuf?.toString('utf8') || 'Connection closed';
           await markDeviceOffline(authedDeviceId, authedUserId, reason);
         }

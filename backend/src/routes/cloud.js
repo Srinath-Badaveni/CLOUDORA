@@ -518,7 +518,7 @@ router.post('/google-drive/accounts/:id/evict', requireAuthOrAgentDevice, async 
 
     const resEvict = await evictOldestDriveObjects(userId, accStat, accStat.freeUsableBytes + bytesToFree);
     const summary = await getStagingUsageSummary(userId);
-    return { ok: true, ...resEvict, gdrive: summary.gdrive };
+    return res.json({ ok: true, ...resEvict, gdrive: summary.gdrive });
   } catch (err) {
     return res.status(500).json({ error: err.message || 'LRU eviction failed' });
   }

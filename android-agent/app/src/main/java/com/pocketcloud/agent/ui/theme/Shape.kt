@@ -6,17 +6,20 @@ import androidx.compose.runtime.Immutable
 import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
 
+/**
+ * Samsung One UI 9 squircle shape tokens (matching Cloudora Client): 26dp section cards, 20dp controls, pill chips/buttons.
+ */
 val CloudoraShapes = Shapes(
     extraSmall = RoundedCornerShape(10.dp),
     small = RoundedCornerShape(14.dp),
     medium = RoundedCornerShape(20.dp),
-    large = RoundedCornerShape(20.dp),
-    extraLarge = RoundedCornerShape(24.dp),
+    large = RoundedCornerShape(26.dp),
+    extraLarge = RoundedCornerShape(28.dp),
 )
 
 val PillShape = RoundedCornerShape(999.dp)
-val ControlShape = RoundedCornerShape(14.dp)
-val CardShape = RoundedCornerShape(20.dp)
+val ControlShape = RoundedCornerShape(20.dp)
+val CardShape = RoundedCornerShape(26.dp)
 
 @Immutable
 object CloudoraSpacing {
@@ -30,6 +33,6 @@ object CloudoraSpacing {
 }
 
 object CloudoraMotion {
-    const val FastMs = 150
-    const val NormalMs = 220
+    const val FastMs = 130
+    const val NormalMs = 210
 }

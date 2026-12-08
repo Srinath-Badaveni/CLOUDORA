@@ -1,8 +1,7 @@
 import React, { Suspense, lazy, useCallback, useEffect, useState } from 'react';
 import {
-  ArrowLeft, ArrowUpDown, ChevronLeft, ChevronRight, Clock, Cloud, Download, FolderOpen,
-  Image, Layers, LayoutDashboard, Library, Lock, LogOut, Moon, RefreshCw, Search, Settings, Share2, ShieldCheck,
-  Smartphone, Sparkles, Sun, Upload, Wifi, WifiOff, X,
+  ArrowLeft, Clock, Download, Image, Layers, Library, Lock, LogOut, Moon, RefreshCw, Search, Settings, ShieldCheck,
+  Sun, Upload, Wifi, WifiOff, X,
 } from 'lucide-react';
 import { apiFetch } from './api/client';
 import { Button, IconButton } from './components/Button';
@@ -171,7 +170,6 @@ export const App: React.FC = () => {
   const [user, setUser] = useState<User | null>(null);
   const [checkingAuth, setCheckingAuth] = useState(true);
   const [tab, setTabState] = useState<Tab>(() => readTabFromUrl());
-  const [railCollapsed, setRailCollapsed] = useState(false);
   const [cmdOpen, setCmdOpen] = useState(false);
   const [avatarMenuOpen, setAvatarMenuOpen] = useState(false);
   const [online, setOnline] = useState<boolean>(() => (typeof navigator !== 'undefined' ? navigator.onLine : true));
@@ -328,8 +326,6 @@ export const App: React.FC = () => {
         setUser={setUser}
         tab={tab}
         setTab={setTab}
-        railCollapsed={railCollapsed}
-        setRailCollapsed={setRailCollapsed}
         cmdOpen={cmdOpen}
         setCmdOpen={setCmdOpen}
         avatarMenuOpen={avatarMenuOpen}
@@ -358,8 +354,6 @@ interface AppAuthedProps {
   setUser: React.Dispatch<React.SetStateAction<User | null>>;
   tab: Tab;
   setTab: (next: Tab) => void;
-  railCollapsed: boolean;
-  setRailCollapsed: React.Dispatch<React.SetStateAction<boolean>>;
   cmdOpen: boolean;
   setCmdOpen: React.Dispatch<React.SetStateAction<boolean>>;
   avatarMenuOpen: boolean;
@@ -384,8 +378,6 @@ const AppAuthed: React.FC<AppAuthedProps> = ({
   user,
   tab,
   setTab,
-  railCollapsed,
-  setRailCollapsed,
   cmdOpen,
   setCmdOpen,
   avatarMenuOpen,
@@ -535,116 +527,54 @@ const AppAuthed: React.FC<AppAuthedProps> = ({
 
   return (
     <div className="c-shell">
-      {/* Collapsible Icon Rail Sidebar */}
-      <aside className={`c-rail ${railCollapsed ? 'is-collapsed' : ''}`} aria-label="Primary navigation">
-        <div className="c-rail__brand">
-          <div className="c-rail__logo">
-            <img src="/icons/logo.png" alt="Cloudora" width={28} height={28} style={{ borderRadius: 8 }} />
-            {!railCollapsed && <span className="c-rail__wordmark">Cloudora</span>}
-          </div>
-          {!railCollapsed && (
-            <IconButton
-              variant="ghost"
-              className="c-rail__collapse-btn"
-              aria-label="Collapse sidebar"
-              onClick={() => setRailCollapsed(true)}
-              style={{ width: 32, height: 32 }}
-            >
-              <ChevronLeft size={16} strokeWidth={1.75} />
-            </IconButton>
-          )}
-        </div>
-
-        {railCollapsed && (
-          <IconButton
-            variant="ghost"
-            aria-label="Expand sidebar"
-            onClick={() => setRailCollapsed(false)}
-            style={{ width: 40, height: 40, marginBottom: 6 }}
-          >
-            <ChevronRight size={16} strokeWidth={1.75} />
-          </IconButton>
-        )}
-
-        {navItems.map((item) => {
-          const active = tab === item.id || (item.id === 'library' && isLibrarySubRoute);
-          return (
-            <button
-              key={item.id}
-              type="button"
-              title={railCollapsed ? item.label : undefined}
-              aria-label={item.label}
-              aria-current={active ? 'page' : undefined}
-              className={`c-rail__item ${active ? 'is-active' : ''}`}
-              onClick={() => setTab(item.id)}
-            >
-              {item.icon}
-              {!railCollapsed && <span className="c-rail__label">{item.label}</span>}
-            </button>
-          );
-        })}
-
-        <div style={{ flex: 1 }} />
-
-        {pwa.canInstall && (
-          <Button
-            variant="primary"
-            size="sm"
-            onClick={pwa.promptInstall}
-            style={{ width: railCollapsed ? 42 : '100%', paddingInline: railCollapsed ? 0 : 12, marginBottom: 6 }}
-            title="Install App"
-          >
-            <Download size={15} strokeWidth={1.75} />
-            {!railCollapsed && <span>Install App</span>}
-          </Button>
-        )}
-
-        <button
-          type="button"
-          title={railCollapsed ? `Theme: ${themeLabel}` : undefined}
-          aria-label={`Theme: ${themeLabel}`}
-          className="c-rail__item"
-          onClick={cycleTheme}
-        >
-          {themeMode === 'light' ? <Sun size={18} strokeWidth={1.75} /> : <Moon size={18} strokeWidth={1.75} />}
-          {!railCollapsed && <span>Theme: {themeLabel}</span>}
-        </button>
-
-        <button
-          type="button"
-          title={railCollapsed ? 'Sign Out' : undefined}
-          aria-label="Sign Out"
-          className="c-rail__item"
-          onClick={handleLogout}
-        >
-          <LogOut size={18} strokeWidth={1.75} />
-          {!railCollapsed && <span>Sign Out</span>}
-        </button>
-      </aside>
-
       <div className="c-main-wrap">
-        {/* Desktop Top Bar */}
+        {/* Desktop Top Bar (no search bar; search lives in the floating bottom dock) */}
         <header className="c-topbar">
           <div style={{ display: 'flex', alignItems: 'center', gap: 10 }}>
-            <span style={{ fontSize: 'var(--text-xs)', color: 'var(--muted)' }}>Cloudora</span>
+            {isLibrarySubRoute ? (
+              <Button
+                variant="ghost"
+                size="sm"
+                onClick={() => setTab('library')}
+                style={{ paddingInline: 8, minHeight: 32 }}
+              >
+                <ArrowLeft size={15} strokeWidth={1.75} />
+                Library
+              </Button>
+            ) : (
+              <button
+                type="button"
+                onClick={() => setTab('photos')}
+                style={{
+                  display: 'inline-flex',
+                  alignItems: 'center',
+                  gap: 8,
+                  border: 'none',
+                  background: 'transparent',
+                  color: 'var(--text)',
+                  padding: 0,
+                  cursor: 'pointer',
+                  fontFamily: 'inherit',
+                  fontWeight: 700,
+                  fontSize: 'var(--text-sm)',
+                }}
+              >
+                <img src="/icons/logo.png" alt="Cloudora" width={26} height={26} style={{ borderRadius: 7 }} />
+                <span>Cloudora</span>
+              </button>
+            )}
             <span style={{ color: 'var(--muted)' }}>/</span>
             <h1 style={{ margin: 0, fontSize: 'var(--text-base)', fontWeight: 600 }}>{TAB_TITLES[tab]}</h1>
           </div>
 
-          <button
-            type="button"
-            className="c-cmd-trigger"
-            onClick={() => setCmdOpen(true)}
-            aria-label="Open global search and command palette"
-          >
-            <span style={{ display: 'inline-flex', alignItems: 'center', gap: 8 }}>
-              <Search size={14} strokeWidth={1.75} />
-              <span>Search files or jump...</span>
-            </span>
-            <span className="c-kbd">Ctrl K</span>
-          </button>
-
           <div style={{ display: 'flex', alignItems: 'center', gap: 10, position: 'relative' }}>
+            {pwa.canInstall && (
+              <Button variant="secondary" size="sm" onClick={pwa.promptInstall}>
+                <Download size={14} strokeWidth={1.75} />
+                Install App
+              </Button>
+            )}
+
             <Button
               variant="primary"
               size="sm"
@@ -758,7 +688,18 @@ const AppAuthed: React.FC<AppAuthedProps> = ({
         {/* Mobile Top Bar */}
         <header className="c-mobile-topbar">
           <div style={{ display: 'flex', alignItems: 'center', gap: 8, fontWeight: 600 }}>
-            <img src="/icons/logo.png" alt="Cloudora" width={26} height={26} style={{ borderRadius: 7 }} />
+            {isLibrarySubRoute ? (
+              <IconButton
+                variant="ghost"
+                aria-label="Back to Library"
+                onClick={() => setTab('library')}
+                style={{ width: 32, height: 32 }}
+              >
+                <ArrowLeft size={16} strokeWidth={1.75} />
+              </IconButton>
+            ) : (
+              <img src="/icons/logo.png" alt="Cloudora" width={26} height={26} style={{ borderRadius: 7 }} />
+            )}
             <span style={{ fontSize: 'var(--text-base)' }}>{TAB_TITLES[tab]}</span>
           </div>
           <div style={{ display: 'flex', alignItems: 'center', gap: 8 }}>
@@ -782,6 +723,7 @@ const AppAuthed: React.FC<AppAuthedProps> = ({
           </div>
         </header>
 
+        <div className="c-scroll-viewport">
         <main className="c-main">
           {pwa.hasUpdate && (
             <Card
@@ -938,10 +880,10 @@ const AppAuthed: React.FC<AppAuthedProps> = ({
             </div>
           </Suspense>
         </main>
-      </div>
+        </div>
 
-      {/* Floating Dynamic Island Mobile Bottom Nav + Integrated Search */}
-      <nav className="c-mobile-nav" aria-label="Mobile navigation">
+        {/* Persistent Solid Floating Dynamic Island Bottom Bar (bounded below scroll area so no data scrolls behind it) */}
+        <nav className="c-bottom-dock c-mobile-nav" aria-label="Primary navigation">
         {tab === 'search' ? (
           <div className="c-dy-search-bar">
             <button
@@ -1004,6 +946,7 @@ const AppAuthed: React.FC<AppAuthedProps> = ({
           </div>
         )}
       </nav>
+      </div>
 
       {viewerState && (
         <PhotoViewerModal

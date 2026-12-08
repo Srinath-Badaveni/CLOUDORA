@@ -411,9 +411,12 @@ export async function decryptEntryForViewer(
       }
     }
 
+    let cloudMissingOnOrigin = false;
     if (plan?.mode === 'gdrive_direct' && plan.downloadUrl && plan.accessToken) {
       netCipher = await downloadFromDriveDirect(plan.downloadUrl, plan.accessToken).catch((err: any) => {
-        cloudFailureReason = `Google Drive fetch failed: ${err?.message || 'HTTP error'}`;
+        const msg = String(err?.message || 'HTTP error');
+        cloudMissingOnOrigin = msg.includes('(404)') || msg.includes('(410)');
+        cloudFailureReason = `Google Drive fetch failed: ${msg}`;
         return null;
       });
     } else if (plan?.mode === 's3_direct' && plan.downloadUrl) {
@@ -424,17 +427,18 @@ export async function decryptEntryForViewer(
       if (s3Resp?.ok) {
         netCipher = new Uint8Array(await s3Resp.arrayBuffer());
       } else if (s3Resp) {
+        cloudMissingOnOrigin = s3Resp.status === 404 || s3Resp.status === 410;
         cloudFailureReason = `Cloud S3 fetch returned HTTP ${s3Resp.status}`;
       }
     }
 
-    if (!netCipher && plan && (plan.mode === 'gdrive_direct' || plan.mode === 's3_direct')) {
+    if (!netCipher && cloudMissingOnOrigin && plan && (plan.mode === 'gdrive_direct' || plan.mode === 's3_direct')) {
       const restagePlan = await apiFetch<typeof plan>('/api/transfers/resolve-source', {
         method: 'POST',
         body: JSON.stringify({ deviceId, volumeKey, fileId: entry.entryId, skipCloudCache: true }),
       }).catch(() => null);
       if (restagePlan?.mode === 'agent_online' && restagePlan.canStageToDrive) {
-        const ready = await triggerOnDemandDrivePull(deviceId, volumeKey, entry.entryId!).catch((err: any) => {
+        const ready = await triggerOnDemandDrivePull(deviceId, volumeKey, entry.entryId!, 0, 0, true).catch((err: any) => {
           cloudFailureReason = `On-demand cloud stage failed: ${err?.message || 'Agent stage error'}`;
           return null;
         });

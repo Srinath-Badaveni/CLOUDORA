@@ -774,11 +774,16 @@ try {
     assert.equal(vcInitS3.provider, 'tigris');
     assert.ok(vcInitS3.headKey.startsWith('video-cache/'));
   } finally {
+    mockS3.closeAllConnections?.();
     await new Promise((resolve) => mockS3.close(resolve));
   }
 
   console.log('All Multi-Cloud Permission, Drive Pool, Important+LRU, Save-to-Cloud-LRU, Video Cache Role/Folder, Staging Badge, Thumb Folder, Cloud-First Fetch, and Strict Block tests PASSED.');
+} catch (err) {
+  console.error('multi_cloud_drive.test.js FAILED:', err);
+  process.exitCode = 1;
 } finally {
+  server.closeAllConnections?.();
   await new Promise((resolve) => server.close(resolve));
-  process.exit(0);
+  process.exit(process.exitCode || 0);
 }

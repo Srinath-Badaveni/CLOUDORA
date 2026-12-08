@@ -80,144 +80,181 @@ export async function downloadFromDriveDirect(
   return new Uint8Array(await resp.arrayBuffer());
 }
 
+const activeStagePulls = new Map<
+  string,
+  Promise<{
+    downloadUrl: string;
+    accessToken: string;
+    driveFileId: string;
+    isSegmentedWindow: boolean;
+  }>
+>();
+
 /**
  * Triggers On-Demand Agent -> Google Drive push when a file is evicted from Drive and WebRTC/direct fails,
  * resolving as soon as STAGE_TO_DRIVE_READY arrives or polling returns download credentials.
+ * Coalesces concurrent in-tab triggers so the Agent phone uploads only once.
  */
 export async function triggerOnDemandDrivePull(
   deviceId: string,
   volumeKey: string,
   fileId: string,
   offset = 0,
-  length = 0
+  length = 0,
+  forceRestage = false
 ): Promise<{
   downloadUrl: string;
   accessToken: string;
   driveFileId: string;
   isSegmentedWindow: boolean;
 }> {
-  const initResp = await fetch('/api/transfers/on-demand-stage', {
-    method: 'POST',
-    credentials: 'include',
-    headers: { 'Content-Type': 'application/json' },
-    body: JSON.stringify({ deviceId, volumeKey, fileId, offset, length }),
-  });
-  if (!initResp.ok) {
-    const err = await initResp.json().catch(() => ({}));
-    throw new Error(err.error || `On-demand Drive pull failed (${initResp.status})`);
-  }
-  const initJson = await initResp.json();
-  const targetRequestId = String(initJson.requestId || '');
+  const flightKey = `${deviceId}:${volumeKey}:${fileId}:${offset}:${length}:${Boolean(forceRestage)}`;
+  const existing = activeStagePulls.get(flightKey);
+  if (existing) return existing;
 
-  // Wait up to 45s for the WebSocket STAGE_TO_DRIVE_READY event, with resolve-source fallback polling
-  return await new Promise((resolve, reject) => {
-    let settled = false;
-    const proto = window.location.protocol === 'https:' ? 'wss:' : 'ws:';
-    const ws = new WebSocket(`${proto}//${window.location.host}/ws/client`);
+  const task = (async () => {
+    const initResp = await fetch('/api/transfers/on-demand-stage', {
+      method: 'POST',
+      credentials: 'include',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ deviceId, volumeKey, fileId, offset, length, forceRestage, missingOnCloud: Boolean(forceRestage) }),
+    });
+    if (!initResp.ok) {
+      const err = await initResp.json().catch(() => ({}));
+      throw new Error(err.error || `On-demand Drive pull failed (${initResp.status})`);
+    }
+    const initJson = await initResp.json();
+    if (initJson.alreadyReady && initJson.downloadUrl) {
+      return {
+        downloadUrl: String(initJson.downloadUrl),
+        accessToken: String(initJson.accessToken || ''),
+        driveFileId: String(initJson.driveFileId || ''),
+        isSegmentedWindow: Boolean(initJson.isSegmentedWindow),
+      };
+    }
+    const targetRequestId = String(initJson.requestId || '');
 
-    const cleanup = () => {
-      try {
-        ws.close();
-      } catch {
-        // ignore
-      }
-      window.clearTimeout(timer);
-      window.clearInterval(pollTimer);
-    };
+    // Wait up to 60s for the WebSocket STAGE_TO_DRIVE_READY event, with status polling
+    return await new Promise<{
+      downloadUrl: string;
+      accessToken: string;
+      driveFileId: string;
+      isSegmentedWindow: boolean;
+    }>((resolve, reject) => {
+      let settled = false;
+      const proto = window.location.protocol === 'https:' ? 'wss:' : 'ws:';
+      const ws = new WebSocket(`${proto}//${window.location.host}/ws/client`);
 
-    const timer = window.setTimeout(() => {
-      if (!settled) {
-        settled = true;
-        cleanup();
-        reject(new Error('Timed out waiting for Agent on-demand Drive upload'));
-      }
-    }, 45_000);
+      const cleanup = () => {
+        try {
+          ws.close();
+        } catch {
+          // ignore
+        }
+        window.clearTimeout(timer);
+        window.clearInterval(pollTimer);
+      };
 
-    const pollTimer = window.setInterval(async () => {
-      if (settled) return;
-      try {
-        if (targetRequestId) {
-          const stRes = await fetch(`/api/transfers/on-demand-status?requestId=${encodeURIComponent(targetRequestId)}`, {
-            credentials: 'include',
-          });
-          if (stRes.ok) {
-            const st = await stRes.json();
-            if (st.status === 'error') {
-              settled = true;
-              cleanup();
-              reject(new Error(st.error || 'Agent cloud staging failed'));
-              return;
+      const timer = window.setTimeout(() => {
+        if (!settled) {
+          settled = true;
+          cleanup();
+          reject(new Error('Timed out waiting for Agent on-demand Drive upload'));
+        }
+      }, 60_000);
+
+      const pollTimer = window.setInterval(async () => {
+        if (settled) return;
+        try {
+          if (targetRequestId) {
+            const stRes = await fetch(`/api/transfers/on-demand-status?requestId=${encodeURIComponent(targetRequestId)}`, {
+              credentials: 'include',
+            });
+            if (stRes.ok) {
+              const st = await stRes.json();
+              if (st.status === 'error') {
+                settled = true;
+                cleanup();
+                reject(new Error(st.error || 'Agent cloud staging failed'));
+                return;
+              }
+              if (st.status === 'ready' && st.downloadUrl) {
+                settled = true;
+                cleanup();
+                resolve({
+                  downloadUrl: st.downloadUrl,
+                  accessToken: st.accessToken || '',
+                  driveFileId: st.driveFileId || '',
+                  isSegmentedWindow: false,
+                });
+                return;
+              }
             }
-            if (st.status === 'ready' && st.downloadUrl) {
-              settled = true;
-              cleanup();
-              resolve({
-                downloadUrl: st.downloadUrl,
-                accessToken: st.accessToken || '',
-                driveFileId: st.driveFileId || '',
-                isSegmentedWindow: false,
-              });
-              return;
+          } else {
+            const res = await fetch('/api/transfers/resolve-source', {
+              method: 'POST',
+              credentials: 'include',
+              headers: { 'Content-Type': 'application/json' },
+              body: JSON.stringify({ deviceId, volumeKey, fileId }),
+            });
+            if (res.ok) {
+              const data = await res.json();
+              if (
+                (data.mode === 'gdrive_direct' && data.downloadUrl && data.accessToken) ||
+                (data.mode === 's3_direct' && data.downloadUrl)
+              ) {
+                settled = true;
+                cleanup();
+                resolve({
+                  downloadUrl: data.downloadUrl,
+                  accessToken: data.accessToken || '',
+                  driveFileId: data.driveFileId || '',
+                  isSegmentedWindow: false,
+                });
+              }
             }
           }
+        } catch {
+          // ignore poll error
         }
-        const res = await fetch('/api/transfers/resolve-source', {
-          method: 'POST',
-          credentials: 'include',
-          headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify({ deviceId, volumeKey, fileId }),
-        });
-        if (res.ok) {
-          const data = await res.json();
+      }, 1200);
+
+      ws.onmessage = (evt) => {
+        if (settled) return;
+        try {
+          const msg = JSON.parse(String(evt.data || '{}'));
           if (
-            (data.mode === 'gdrive_direct' && data.downloadUrl && data.accessToken) ||
-            (data.mode === 's3_direct' && data.downloadUrl)
+            msg.type === 'STAGE_TO_DRIVE_FAILED' &&
+            (!targetRequestId || !msg.requestId || msg.requestId === targetRequestId)
+          ) {
+            settled = true;
+            cleanup();
+            reject(new Error(msg.error || 'Agent cloud staging failed'));
+            return;
+          }
+          if (
+            msg.type === 'STAGE_TO_DRIVE_READY' &&
+            msg.fileId === fileId &&
+            (!targetRequestId || !msg.requestId || msg.requestId === targetRequestId)
           ) {
             settled = true;
             cleanup();
             resolve({
-              downloadUrl: data.downloadUrl,
-              accessToken: data.accessToken || '',
-              driveFileId: data.driveFileId || '',
-              isSegmentedWindow: false,
+              downloadUrl: msg.downloadUrl,
+              accessToken: msg.accessToken || '',
+              driveFileId: msg.driveFileId || '',
+              isSegmentedWindow: Boolean(msg.isSegmentedWindow),
             });
           }
+        } catch {
+          // ignore parse
         }
-      } catch {
-        // ignore poll error
-      }
-    }, 1200);
-
-    ws.onmessage = (evt) => {
-      if (settled) return;
-      try {
-        const msg = JSON.parse(String(evt.data || '{}'));
-        if (
-          msg.type === 'STAGE_TO_DRIVE_FAILED' &&
-          (!targetRequestId || !msg.requestId || msg.requestId === targetRequestId)
-        ) {
-          settled = true;
-          cleanup();
-          reject(new Error(msg.error || 'Agent cloud staging failed'));
-          return;
-        }
-        if (
-          msg.type === 'STAGE_TO_DRIVE_READY' &&
-          msg.fileId === fileId &&
-          (!targetRequestId || !msg.requestId || msg.requestId === targetRequestId)
-        ) {
-          settled = true;
-          cleanup();
-          resolve({
-            downloadUrl: msg.downloadUrl,
-            accessToken: msg.accessToken || '',
-            driveFileId: msg.driveFileId || '',
-            isSegmentedWindow: Boolean(msg.isSegmentedWindow),
-          });
-        }
-      } catch {
-        // ignore parse
-      }
-    };
+      };
+    });
+  })().finally(() => {
+    activeStagePulls.delete(flightKey);
   });
+
+  activeStagePulls.set(flightKey, task);
+  return task;
 }

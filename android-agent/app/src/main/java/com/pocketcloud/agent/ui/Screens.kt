@@ -94,11 +94,13 @@ fun PairingScreen(
     var statusMsg by remember { mutableStateOf<String?>(null) }
     var isError by remember { mutableStateOf(false) }
 
+    val bottomInset = rememberCloudoraBottomBarInset()
+
     Column(
         modifier = Modifier
             .fillMaxSize()
             .verticalScroll(rememberScrollState())
-            .padding(CloudoraSpacing.md),
+            .padding(start = CloudoraSpacing.md, end = CloudoraSpacing.md, top = CloudoraSpacing.md, bottom = bottomInset),
         verticalArrangement = Arrangement.spacedBy(CloudoraSpacing.xs),
     ) {
         CloudoraCard {
@@ -136,18 +138,15 @@ fun PairingScreen(
                 modifier = Modifier.fillMaxWidth(),
             )
             Spacer(Modifier.height(CloudoraSpacing.sm))
-            Row(horizontalArrangement = Arrangement.spacedBy(CloudoraSpacing.xs)) {
-                FilterChip(
-                    selected = useAccountLogin,
-                    onClick = { useAccountLogin = true },
-                    label = { Text("Account Login") },
-                )
-                FilterChip(
-                    selected = !useAccountLogin,
-                    onClick = { useAccountLogin = false },
-                    label = { Text("Pairing Code") },
-                )
-            }
+            SegmentedControl(
+                selected = useAccountLogin,
+                options = listOf(
+                    SegmentedOption(true, "Account Login"),
+                    SegmentedOption(false, "Pairing Code"),
+                ),
+                onSelect = { useAccountLogin = it },
+                modifier = Modifier.fillMaxWidth(),
+            )
             Spacer(Modifier.height(CloudoraSpacing.sm))
             if (useAccountLogin) {
                 OutlinedTextField(
@@ -277,9 +276,11 @@ fun DashboardScreen(
     val internalVol = state.volumes.firstOrNull { it.volumeKey == "internal" }
     val microSdVol = state.volumes.firstOrNull { it.volumeKey == "microsd" }
 
+    val bottomInset = rememberCloudoraBottomBarInset()
+
     LazyColumn(
         modifier = Modifier.fillMaxSize().padding(horizontal = CloudoraSpacing.md),
-        contentPadding = PaddingValues(top = 0.dp, bottom = CloudoraSpacing.md),
+        contentPadding = PaddingValues(top = 0.dp, bottom = bottomInset),
         verticalArrangement = Arrangement.spacedBy(CloudoraSpacing.xs),
     ) {
         item {
@@ -538,9 +539,11 @@ fun StorageScreen(
     val internalVol = volumes.firstOrNull { it.volumeKey == "internal" }
     val microSdVol = volumes.firstOrNull { it.volumeKey == "microsd" }
 
+    val bottomInset = rememberCloudoraBottomBarInset()
+
     LazyColumn(
         modifier = Modifier.fillMaxSize().padding(horizontal = CloudoraSpacing.md),
-        contentPadding = PaddingValues(top = 0.dp, bottom = CloudoraSpacing.md),
+        contentPadding = PaddingValues(top = 0.dp, bottom = bottomInset),
         verticalArrangement = Arrangement.spacedBy(CloudoraSpacing.xs),
     ) {
         item {
@@ -720,9 +723,11 @@ fun ServiceScreen(
         pm?.isIgnoringBatteryOptimizations(context.packageName) ?: false
     }
 
+    val bottomInset = rememberCloudoraBottomBarInset()
+
     LazyColumn(
         modifier = Modifier.fillMaxSize().padding(horizontal = CloudoraSpacing.md),
-        contentPadding = PaddingValues(top = 0.dp, bottom = CloudoraSpacing.md),
+        contentPadding = PaddingValues(top = 0.dp, bottom = bottomInset),
         verticalArrangement = Arrangement.spacedBy(CloudoraSpacing.xs),
     ) {
         item {
@@ -1151,9 +1156,11 @@ fun TransfersScreen(
     val palette = CloudoraTheme.palette
     val speedTrackers = remember { ConcurrentHashMap<String, Triple<Long, Long, Double>>() }
 
+    val bottomInset = rememberCloudoraBottomBarInset()
+
     LazyColumn(
         modifier = Modifier.fillMaxSize().padding(horizontal = CloudoraSpacing.md),
-        contentPadding = PaddingValues(top = 0.dp, bottom = CloudoraSpacing.md),
+        contentPadding = PaddingValues(top = 0.dp, bottom = bottomInset),
         verticalArrangement = Arrangement.spacedBy(CloudoraSpacing.sm),
     ) {
         item {
@@ -1323,9 +1330,11 @@ fun ClientSyncScreen(
     var browseError by remember { mutableStateOf<String?>(null) }
     var loadingBrowse by remember { mutableStateOf(false) }
 
+    val bottomInset = rememberCloudoraBottomBarInset()
+
     LazyColumn(
         modifier = Modifier.fillMaxSize().padding(horizontal = CloudoraSpacing.md),
-        contentPadding = PaddingValues(top = 0.dp, bottom = CloudoraSpacing.md),
+        contentPadding = PaddingValues(top = 0.dp, bottom = bottomInset),
         verticalArrangement = Arrangement.spacedBy(CloudoraSpacing.xs),
     ) {
         item {
@@ -1923,9 +1932,11 @@ fun CloudServicesScreen(
         )
     }
 
+    val bottomInset = rememberCloudoraBottomBarInset()
+
     LazyColumn(
         modifier = Modifier.fillMaxSize().padding(horizontal = CloudoraSpacing.md),
-        contentPadding = PaddingValues(top = 4.dp, bottom = CloudoraSpacing.md),
+        contentPadding = PaddingValues(top = 4.dp, bottom = bottomInset),
         verticalArrangement = Arrangement.spacedBy(CloudoraSpacing.xs),
     ) {
         // Slim Header + Overflow Cleanup Menu
@@ -2044,7 +2055,7 @@ fun CloudServicesScreen(
                     verticalAlignment = Alignment.CenterVertically,
                 ) {
                     Text("Primary Staging Target", style = MaterialTheme.typography.labelLarge, color = palette.text)
-                    FilterChip(
+                    CloudoraChip(
                         selected = zeroRender,
                         onClick = {
                             val prev = snapshot
@@ -2061,7 +2072,7 @@ fun CloudServicesScreen(
                                 }
                             }
                         },
-                        label = { Text(if (zeroRender) "0-Render: ON" else "0-Render: OFF", maxLines = 1) },
+                        label = if (zeroRender) "0-Render: ON" else "0-Render: OFF",
                     )
                 }
                 Spacer(Modifier.height(6.dp))
@@ -2077,7 +2088,7 @@ fun CloudServicesScreen(
                         Triple("filebase", "Filebase", snapshot?.providers?.firstOrNull { it.key == "filebase" }?.configured == true),
                     )
                     targets.forEach { (key, label, isEnabled) ->
-                        FilterChip(
+                        CloudoraChip(
                             selected = activePrimary == key,
                             enabled = isEnabled || activePrimary == key,
                             onClick = {
@@ -2096,7 +2107,7 @@ fun CloudServicesScreen(
                                     }
                                 }
                             },
-                            label = { Text(label, maxLines = 1, overflow = TextOverflow.Ellipsis) },
+                            label = label,
                             modifier = Modifier.weight(1f),
                         )
                     }
@@ -2108,26 +2119,16 @@ fun CloudServicesScreen(
         item {
             val gdCount = snapshot?.gdrive?.accountCount ?: 0
             val actCount = (snapshot?.jobs?.size ?: 0) + (snapshot?.fbItems?.size ?: 0)
-            Row(
+            SegmentedControl(
+                selected = activeTab,
+                options = listOf(
+                    SegmentedOption(0, "Clouds"),
+                    SegmentedOption(1, "Drive ($gdCount)"),
+                    SegmentedOption(2, "Activity ($actCount)"),
+                ),
+                onSelect = { activeTab = it },
                 modifier = Modifier.fillMaxWidth(),
-                horizontalArrangement = Arrangement.spacedBy(6.dp),
-            ) {
-                FilterChip(
-                    selected = activeTab == 0,
-                    onClick = { activeTab = 0 },
-                    label = { Text("Clouds") },
-                )
-                FilterChip(
-                    selected = activeTab == 1,
-                    onClick = { activeTab = 1 },
-                    label = { Text("Drive ($gdCount)") },
-                )
-                FilterChip(
-                    selected = activeTab == 2,
-                    onClick = { activeTab = 2 },
-                    label = { Text("Activity ($actCount)") },
-                )
-            }
+            )
         }
 
         if (activeTab == 0) {

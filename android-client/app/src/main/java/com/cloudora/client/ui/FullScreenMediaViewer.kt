@@ -8,7 +8,7 @@ import androidx.compose.animation.fadeOut
 import androidx.compose.foundation.ExperimentalFoundationApi
 import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
-import androidx.compose.foundation.gestures.awaitEachPointer
+import androidx.compose.foundation.gestures.awaitEachGesture
 import androidx.compose.foundation.gestures.awaitFirstDown
 import androidx.compose.foundation.gestures.calculatePan
 import androidx.compose.foundation.gestures.calculateZoom
@@ -208,7 +208,7 @@ fun FullScreenMediaViewer(
                                 )
                             }
                             .pointerInput(item.entryId) {
-                                awaitEachPointer {
+                                awaitEachGesture {
                                     awaitFirstDown(requireUnconsumed = false)
                                     var isPinching = false
                                     do {

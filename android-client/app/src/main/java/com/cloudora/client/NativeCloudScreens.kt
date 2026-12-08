@@ -391,7 +391,7 @@ fun HomeDashboardScreen(
                         Text(
                             text = displayName.firstOrNull()?.toString() ?: "C",
                             style = MaterialTheme.typography.titleSmall,
-                            color = Color.White,
+                            color = palette.onAccent,
                             fontWeight = FontWeight.Bold,
                         )
                     }
@@ -781,7 +781,7 @@ fun NativeCloudBrowserScreen(
                     icon = { Icon(Icons.Rounded.CloudUpload, contentDescription = "Upload") },
                     text = { Text("Upload") },
                     containerColor = palette.accent,
-                    contentColor = Color.White,
+                    contentColor = palette.onAccent,
                     shape = PillShape,
                     modifier = Modifier.padding(bottom = rememberCloudoraBottomBarInset(extraPadding = 4.dp)),
                 )

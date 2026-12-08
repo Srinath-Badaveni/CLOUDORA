@@ -6,19 +6,20 @@ import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
 
 /**
- * Cloudora Samsung One UI 9 inspired palette tokens (AMOLED obsidian Dark & cool-ivory Light).
+ * Cloudora Samsung One UI 9 geometry paired with monochrome contrast:
+ * pure crisp White accents in Dark mode, pure Obsidian Black accents in Light mode.
  */
 object CloudoraColors {
-    // Dark theme (True AMOLED Obsidian / One UI Electric Blue)
+    // Dark theme (True AMOLED Obsidian + Crisp Pure White)
     val BgDark = Color(0xFF000000)
     val SurfaceDark = Color(0xFF151518)
     val Surface2Dark = Color(0xFF1F1F24)
     val Surface3Dark = Color(0xFF2B2B33)
     val BorderDark = Color(0x1EFFFFFF)       // Subtle hairline border
-    val AccentDark = Color(0xFF3E91FF)       // Signature One UI Electric Cobalt
-    val OnAccentDark = Color(0xFFFFFFFF)
-    val SecondaryDark = Color(0xFF72B0FF)
-    val Accent2Dark = Color(0xFF5CA3FF)
+    val AccentDark = Color(0xFFFFFFFF)       // Pure crisp White primary action
+    val OnAccentDark = Color(0xFF111216)     // High-contrast ink on white buttons/pills
+    val SecondaryDark = Color(0xFFD8DCE3)
+    val Accent2Dark = Color(0xFFE5E7EB)
     val TextDark = Color(0xFFF6F7FA)
     val MutedDark = Color(0xFF8E929B)
     val OkDark = Color(0xFF24C46D)
@@ -28,16 +29,16 @@ object CloudoraColors {
     val DangerDark = Color(0xFFFF4D4F)
     val DangerSoftDark = Color(0x26FF4D4F)
 
-    // Light theme (One UI Soft Cool Canvas / Pure White Cards / Electric Blue)
+    // Light theme (One UI Soft Ivory Canvas + Pure White Cards + Obsidian Black)
     val BgLight = Color(0xFFF3F4F8)
     val SurfaceLight = Color(0xFFFFFFFF)
     val Surface2Light = Color(0xFFE9ECF2)
     val Surface3Light = Color(0xFFDCDEE6)
     val BorderLight = Color(0x14000000)      // Ultra-soft One UI hairline
-    val AccentLight = Color(0xFF0381FE)      // Signature One UI Blue
-    val OnAccentLight = Color(0xFFFFFFFF)
-    val SecondaryLight = Color(0xFF3378DC)
-    val Accent2Light = Color(0xFF006AE0)
+    val AccentLight = Color(0xFF111216)      // Pure Obsidian Black primary action
+    val OnAccentLight = Color(0xFFFFFFFF)    // High-contrast white on black buttons/pills
+    val SecondaryLight = Color(0xFF343740)
+    val Accent2Light = Color(0xFF1E2026)
     val TextLight = Color(0xFF111216)
     val MutedLight = Color(0xFF636873)
     val OkLight = Color(0xFF16A34A)
@@ -70,13 +71,13 @@ data class CloudoraPalette(
     val dangerSoft: Color,
 ) {
     val accentGradient: Brush
-        get() = Brush.linearGradient(listOf(accent, secondary))
+        get() = Brush.linearGradient(listOf(accent, accent))
 
     val auroraGradient: Brush
         get() = Brush.linearGradient(listOf(accent, secondary))
 
     val accentSoft: Color
-        get() = if (isDark) Color(0x2B3E91FF) else Color(0x1A0381FE)
+        get() = if (isDark) Color(0x26FFFFFF) else Color(0x16111216)
 
     val highlightBorder: Color
         get() = if (isDark) Color(0x3DFFFFFF) else Color(0xD9FFFFFF)

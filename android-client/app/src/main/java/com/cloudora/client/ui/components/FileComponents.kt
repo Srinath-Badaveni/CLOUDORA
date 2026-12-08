@@ -202,7 +202,7 @@ fun FileGridCard(
                         modifier = Modifier
                             .size(40.dp)
                             .clip(CircleShape)
-                            .background(palette.bg.copy(alpha = 0.78f))
+                            .background(Color.Black.copy(alpha = 0.62f))
                             .border(1.dp, Color.White.copy(alpha = 0.25f), CircleShape),
                         contentAlignment = Alignment.Center,
                     ) {
@@ -217,12 +217,12 @@ fun FileGridCard(
                             .padding(8.dp)
                             .size(24.dp)
                             .clip(CircleShape)
-                            .background(if (isSelected) palette.accent else palette.bg.copy(alpha = 0.72f))
+                            .background(if (isSelected) palette.accent else Color.Black.copy(alpha = 0.55f))
                             .border(1.5.dp, if (isSelected) palette.accent else Color.White.copy(alpha = 0.7f), CircleShape),
                         contentAlignment = Alignment.Center,
                     ) {
                         if (isSelected) {
-                            Icon(Icons.Rounded.Check, contentDescription = "Selected", tint = Color.White, modifier = Modifier.size(15.dp))
+                            Icon(Icons.Rounded.Check, contentDescription = "Selected", tint = palette.onAccent, modifier = Modifier.size(15.dp))
                         }
                     }
                 }
@@ -316,7 +316,7 @@ fun FileListRow(
                     contentAlignment = Alignment.Center,
                 ) {
                     if (isSelected) {
-                        Icon(Icons.Rounded.Check, contentDescription = "Selected", tint = Color.White, modifier = Modifier.size(15.dp))
+                        Icon(Icons.Rounded.Check, contentDescription = "Selected", tint = palette.onAccent, modifier = Modifier.size(15.dp))
                     }
                 }
                 Spacer(Modifier.width(CloudoraSpacing.sm))

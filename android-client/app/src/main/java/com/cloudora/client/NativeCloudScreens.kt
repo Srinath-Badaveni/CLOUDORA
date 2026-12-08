@@ -47,6 +47,7 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.focus.FocusRequester
 import androidx.compose.ui.focus.focusRequester
+import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.SolidColor
 import androidx.compose.ui.graphics.asImageBitmap
@@ -74,6 +75,7 @@ import androidx.compose.ui.text.input.KeyboardType
 import androidx.compose.ui.text.input.PasswordVisualTransformation
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
+import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.compose.ui.window.Dialog
@@ -1743,6 +1745,8 @@ internal fun ClientStreamingVideoPlayer(
     serverUrl: String,
     cookie: String,
     deviceId: String,
+    bottomControlsPadding: Dp = 0.dp,
+    onControlsToggle: ((Boolean) -> Unit)? = null,
 ) {
     val context = androidx.compose.ui.platform.LocalContext.current
     var retryNonce by remember(entry.entryId, entry.relativePath) { mutableIntStateOf(0) }
@@ -1850,6 +1854,8 @@ internal fun ClientStreamingVideoPlayer(
             key(readyLocal) {
                 ClientVideoPlayer(
                     filePath = readyLocal,
+                    bottomControlsPadding = bottomControlsPadding,
+                    onControlsToggle = onControlsToggle,
                     onPlaybackError = {
                         runCatching { File(readyLocal).delete() }
                         cachedFilePath = null
@@ -1864,6 +1870,8 @@ internal fun ClientStreamingVideoPlayer(
                     ClientVideoPlayer(
                         filePath = activeUrl,
                         initialSeekMs = initialSeekMs,
+                        bottomControlsPadding = bottomControlsPadding,
+                        onControlsToggle = onControlsToggle,
                         onCompleted = {
                             if (isPartialPreview && !loadFullVideo) {
                                 initialSeekMs = 60_000
@@ -1892,7 +1900,7 @@ internal fun ClientStreamingVideoPlayer(
                         modifier = Modifier
                             .align(Alignment.TopCenter)
                             .statusBarsPadding()
-                            .padding(top = 56.dp),
+                            .padding(top = if (bottomControlsPadding > 0.dp) 74.dp else 56.dp),
                     ) {
                         Text(
                             text = "1-min 360p preview • Watch Full Video",
@@ -1930,6 +1938,8 @@ internal fun ClientStreamingVideoPlayer(
 private fun ClientVideoPlayer(
     filePath: String,
     initialSeekMs: Int = 0,
+    bottomControlsPadding: Dp = 0.dp,
+    onControlsToggle: ((Boolean) -> Unit)? = null,
     onCompleted: (() -> Unit)? = null,
     onPlaybackError: ((String) -> Unit)? = null,
 ) {
@@ -1957,7 +1967,11 @@ private fun ClientVideoPlayer(
             .clickable(
                 interactionSource = remember { MutableInteractionSource() },
                 indication = null,
-            ) { showControls = !showControls },
+            ) {
+                val next = !showControls
+                showControls = next
+                onControlsToggle?.invoke(next)
+            },
         contentAlignment = Alignment.Center,
     ) {
         AndroidView(
@@ -1989,6 +2003,7 @@ private fun ClientVideoPlayer(
                             isPlaying = false
                             currentMs = durationMs
                             showControls = true
+                            onControlsToggle?.invoke(true)
                             onCompleted?.invoke()
                         }
                         setOnErrorListener { _, what, extra ->
@@ -2012,9 +2027,18 @@ private fun ClientVideoPlayer(
                 modifier = Modifier
                     .align(Alignment.BottomCenter)
                     .fillMaxWidth()
-                    .background(Color.Black.copy(alpha = 0.65f))
+                    .background(
+                        Brush.verticalGradient(
+                            listOf(
+                                Color.Transparent,
+                                Color.Black.copy(alpha = 0.72f),
+                                Color.Black.copy(alpha = 0.88f),
+                            )
+                        )
+                    )
                     .navigationBarsPadding()
-                    .padding(horizontal = 14.dp, vertical = 12.dp),
+                    .padding(bottom = bottomControlsPadding)
+                    .padding(horizontal = 14.dp, vertical = 8.dp),
             ) {
                 Row(
                     modifier = Modifier.fillMaxWidth(),

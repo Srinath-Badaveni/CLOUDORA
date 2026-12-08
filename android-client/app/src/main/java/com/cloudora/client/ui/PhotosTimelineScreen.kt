@@ -9,7 +9,9 @@ import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.combinedClickable
+import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.*
+import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.lazy.LazyRow
 import androidx.compose.foundation.lazy.grid.GridCells
 import androidx.compose.foundation.lazy.grid.GridItemSpan
@@ -39,6 +41,7 @@ import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import coil.compose.AsyncImage
 import coil.request.ImageRequest
+import com.cloudora.client.CloudApiClient
 import com.cloudora.client.PhotosApi
 import com.cloudora.client.PhotosCatalogDiskCache
 import com.cloudora.client.RemoteEntryDto
@@ -129,6 +132,14 @@ fun PhotosTimelineScreen(
     var selectedMonth by remember { mutableStateOf<String?>(null) }
     var columnCountOffset by remember { mutableIntStateOf(0) }
     var selectedIds by remember { mutableStateOf<Set<String>>(emptySet()) }
+    var actionStatus by remember { mutableStateOf<String?>(null) }
+
+    LaunchedEffect(actionStatus) {
+        if (actionStatus != null) {
+            kotlinx.coroutines.delay(3000L)
+            actionStatus = null
+        }
+    }
 
     val baseCols = if (config.screenWidthDp >= 720) 5 else 3
     val colCount = (baseCols + columnCountOffset).coerceIn(2, 6)
@@ -416,44 +427,130 @@ fun PhotosTimelineScreen(
                             }
                             Text("${selectedIds.size} selected", style = MaterialTheme.typography.titleMedium, fontWeight = FontWeight.SemiBold, color = palette.text)
                         }
-                        Row {
-                            IconButton(onClick = {
-                                val ids = selectedIds.toList()
-                                items = items.map { if (it.entryId in selectedIds) it.copy(isFavorite = true) else it }
-                                selectedIds = emptySet()
-                                scope.launch(Dispatchers.IO) { PhotosApi.batchFlags(serverUrl, cookie, ids, isFavorite = true) }
-                            }) {
+                        Row(
+                            modifier = Modifier.horizontalScroll(rememberScrollState()),
+                            verticalAlignment = Alignment.CenterVertically,
+                        ) {
+                            IconButton(
+                                onClick = {
+                                    val ids = selectedIds.toList()
+                                    items = items.map { if (it.entryId in selectedIds) it.copy(isFavorite = true) else it }
+                                    selectedIds = emptySet()
+                                    scope.launch(Dispatchers.IO) { PhotosApi.batchFlags(serverUrl, cookie, ids, isFavorite = true) }
+                                },
+                                modifier = Modifier.size(40.dp),
+                            ) {
                                 Icon(Icons.Rounded.FavoriteBorder, contentDescription = "Favorite", tint = palette.text)
                             }
-                            IconButton(onClick = {
-                                val picked = items.filter { it.entryId in selectedIds }
-                                selectedIds = emptySet()
-                                onAddToAlbum(picked)
-                            }) {
+                            IconButton(
+                                onClick = {
+                                    val picked = items.filter { it.entryId in selectedIds }
+                                    selectedIds = emptySet()
+                                    onAddToAlbum(picked)
+                                },
+                                modifier = Modifier.size(40.dp),
+                            ) {
                                 Icon(Icons.Rounded.CreateNewFolder, contentDescription = "Add to album", tint = palette.text)
                             }
-                            IconButton(onClick = {
-                                val ids = selectedIds.toList()
-                                items = items.filterNot { it.entryId in selectedIds }
-                                selectedIds = emptySet()
-                                scope.launch(Dispatchers.IO) { PhotosApi.batchFlags(serverUrl, cookie, ids, isArchived = true) }
-                            }) {
+                            IconButton(
+                                onClick = {
+                                    val picked = items.filter { it.entryId in selectedIds }
+                                    val wantPin = picked.any { !it.pinnedImportant }
+                                    selectedIds = emptySet()
+                                    actionStatus = if (wantPin) "Pinning ${picked.size} Important item(s)..." else "Unpinning ${picked.size} item(s)..."
+                                    scope.launch(Dispatchers.IO) {
+                                        var done = 0
+                                        var lastErr: String? = null
+                                        for (entry in picked) {
+                                            val dev = entry.deviceId.ifBlank { deviceId }
+                                            val vol = entry.volumeKey.ifBlank { "internal" }
+                                            val res = CloudApiClient.toggleImportantPinAndSync(
+                                                serverUrl = serverUrl,
+                                                cookie = cookie,
+                                                deviceId = dev,
+                                                volumeKey = vol,
+                                                entryId = entry.entryId,
+                                                pinnedImportant = wantPin,
+                                            )
+                                            if (res.isSuccess) done++ else lastErr = res.exceptionOrNull()?.message
+                                        }
+                                        withContext(Dispatchers.Main) {
+                                            val doneIds = picked.map { it.entryId }.toSet()
+                                            if (done > 0) {
+                                                items = items.map { if (it.entryId in doneIds) it.copy(pinnedImportant = wantPin) else it }
+                                            }
+                                            actionStatus = if (done > 0) {
+                                                if (wantPin) "Pinned $done item(s) Important" else "Unpinned $done item(s)"
+                                            } else {
+                                                lastErr ?: "Pin Important failed"
+                                            }
+                                        }
+                                    }
+                                },
+                                modifier = Modifier.size(40.dp),
+                            ) {
+                                Icon(Icons.Rounded.Star, contentDescription = "Pin Important", tint = palette.text)
+                            }
+                            IconButton(
+                                onClick = {
+                                    val picked = items.filter { it.entryId in selectedIds }
+                                    selectedIds = emptySet()
+                                    actionStatus = "Saving ${picked.size} item(s) to Cloud LRU..."
+                                    scope.launch(Dispatchers.IO) {
+                                        val first = picked.firstOrNull()
+                                        val dev = first?.deviceId?.ifBlank { deviceId } ?: deviceId
+                                        val vol = first?.volumeKey?.ifBlank { "internal" } ?: "internal"
+                                        val res = CloudApiClient.saveFilesToCloudLru(
+                                            serverUrl = serverUrl,
+                                            cookie = cookie,
+                                            deviceId = dev,
+                                            volumeKey = vol,
+                                            items = picked,
+                                        )
+                                        withContext(Dispatchers.Main) {
+                                            if (res.isSuccess) {
+                                                val doneIds = picked.map { it.entryId }.toSet()
+                                                items = items.map { if (it.entryId in doneIds) it.copy(inCloudCache = true) else it }
+                                            }
+                                            actionStatus = res.getOrElse { it.message ?: "Save to Cloud failed" }
+                                        }
+                                    }
+                                },
+                                modifier = Modifier.size(40.dp),
+                            ) {
+                                Icon(Icons.Rounded.CloudUpload, contentDescription = "Save to Cloud LRU", tint = palette.text)
+                            }
+                            IconButton(
+                                onClick = {
+                                    val ids = selectedIds.toList()
+                                    items = items.filterNot { it.entryId in selectedIds }
+                                    selectedIds = emptySet()
+                                    scope.launch(Dispatchers.IO) { PhotosApi.batchFlags(serverUrl, cookie, ids, isArchived = true) }
+                                },
+                                modifier = Modifier.size(40.dp),
+                            ) {
                                 Icon(Icons.Rounded.Archive, contentDescription = "Archive", tint = palette.text)
                             }
                             if (selectedIds.size == 1) {
-                                IconButton(onClick = {
-                                    val single = items.firstOrNull { it.entryId in selectedIds }
-                                    if (single != null) onShareEntry(single)
-                                }) {
+                                IconButton(
+                                    onClick = {
+                                        val single = items.firstOrNull { it.entryId in selectedIds }
+                                        if (single != null) onShareEntry(single)
+                                    },
+                                    modifier = Modifier.size(40.dp),
+                                ) {
                                     Icon(Icons.Rounded.Share, contentDescription = "Share", tint = palette.text)
                                 }
                             }
-                            IconButton(onClick = {
-                                val ids = selectedIds.toList()
-                                items = items.filterNot { it.entryId in selectedIds }
-                                selectedIds = emptySet()
-                                scope.launch(Dispatchers.IO) { PhotosApi.batchFlags(serverUrl, cookie, ids, isDeleted = true) }
-                            }) {
+                            IconButton(
+                                onClick = {
+                                    val ids = selectedIds.toList()
+                                    items = items.filterNot { it.entryId in selectedIds }
+                                    selectedIds = emptySet()
+                                    scope.launch(Dispatchers.IO) { PhotosApi.batchFlags(serverUrl, cookie, ids, isDeleted = true) }
+                                },
+                                modifier = Modifier.size(40.dp),
+                            ) {
                                 Icon(Icons.Rounded.DeleteOutline, contentDescription = "Move to Trash", tint = palette.danger)
                             }
                         }
@@ -543,6 +640,11 @@ fun PhotosTimelineScreen(
             if (!uploadStatus.isNullOrBlank()) {
                 Surface(color = palette.surface2, modifier = Modifier.fillMaxWidth().padding(horizontal = CloudoraSpacing.md, vertical = 4.dp), shape = ControlShape) {
                     Text(uploadStatus, style = MaterialTheme.typography.bodySmall, color = palette.text, modifier = Modifier.padding(10.dp), maxLines = 1, overflow = TextOverflow.Ellipsis)
+                }
+            }
+            actionStatus?.let { msg ->
+                Surface(color = palette.surface2, modifier = Modifier.fillMaxWidth().padding(horizontal = CloudoraSpacing.md, vertical = 4.dp), shape = ControlShape) {
+                    Text(msg, style = MaterialTheme.typography.bodySmall, color = palette.text, modifier = Modifier.padding(10.dp), maxLines = 2, overflow = TextOverflow.Ellipsis)
                 }
             }
         }

@@ -3,6 +3,7 @@ package com.cloudora.client.ui
 import android.graphics.BitmapFactory
 import android.util.Base64
 import androidx.compose.animation.AnimatedVisibility
+import androidx.compose.animation.core.animateDpAsState
 import androidx.compose.animation.fadeIn
 import androidx.compose.animation.fadeOut
 import androidx.compose.foundation.ExperimentalFoundationApi
@@ -18,6 +19,7 @@ import androidx.compose.foundation.pager.HorizontalPager
 import androidx.compose.foundation.pager.rememberPagerState
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.CircleShape
+import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.rounded.ArrowBack
@@ -46,9 +48,12 @@ import com.cloudora.client.PhotosApi
 import com.cloudora.client.PhotosCatalogDiskCache
 import com.cloudora.client.RemoteEntryDto
 import com.cloudora.client.crypto.MediaCacheManager
+import com.cloudora.client.ui.components.ButtonVariant
+import com.cloudora.client.ui.components.CloudoraButton
 import com.cloudora.client.ui.theme.CloudoraSpacing
 import com.cloudora.client.ui.theme.CloudoraTheme
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import org.json.JSONObject
@@ -92,6 +97,18 @@ fun FullScreenMediaViewer(
     var chromeVisible by remember { mutableStateOf(true) }
     var showInfoSheet by remember { mutableStateOf(false) }
     var currentZoom by remember { mutableFloatStateOf(1f) }
+    var actionStatusMsg by remember { mutableStateOf<String?>(null) }
+    val videoControlsBottomPad by animateDpAsState(
+        targetValue = if (chromeVisible) 70.dp else 0.dp,
+        label = "videoControlsBottomPad",
+    )
+
+    LaunchedEffect(actionStatusMsg) {
+        if (actionStatusMsg != null) {
+            delay(2800L)
+            actionStatusMsg = null
+        }
+    }
 
     val currentEntry = items.getOrElse(pagerState.currentPage) { initialEntry }
 
@@ -137,6 +154,8 @@ fun FullScreenMediaViewer(
                             serverUrl = serverUrl,
                             cookie = cookie,
                             deviceId = effDeviceId,
+                            bottomControlsPadding = videoControlsBottomPad,
+                            onControlsToggle = { visible -> chromeVisible = visible },
                         )
                     }
                 } else {
@@ -373,47 +392,130 @@ fun FullScreenMediaViewer(
                 Row(
                     modifier = Modifier
                         .fillMaxWidth()
-                        .background(Brush.verticalGradient(listOf(Color.Transparent, Color.Black.copy(alpha = 0.85f))))
+                        .background(Brush.verticalGradient(listOf(Color.Transparent, Color.Black.copy(alpha = 0.88f))))
                         .windowInsetsPadding(WindowInsets.navigationBars)
-                        .padding(horizontal = 8.dp, vertical = 10.dp),
+                        .padding(horizontal = 6.dp, vertical = 10.dp),
                     horizontalArrangement = Arrangement.SpaceEvenly,
                     verticalAlignment = Alignment.CenterVertically,
                 ) {
-                    IconButton(onClick = { onShare(currentEntry) }) {
+                    val effDev = currentEntry.deviceId.ifBlank { defaultDeviceId }
+                    val effVol = currentEntry.volumeKey.ifBlank { "internal" }
+
+                    IconButton(onClick = { onShare(currentEntry) }, modifier = Modifier.size(42.dp)) {
                         Icon(Icons.Rounded.Share, contentDescription = "Share", tint = Color.White)
                     }
-                    IconButton(onClick = { onAddToAlbum(currentEntry) }) {
+                    IconButton(onClick = { onAddToAlbum(currentEntry) }, modifier = Modifier.size(42.dp)) {
                         Icon(Icons.Rounded.CreateNewFolder, contentDescription = "Add to album", tint = Color.White)
                     }
-                    IconButton(onClick = { onDownload(currentEntry) }) {
+                    IconButton(
+                        onClick = {
+                            val wantPin = !currentEntry.pinnedImportant
+                            onItemMutated(currentEntry.copy(pinnedImportant = wantPin))
+                            actionStatusMsg = if (wantPin) "Pinning Important to Cloud..." else "Unpinning Important..."
+                            scope.launch(Dispatchers.IO) {
+                                val res = CloudApiClient.toggleImportantPinAndSync(
+                                    serverUrl = serverUrl,
+                                    cookie = cookie,
+                                    deviceId = effDev,
+                                    volumeKey = effVol,
+                                    entryId = currentEntry.entryId,
+                                    pinnedImportant = wantPin,
+                                )
+                                withContext(Dispatchers.Main) {
+                                    actionStatusMsg = res.getOrElse { it.message ?: "Pin update failed" }
+                                }
+                            }
+                        },
+                        modifier = Modifier.size(42.dp),
+                    ) {
+                        Icon(
+                            if (currentEntry.pinnedImportant) Icons.Rounded.Star else Icons.Rounded.StarBorder,
+                            contentDescription = if (currentEntry.pinnedImportant) "Unpin Important" else "Pin Important in Cloud",
+                            tint = if (currentEntry.pinnedImportant) Color(0xFFFFD54F) else Color.White,
+                        )
+                    }
+                    IconButton(
+                        onClick = {
+                            actionStatusMsg = "Saving to Cloud LRU..."
+                            scope.launch(Dispatchers.IO) {
+                                val res = CloudApiClient.saveFilesToCloudLru(
+                                    serverUrl = serverUrl,
+                                    cookie = cookie,
+                                    deviceId = effDev,
+                                    volumeKey = effVol,
+                                    items = listOf(currentEntry),
+                                )
+                                withContext(Dispatchers.Main) {
+                                    if (res.isSuccess) {
+                                        onItemMutated(currentEntry.copy(inCloudCache = true))
+                                    }
+                                    actionStatusMsg = res.getOrElse { it.message ?: "Save to Cloud failed" }
+                                }
+                            }
+                        },
+                        modifier = Modifier.size(42.dp),
+                    ) {
+                        Icon(
+                            if (currentEntry.inCloudCache) Icons.Rounded.CloudDone else Icons.Rounded.CloudUpload,
+                            contentDescription = "Save to Cloud LRU",
+                            tint = Color.White,
+                        )
+                    }
+                    IconButton(onClick = { onDownload(currentEntry) }, modifier = Modifier.size(42.dp)) {
                         Icon(Icons.Rounded.Download, contentDescription = "Download original", tint = Color.White)
                     }
-                    IconButton(onClick = {
-                        val nextArch = !currentEntry.isArchived
-                        onItemMutated(currentEntry.copy(isArchived = nextArch))
-                        scope.launch(Dispatchers.IO) {
-                            PhotosApi.patchFlags(serverUrl, cookie, currentEntry.entryId, isArchived = nextArch)
-                        }
-                    }) {
+                    IconButton(
+                        onClick = {
+                            val nextArch = !currentEntry.isArchived
+                            onItemMutated(currentEntry.copy(isArchived = nextArch))
+                            scope.launch(Dispatchers.IO) {
+                                PhotosApi.patchFlags(serverUrl, cookie, currentEntry.entryId, isArchived = nextArch)
+                            }
+                        },
+                        modifier = Modifier.size(42.dp),
+                    ) {
                         Icon(
                             if (currentEntry.isArchived) Icons.Rounded.Unarchive else Icons.Rounded.Archive,
                             contentDescription = "Archive",
                             tint = Color.White,
                         )
                     }
-                    IconButton(onClick = {
-                        scope.launch(Dispatchers.IO) {
-                            PhotosApi.batchFlags(serverUrl, cookie, listOf(currentEntry.entryId), isDeleted = !currentEntry.isDeleted)
-                        }
-                        onItemDeleted(currentEntry)
-                        onDismiss()
-                    }) {
+                    IconButton(
+                        onClick = {
+                            scope.launch(Dispatchers.IO) {
+                                PhotosApi.batchFlags(serverUrl, cookie, listOf(currentEntry.entryId), isDeleted = !currentEntry.isDeleted)
+                            }
+                            onItemDeleted(currentEntry)
+                            onDismiss()
+                        },
+                        modifier = Modifier.size(42.dp),
+                    ) {
                         Icon(
                             if (currentEntry.isDeleted) Icons.Rounded.RestoreFromTrash else Icons.Rounded.DeleteOutline,
                             contentDescription = if (currentEntry.isDeleted) "Restore" else "Delete",
                             tint = Color.White,
                         )
                     }
+                }
+            }
+
+            actionStatusMsg?.let { msg ->
+                Surface(
+                    shape = RoundedCornerShape(999.dp),
+                    color = Color(0xD916161B),
+                    modifier = Modifier
+                        .align(Alignment.TopCenter)
+                        .windowInsetsPadding(WindowInsets.statusBars)
+                        .padding(top = 68.dp, start = 20.dp, end = 20.dp),
+                ) {
+                    Text(
+                        text = msg,
+                        color = Color.White,
+                        style = MaterialTheme.typography.labelMedium,
+                        modifier = Modifier.padding(horizontal = 14.dp, vertical = 8.dp),
+                        maxLines = 2,
+                        overflow = TextOverflow.Ellipsis,
+                    )
                 }
             }
         }
@@ -424,6 +526,8 @@ fun FullScreenMediaViewer(
                 containerColor = palette.surface,
                 contentColor = palette.text,
             ) {
+                val effDev = currentEntry.deviceId.ifBlank { defaultDeviceId }
+                val effVol = currentEntry.volumeKey.ifBlank { "internal" }
                 Column(
                     modifier = Modifier
                         .fillMaxWidth()
@@ -433,6 +537,59 @@ fun FullScreenMediaViewer(
                     verticalArrangement = Arrangement.spacedBy(12.dp),
                 ) {
                     Text("Details", style = MaterialTheme.typography.titleLarge, fontWeight = FontWeight.Bold)
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.spacedBy(8.dp),
+                    ) {
+                        CloudoraButton(
+                            text = if (currentEntry.pinnedImportant) "Pinned Important" else "Pin Important",
+                            leadingIcon = if (currentEntry.pinnedImportant) Icons.Rounded.Star else Icons.Rounded.StarBorder,
+                            variant = if (currentEntry.pinnedImportant) ButtonVariant.Primary else ButtonVariant.Secondary,
+                            onClick = {
+                                val wantPin = !currentEntry.pinnedImportant
+                                onItemMutated(currentEntry.copy(pinnedImportant = wantPin))
+                                actionStatusMsg = if (wantPin) "Pinning Important to Cloud..." else "Unpinning Important..."
+                                scope.launch(Dispatchers.IO) {
+                                    val res = CloudApiClient.toggleImportantPinAndSync(
+                                        serverUrl = serverUrl,
+                                        cookie = cookie,
+                                        deviceId = effDev,
+                                        volumeKey = effVol,
+                                        entryId = currentEntry.entryId,
+                                        pinnedImportant = wantPin,
+                                    )
+                                    withContext(Dispatchers.Main) {
+                                        actionStatusMsg = res.getOrElse { it.message ?: "Pin update failed" }
+                                    }
+                                }
+                            },
+                            modifier = Modifier.weight(1f),
+                        )
+                        CloudoraButton(
+                            text = if (currentEntry.inCloudCache) "Saved to Cloud" else "Save to Cloud",
+                            leadingIcon = if (currentEntry.inCloudCache) Icons.Rounded.CloudDone else Icons.Rounded.CloudUpload,
+                            variant = ButtonVariant.Secondary,
+                            onClick = {
+                                actionStatusMsg = "Saving to Cloud LRU..."
+                                scope.launch(Dispatchers.IO) {
+                                    val res = CloudApiClient.saveFilesToCloudLru(
+                                        serverUrl = serverUrl,
+                                        cookie = cookie,
+                                        deviceId = effDev,
+                                        volumeKey = effVol,
+                                        items = listOf(currentEntry),
+                                    )
+                                    withContext(Dispatchers.Main) {
+                                        if (res.isSuccess) {
+                                            onItemMutated(currentEntry.copy(inCloudCache = true))
+                                        }
+                                        actionStatusMsg = res.getOrElse { it.message ?: "Save to Cloud failed" }
+                                    }
+                                }
+                            },
+                            modifier = Modifier.weight(1f),
+                        )
+                    }
                     DetailLine("Filename", currentEntry.name)
                     DetailLine("Capture Date", currentEntry.takenAt.ifBlank { "Unavailable" })
                     DetailLine("Uploaded", currentEntry.uploadedAt.ifBlank { currentEntry.modifiedAt })

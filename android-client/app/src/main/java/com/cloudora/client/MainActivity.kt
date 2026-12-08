@@ -26,6 +26,8 @@ import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.lazy.LazyColumn
+import androidx.compose.foundation.pager.HorizontalPager
+import androidx.compose.foundation.pager.rememberPagerState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
@@ -736,6 +738,19 @@ class MainActivity : ComponentActivity() {
                 }
 
                 val tabStateHolder = rememberSaveableStateHolder()
+                val tabPagerState = rememberPagerState(initialPage = selectedTab.coerceIn(0, 4)) { 5 }
+
+                LaunchedEffect(selectedTab) {
+                    val target = selectedTab.coerceIn(0, 4)
+                    if (tabPagerState.currentPage != target) {
+                        tabPagerState.animateScrollToPage(target)
+                    }
+                }
+                LaunchedEffect(tabPagerState.settledPage) {
+                    if (!tabPagerState.isScrollInProgress && selectedTab != tabPagerState.settledPage) {
+                        selectedTab = tabPagerState.settledPage
+                    }
+                }
 
                 BackHandler(
                     enabled = selectedTab != 0 ||
@@ -786,14 +801,10 @@ class MainActivity : ComponentActivity() {
                         )
                     },
                 ) { padding ->
-                    AnimatedContent(
-                        targetState = selectedTab,
-                        transitionSpec = {
-                            (fadeIn(tween(180)) + slideInVertically(tween(180)) { it / 32 })
-                                .togetherWith(fadeOut(tween(120)))
-                        },
+                    HorizontalPager(
+                        state = tabPagerState,
+                        beyondViewportPageCount = 1,
                         modifier = Modifier.padding(padding).fillMaxSize(),
-                        label = "clientTabTransition",
                     ) { tab ->
                         tabStateHolder.SaveableStateProvider(tab) {
                             when (tab) {

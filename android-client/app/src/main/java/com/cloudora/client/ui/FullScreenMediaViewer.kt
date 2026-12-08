@@ -8,8 +8,11 @@ import androidx.compose.animation.fadeOut
 import androidx.compose.foundation.ExperimentalFoundationApi
 import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
+import androidx.compose.foundation.gestures.awaitEachPointer
+import androidx.compose.foundation.gestures.awaitFirstDown
+import androidx.compose.foundation.gestures.calculatePan
+import androidx.compose.foundation.gestures.calculateZoom
 import androidx.compose.foundation.gestures.detectTapGestures
-import androidx.compose.foundation.gestures.detectTransformGestures
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.pager.HorizontalPager
 import androidx.compose.foundation.pager.rememberPagerState
@@ -205,19 +208,34 @@ fun FullScreenMediaViewer(
                                 )
                             }
                             .pointerInput(item.entryId) {
-                                detectTransformGestures { _, pan, zoom, _ ->
-                                    val nextScale = (scale * zoom).coerceIn(1f, 4.5f)
-                                    scale = nextScale
-                                    if (page == pagerState.currentPage) currentZoom = nextScale
-                                    if (nextScale > 1.05f) {
-                                        val maxPanX = size.width * (nextScale - 1f) * 0.55f
-                                        val maxPanY = size.height * (nextScale - 1f) * 0.55f
-                                        offsetX = (offsetX + pan.x).coerceIn(-maxPanX, maxPanX)
-                                        offsetY = (offsetY + pan.y).coerceIn(-maxPanY, maxPanY)
-                                    } else {
-                                        offsetX = 0f
-                                        offsetY = 0f
-                                    }
+                                awaitEachPointer {
+                                    awaitFirstDown(requireUnconsumed = false)
+                                    var isPinching = false
+                                    do {
+                                        val event = awaitPointerEvent()
+                                        val canceled = event.changes.any { it.isConsumed }
+                                        if (canceled) break
+                                        val pointerCount = event.changes.count { it.pressed }
+                                        if (pointerCount >= 2) isPinching = true
+                                        val shouldHandle = isPinching || pointerCount >= 2 || scale > 1.05f
+                                        if (shouldHandle) {
+                                            val zoomChange = event.calculateZoom()
+                                            val panChange = event.calculatePan()
+                                            val nextScale = (scale * zoomChange).coerceIn(1f, 4.5f)
+                                            scale = nextScale
+                                            if (page == pagerState.currentPage) currentZoom = nextScale
+                                            if (nextScale > 1.05f) {
+                                                val maxPanX = size.width * (nextScale - 1f) * 0.55f
+                                                val maxPanY = size.height * (nextScale - 1f) * 0.55f
+                                                offsetX = (offsetX + panChange.x).coerceIn(-maxPanX, maxPanX)
+                                                offsetY = (offsetY + panChange.y).coerceIn(-maxPanY, maxPanY)
+                                            } else {
+                                                offsetX = 0f
+                                                offsetY = 0f
+                                            }
+                                            event.changes.forEach { it.consume() }
+                                        }
+                                    } while (event.changes.any { it.pressed })
                                 }
                             },
                         contentAlignment = Alignment.Center,

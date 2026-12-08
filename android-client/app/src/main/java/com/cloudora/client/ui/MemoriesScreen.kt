@@ -8,6 +8,7 @@ import androidx.compose.foundation.lazy.LazyRow
 import androidx.compose.foundation.lazy.grid.GridCells
 import androidx.compose.foundation.lazy.grid.LazyVerticalGrid
 import androidx.compose.foundation.lazy.grid.items
+import androidx.compose.foundation.lazy.grid.rememberLazyGridState
 import androidx.compose.foundation.lazy.items
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.rounded.ArrowBack
@@ -18,6 +19,7 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
@@ -31,6 +33,8 @@ import com.cloudora.client.ui.components.CloudoraButton
 import com.cloudora.client.ui.components.CloudoraCard
 import com.cloudora.client.ui.components.CloudoraMediaThumbnail
 import com.cloudora.client.ui.components.EmptyState
+import com.cloudora.client.ui.components.SamsungGalleryTopOverlay
+import com.cloudora.client.ui.components.rememberChromeVisibleOnScroll
 import com.cloudora.client.ui.components.rememberCloudoraBottomBarInset
 import com.cloudora.client.ui.theme.CloudoraSpacing
 import com.cloudora.client.ui.theme.CloudoraTheme
@@ -97,49 +101,20 @@ fun MemoriesScreen(
 
     if (activeGroup != null) {
         val grp = activeGroup!!
-        Column(modifier = modifier.fillMaxSize()) {
-            Row(
-                modifier = Modifier.fillMaxWidth().padding(horizontal = CloudoraSpacing.xs, vertical = 6.dp),
-                verticalAlignment = Alignment.CenterVertically,
-                horizontalArrangement = Arrangement.SpaceBetween,
-            ) {
-                Row(verticalAlignment = Alignment.CenterVertically, modifier = Modifier.weight(1f)) {
-                    IconButton(onClick = { activeGroup = null }) {
-                        Icon(Icons.AutoMirrored.Rounded.ArrowBack, contentDescription = "Back", tint = palette.text)
-                    }
-                    Text(grp.title, style = MaterialTheme.typography.titleMedium, fontWeight = FontWeight.Bold, color = palette.text, maxLines = 1, overflow = TextOverflow.Ellipsis)
-                }
-                Row {
-                    IconButton(onClick = {
-                        scope.launch {
-                            withContext(Dispatchers.IO) {
-                                PhotosApi.updateMemoryPrefs(
-                                    serverUrl,
-                                    cookie,
-                                    favoriteMemoryId = if (!grp.isFavorite) grp.id else null,
-                                    unfavoriteMemoryId = if (grp.isFavorite) grp.id else null,
-                                )
-                            }
-                            activeGroup = grp.copy(isFavorite = !grp.isFavorite)
-                            reload(false)
-                        }
-                    }) {
-                        Icon(if (grp.isFavorite) Icons.Rounded.Favorite else Icons.Rounded.FavoriteBorder, contentDescription = "Favorite", tint = palette.text)
-                    }
-                    IconButton(onClick = {
-                        scope.launch {
-                            withContext(Dispatchers.IO) { PhotosApi.updateMemoryPrefs(serverUrl, cookie, hideMemoryId = grp.id) }
-                            activeGroup = null
-                            reload(false)
-                        }
-                    }) {
-                        Icon(Icons.Rounded.VisibilityOff, contentDescription = "Hide memory", tint = palette.muted)
-                    }
-                }
-            }
+        val detailGridState = rememberLazyGridState()
+        val chromeVisible = rememberChromeVisibleOnScroll(
+            gridState = detailGridState,
+            forceVisible = grp.items.isEmpty(),
+            key = grp.id,
+        )
+        var topChromePx by remember { mutableIntStateOf(0) }
+        val topChromeDp = with(LocalDensity.current) { topChromePx.toDp() }
+
+        Box(modifier = modifier.fillMaxSize()) {
             LazyVerticalGrid(
                 columns = GridCells.Fixed(3),
-                contentPadding = PaddingValues(bottom = bottomInset),
+                state = detailGridState,
+                contentPadding = PaddingValues(top = topChromeDp, bottom = bottomInset),
                 horizontalArrangement = Arrangement.spacedBy(2.dp),
                 verticalArrangement = Arrangement.spacedBy(2.dp),
                 modifier = Modifier.fillMaxSize(),
@@ -149,6 +124,51 @@ fun MemoriesScreen(
                         modifier = Modifier.aspectRatio(1f).background(palette.surface2).clickable { onOpenViewer(item, grp.items) },
                     ) {
                         CloudoraMediaThumbnail(item = item, serverUrl = serverUrl, defaultDeviceId = deviceId, imageLoader = imageLoader, modifier = Modifier.fillMaxSize())
+                    }
+                }
+            }
+
+            SamsungGalleryTopOverlay(
+                visible = chromeVisible,
+                onMeasuredHeightPx = { topChromePx = it },
+            ) {
+                Row(
+                    modifier = Modifier.fillMaxWidth().padding(horizontal = CloudoraSpacing.xs, vertical = 6.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                ) {
+                    Row(verticalAlignment = Alignment.CenterVertically, modifier = Modifier.weight(1f)) {
+                        IconButton(onClick = { activeGroup = null }) {
+                            Icon(Icons.AutoMirrored.Rounded.ArrowBack, contentDescription = "Back", tint = palette.text)
+                        }
+                        Text(grp.title, style = MaterialTheme.typography.titleMedium, fontWeight = FontWeight.Bold, color = palette.text, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                    }
+                    Row {
+                        IconButton(onClick = {
+                            scope.launch {
+                                withContext(Dispatchers.IO) {
+                                    PhotosApi.updateMemoryPrefs(
+                                        serverUrl,
+                                        cookie,
+                                        favoriteMemoryId = if (!grp.isFavorite) grp.id else null,
+                                        unfavoriteMemoryId = if (grp.isFavorite) grp.id else null,
+                                    )
+                                }
+                                activeGroup = grp.copy(isFavorite = !grp.isFavorite)
+                                reload(false)
+                            }
+                        }) {
+                            Icon(if (grp.isFavorite) Icons.Rounded.Favorite else Icons.Rounded.FavoriteBorder, contentDescription = "Favorite", tint = palette.text)
+                        }
+                        IconButton(onClick = {
+                            scope.launch {
+                                withContext(Dispatchers.IO) { PhotosApi.updateMemoryPrefs(serverUrl, cookie, hideMemoryId = grp.id) }
+                                activeGroup = null
+                                reload(false)
+                            }
+                        }) {
+                            Icon(Icons.Rounded.VisibilityOff, contentDescription = "Hide memory", tint = palette.muted)
+                        }
                     }
                 }
             }

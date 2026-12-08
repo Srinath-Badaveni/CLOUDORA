@@ -6,46 +6,46 @@ import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
 
 /**
- * Cloudora Monochrome Minimalist palette tokens (aligned with Web tokens.ts).
+ * Cloudora Samsung One UI 9 inspired palette tokens (AMOLED obsidian Dark & cool-ivory Light).
  */
 object CloudoraColors {
-    // Dark theme (Obsidian / Crisp White)
-    val BgDark = Color(0xFF09090B)
-    val SurfaceDark = Color(0xFF111114)
-    val Surface2Dark = Color(0xFF18181C)
-    val Surface3Dark = Color(0xFF232329)
-    val BorderDark = Color(0x1CFFFFFF)       // rgba(255, 255, 255, 0.11)
-    val AccentDark = Color(0xFFFAFAFA)       // High-contrast crisp white action
-    val OnAccentDark = Color(0xFF09090B)
-    val SecondaryDark = Color(0xFFD4D4D8)
-    val Accent2Dark = Color(0xFFE4E4E7)
-    val TextDark = Color(0xFFFAFAFA)
-    val MutedDark = Color(0xFF9CA3AF)
-    val OkDark = Color(0xFF22C55E)
-    val OkSoftDark = Color(0x2422C55E)
-    val WarnDark = Color(0xFFEAB308)
-    val WarnSoftDark = Color(0x24EAB308)
-    val DangerDark = Color(0xFFEF4444)
-    val DangerSoftDark = Color(0x24EF4444)
+    // Dark theme (True AMOLED Obsidian / One UI Electric Blue)
+    val BgDark = Color(0xFF000000)
+    val SurfaceDark = Color(0xFF151518)
+    val Surface2Dark = Color(0xFF1F1F24)
+    val Surface3Dark = Color(0xFF2B2B33)
+    val BorderDark = Color(0x1EFFFFFF)       // Subtle hairline border
+    val AccentDark = Color(0xFF3E91FF)       // Signature One UI Electric Cobalt
+    val OnAccentDark = Color(0xFFFFFFFF)
+    val SecondaryDark = Color(0xFF72B0FF)
+    val Accent2Dark = Color(0xFF5CA3FF)
+    val TextDark = Color(0xFFF6F7FA)
+    val MutedDark = Color(0xFF8E929B)
+    val OkDark = Color(0xFF24C46D)
+    val OkSoftDark = Color(0x2624C46D)
+    val WarnDark = Color(0xFFF5A623)
+    val WarnSoftDark = Color(0x26F5A623)
+    val DangerDark = Color(0xFFFF4D4F)
+    val DangerSoftDark = Color(0x26FF4D4F)
 
-    // Light theme (Pure White / Charcoal Ink)
-    val BgLight = Color(0xFFFFFFFF)
-    val SurfaceLight = Color(0xFFFAFAFA)
-    val Surface2Light = Color(0xFFF4F4F5)
-    val Surface3Light = Color(0xFFE4E4E7)
-    val BorderLight = Color(0x1A09090B)      // rgba(9, 9, 11, 0.10)
-    val AccentLight = Color(0xFF09090B)      // High-contrast obsidian action
+    // Light theme (One UI Soft Cool Canvas / Pure White Cards / Electric Blue)
+    val BgLight = Color(0xFFF3F4F8)
+    val SurfaceLight = Color(0xFFFFFFFF)
+    val Surface2Light = Color(0xFFE9ECF2)
+    val Surface3Light = Color(0xFFDCDEE6)
+    val BorderLight = Color(0x14000000)      // Ultra-soft One UI hairline
+    val AccentLight = Color(0xFF0381FE)      // Signature One UI Blue
     val OnAccentLight = Color(0xFFFFFFFF)
-    val SecondaryLight = Color(0xFF3F3F46)
-    val Accent2Light = Color(0xFF18181B)
-    val TextLight = Color(0xFF09090B)
-    val MutedLight = Color(0xFF52525B)
+    val SecondaryLight = Color(0xFF3378DC)
+    val Accent2Light = Color(0xFF006AE0)
+    val TextLight = Color(0xFF111216)
+    val MutedLight = Color(0xFF636873)
     val OkLight = Color(0xFF16A34A)
     val OkSoftLight = Color(0x1F16A34A)
-    val WarnLight = Color(0xFFB45309)
-    val WarnSoftLight = Color(0x1FB45309)
-    val DangerLight = Color(0xFFDC2626)
-    val DangerSoftLight = Color(0x1FDC2626)
+    val WarnLight = Color(0xFFD97706)
+    val WarnSoftLight = Color(0x1FD97706)
+    val DangerLight = Color(0xFFE02B38)
+    val DangerSoftLight = Color(0x1FE02B38)
 }
 
 @Immutable
@@ -70,28 +70,28 @@ data class CloudoraPalette(
     val dangerSoft: Color,
 ) {
     val accentGradient: Brush
-        get() = Brush.linearGradient(listOf(accent, accent))
+        get() = Brush.linearGradient(listOf(accent, secondary))
 
     val auroraGradient: Brush
         get() = Brush.linearGradient(listOf(accent, secondary))
 
     val accentSoft: Color
-        get() = if (isDark) Color(0x24FFFFFF) else Color(0x1809090B)
+        get() = if (isDark) Color(0x2B3E91FF) else Color(0x1A0381FE)
 
     val highlightBorder: Color
-        get() = if (isDark) Color(0x52FFFFFF) else Color(0xD9FFFFFF)
+        get() = if (isDark) Color(0x3DFFFFFF) else Color(0xD9FFFFFF)
 
     val glassSurface: Color
-        get() = if (isDark) Color(0x9E141418) else Color(0xB5FFFFFF)
+        get() = if (isDark) Color(0xD616161B) else Color(0xDCFFFFFF)
 
     val glassElevated: Color
-        get() = if (isDark) Color(0xBA1A1A20) else Color(0xCCFFFFFF)
+        get() = if (isDark) Color(0xE81E1E24) else Color(0xEDFFFFFF)
 
     val glassSheenTop: Color
-        get() = if (isDark) Color(0x26FFFFFF) else Color(0x99FFFFFF)
+        get() = if (isDark) Color(0x1CFFFFFF) else Color(0x99FFFFFF)
 
     val glassSheenBottom: Color
-        get() = if (isDark) Color(0x05FFFFFF) else Color(0x26FFFFFF)
+        get() = if (isDark) Color(0x03FFFFFF) else Color(0x22FFFFFF)
 }
 
 val DarkCloudoraPalette = CloudoraPalette(

@@ -35,6 +35,8 @@ import androidx.compose.foundation.gestures.drag
 import androidx.compose.foundation.interaction.MutableInteractionSource
 import androidx.compose.foundation.interaction.collectIsPressedAsState
 import androidx.compose.foundation.layout.*
+import androidx.compose.foundation.lazy.LazyListState
+import androidx.compose.foundation.lazy.grid.LazyGridState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.BasicTextField
@@ -55,6 +57,7 @@ import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
+import androidx.compose.runtime.snapshotFlow
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
@@ -79,6 +82,7 @@ import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.hapticfeedback.HapticFeedbackType
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.input.pointer.util.VelocityTracker
+import androidx.compose.ui.layout.onSizeChanged
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.platform.LocalFocusManager
@@ -138,6 +142,123 @@ fun rememberCloudoraBottomBarInset(extraPadding: Dp = 16.dp): Dp {
 }
 
 @Composable
+fun rememberChromeVisibleOnScroll(
+    forceVisible: Boolean = false,
+    key: Any? = Unit,
+    readPosition: () -> Pair<Int, Int>,
+): Boolean {
+    var visible by remember(key) { mutableStateOf(true) }
+    LaunchedEffect(key) {
+        var prevIdx = 0
+        var prevOff = 0
+        snapshotFlow(readPosition).collect { (idx, off) ->
+            if (idx == 0 && off <= 24) {
+                visible = true
+                prevIdx = idx
+                prevOff = off
+            } else {
+                val movedDown = idx > prevIdx || (idx == prevIdx && off > prevOff + 20)
+                val movedUp = idx < prevIdx || (idx == prevIdx && off < prevOff - 20)
+                if (movedDown) {
+                    visible = false
+                    prevIdx = idx
+                    prevOff = off
+                } else if (movedUp) {
+                    visible = true
+                    prevIdx = idx
+                    prevOff = off
+                }
+            }
+        }
+    }
+    return forceVisible || visible
+}
+
+@Composable
+fun rememberChromeVisibleOnScroll(
+    gridState: LazyGridState,
+    forceVisible: Boolean = false,
+    key: Any? = Unit,
+): Boolean = rememberChromeVisibleOnScroll(
+    forceVisible = forceVisible,
+    key = key,
+    readPosition = { gridState.firstVisibleItemIndex to gridState.firstVisibleItemScrollOffset },
+)
+
+@Composable
+fun rememberChromeVisibleOnScroll(
+    listState: LazyListState,
+    forceVisible: Boolean = false,
+    key: Any? = Unit,
+): Boolean = rememberChromeVisibleOnScroll(
+    forceVisible = forceVisible,
+    key = key,
+    readPosition = { listState.firstVisibleItemIndex to listState.firstVisibleItemScrollOffset },
+)
+
+@Composable
+fun BoxScope.SamsungGalleryTopFadeScrim(
+    modifier: Modifier = Modifier,
+    height: Dp = 44.dp,
+) {
+    val palette = CloudoraTheme.palette
+    Box(
+        modifier = modifier
+            .align(Alignment.TopCenter)
+            .fillMaxWidth()
+            .height(height)
+            .background(
+                Brush.verticalGradient(
+                    0.0f to palette.bg.copy(alpha = 0.84f),
+                    0.55f to palette.bg.copy(alpha = 0.36f),
+                    1.0f to Color.Transparent,
+                )
+            ),
+    )
+}
+
+@Composable
+fun BoxScope.SamsungGalleryTopOverlay(
+    visible: Boolean,
+    onMeasuredHeightPx: (Int) -> Unit,
+    modifier: Modifier = Modifier,
+    content: @Composable ColumnScope.() -> Unit,
+) {
+    val palette = CloudoraTheme.palette
+    SamsungGalleryTopFadeScrim()
+    AnimatedVisibility(
+        visible = visible,
+        enter = slideInVertically(
+            initialOffsetY = { -it / 2 },
+            animationSpec = tween(220, easing = FastOutSlowInEasing),
+        ) + fadeIn(tween(180)),
+        exit = slideOutVertically(
+            targetOffsetY = { -it / 2 },
+            animationSpec = tween(190, easing = FastOutSlowInEasing),
+        ) + fadeOut(tween(140)),
+        modifier = modifier.align(Alignment.TopCenter).fillMaxWidth(),
+    ) {
+        Column(
+            modifier = Modifier
+                .fillMaxWidth()
+                .onSizeChanged { size ->
+                    if (size.height > 0) onMeasuredHeightPx(size.height)
+                }
+                .background(
+                    Brush.verticalGradient(
+                        0.0f to palette.bg.copy(alpha = 0.96f),
+                        0.72f to palette.bg.copy(alpha = 0.85f),
+                        0.90f to palette.bg.copy(alpha = 0.42f),
+                        1.0f to Color.Transparent,
+                    )
+                )
+                .padding(bottom = 12.dp),
+            content = content,
+        )
+    }
+}
+
+@Composable
 fun CloudoraBottomNav(
     items: List<DockWheelItem>,
     selectedId: Int,
@@ -156,19 +277,23 @@ fun CloudoraBottomNav(
     val searchItem = remember(items, searchTabId) { items.firstOrNull { it.id == searchTabId } }
     val searchExpanded = selectedId == searchTabId && onSearchQueryChange != null
     val islandShape = RoundedCornerShape(32.dp)
-    val islandBorder = Brush.verticalGradient(
-        listOf(
-            palette.highlightBorder,
-            palette.border,
-            palette.highlightBorder.copy(alpha = 0.42f),
+    val islandBorder = remember(palette) {
+        Brush.verticalGradient(
+            listOf(
+                palette.highlightBorder,
+                palette.border,
+                palette.highlightBorder.copy(alpha = 0.42f),
+            )
         )
-    )
-    val islandSheen = Brush.verticalGradient(
-        listOf(
-            palette.glassSheenTop,
-            palette.glassSheenBottom,
+    }
+    val islandSheen = remember(palette) {
+        Brush.verticalGradient(
+            listOf(
+                palette.glassSheenTop,
+                palette.glassSheenBottom,
+            )
         )
-    )
+    }
 
     LaunchedEffect(searchExpanded) {
         if (searchExpanded) {
@@ -350,8 +475,10 @@ fun CloudoraBottomNav(
                         ) {
                             navItems.forEach { item ->
                                 val isSelected = item.id == selectedId
+                                val tabInteraction = remember { MutableInteractionSource() }
+                                val tabPressScale = rememberOneUiPressScale(tabInteraction, pressedScale = 0.93f)
                                 val pillBg by animateColorAsState(
-                                    targetValue = if (isSelected) palette.accent.copy(alpha = 0.92f) else Color.Transparent,
+                                    targetValue = if (isSelected) palette.accent else Color.Transparent,
                                     animationSpec = tween(180),
                                     label = "islandPillBg",
                                 )
@@ -360,24 +487,26 @@ fun CloudoraBottomNav(
                                     animationSpec = tween(180),
                                     label = "islandIconTint",
                                 )
-                                val itemScale by animateFloatAsState(
-                                    targetValue = if (isSelected) 1.02f else 1f,
-                                    animationSpec = spring(stiffness = Spring.StiffnessMedium),
-                                    label = "islandScale",
-                                )
 
                                 Box(
                                     modifier = Modifier
                                         .weight(1f)
                                         .fillMaxHeight()
-                                        .scale(itemScale)
+                                        .graphicsLayer {
+                                            scaleX = tabPressScale
+                                            scaleY = tabPressScale
+                                        }
                                         .clip(PillShape)
                                         .background(pillBg)
                                         .semantics {
                                             contentDescription = item.label
                                             selected = isSelected
                                         }
-                                        .clickable(role = Role.Tab) {
+                                        .clickable(
+                                            interactionSource = tabInteraction,
+                                            indication = null,
+                                            role = Role.Tab,
+                                        ) {
                                             haptics.performHapticFeedback(HapticFeedbackType.TextHandleMove)
                                             onSelect(item.id)
                                         },
@@ -410,19 +539,29 @@ fun CloudoraBottomNav(
 
                     if (searchItem != null) {
                         val isSearchSelected = selectedId == searchItem.id
+                        val searchInteraction = remember { MutableInteractionSource() }
+                        val searchPressScale = rememberOneUiPressScale(searchInteraction, pressedScale = 0.92f)
                         Surface(
                             shape = CircleShape,
-                            color = if (isSearchSelected) palette.accent.copy(alpha = 0.94f) else palette.glassSurface,
+                            color = if (isSearchSelected) palette.accent else palette.glassSurface,
                             border = BorderStroke(1.2.dp, islandBorder),
-                            shadowElevation = 18.dp,
+                            shadowElevation = 14.dp,
                             modifier = Modifier
                                 .size(60.dp)
+                                .graphicsLayer {
+                                    scaleX = searchPressScale
+                                    scaleY = searchPressScale
+                                }
                                 .clip(CircleShape)
                                 .semantics {
                                     contentDescription = searchItem.label
                                     selected = isSearchSelected
                                 }
-                                .clickable(role = Role.Tab) {
+                                .clickable(
+                                    interactionSource = searchInteraction,
+                                    indication = null,
+                                    role = Role.Tab,
+                                ) {
                                     haptics.performHapticFeedback(HapticFeedbackType.TextHandleMove)
                                     onSelect(searchItem.id)
                                 },
@@ -457,27 +596,30 @@ fun GlassCard(
     content: @Composable ColumnScope.() -> Unit,
 ) {
     val palette = CloudoraTheme.palette
-    val borderBrush = Brush.verticalGradient(
-        listOf(palette.highlightBorder, palette.border),
-    )
-    val sheenBrush = Brush.verticalGradient(listOf(palette.glassSheenTop, palette.glassSheenBottom))
-    val bg = if (elevated) palette.glassElevated else palette.glassSurface
+    val borderColor = if (elevated) palette.highlightBorder else palette.border
+    val bg = if (elevated) palette.glassElevated else palette.surface
+    val interactionSource = remember { MutableInteractionSource() }
+    val pressScale = if (onClick != null) rememberOneUiPressScale(interactionSource, pressedScale = 0.978f) else 1f
     Surface(
         shape = CardShape,
         color = bg,
-        border = BorderStroke(1.dp, borderBrush),
-        shadowElevation = if (elevated) 10.dp else 4.dp,
+        border = BorderStroke(0.8.dp, borderColor),
+        shadowElevation = 0.dp,
         tonalElevation = 0.dp,
         modifier = modifier
             .fillMaxWidth()
+            .graphicsLayer {
+                scaleX = pressScale
+                scaleY = pressScale
+            }
             .then(
-                if (onClick != null) Modifier.clip(CardShape).clickable(onClick = onClick) else Modifier
+                if (onClick != null) {
+                    Modifier.clip(CardShape).clickable(interactionSource = interactionSource, indication = null, onClick = onClick)
+                } else Modifier
             ),
     ) {
         Column(
-            modifier = Modifier
-                .background(sheenBrush)
-                .padding(contentPadding),
+            modifier = Modifier.padding(contentPadding),
             content = content,
         )
     }
@@ -603,22 +745,28 @@ fun GlassProgressIndicator(
     height: Dp = 8.dp,
 ) {
     val palette = CloudoraTheme.palette
-    val clamped = progress.coerceIn(0f, 1f)
+    val clamped by animateFloatAsState(
+        targetValue = progress.coerceIn(0f, 1f),
+        animationSpec = tween(220, easing = FastOutSlowInEasing),
+        label = "glassProgress",
+    )
+    val fillBrush = remember(palette) { palette.accentGradient }
     Box(
         modifier = modifier
             .fillMaxWidth()
             .height(height)
             .clip(PillShape)
-            .background(palette.surface2)
-            .border(1.dp, palette.border, PillShape),
+            .background(palette.surface2),
     ) {
-        Box(
-            modifier = Modifier
-                .fillMaxHeight()
-                .fillMaxWidth(clamped)
-                .clip(PillShape)
-                .background(palette.accentGradient),
-        )
+        if (clamped > 0f) {
+            Box(
+                modifier = Modifier
+                    .fillMaxHeight()
+                    .fillMaxWidth(clamped)
+                    .clip(PillShape)
+                    .background(fillBrush),
+            )
+        }
     }
 }
 
@@ -637,9 +785,10 @@ fun GlassDialog(
         properties = DialogProperties(usePlatformDefaultWidth = false),
     ) {
         Surface(
-            shape = CardShape,
-            color = palette.surface2,
-            border = BorderStroke(1.dp, palette.highlightBorder),
+            shape = RoundedCornerShape(28.dp),
+            color = palette.surface,
+            border = BorderStroke(0.8.dp, palette.highlightBorder),
+            shadowElevation = 18.dp,
             modifier = modifier
                 .fillMaxWidth()
                 .padding(horizontal = CloudoraSpacing.lg),

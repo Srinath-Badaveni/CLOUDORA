@@ -1035,7 +1035,6 @@ class MainActivity : ComponentActivity() {
                                         cookie = cookie,
                                     )
                                     LibraryRoute.Progress -> BackupProgressScreen(
-                                        onBack = { libraryRoute = LibraryRoute.Backup },
                                         onBackupNow = {
                                             val c = Constraints.Builder().setRequiredNetworkType(NetworkType.CONNECTED).build()
                                             val req = OneTimeWorkRequestBuilder<FolderBackupWorker>()
@@ -1326,14 +1325,12 @@ class MainActivity : ComponentActivity() {
                     horizontalArrangement = Arrangement.SpaceBetween,
                     verticalAlignment = Alignment.CenterVertically,
                 ) {
-                    Column(modifier = Modifier.weight(1f)) {
-                        Text("Auto-Backup", style = MaterialTheme.typography.headlineSmall, color = palette.text)
-                        Text(
-                            "Mirror selected phone folders to your Redmi automatically.",
-                            style = MaterialTheme.typography.bodySmall,
-                            color = palette.muted,
-                        )
-                    }
+                    Text(
+                        text = "Mirror selected phone folders to your Redmi automatically.",
+                        style = MaterialTheme.typography.bodySmall,
+                        color = palette.muted,
+                        modifier = Modifier.weight(1f).padding(end = CloudoraSpacing.sm),
+                    )
                     StatusPill(text = workerStateText, tone = workerTone, showDot = true)
                 }
             }
@@ -1872,7 +1869,6 @@ class MainActivity : ComponentActivity() {
 
     @Composable
     private fun BackupProgressScreen(
-        onBack: () -> Unit,
         onBackupNow: () -> Unit,
     ) {
         val palette = CloudoraTheme.palette
@@ -1892,19 +1888,14 @@ class MainActivity : ComponentActivity() {
                     horizontalArrangement = Arrangement.SpaceBetween,
                     verticalAlignment = Alignment.CenterVertically,
                 ) {
-                    Row(
-                        verticalAlignment = Alignment.CenterVertically,
-                        horizontalArrangement = Arrangement.spacedBy(CloudoraSpacing.xs),
-                        modifier = Modifier.weight(1f),
-                    ) {
-                        IconButton(onClick = onBack) {
-                            Icon(Icons.Rounded.ArrowBack, contentDescription = "Back to Backup", tint = palette.text)
-                        }
-                        Column {
-                            Text("Upload Progress", style = MaterialTheme.typography.headlineSmall, color = palette.text)
-                            Text(progress.mode, style = MaterialTheme.typography.bodySmall, color = palette.muted)
-                        }
-                    }
+                    Text(
+                        text = progress.mode.ifBlank { "Idle" },
+                        style = MaterialTheme.typography.bodySmall,
+                        color = palette.muted,
+                        modifier = Modifier.weight(1f).padding(end = CloudoraSpacing.sm),
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis,
+                    )
                     StatusPill(
                         text = when {
                             progress.active -> "Running"
@@ -2190,10 +2181,6 @@ class MainActivity : ComponentActivity() {
             contentPadding = PaddingValues(top = 0.dp, bottom = bottomInset),
             verticalArrangement = Arrangement.spacedBy(CloudoraSpacing.sm),
         ) {
-            item {
-                Text("Profile & Settings", style = MaterialTheme.typography.headlineSmall, color = palette.text)
-            }
-
             item {
                 val activeDevice = devices.firstOrNull { it.id == selectedDeviceId } ?: devices.firstOrNull()
                 val isOnline = activeDevice?.status == "online"

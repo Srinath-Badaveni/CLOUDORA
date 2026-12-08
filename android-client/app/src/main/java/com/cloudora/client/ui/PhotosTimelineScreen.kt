@@ -32,6 +32,7 @@ import androidx.compose.ui.hapticfeedback.HapticFeedbackType
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.platform.LocalConfiguration
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.platform.LocalHapticFeedback
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
@@ -47,8 +48,10 @@ import com.cloudora.client.ui.components.CloudoraButton
 import com.cloudora.client.ui.components.CloudoraChip
 import com.cloudora.client.ui.components.CloudoraMediaThumbnail
 import com.cloudora.client.ui.components.EmptyState
+import com.cloudora.client.ui.components.SamsungGalleryTopOverlay
 import com.cloudora.client.ui.components.StatusPill
 import com.cloudora.client.ui.components.StatusTone
+import com.cloudora.client.ui.components.rememberChromeVisibleOnScroll
 import com.cloudora.client.ui.components.rememberCloudoraBottomBarInset
 import com.cloudora.client.ui.theme.CloudoraSpacing
 import com.cloudora.client.ui.theme.CloudoraTheme
@@ -220,164 +223,22 @@ fun PhotosTimelineScreen(
     }
 
     val bottomInset = rememberCloudoraBottomBarInset()
+    val chromeVisible = rememberChromeVisibleOnScroll(
+        gridState = gridState,
+        forceVisible = selectedIds.isNotEmpty() || loading || error != null || items.isEmpty(),
+    )
+    var topChromePx by remember { mutableIntStateOf(0) }
+    val topChromeDp = with(LocalDensity.current) { topChromePx.toDp() }
 
-    Column(modifier = modifier.fillMaxSize()) {
-        // Minimal Monochrome Top Bar / Multi-select Action Bar
-        if (selectedIds.isNotEmpty()) {
-            Surface(
-                color = palette.surface2,
-                border = BorderStroke(1.dp, palette.border),
-                modifier = Modifier.fillMaxWidth(),
-            ) {
-                Row(
-                    modifier = Modifier.fillMaxWidth().padding(horizontal = CloudoraSpacing.sm, vertical = 6.dp),
-                    verticalAlignment = Alignment.CenterVertically,
-                    horizontalArrangement = Arrangement.SpaceBetween,
-                ) {
-                    Row(verticalAlignment = Alignment.CenterVertically) {
-                        IconButton(onClick = { selectedIds = emptySet() }) {
-                            Icon(Icons.Rounded.Close, contentDescription = "Clear selection", tint = palette.text)
-                        }
-                        Text("${selectedIds.size} selected", style = MaterialTheme.typography.titleMedium, fontWeight = FontWeight.SemiBold, color = palette.text)
-                    }
-                    Row {
-                        IconButton(onClick = {
-                            val ids = selectedIds.toList()
-                            items = items.map { if (it.entryId in selectedIds) it.copy(isFavorite = true) else it }
-                            selectedIds = emptySet()
-                            scope.launch(Dispatchers.IO) { PhotosApi.batchFlags(serverUrl, cookie, ids, isFavorite = true) }
-                        }) {
-                            Icon(Icons.Rounded.FavoriteBorder, contentDescription = "Favorite", tint = palette.text)
-                        }
-                        IconButton(onClick = {
-                            val picked = items.filter { it.entryId in selectedIds }
-                            selectedIds = emptySet()
-                            onAddToAlbum(picked)
-                        }) {
-                            Icon(Icons.Rounded.CreateNewFolder, contentDescription = "Add to album", tint = palette.text)
-                        }
-                        IconButton(onClick = {
-                            val ids = selectedIds.toList()
-                            items = items.filterNot { it.entryId in selectedIds }
-                            selectedIds = emptySet()
-                            scope.launch(Dispatchers.IO) { PhotosApi.batchFlags(serverUrl, cookie, ids, isArchived = true) }
-                        }) {
-                            Icon(Icons.Rounded.Archive, contentDescription = "Archive", tint = palette.text)
-                        }
-                        if (selectedIds.size == 1) {
-                            IconButton(onClick = {
-                                val single = items.firstOrNull { it.entryId in selectedIds }
-                                if (single != null) onShareEntry(single)
-                            }) {
-                                Icon(Icons.Rounded.Share, contentDescription = "Share", tint = palette.text)
-                            }
-                        }
-                        IconButton(onClick = {
-                            val ids = selectedIds.toList()
-                            items = items.filterNot { it.entryId in selectedIds }
-                            selectedIds = emptySet()
-                            scope.launch(Dispatchers.IO) { PhotosApi.batchFlags(serverUrl, cookie, ids, isDeleted = true) }
-                        }) {
-                            Icon(Icons.Rounded.DeleteOutline, contentDescription = "Move to Trash", tint = palette.danger)
-                        }
-                    }
-                }
-            }
-        } else {
-            Row(
-                modifier = Modifier.fillMaxWidth().padding(horizontal = CloudoraSpacing.md, vertical = CloudoraSpacing.xs),
-                verticalAlignment = Alignment.CenterVertically,
-                horizontalArrangement = Arrangement.SpaceBetween,
-            ) {
-                Text(
-                    text = "Photos",
-                    style = MaterialTheme.typography.headlineSmall,
-                    fontWeight = FontWeight.Bold,
-                    color = palette.text,
-                )
-                Row(horizontalArrangement = Arrangement.spacedBy(2.dp), verticalAlignment = Alignment.CenterVertically) {
-                    IconButton(onClick = { columnCountOffset = (columnCountOffset + 1).let { if (baseCols + it > 5) -1 else it } }) {
-                        Icon(Icons.Rounded.GridView, contentDescription = "Grid density", tint = palette.text)
-                    }
-                    IconButton(onClick = {
-                        sortOrder = when (sortOrder) {
-                            "taken_desc" -> "taken_asc"
-                            "taken_asc" -> "added_desc"
-                            else -> "taken_desc"
-                        }
-                    }) {
-                        Icon(Icons.Rounded.SwapVert, contentDescription = "Change sort", tint = palette.text)
-                    }
-                    IconButton(onClick = onUploadClick) {
-                        Icon(Icons.Rounded.AddPhotoAlternate, contentDescription = "Upload photo", tint = palette.text)
-                    }
-                    IconButton(onClick = { loadTimeline(reset = true) }) {
-                        Icon(Icons.Rounded.Refresh, contentDescription = "Refresh", tint = palette.text)
-                    }
-                }
-            }
-
-            // Filter & Month Jump Chips
-            LazyRow(
-                modifier = Modifier.fillMaxWidth(),
-                contentPadding = PaddingValues(horizontal = CloudoraSpacing.md, vertical = 4.dp),
-                horizontalArrangement = Arrangement.spacedBy(6.dp),
-            ) {
-                item {
-                    CloudoraChip(
-                        label = when (sortOrder) {
-                            "taken_asc" -> "Oldest"
-                            "added_desc" -> "Recently added"
-                            else -> "Newest"
-                        },
-                        selected = false,
-                        onClick = {
-                            sortOrder = when (sortOrder) {
-                                "taken_desc" -> "taken_asc"
-                                "taken_asc" -> "added_desc"
-                                else -> "taken_desc"
-                            }
-                        },
-                    )
-                }
-                item { CloudoraChip("All", selected = mediaKind == "media", onClick = { mediaKind = "media" }) }
-                item { CloudoraChip("Photos", selected = mediaKind == "photo", onClick = { mediaKind = "photo" }) }
-                item { CloudoraChip("Videos", selected = mediaKind == "video", onClick = { mediaKind = "video" }) }
-                items(months, key = { it.month }) { m ->
-                    CloudoraChip(
-                        label = "${m.month} (${m.count})",
-                        selected = selectedMonth == m.month,
-                        onClick = { selectedMonth = if (selectedMonth == m.month) null else m.month },
-                    )
-                }
-            }
-        }
-
-        if (isOfflineCache) {
-            Row(
-                modifier = Modifier.fillMaxWidth().padding(horizontal = CloudoraSpacing.md, vertical = 4.dp),
-                verticalAlignment = Alignment.CenterVertically,
-                horizontalArrangement = Arrangement.SpaceBetween,
-            ) {
-                Text("Offline mode · showing cached gallery", style = MaterialTheme.typography.bodySmall, color = palette.muted)
-                StatusPill("Offline", StatusTone.Warn, showDot = true)
-            }
-        }
-
-        if (!uploadStatus.isNullOrBlank()) {
-            Surface(color = palette.surface2, modifier = Modifier.fillMaxWidth().padding(horizontal = CloudoraSpacing.md, vertical = 4.dp), shape = ControlShape) {
-                Text(uploadStatus, style = MaterialTheme.typography.bodySmall, color = palette.text, modifier = Modifier.padding(10.dp), maxLines = 1, overflow = TextOverflow.Ellipsis)
-            }
-        }
-
+    Box(modifier = modifier.fillMaxSize()) {
         when {
             loading -> {
-                Box(modifier = Modifier.fillMaxSize().padding(bottom = bottomInset), contentAlignment = Alignment.Center) {
+                Box(modifier = Modifier.fillMaxSize().padding(top = topChromeDp, bottom = bottomInset), contentAlignment = Alignment.Center) {
                     CircularProgressIndicator(color = palette.accent, strokeWidth = 2.5.dp)
                 }
             }
             error != null -> {
-                Box(modifier = Modifier.fillMaxSize().padding(CloudoraSpacing.lg).padding(bottom = bottomInset), contentAlignment = Alignment.Center) {
+                Box(modifier = Modifier.fillMaxSize().padding(CloudoraSpacing.lg).padding(top = topChromeDp, bottom = bottomInset), contentAlignment = Alignment.Center) {
                     EmptyState(
                         icon = Icons.Rounded.CloudOff,
                         title = "Unable to load Photos",
@@ -387,7 +248,7 @@ fun PhotosTimelineScreen(
                 }
             }
             items.isEmpty() -> {
-                Box(modifier = Modifier.fillMaxSize().padding(CloudoraSpacing.lg).padding(bottom = bottomInset), contentAlignment = Alignment.Center) {
+                Box(modifier = Modifier.fillMaxSize().padding(CloudoraSpacing.lg).padding(top = topChromeDp, bottom = bottomInset), contentAlignment = Alignment.Center) {
                     EmptyState(
                         icon = Icons.Rounded.PhotoLibrary,
                         title = "No photos yet",
@@ -401,7 +262,7 @@ fun PhotosTimelineScreen(
                     columns = GridCells.Fixed(colCount),
                     state = gridState,
                     modifier = Modifier.fillMaxSize(),
-                    contentPadding = PaddingValues(bottom = bottomInset),
+                    contentPadding = PaddingValues(top = topChromeDp, bottom = bottomInset),
                     horizontalArrangement = Arrangement.spacedBy(2.dp),
                     verticalArrangement = Arrangement.spacedBy(2.dp),
                 ) {
@@ -530,6 +391,158 @@ fun PhotosTimelineScreen(
                             }
                         }
                     }
+                }
+            }
+        }
+
+        SamsungGalleryTopOverlay(
+            visible = chromeVisible,
+            onMeasuredHeightPx = { topChromePx = it },
+        ) {
+            if (selectedIds.isNotEmpty()) {
+                Surface(
+                    color = palette.surface2,
+                    border = BorderStroke(1.dp, palette.border),
+                    modifier = Modifier.fillMaxWidth(),
+                ) {
+                    Row(
+                        modifier = Modifier.fillMaxWidth().padding(horizontal = CloudoraSpacing.sm, vertical = 6.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                    ) {
+                        Row(verticalAlignment = Alignment.CenterVertically) {
+                            IconButton(onClick = { selectedIds = emptySet() }) {
+                                Icon(Icons.Rounded.Close, contentDescription = "Clear selection", tint = palette.text)
+                            }
+                            Text("${selectedIds.size} selected", style = MaterialTheme.typography.titleMedium, fontWeight = FontWeight.SemiBold, color = palette.text)
+                        }
+                        Row {
+                            IconButton(onClick = {
+                                val ids = selectedIds.toList()
+                                items = items.map { if (it.entryId in selectedIds) it.copy(isFavorite = true) else it }
+                                selectedIds = emptySet()
+                                scope.launch(Dispatchers.IO) { PhotosApi.batchFlags(serverUrl, cookie, ids, isFavorite = true) }
+                            }) {
+                                Icon(Icons.Rounded.FavoriteBorder, contentDescription = "Favorite", tint = palette.text)
+                            }
+                            IconButton(onClick = {
+                                val picked = items.filter { it.entryId in selectedIds }
+                                selectedIds = emptySet()
+                                onAddToAlbum(picked)
+                            }) {
+                                Icon(Icons.Rounded.CreateNewFolder, contentDescription = "Add to album", tint = palette.text)
+                            }
+                            IconButton(onClick = {
+                                val ids = selectedIds.toList()
+                                items = items.filterNot { it.entryId in selectedIds }
+                                selectedIds = emptySet()
+                                scope.launch(Dispatchers.IO) { PhotosApi.batchFlags(serverUrl, cookie, ids, isArchived = true) }
+                            }) {
+                                Icon(Icons.Rounded.Archive, contentDescription = "Archive", tint = palette.text)
+                            }
+                            if (selectedIds.size == 1) {
+                                IconButton(onClick = {
+                                    val single = items.firstOrNull { it.entryId in selectedIds }
+                                    if (single != null) onShareEntry(single)
+                                }) {
+                                    Icon(Icons.Rounded.Share, contentDescription = "Share", tint = palette.text)
+                                }
+                            }
+                            IconButton(onClick = {
+                                val ids = selectedIds.toList()
+                                items = items.filterNot { it.entryId in selectedIds }
+                                selectedIds = emptySet()
+                                scope.launch(Dispatchers.IO) { PhotosApi.batchFlags(serverUrl, cookie, ids, isDeleted = true) }
+                            }) {
+                                Icon(Icons.Rounded.DeleteOutline, contentDescription = "Move to Trash", tint = palette.danger)
+                            }
+                        }
+                    }
+                }
+            } else {
+                Row(
+                    modifier = Modifier.fillMaxWidth().padding(horizontal = CloudoraSpacing.md, vertical = CloudoraSpacing.xs),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                ) {
+                    Text(
+                        text = "Photos",
+                        style = MaterialTheme.typography.headlineSmall,
+                        fontWeight = FontWeight.Bold,
+                        color = palette.text,
+                    )
+                    Row(horizontalArrangement = Arrangement.spacedBy(2.dp), verticalAlignment = Alignment.CenterVertically) {
+                        IconButton(onClick = { columnCountOffset = (columnCountOffset + 1).let { if (baseCols + it > 5) -1 else it } }) {
+                            Icon(Icons.Rounded.GridView, contentDescription = "Grid density", tint = palette.text)
+                        }
+                        IconButton(onClick = {
+                            sortOrder = when (sortOrder) {
+                                "taken_desc" -> "taken_asc"
+                                "taken_asc" -> "added_desc"
+                                else -> "taken_desc"
+                            }
+                        }) {
+                            Icon(Icons.Rounded.SwapVert, contentDescription = "Change sort", tint = palette.text)
+                        }
+                        IconButton(onClick = onUploadClick) {
+                            Icon(Icons.Rounded.AddPhotoAlternate, contentDescription = "Upload photo", tint = palette.text)
+                        }
+                        IconButton(onClick = { loadTimeline(reset = true) }) {
+                            Icon(Icons.Rounded.Refresh, contentDescription = "Refresh", tint = palette.text)
+                        }
+                    }
+                }
+
+                // Filter & Month Jump Chips
+                LazyRow(
+                    modifier = Modifier.fillMaxWidth(),
+                    contentPadding = PaddingValues(horizontal = CloudoraSpacing.md, vertical = 4.dp),
+                    horizontalArrangement = Arrangement.spacedBy(6.dp),
+                ) {
+                    item {
+                        CloudoraChip(
+                            label = when (sortOrder) {
+                                "taken_asc" -> "Oldest"
+                                "added_desc" -> "Recently added"
+                                else -> "Newest"
+                            },
+                            selected = false,
+                            onClick = {
+                                sortOrder = when (sortOrder) {
+                                    "taken_desc" -> "taken_asc"
+                                    "taken_asc" -> "added_desc"
+                                    else -> "taken_desc"
+                                }
+                            },
+                        )
+                    }
+                    item { CloudoraChip("All", selected = mediaKind == "media", onClick = { mediaKind = "media" }) }
+                    item { CloudoraChip("Photos", selected = mediaKind == "photo", onClick = { mediaKind = "photo" }) }
+                    item { CloudoraChip("Videos", selected = mediaKind == "video", onClick = { mediaKind = "video" }) }
+                    items(months, key = { it.month }) { m ->
+                        CloudoraChip(
+                            label = "${m.month} (${m.count})",
+                            selected = selectedMonth == m.month,
+                            onClick = { selectedMonth = if (selectedMonth == m.month) null else m.month },
+                        )
+                    }
+                }
+            }
+
+            if (isOfflineCache) {
+                Row(
+                    modifier = Modifier.fillMaxWidth().padding(horizontal = CloudoraSpacing.md, vertical = 4.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                ) {
+                    Text("Offline mode · showing cached gallery", style = MaterialTheme.typography.bodySmall, color = palette.muted)
+                    StatusPill("Offline", StatusTone.Warn, showDot = true)
+                }
+            }
+
+            if (!uploadStatus.isNullOrBlank()) {
+                Surface(color = palette.surface2, modifier = Modifier.fillMaxWidth().padding(horizontal = CloudoraSpacing.md, vertical = 4.dp), shape = ControlShape) {
+                    Text(uploadStatus, style = MaterialTheme.typography.bodySmall, color = palette.text, modifier = Modifier.padding(10.dp), maxLines = 1, overflow = TextOverflow.Ellipsis)
                 }
             }
         }

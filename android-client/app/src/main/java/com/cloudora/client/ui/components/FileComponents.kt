@@ -2,12 +2,14 @@ package com.cloudora.client.ui.components
 
 import android.graphics.BitmapFactory
 import android.util.Base64
+import android.util.LruCache
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.ExperimentalFoundationApi
 import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.combinedClickable
+import androidx.compose.foundation.interaction.MutableInteractionSource
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
@@ -16,23 +18,25 @@ import androidx.compose.material.icons.rounded.*
 import androidx.compose.material3.*
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.Immutable
-import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.produceState
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.ImageBitmap
 import androidx.compose.ui.graphics.asImageBitmap
+import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import coil.ImageLoader
-import coil.compose.SubcomposeAsyncImage
+import coil.compose.AsyncImage
 import coil.request.ImageRequest
 import coil.size.Size
 import com.cloudora.client.RemoteEntryDto
@@ -42,7 +46,19 @@ import com.cloudora.client.ui.theme.CloudoraSpacing
 import com.cloudora.client.ui.theme.CloudoraTheme
 import com.cloudora.client.ui.theme.PillShape
 import com.cloudora.client.ui.theme.TabularStyle
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.withContext
 import java.net.URLEncoder
+
+private object BlurPlaceholderCache {
+    private val cache = object : LruCache<String, ImageBitmap>(128) {}
+
+    fun get(key: String): ImageBitmap? = synchronized(cache) { cache.get(key) }
+
+    fun put(key: String, bmp: ImageBitmap) {
+        synchronized(cache) { cache.put(key, bmp) }
+    }
+}
 
 @Immutable
 data class FileActionCallbacks(
@@ -56,8 +72,8 @@ fun CategoryIconBadge(isDir: Boolean, category: String, large: Boolean) {
     if (isDir) {
         Box(
             modifier = Modifier
-                .size(if (large) 56.dp else 42.dp)
-                .clip(RoundedCornerShape(12.dp))
+                .size(if (large) 58.dp else 44.dp)
+                .clip(RoundedCornerShape(16.dp))
                 .background(CloudoraTheme.palette.accentSoft),
             contentAlignment = Alignment.Center,
         ) {
@@ -68,16 +84,16 @@ fun CategoryIconBadge(isDir: Boolean, category: String, large: Boolean) {
     val palette = CloudoraTheme.palette
     val (icon, tint, bg) = when {
         category == "image" -> Triple(Icons.Rounded.Image, palette.ok, palette.okSoft)
-        category == "video" -> Triple(Icons.Rounded.Videocam, palette.accent2, palette.accent2.copy(alpha = 0.16f))
+        category == "video" -> Triple(Icons.Rounded.Videocam, palette.accent2, palette.accentSoft)
         category == "pdf" -> Triple(Icons.Rounded.PictureAsPdf, palette.danger, palette.dangerSoft)
         category == "text" || category == "document" -> Triple(Icons.Rounded.Description, palette.warn, palette.warnSoft)
-        category == "audio" -> Triple(Icons.Rounded.AudioFile, palette.secondary, palette.secondary.copy(alpha = 0.16f))
+        category == "audio" -> Triple(Icons.Rounded.AudioFile, palette.secondary, palette.accentSoft)
         else -> Triple(Icons.Rounded.InsertDriveFile, palette.muted, palette.surface2)
     }
     Box(
         modifier = Modifier
-            .size(if (large) 56.dp else 42.dp)
-            .clip(RoundedCornerShape(12.dp))
+            .size(if (large) 58.dp else 44.dp)
+            .clip(RoundedCornerShape(16.dp))
             .background(bg),
         contentAlignment = Alignment.Center,
     ) {
@@ -114,22 +130,42 @@ fun FileGridCard(
     modifier: Modifier = Modifier,
 ) {
     val palette = CloudoraTheme.palette
+    val context = LocalContext.current
     val isImage = item.isImageFile()
     val isVideo = item.isVideoFile()
     val isMedia = isImage || isVideo
     val borderColor = if (isSelected) palette.accent else palette.border
     val bgColor = if (isSelected) palette.surface3 else palette.surface
+    val interactionSource = remember { MutableInteractionSource() }
+    val pressScale = rememberOneUiPressScale(interactionSource, pressedScale = 0.968f)
     var usePreviewFallback by remember(thumbnailUrl, isOnline) { mutableStateOf(false) }
+    var imageFailed by remember(thumbnailUrl, isOnline) { mutableStateOf(false) }
     val activeUrl = if (usePreviewFallback && isImage && !previewUrl.isNullOrBlank()) previewUrl else thumbnailUrl
+    val req = remember(context, activeUrl) {
+        activeUrl?.let {
+            ImageRequest.Builder(context)
+                .data(it)
+                .size(Size(360, 270))
+                .crossfade(110)
+                .build()
+        }
+    }
 
     Surface(
         shape = CardShape,
         color = bgColor,
-        border = BorderStroke(if (isSelected) 2.dp else 1.dp, borderColor),
+        border = BorderStroke(if (isSelected) 2.dp else 0.8.dp, borderColor),
+        shadowElevation = 0.dp,
         modifier = modifier
             .fillMaxWidth()
+            .graphicsLayer {
+                scaleX = pressScale
+                scaleY = pressScale
+            }
             .clip(CardShape)
             .combinedClickable(
+                interactionSource = interactionSource,
+                indication = null,
                 onClick = { callbacks.onOpen(item) },
                 onLongClick = { callbacks.onLongPress(item) },
             ),
@@ -142,28 +178,18 @@ fun FileGridCard(
                     .background(palette.surface2),
                 contentAlignment = Alignment.Center,
             ) {
-                if (isMedia && activeUrl != null) {
-                    SubcomposeAsyncImage(
-                        model = ImageRequest.Builder(LocalContext.current)
-                            .data(activeUrl)
-                            .size(Size(360, 270))
-                            .crossfade(150)
-                            .build(),
+                if (isMedia && req != null && !imageFailed) {
+                    AsyncImage(
+                        model = req,
                         imageLoader = imageLoader,
                         contentDescription = item.name,
                         contentScale = ContentScale.Crop,
                         modifier = Modifier.fillMaxSize(),
-                        loading = {
-                            ShimmerBox(modifier = Modifier.fillMaxSize(), shape = RoundedCornerShape(0.dp))
-                        },
-                        error = {
+                        onError = {
                             if (!usePreviewFallback && isImage && !previewUrl.isNullOrBlank()) {
-                                LaunchedEffect(thumbnailUrl) {
-                                    usePreviewFallback = true
-                                }
-                                ShimmerBox(modifier = Modifier.fillMaxSize(), shape = RoundedCornerShape(0.dp))
+                                usePreviewFallback = true
                             } else {
-                                CategoryIconBadge(item.isDir, item.mimeCategory, large = true)
+                                imageFailed = true
                             }
                         },
                     )
@@ -250,15 +276,25 @@ fun FileListRow(
     val palette = CloudoraTheme.palette
     val bgColor = if (isSelected) palette.surface3 else palette.surface
     val borderColor = if (isSelected) palette.accent else palette.border
+    val rowShape = RoundedCornerShape(24.dp)
+    val interactionSource = remember { MutableInteractionSource() }
+    val pressScale = rememberOneUiPressScale(interactionSource, pressedScale = 0.978f)
 
     Surface(
-        shape = RoundedCornerShape(16.dp),
+        shape = rowShape,
         color = bgColor,
-        border = BorderStroke(if (isSelected) 1.5.dp else 1.dp, borderColor),
+        border = BorderStroke(if (isSelected) 1.5.dp else 0.8.dp, borderColor),
+        shadowElevation = 0.dp,
         modifier = modifier
             .fillMaxWidth()
-            .clip(RoundedCornerShape(16.dp))
+            .graphicsLayer {
+                scaleX = pressScale
+                scaleY = pressScale
+            }
+            .clip(rowShape)
             .combinedClickable(
+                interactionSource = interactionSource,
+                indication = null,
                 onClick = { callbacks.onOpen(item) },
                 onLongClick = { callbacks.onLongPress(item) },
             ),
@@ -352,45 +388,60 @@ fun CloudoraMediaThumbnail(
     }
 
     var usePreviewFallback by remember(thumbUrl) { mutableStateOf(false) }
+    var imageLoaded by remember(thumbUrl) { mutableStateOf(false) }
+    var imageFailed by remember(thumbUrl) { mutableStateOf(false) }
     val activeUrl = if (usePreviewFallback && canFallback && !previewUrl.isNullOrBlank()) previewUrl else thumbUrl
+    val req = remember(context, activeUrl) {
+        activeUrl?.let {
+            ImageRequest.Builder(context)
+                .data(it)
+                .size(Size(320, 320))
+                .crossfade(100)
+                .build()
+        }
+    }
 
-    val blurBmp = remember(item.blurDataUrl) {
+    val cachedBlur = remember(item.blurDataUrl) {
+        if (item.blurDataUrl.isBlank()) null else BlurPlaceholderCache.get(item.blurDataUrl)
+    }
+    val blurBmp by produceState(initialValue = cachedBlur, item.blurDataUrl, imageLoaded) {
+        if (value != null || imageLoaded) return@produceState
         val b64 = item.blurDataUrl.substringAfter("base64,", "")
-        if (b64.isBlank()) null else runCatching {
-            val bytes = Base64.decode(b64, Base64.DEFAULT)
-            BitmapFactory.decodeByteArray(bytes, 0, bytes.size)?.asImageBitmap()
-        }.getOrNull()
+        if (b64.isBlank()) return@produceState
+        val decoded = withContext(Dispatchers.Default) {
+            runCatching {
+                val bytes = Base64.decode(b64, Base64.DEFAULT)
+                BitmapFactory.decodeByteArray(bytes, 0, bytes.size)?.asImageBitmap()
+            }.getOrNull()
+        }
+        if (decoded != null) {
+            BlurPlaceholderCache.put(item.blurDataUrl, decoded)
+            value = decoded
+        }
     }
 
     Box(modifier = modifier.background(palette.surface2), contentAlignment = Alignment.Center) {
-        if (blurBmp != null) {
+        if (blurBmp != null && !imageLoaded) {
             Image(
-                bitmap = blurBmp,
+                bitmap = blurBmp!!,
                 contentDescription = null,
                 contentScale = ContentScale.Crop,
                 modifier = Modifier.fillMaxSize(),
             )
         }
-        if (activeUrl != null) {
-            SubcomposeAsyncImage(
-                model = ImageRequest.Builder(context)
-                    .data(activeUrl)
-                    .size(Size(360, 360))
-                    .crossfade(150)
-                    .build(),
+        if (req != null && !imageFailed) {
+            AsyncImage(
+                model = req,
                 imageLoader = imageLoader,
                 contentDescription = item.name,
                 contentScale = ContentScale.Crop,
                 modifier = Modifier.fillMaxSize(),
-                error = {
+                onSuccess = { imageLoaded = true },
+                onError = {
                     if (!usePreviewFallback && canFallback && !previewUrl.isNullOrBlank()) {
-                        LaunchedEffect(thumbUrl) { usePreviewFallback = true }
+                        usePreviewFallback = true
                     } else {
-                        Icon(
-                            if (isVideo) Icons.Rounded.Videocam else Icons.Rounded.Image,
-                            contentDescription = null,
-                            tint = palette.muted,
-                        )
+                        imageFailed = true
                     }
                 },
             )

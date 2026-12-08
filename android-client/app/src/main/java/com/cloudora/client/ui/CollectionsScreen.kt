@@ -9,6 +9,7 @@ import androidx.compose.foundation.lazy.grid.GridCells
 import androidx.compose.foundation.lazy.grid.GridItemSpan
 import androidx.compose.foundation.lazy.grid.LazyVerticalGrid
 import androidx.compose.foundation.lazy.grid.items
+import androidx.compose.foundation.lazy.grid.rememberLazyGridState
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.rounded.ArrowBack
@@ -22,6 +23,7 @@ import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
@@ -33,6 +35,9 @@ import com.cloudora.client.SmartCollectionsDto
 import com.cloudora.client.ui.components.ButtonVariant
 import com.cloudora.client.ui.components.CloudoraButton
 import com.cloudora.client.ui.components.CloudoraCard
+import com.cloudora.client.ui.components.SamsungGalleryTopFadeScrim
+import com.cloudora.client.ui.components.SamsungGalleryTopOverlay
+import com.cloudora.client.ui.components.rememberChromeVisibleOnScroll
 import com.cloudora.client.ui.components.rememberCloudoraBottomBarInset
 import com.cloudora.client.ui.components.CloudoraMediaThumbnail
 import com.cloudora.client.ui.components.EmptyState
@@ -252,47 +257,22 @@ fun CollectionsScreen(
             "trash" -> "Trash"
             else -> "Collection"
         }
-        Column(modifier = modifier.fillMaxSize()) {
-            Row(
-                modifier = Modifier.fillMaxWidth().padding(horizontal = CloudoraSpacing.xs, vertical = 6.dp),
-                verticalAlignment = Alignment.CenterVertically,
-                horizontalArrangement = Arrangement.SpaceBetween,
-            ) {
-                Row(verticalAlignment = Alignment.CenterVertically) {
-                    IconButton(onClick = {
-                        activeSmartKey = null
-                        activeAlbum = null
-                        reloadOverview()
-                    }) {
-                        Icon(Icons.AutoMirrored.Rounded.ArrowBack, contentDescription = "Back", tint = palette.text)
-                    }
-                    Text(headerTitle, style = MaterialTheme.typography.titleMedium, fontWeight = FontWeight.Bold, color = palette.text)
-                }
-                if (activeAlbum != null) {
-                    Row {
-                        IconButton(onClick = { showRenameDialog = true }) {
-                            Icon(Icons.Rounded.Edit, contentDescription = "Rename album", tint = palette.text)
-                        }
-                        IconButton(onClick = {
-                            val alb = activeAlbum!!
-                            scope.launch {
-                                withContext(Dispatchers.IO) { PhotosApi.deleteCollection(serverUrl, cookie, alb.id) }
-                                activeAlbum = null
-                                reloadOverview()
-                            }
-                        }) {
-                            Icon(Icons.Rounded.DeleteOutline, contentDescription = "Delete album", tint = palette.danger)
-                        }
-                    }
-                }
-            }
+        val detailGridState = rememberLazyGridState()
+        val chromeVisible = rememberChromeVisibleOnScroll(
+            gridState = detailGridState,
+            forceVisible = detailLoading || detailItems.isEmpty(),
+            key = activeSmartKey to activeAlbum?.id,
+        )
+        var topChromePx by remember { mutableIntStateOf(0) }
+        val topChromeDp = with(LocalDensity.current) { topChromePx.toDp() }
 
+        Box(modifier = modifier.fillMaxSize()) {
             if (detailLoading) {
-                Box(modifier = Modifier.fillMaxSize().padding(bottom = bottomInset), contentAlignment = Alignment.Center) {
+                Box(modifier = Modifier.fillMaxSize().padding(top = topChromeDp, bottom = bottomInset), contentAlignment = Alignment.Center) {
                     CircularProgressIndicator(color = palette.accent)
                 }
             } else if (detailItems.isEmpty()) {
-                Box(modifier = Modifier.fillMaxSize().padding(CloudoraSpacing.lg).padding(bottom = bottomInset), contentAlignment = Alignment.Center) {
+                Box(modifier = Modifier.fillMaxSize().padding(CloudoraSpacing.lg).padding(top = topChromeDp, bottom = bottomInset), contentAlignment = Alignment.Center) {
                     EmptyState(
                         icon = Icons.Rounded.CollectionsBookmark,
                         title = "No items in $headerTitle",
@@ -302,7 +282,8 @@ fun CollectionsScreen(
             } else {
                 LazyVerticalGrid(
                     columns = GridCells.Fixed(3),
-                    contentPadding = PaddingValues(bottom = bottomInset),
+                    state = detailGridState,
+                    contentPadding = PaddingValues(top = topChromeDp, bottom = bottomInset),
                     horizontalArrangement = Arrangement.spacedBy(2.dp),
                     verticalArrangement = Arrangement.spacedBy(2.dp),
                     modifier = Modifier.fillMaxSize(),
@@ -339,6 +320,45 @@ fun CollectionsScreen(
                     }
                 }
             }
+
+            SamsungGalleryTopOverlay(
+                visible = chromeVisible,
+                onMeasuredHeightPx = { topChromePx = it },
+            ) {
+                Row(
+                    modifier = Modifier.fillMaxWidth().padding(horizontal = CloudoraSpacing.xs, vertical = 6.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                ) {
+                    Row(verticalAlignment = Alignment.CenterVertically) {
+                        IconButton(onClick = {
+                            activeSmartKey = null
+                            activeAlbum = null
+                            reloadOverview()
+                        }) {
+                            Icon(Icons.AutoMirrored.Rounded.ArrowBack, contentDescription = "Back", tint = palette.text)
+                        }
+                        Text(headerTitle, style = MaterialTheme.typography.titleMedium, fontWeight = FontWeight.Bold, color = palette.text)
+                    }
+                    if (activeAlbum != null) {
+                        Row {
+                            IconButton(onClick = { showRenameDialog = true }) {
+                                Icon(Icons.Rounded.Edit, contentDescription = "Rename album", tint = palette.text)
+                            }
+                            IconButton(onClick = {
+                                val alb = activeAlbum!!
+                                scope.launch {
+                                    withContext(Dispatchers.IO) { PhotosApi.deleteCollection(serverUrl, cookie, alb.id) }
+                                    activeAlbum = null
+                                    reloadOverview()
+                                }
+                            }) {
+                                Icon(Icons.Rounded.DeleteOutline, contentDescription = "Delete album", tint = palette.danger)
+                            }
+                        }
+                    }
+                }
+            }
         }
         return
     }
@@ -353,10 +373,11 @@ fun CollectionsScreen(
         SmartBucketUi("trash", "Trash", smart.trash, Icons.Rounded.DeleteOutline),
     )
 
-    LazyVerticalGrid(
-        columns = GridCells.Fixed(2),
-        modifier = modifier.fillMaxSize().padding(horizontal = CloudoraSpacing.md),
-        contentPadding = PaddingValues(top = CloudoraSpacing.md, bottom = bottomInset),
+    Box(modifier = modifier.fillMaxSize()) {
+        LazyVerticalGrid(
+            columns = GridCells.Fixed(2),
+            modifier = Modifier.fillMaxSize().padding(horizontal = CloudoraSpacing.md),
+            contentPadding = PaddingValues(top = CloudoraSpacing.md, bottom = bottomInset),
         horizontalArrangement = Arrangement.spacedBy(CloudoraSpacing.sm),
         verticalArrangement = Arrangement.spacedBy(CloudoraSpacing.sm),
     ) {
@@ -437,5 +458,7 @@ fun CollectionsScreen(
                 }
             }
         }
+        }
+        SamsungGalleryTopFadeScrim()
     }
 }

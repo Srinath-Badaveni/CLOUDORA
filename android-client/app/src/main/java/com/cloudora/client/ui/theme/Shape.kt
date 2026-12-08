@@ -7,19 +7,19 @@ import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
 
 /**
- * Restrained gallery shape tokens: 12dp cards/sheets, 8dp controls, full pill for chips.
+ * Samsung One UI 9 squircle shape tokens: 26dp section cards, 20dp controls, pill chips/buttons.
  */
 val CloudoraShapes = Shapes(
-    extraSmall = RoundedCornerShape(6.dp),
-    small = RoundedCornerShape(8.dp),
-    medium = RoundedCornerShape(12.dp),
-    large = RoundedCornerShape(14.dp),
-    extraLarge = RoundedCornerShape(16.dp),
+    extraSmall = RoundedCornerShape(10.dp),
+    small = RoundedCornerShape(14.dp),
+    medium = RoundedCornerShape(20.dp),
+    large = RoundedCornerShape(26.dp),
+    extraLarge = RoundedCornerShape(28.dp),
 )
 
 val PillShape = RoundedCornerShape(999.dp)
-val ControlShape = RoundedCornerShape(8.dp)
-val CardShape = RoundedCornerShape(12.dp)
+val ControlShape = RoundedCornerShape(20.dp)
+val CardShape = RoundedCornerShape(26.dp)
 
 @Immutable
 object CloudoraSpacing {
@@ -33,6 +33,6 @@ object CloudoraSpacing {
 }
 
 object CloudoraMotion {
-    const val FastMs = 140
-    const val NormalMs = 200
+    const val FastMs = 130
+    const val NormalMs = 210
 }

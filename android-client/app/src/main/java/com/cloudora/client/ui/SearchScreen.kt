@@ -7,6 +7,7 @@ import androidx.compose.foundation.lazy.LazyRow
 import androidx.compose.foundation.lazy.grid.GridCells
 import androidx.compose.foundation.lazy.grid.LazyVerticalGrid
 import androidx.compose.foundation.lazy.grid.items
+import androidx.compose.foundation.lazy.grid.rememberLazyGridState
 import androidx.compose.foundation.lazy.items
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.rounded.*
@@ -16,6 +17,7 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
 import coil.compose.AsyncImage
@@ -28,7 +30,9 @@ import com.cloudora.client.ui.components.CloudoraButton
 import com.cloudora.client.ui.components.CloudoraChip
 import com.cloudora.client.ui.components.CloudoraMediaThumbnail
 import com.cloudora.client.ui.components.EmptyState
+import com.cloudora.client.ui.components.SamsungGalleryTopOverlay
 import com.cloudora.client.ui.components.SearchField
+import com.cloudora.client.ui.components.rememberChromeVisibleOnScroll
 import com.cloudora.client.ui.components.rememberCloudoraBottomBarInset
 import com.cloudora.client.ui.theme.CloudoraSpacing
 import com.cloudora.client.ui.theme.CloudoraTheme
@@ -116,74 +120,21 @@ fun SearchScreen(
 
     val hasFilters = query.isNotBlank() || kindFilter != "all" || favOnly || screenshotOnly || selectedAlbumId.isNotBlank()
     val bottomInset = rememberCloudoraBottomBarInset()
+    val resultsGridState = rememberLazyGridState()
+    val chromeVisible = rememberChromeVisibleOnScroll(
+        gridState = resultsGridState,
+        forceVisible = loading || filtered.isEmpty(),
+    )
+    var topChromePx by remember { mutableIntStateOf(0) }
+    val topChromeDp = with(LocalDensity.current) { topChromePx.toDp() }
 
-    Column(modifier = modifier.fillMaxSize()) {
-        Row(
-            modifier = Modifier.fillMaxWidth().padding(horizontal = CloudoraSpacing.md, vertical = CloudoraSpacing.xs),
-            verticalAlignment = Alignment.CenterVertically,
-            horizontalArrangement = Arrangement.SpaceBetween,
-        ) {
-            Text("Search", style = MaterialTheme.typography.headlineSmall, fontWeight = FontWeight.Bold, color = palette.text)
-            if (hasFilters) {
-                TextButton(onClick = {
-                    setQuery("")
-                    kindFilter = "all"
-                    favOnly = false
-                    screenshotOnly = false
-                    selectedAlbumId = ""
-                }) {
-                    Text("Reset")
-                }
-            }
-        }
-
-        if (externalQuery == null) {
-            SearchField(
-                value = query,
-                onValueChange = { setQuery(it) },
-                placeholder = "Filename, 2026-08, videos, favorites…",
-                modifier = Modifier.padding(horizontal = CloudoraSpacing.md),
-            )
-        }
-
-        LazyRow(
-            modifier = Modifier.fillMaxWidth(),
-            contentPadding = PaddingValues(horizontal = CloudoraSpacing.md, vertical = 8.dp),
-            horizontalArrangement = Arrangement.spacedBy(6.dp),
-        ) {
-            item { CloudoraChip("All", selected = kindFilter == "all", onClick = { kindFilter = "all" }) }
-            item { CloudoraChip("Photos", selected = kindFilter == "photo", onClick = { kindFilter = "photo" }) }
-            item { CloudoraChip("Videos", selected = kindFilter == "video", onClick = { kindFilter = "video" }) }
-            item { CloudoraChip("Documents", selected = kindFilter == "document", onClick = { kindFilter = "document" }) }
-            item { CloudoraChip("Favorites", selected = favOnly, onClick = { favOnly = !favOnly }) }
-            item { CloudoraChip("Screenshots", selected = screenshotOnly, onClick = { screenshotOnly = !screenshotOnly }) }
-            items(albums.take(6), key = { it.id }) { a ->
-                CloudoraChip(
-                    label = a.title,
-                    selected = selectedAlbumId == a.id,
-                    onClick = { selectedAlbumId = if (selectedAlbumId == a.id) "" else a.id },
-                )
-            }
-            if (query.isBlank()) {
-                items(months.take(4), key = { it.month }) { m ->
-                    CloudoraChip(label = m.month, selected = query == m.month, onClick = { setQuery(if (query == m.month) "" else m.month) })
-                }
-            }
-        }
-
-        Text(
-            text = "${filtered.size} item(s)",
-            style = MaterialTheme.typography.labelSmall,
-            color = palette.muted,
-            modifier = Modifier.padding(horizontal = CloudoraSpacing.md, vertical = 2.dp),
-        )
-
+    Box(modifier = modifier.fillMaxSize()) {
         if (loading) {
-            Box(modifier = Modifier.fillMaxSize().padding(bottom = bottomInset), contentAlignment = Alignment.Center) {
+            Box(modifier = Modifier.fillMaxSize().padding(top = topChromeDp, bottom = bottomInset), contentAlignment = Alignment.Center) {
                 CircularProgressIndicator(color = palette.accent)
             }
         } else if (filtered.isEmpty()) {
-            Box(modifier = Modifier.fillMaxSize().padding(CloudoraSpacing.lg).padding(bottom = bottomInset), contentAlignment = Alignment.Center) {
+            Box(modifier = Modifier.fillMaxSize().padding(CloudoraSpacing.lg).padding(top = topChromeDp, bottom = bottomInset), contentAlignment = Alignment.Center) {
                 EmptyState(
                     icon = Icons.Rounded.Search,
                     title = "No matching media",
@@ -208,7 +159,8 @@ fun SearchScreen(
         } else {
             LazyVerticalGrid(
                 columns = GridCells.Fixed(3),
-                contentPadding = PaddingValues(bottom = bottomInset),
+                state = resultsGridState,
+                contentPadding = PaddingValues(top = topChromeDp, bottom = bottomInset),
                 horizontalArrangement = Arrangement.spacedBy(2.dp),
                 verticalArrangement = Arrangement.spacedBy(2.dp),
                 modifier = Modifier.fillMaxSize(),
@@ -221,6 +173,71 @@ fun SearchScreen(
                     }
                 }
             }
+        }
+
+        SamsungGalleryTopOverlay(
+            visible = chromeVisible,
+            onMeasuredHeightPx = { topChromePx = it },
+        ) {
+            Row(
+                modifier = Modifier.fillMaxWidth().padding(horizontal = CloudoraSpacing.md, vertical = CloudoraSpacing.xs),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.SpaceBetween,
+            ) {
+                Text("Search", style = MaterialTheme.typography.headlineSmall, fontWeight = FontWeight.Bold, color = palette.text)
+                if (hasFilters) {
+                    TextButton(onClick = {
+                        setQuery("")
+                        kindFilter = "all"
+                        favOnly = false
+                        screenshotOnly = false
+                        selectedAlbumId = ""
+                    }) {
+                        Text("Reset")
+                    }
+                }
+            }
+
+            if (externalQuery == null) {
+                SearchField(
+                    value = query,
+                    onValueChange = { setQuery(it) },
+                    placeholder = "Filename, 2026-08, videos, favorites…",
+                    modifier = Modifier.padding(horizontal = CloudoraSpacing.md),
+                )
+            }
+
+            LazyRow(
+                modifier = Modifier.fillMaxWidth(),
+                contentPadding = PaddingValues(horizontal = CloudoraSpacing.md, vertical = 8.dp),
+                horizontalArrangement = Arrangement.spacedBy(6.dp),
+            ) {
+                item { CloudoraChip("All", selected = kindFilter == "all", onClick = { kindFilter = "all" }) }
+                item { CloudoraChip("Photos", selected = kindFilter == "photo", onClick = { kindFilter = "photo" }) }
+                item { CloudoraChip("Videos", selected = kindFilter == "video", onClick = { kindFilter = "video" }) }
+                item { CloudoraChip("Documents", selected = kindFilter == "document", onClick = { kindFilter = "document" }) }
+                item { CloudoraChip("Favorites", selected = favOnly, onClick = { favOnly = !favOnly }) }
+                item { CloudoraChip("Screenshots", selected = screenshotOnly, onClick = { screenshotOnly = !screenshotOnly }) }
+                items(albums.take(6), key = { it.id }) { a ->
+                    CloudoraChip(
+                        label = a.title,
+                        selected = selectedAlbumId == a.id,
+                        onClick = { selectedAlbumId = if (selectedAlbumId == a.id) "" else a.id },
+                    )
+                }
+                if (query.isBlank()) {
+                    items(months.take(4), key = { it.month }) { m ->
+                        CloudoraChip(label = m.month, selected = query == m.month, onClick = { setQuery(if (query == m.month) "" else m.month) })
+                    }
+                }
+            }
+
+            Text(
+                text = "${filtered.size} item(s)",
+                style = MaterialTheme.typography.labelSmall,
+                color = palette.muted,
+                modifier = Modifier.padding(horizontal = CloudoraSpacing.md, vertical = 2.dp),
+            )
         }
     }
 }

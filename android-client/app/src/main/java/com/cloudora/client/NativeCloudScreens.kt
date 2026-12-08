@@ -58,6 +58,7 @@ import androidx.compose.ui.input.key.type
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.res.painterResource
 import androidx.compose.ui.viewinterop.AndroidView
 import java.time.Instant
@@ -354,27 +355,22 @@ fun HomeDashboardScreen(
         contentPadding = PaddingValues(top = 4.dp, bottom = bottomInset),
         verticalArrangement = Arrangement.spacedBy(CloudoraSpacing.md),
     ) {
-        // Top Header: Branding, Greeting & Profile Avatar
+        // Top compact account/action strip (page title lives in LibrarySubPageHeader)
         item {
             Row(
                 modifier = Modifier.fillMaxWidth(),
                 horizontalArrangement = Arrangement.SpaceBetween,
                 verticalAlignment = Alignment.CenterVertically,
             ) {
-                Column {
-                    Text(
-                        text = "CLOUDORA",
-                        style = MaterialTheme.typography.labelSmall,
-                        color = palette.accent,
-                        fontWeight = FontWeight.Bold,
-                    )
-                    Text(
-                        text = "Hello, $displayName",
-                        style = MaterialTheme.typography.headlineSmall,
-                        color = palette.text,
-                        fontWeight = FontWeight.Bold,
-                    )
-                }
+                Text(
+                    text = "Signed in as $displayName",
+                    style = MaterialTheme.typography.bodyMedium,
+                    color = palette.muted,
+                    fontWeight = FontWeight.Medium,
+                    modifier = Modifier.weight(1f),
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis,
+                )
                 Row(
                     verticalAlignment = Alignment.CenterVertically,
                     horizontalArrangement = Arrangement.spacedBy(CloudoraSpacing.xs),
@@ -386,7 +382,7 @@ fun HomeDashboardScreen(
                     )
                     Box(
                         modifier = Modifier
-                            .size(40.dp)
+                            .size(36.dp)
                             .clip(CircleShape)
                             .background(palette.accentGradient)
                             .clickable(onClick = onOpenProfile),
@@ -394,7 +390,7 @@ fun HomeDashboardScreen(
                     ) {
                         Text(
                             text = displayName.firstOrNull()?.toString() ?: "C",
-                            style = MaterialTheme.typography.titleMedium,
+                            style = MaterialTheme.typography.titleSmall,
                             color = Color.White,
                             fontWeight = FontWeight.Bold,
                         )
@@ -787,311 +783,82 @@ fun NativeCloudBrowserScreen(
                     containerColor = palette.accent,
                     contentColor = Color.White,
                     shape = PillShape,
-                    modifier = Modifier.padding(bottom = 8.dp),
+                    modifier = Modifier.padding(bottom = rememberCloudoraBottomBarInset(extraPadding = 4.dp)),
                 )
             }
         },
     ) { innerPad ->
-        Column(
+        val bottomInset = rememberCloudoraBottomBarInset()
+        val listBottomInset = if (isOnline && !selectionMode) rememberCloudoraBottomBarInset(extraPadding = 76.dp) else bottomInset
+        val chromeVisible = rememberChromeVisibleOnScroll(
+            forceVisible = selectionMode || loading || filtered.isEmpty(),
+            key = isGrid to currentPath,
+            readPosition = {
+                if (isGrid) gridState.firstVisibleItemIndex to gridState.firstVisibleItemScrollOffset
+                else listState.firstVisibleItemIndex to listState.firstVisibleItemScrollOffset
+            },
+        )
+        var topChromePx by remember { mutableIntStateOf(0) }
+        val topChromeDp = with(LocalDensity.current) { topChromePx.toDp() }
+
+        Box(
             modifier = Modifier
                 .padding(innerPad)
-                .fillMaxSize()
-                .padding(horizontal = CloudoraSpacing.md),
-            verticalArrangement = Arrangement.spacedBy(CloudoraSpacing.sm),
+                .fillMaxSize(),
         ) {
-            if (selectionMode) {
-                // Contextual Multi-select Bar
-                CloudoraCard(elevated = true, contentPadding = PaddingValues(horizontal = CloudoraSpacing.sm, vertical = CloudoraSpacing.xs)) {
-                    Row(
-                        modifier = Modifier.fillMaxWidth(),
-                        verticalAlignment = Alignment.CenterVertically,
-                        horizontalArrangement = Arrangement.SpaceBetween,
+            // Content Area: Skeleton / Empty / Grid / List (full-bleed beneath Samsung-style top fade overlay)
+            Box(
+                modifier = Modifier
+                    .fillMaxSize()
+                    .padding(horizontal = CloudoraSpacing.md),
+            ) {
+                if (loading) {
+                    LazyColumn(
+                        verticalArrangement = Arrangement.spacedBy(CloudoraSpacing.xs),
+                        contentPadding = PaddingValues(top = topChromeDp, bottom = listBottomInset),
                     ) {
-                        Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                            IconButton(onClick = { selectedPaths = emptySet() }) {
-                                Icon(Icons.Rounded.Close, contentDescription = "Clear selection", tint = palette.text)
-                            }
-                            Text(
-                                "${selectedPaths.size} selected",
-                                style = MaterialTheme.typography.titleMedium.merge(TabularStyle),
-                                color = palette.text,
-                            )
-                        }
-                        Row(horizontalArrangement = Arrangement.spacedBy(4.dp)) {
-                            IconButton(onClick = {
-                                selectedPaths = if (selectedPaths.size == filtered.size) emptySet()
-                                else filtered.map { it.relativePath }.toSet()
-                            }) {
-                                Icon(Icons.Rounded.SelectAll, contentDescription = "Select all", tint = palette.text)
-                            }
-                            val firstSelected = filtered.firstOrNull { it.relativePath in selectedPaths }
-                            if (selectedPaths.size == 1 && firstSelected != null && !firstSelected.isDir) {
-                                IconButton(onClick = {
-                                    onShare(firstSelected)
-                                    selectedPaths = emptySet()
-                                }) {
-                                    Icon(Icons.Rounded.Share, contentDescription = "Share", tint = palette.accent2)
-                                }
-                            }
-                            val selectedFiles = filtered.filter { it.relativePath in selectedPaths && !it.isDir }
-                            if (selectedFiles.isNotEmpty() && cookie.isNotBlank() && activeDevice != null) {
-                                val pinnableFiles = selectedFiles.filter { it.entryId.isNotBlank() }
-                                if (pinnableFiles.isNotEmpty()) {
-                                    IconButton(onClick = {
-                                        selectedPaths = emptySet()
-                                        val wantPin = pinnableFiles.any { !it.pinnedImportant }
-                                        filebasePinMsg = if (wantPin) {
-                                            "Pinning ${pinnableFiles.size} Important file(s) to Drive..."
-                                        } else {
-                                            "Unpinning ${pinnableFiles.size} file(s)..."
-                                        }
-                                        pinScope.launch(Dispatchers.IO) {
-                                            var done = 0
-                                            var lastErr: String? = null
-                                            for (f in pinnableFiles) {
-                                                val r = CloudApiClient.toggleImportantPinAndSync(
-                                                    serverUrl = serverUrl,
-                                                    cookie = cookie,
-                                                    deviceId = activeDevice.id,
-                                                    volumeKey = f.volumeKey.ifBlank { volumeKey },
-                                                    entryId = f.entryId,
-                                                    pinnedImportant = wantPin,
-                                                )
-                                                if (r.isSuccess) done++ else lastErr = r.exceptionOrNull()?.message
-                                            }
-                                            withContext(Dispatchers.Main) {
-                                                filebasePinMsg = if (done > 0) {
-                                                    if (wantPin) "Pinned $done file(s) Important (Protected in Drive)" else "Unpinned $done file(s)"
-                                                } else {
-                                                    lastErr ?: "Pin Important failed"
-                                                }
-                                                onRefresh()
-                                            }
-                                        }
-                                    }) {
-                                        Icon(Icons.Rounded.Star, contentDescription = "Pin Important", tint = palette.ok)
-                                    }
-                                }
-                                IconButton(onClick = {
-                                    selectedPaths = emptySet()
-                                    filebasePinMsg = "Saving ${selectedFiles.size} file(s) to Cloud LRU..."
-                                    pinScope.launch(Dispatchers.IO) {
-                                        val res = CloudApiClient.saveFilesToCloudLru(
-                                            serverUrl = serverUrl,
-                                            cookie = cookie,
-                                            deviceId = activeDevice.id,
-                                            volumeKey = volumeKey,
-                                            items = selectedFiles,
-                                        )
-                                        withContext(Dispatchers.Main) {
-                                            filebasePinMsg = res.getOrElse { it.message ?: "Save to Cloud LRU failed" }
-                                            onRefresh()
-                                        }
-                                    }
-                                }) {
-                                    Icon(Icons.Rounded.Cloud, contentDescription = "Save to Cloud LRU", tint = palette.accent)
-                                }
-                            }
-                            IconButton(
-                                enabled = isOnline,
-                                onClick = {
-                                    filtered.filter { it.relativePath in selectedPaths }.forEach(onDelete)
-                                    selectedPaths = emptySet()
-                                },
-                            ) {
-                                Icon(Icons.Rounded.Delete, contentDescription = "Delete selected", tint = palette.danger)
-                            }
+                        items(7) {
+                            ShimmerBox(modifier = Modifier.fillMaxWidth().height(60.dp))
                         }
                     }
-                }
-            } else {
-                // Sticky Search + Action Buttons
-                Row(
-                    modifier = Modifier.fillMaxWidth(),
-                    horizontalArrangement = Arrangement.spacedBy(CloudoraSpacing.xs),
-                    verticalAlignment = Alignment.CenterVertically,
-                ) {
-                    SearchField(
-                        value = search,
-                        onValueChange = { search = it },
-                        placeholder = "Search files & folders...",
-                        modifier = Modifier.weight(1f),
-                    )
-                    CloudoraIconButton(
-                        icon = Icons.Rounded.CreateNewFolder,
-                        contentDescription = "New Folder",
-                        enabled = isOnline,
-                        onClick = { showNewFolder = true },
-                    )
-                    CloudoraIconButton(
-                        icon = if (isGrid) Icons.Rounded.ViewList else Icons.Rounded.GridView,
-                        contentDescription = if (isGrid) "List view" else "Grid view",
-                        tinted = isGrid,
-                        onClick = { isGrid = !isGrid },
-                    )
-                    CloudoraIconButton(
-                        icon = Icons.Rounded.Refresh,
-                        contentDescription = "Refresh files",
-                        onClick = onRefresh,
-                    )
-                }
-
-                filebasePinMsg?.let { msg ->
-                    Spacer(Modifier.height(4.dp))
-                    CloudoraCard(contentPadding = PaddingValues(horizontal = CloudoraSpacing.sm, vertical = 6.dp)) {
-                        Row(
-                            modifier = Modifier.fillMaxWidth(),
-                            horizontalArrangement = Arrangement.SpaceBetween,
-                            verticalAlignment = Alignment.CenterVertically,
-                        ) {
-                            Text(msg, style = MaterialTheme.typography.bodySmall, color = palette.accent, modifier = Modifier.weight(1f))
-                            TextButton(onClick = { filebasePinMsg = null }) { Text("OK") }
-                        }
-                    }
-                }
-
-                // Sticky Volume, Category & Sort Chips
-                Row(
-                    modifier = Modifier.fillMaxWidth().horizontalScroll(rememberScrollState()),
-                    horizontalArrangement = Arrangement.spacedBy(CloudoraSpacing.xs),
-                    verticalAlignment = Alignment.CenterVertically,
-                ) {
-                    CloudoraChip("Internal", selected = volumeKey == "internal", onClick = { onSelectVolume("internal") })
-                    CloudoraChip("SD Card", selected = volumeKey == "microsd", onClick = { onSelectVolume("microsd") })
-                    CloudoraChip("All", selected = category == "all", onClick = { onSelectCategory("all") })
-                    CloudoraChip("Photos", selected = category == "image", onClick = { onSelectCategory("image"); isGrid = true })
-                    CloudoraChip("Videos", selected = category == "video", onClick = { onSelectCategory("video"); isGrid = true })
-                    CloudoraChip("Docs", selected = category == "document", onClick = { onSelectCategory("document") })
-                    CloudoraChip(
-                        label = "Sort: ${sortBy.replaceFirstChar { it.uppercase() }}",
-                        selected = false,
-                        onClick = {
-                            sortBy = when (sortBy) {
-                                "name" -> "size"
-                                "size" -> "date"
-                                else -> "name"
-                            }
-                        },
-                    )
-                    CloudoraChip(
-                        label = if (sortAsc) "↑ Asc" else "↓ Desc",
-                        selected = false,
-                        onClick = { sortAsc = !sortAsc },
-                    )
-                    CloudoraChip(
-                        label = if (gotoDate != null) "Date: $gotoDate" else "Go to Date",
-                        selected = gotoDate != null,
-                        onClick = { showDatePicker = true },
-                    )
-                    if (gotoDate != null) {
-                        CloudoraChip(
-                            label = if (dateExactMode) "On date" else "≤ Date",
-                            selected = true,
-                            onClick = { dateExactMode = !dateExactMode },
-                        )
-                        CloudoraChip(
-                            label = "Clear Date",
-                            selected = false,
-                            onClick = { gotoDate = null },
-                        )
-                    }
-                }
-            }
-
-            if (currentPath.isNotEmpty()) {
-                Row(
-                    verticalAlignment = Alignment.CenterVertically,
-                    horizontalArrangement = Arrangement.spacedBy(CloudoraSpacing.xs),
-                ) {
-                    CloudoraButton(
-                        text = "Back",
-                        onClick = { onNavigatePath(currentPath.substringBeforeLast('/', "")) },
-                        variant = ButtonVariant.Secondary,
-                        leadingIcon = Icons.Rounded.ArrowBack,
-                        height = 40.dp,
-                    )
-                    Text(
-                        text = "/$currentPath",
-                        style = MaterialTheme.typography.bodySmall,
-                        color = palette.muted,
-                        maxLines = 1,
-                        overflow = TextOverflow.Ellipsis,
-                    )
-                }
-            }
-
-            GlassUploadPanel(statusText = uploadStatus, onOpenProgress = onOpenProgress)
-
-            if (stale) {
-                CloudoraToastBanner(
-                    message = "Redmi is offline — showing cached file list.",
-                    tone = StatusTone.Warn,
-                )
-            }
-
-            error?.let { err ->
-                CloudoraCard(elevated = true, contentPadding = PaddingValues(CloudoraSpacing.sm)) {
-                    Row(
-                        modifier = Modifier.fillMaxWidth(),
-                        verticalAlignment = Alignment.CenterVertically,
-                        horizontalArrangement = Arrangement.SpaceBetween,
+                } else if (filtered.isEmpty()) {
+                    Box(
+                        modifier = Modifier.fillMaxSize().padding(top = topChromeDp, bottom = bottomInset),
+                        contentAlignment = Alignment.Center,
                     ) {
-                        Text(err, color = palette.danger, style = MaterialTheme.typography.bodySmall, modifier = Modifier.weight(1f))
-                        Spacer(Modifier.width(CloudoraSpacing.xs))
-                        CloudoraButton(text = "Retry", onClick = onRefresh, variant = ButtonVariant.Secondary, height = 38.dp)
-                    }
-                }
-            }
-
-            // Content Area: Skeleton / Empty / Grid / List
-            val bottomInset = rememberCloudoraBottomBarInset()
-            if (loading) {
-                LazyColumn(
-                    verticalArrangement = Arrangement.spacedBy(CloudoraSpacing.xs),
-                    contentPadding = PaddingValues(bottom = bottomInset),
-                ) {
-                    items(7) {
-                        ShimmerBox(modifier = Modifier.fillMaxWidth().height(60.dp))
-                    }
-                }
-            } else if (filtered.isEmpty()) {
-                Box(
-                    modifier = Modifier.fillMaxSize().padding(bottom = bottomInset),
-                    contentAlignment = Alignment.Center,
-                ) {
-                    EmptyState(
-                        icon = Icons.Rounded.FolderOpen,
-                        title = "No files found",
-                        description = if (search.isNotBlank()) "Try clearing your search filter." else "Upload photos, videos, or documents to store them on your Redmi.",
-                        action = if (isOnline) {
-                            {
-                                Row(horizontalArrangement = Arrangement.spacedBy(CloudoraSpacing.xs)) {
-                                    CloudoraButton(
-                                        text = "Upload Files",
-                                        onClick = onUploadClick,
-                                        leadingIcon = Icons.Rounded.CloudUpload,
-                                    )
-                                    if (onUploadFolderClick != null) {
+                        EmptyState(
+                            icon = Icons.Rounded.FolderOpen,
+                            title = "No files found",
+                            description = if (search.isNotBlank()) "Try clearing your search filter." else "Upload photos, videos, or documents to store them on your Redmi.",
+                            action = if (isOnline) {
+                                {
+                                    Row(horizontalArrangement = Arrangement.spacedBy(CloudoraSpacing.xs)) {
                                         CloudoraButton(
-                                            text = "Upload Folder",
-                                            variant = ButtonVariant.Secondary,
-                                            onClick = onUploadFolderClick,
-                                            leadingIcon = Icons.Rounded.FolderOpen,
+                                            text = "Upload Files",
+                                            onClick = onUploadClick,
+                                            leadingIcon = Icons.Rounded.CloudUpload,
                                         )
+                                        if (onUploadFolderClick != null) {
+                                            CloudoraButton(
+                                                text = "Upload Folder",
+                                                variant = ButtonVariant.Secondary,
+                                                onClick = onUploadFolderClick,
+                                                leadingIcon = Icons.Rounded.FolderOpen,
+                                            )
+                                        }
                                     }
                                 }
-                            }
-                        } else null,
-                    )
-                }
-            } else if (isGrid) {
-                LazyVerticalGrid(
-                    state = gridState,
-                    columns = GridCells.Adaptive(minSize = 156.dp),
-                    verticalArrangement = Arrangement.spacedBy(CloudoraSpacing.sm),
-                    horizontalArrangement = Arrangement.spacedBy(CloudoraSpacing.sm),
-                    contentPadding = PaddingValues(bottom = bottomInset),
-                ) {
+                            } else null,
+                        )
+                    }
+                } else if (isGrid) {
+                    LazyVerticalGrid(
+                        state = gridState,
+                        columns = GridCells.Adaptive(minSize = 156.dp),
+                        verticalArrangement = Arrangement.spacedBy(CloudoraSpacing.sm),
+                        horizontalArrangement = Arrangement.spacedBy(CloudoraSpacing.sm),
+                        contentPadding = PaddingValues(top = topChromeDp, bottom = listBottomInset),
+                    ) {
                     val sections = dateSections
                     if (sections != null) {
                         for ((secKey, secLabel, secItems) in sections) {
@@ -1177,7 +944,7 @@ fun NativeCloudBrowserScreen(
                 LazyColumn(
                     state = listState,
                     verticalArrangement = Arrangement.spacedBy(CloudoraSpacing.xs),
-                    contentPadding = PaddingValues(bottom = bottomInset),
+                    contentPadding = PaddingValues(top = topChromeDp, bottom = listBottomInset),
                 ) {
                     val sections = dateSections
                     if (sections != null) {
@@ -1223,6 +990,259 @@ fun NativeCloudBrowserScreen(
                                 isOnline = isOnline,
                                 callbacks = callbacks,
                             )
+                        }
+                    }
+                }
+            }
+        }
+
+            SamsungGalleryTopOverlay(
+                visible = chromeVisible,
+                onMeasuredHeightPx = { topChromePx = it },
+            ) {
+                Column(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .padding(horizontal = CloudoraSpacing.md),
+                    verticalArrangement = Arrangement.spacedBy(CloudoraSpacing.sm),
+                ) {
+                    if (selectionMode) {
+                        CloudoraCard(elevated = true, contentPadding = PaddingValues(horizontal = CloudoraSpacing.sm, vertical = CloudoraSpacing.xs)) {
+                            Row(
+                                modifier = Modifier.fillMaxWidth(),
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.SpaceBetween,
+                            ) {
+                                Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                                    IconButton(onClick = { selectedPaths = emptySet() }) {
+                                        Icon(Icons.Rounded.Close, contentDescription = "Clear selection", tint = palette.text)
+                                    }
+                                    Text(
+                                        "${selectedPaths.size} selected",
+                                        style = MaterialTheme.typography.titleMedium.merge(TabularStyle),
+                                        color = palette.text,
+                                    )
+                                }
+                                Row(horizontalArrangement = Arrangement.spacedBy(4.dp)) {
+                                    IconButton(onClick = {
+                                        selectedPaths = if (selectedPaths.size == filtered.size) emptySet()
+                                        else filtered.map { it.relativePath }.toSet()
+                                    }) {
+                                        Icon(Icons.Rounded.SelectAll, contentDescription = "Select all", tint = palette.text)
+                                    }
+                                    val firstSelected = filtered.firstOrNull { it.relativePath in selectedPaths }
+                                    if (selectedPaths.size == 1 && firstSelected != null && !firstSelected.isDir) {
+                                        IconButton(onClick = {
+                                            onShare(firstSelected)
+                                            selectedPaths = emptySet()
+                                        }) {
+                                            Icon(Icons.Rounded.Share, contentDescription = "Share", tint = palette.accent2)
+                                        }
+                                    }
+                                    val selectedFiles = filtered.filter { it.relativePath in selectedPaths && !it.isDir }
+                                    if (selectedFiles.isNotEmpty() && cookie.isNotBlank() && activeDevice != null) {
+                                        val pinnableFiles = selectedFiles.filter { it.entryId.isNotBlank() }
+                                        if (pinnableFiles.isNotEmpty()) {
+                                            IconButton(onClick = {
+                                                selectedPaths = emptySet()
+                                                val wantPin = pinnableFiles.any { !it.pinnedImportant }
+                                                filebasePinMsg = if (wantPin) {
+                                                    "Pinning ${pinnableFiles.size} Important file(s) to Drive..."
+                                                } else {
+                                                    "Unpinning ${pinnableFiles.size} file(s)..."
+                                                }
+                                                pinScope.launch(Dispatchers.IO) {
+                                                    var done = 0
+                                                    var lastErr: String? = null
+                                                    for (f in pinnableFiles) {
+                                                        val r = CloudApiClient.toggleImportantPinAndSync(
+                                                            serverUrl = serverUrl,
+                                                            cookie = cookie,
+                                                            deviceId = activeDevice.id,
+                                                            volumeKey = f.volumeKey.ifBlank { volumeKey },
+                                                            entryId = f.entryId,
+                                                            pinnedImportant = wantPin,
+                                                        )
+                                                        if (r.isSuccess) done++ else lastErr = r.exceptionOrNull()?.message
+                                                    }
+                                                    withContext(Dispatchers.Main) {
+                                                        filebasePinMsg = if (done > 0) {
+                                                            if (wantPin) "Pinned $done file(s) Important (Protected in Drive)" else "Unpinned $done file(s)"
+                                                        } else {
+                                                            lastErr ?: "Pin Important failed"
+                                                        }
+                                                        onRefresh()
+                                                    }
+                                                }
+                                            }) {
+                                                Icon(Icons.Rounded.Star, contentDescription = "Pin Important", tint = palette.ok)
+                                            }
+                                        }
+                                        IconButton(onClick = {
+                                            selectedPaths = emptySet()
+                                            filebasePinMsg = "Saving ${selectedFiles.size} file(s) to Cloud LRU..."
+                                            pinScope.launch(Dispatchers.IO) {
+                                                val res = CloudApiClient.saveFilesToCloudLru(
+                                                    serverUrl = serverUrl,
+                                                    cookie = cookie,
+                                                    deviceId = activeDevice.id,
+                                                    volumeKey = volumeKey,
+                                                    items = selectedFiles,
+                                                )
+                                                withContext(Dispatchers.Main) {
+                                                    filebasePinMsg = res.getOrElse { it.message ?: "Save to Cloud LRU failed" }
+                                                    onRefresh()
+                                                }
+                                            }
+                                        }) {
+                                            Icon(Icons.Rounded.Cloud, contentDescription = "Save to Cloud LRU", tint = palette.accent)
+                                        }
+                                    }
+                                    IconButton(
+                                        enabled = isOnline,
+                                        onClick = {
+                                            filtered.filter { it.relativePath in selectedPaths }.forEach(onDelete)
+                                            selectedPaths = emptySet()
+                                        },
+                                    ) {
+                                        Icon(Icons.Rounded.Delete, contentDescription = "Delete selected", tint = palette.danger)
+                                    }
+                                }
+                            }
+                        }
+                    } else {
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            horizontalArrangement = Arrangement.spacedBy(CloudoraSpacing.xs),
+                            verticalAlignment = Alignment.CenterVertically,
+                        ) {
+                            SearchField(
+                                value = search,
+                                onValueChange = { search = it },
+                                placeholder = "Search files & folders...",
+                                modifier = Modifier.weight(1f),
+                            )
+                            CloudoraIconButton(
+                                icon = Icons.Rounded.CreateNewFolder,
+                                contentDescription = "New Folder",
+                                enabled = isOnline,
+                                onClick = { showNewFolder = true },
+                            )
+                            CloudoraIconButton(
+                                icon = if (isGrid) Icons.Rounded.ViewList else Icons.Rounded.GridView,
+                                contentDescription = if (isGrid) "List view" else "Grid view",
+                                tinted = isGrid,
+                                onClick = { isGrid = !isGrid },
+                            )
+                            CloudoraIconButton(
+                                icon = Icons.Rounded.Refresh,
+                                contentDescription = "Refresh files",
+                                onClick = onRefresh,
+                            )
+                        }
+
+                        filebasePinMsg?.let { msg ->
+                            CloudoraCard(contentPadding = PaddingValues(horizontal = CloudoraSpacing.sm, vertical = 6.dp)) {
+                                Row(
+                                    modifier = Modifier.fillMaxWidth(),
+                                    horizontalArrangement = Arrangement.SpaceBetween,
+                                    verticalAlignment = Alignment.CenterVertically,
+                                ) {
+                                    Text(msg, style = MaterialTheme.typography.bodySmall, color = palette.accent, modifier = Modifier.weight(1f))
+                                    TextButton(onClick = { filebasePinMsg = null }) { Text("OK") }
+                                }
+                            }
+                        }
+
+                        Row(
+                            modifier = Modifier.fillMaxWidth().horizontalScroll(rememberScrollState()),
+                            horizontalArrangement = Arrangement.spacedBy(CloudoraSpacing.xs),
+                            verticalAlignment = Alignment.CenterVertically,
+                        ) {
+                            CloudoraChip("Internal", selected = volumeKey == "internal", onClick = { onSelectVolume("internal") })
+                            CloudoraChip("SD Card", selected = volumeKey == "microsd", onClick = { onSelectVolume("microsd") })
+                            CloudoraChip("All", selected = category == "all", onClick = { onSelectCategory("all") })
+                            CloudoraChip("Photos", selected = category == "image", onClick = { onSelectCategory("image"); isGrid = true })
+                            CloudoraChip("Videos", selected = category == "video", onClick = { onSelectCategory("video"); isGrid = true })
+                            CloudoraChip("Docs", selected = category == "document", onClick = { onSelectCategory("document") })
+                            CloudoraChip(
+                                label = "Sort: ${sortBy.replaceFirstChar { it.uppercase() }}",
+                                selected = false,
+                                onClick = {
+                                    sortBy = when (sortBy) {
+                                        "name" -> "size"
+                                        "size" -> "date"
+                                        else -> "name"
+                                    }
+                                },
+                            )
+                            CloudoraChip(
+                                label = if (sortAsc) "↑ Asc" else "↓ Desc",
+                                selected = false,
+                                onClick = { sortAsc = !sortAsc },
+                            )
+                            CloudoraChip(
+                                label = if (gotoDate != null) "Date: $gotoDate" else "Go to Date",
+                                selected = gotoDate != null,
+                                onClick = { showDatePicker = true },
+                            )
+                            if (gotoDate != null) {
+                                CloudoraChip(
+                                    label = if (dateExactMode) "On date" else "≤ Date",
+                                    selected = true,
+                                    onClick = { dateExactMode = !dateExactMode },
+                                )
+                                CloudoraChip(
+                                    label = "Clear Date",
+                                    selected = false,
+                                    onClick = { gotoDate = null },
+                                )
+                            }
+                        }
+                    }
+
+                    if (currentPath.isNotEmpty()) {
+                        Row(
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(CloudoraSpacing.xs),
+                        ) {
+                            CloudoraButton(
+                                text = "Back",
+                                onClick = { onNavigatePath(currentPath.substringBeforeLast('/', "")) },
+                                variant = ButtonVariant.Secondary,
+                                leadingIcon = Icons.Rounded.ArrowBack,
+                                height = 40.dp,
+                            )
+                            Text(
+                                text = "/$currentPath",
+                                style = MaterialTheme.typography.bodySmall,
+                                color = palette.muted,
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis,
+                            )
+                        }
+                    }
+
+                    GlassUploadPanel(statusText = uploadStatus, onOpenProgress = onOpenProgress)
+
+                    if (stale) {
+                        CloudoraToastBanner(
+                            message = "Redmi is offline — showing cached file list.",
+                            tone = StatusTone.Warn,
+                        )
+                    }
+
+                    error?.let { err ->
+                        CloudoraCard(elevated = true, contentPadding = PaddingValues(CloudoraSpacing.sm)) {
+                            Row(
+                                modifier = Modifier.fillMaxWidth(),
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.SpaceBetween,
+                            ) {
+                                Text(err, color = palette.danger, style = MaterialTheme.typography.bodySmall, modifier = Modifier.weight(1f))
+                                Spacer(Modifier.width(CloudoraSpacing.xs))
+                                CloudoraButton(text = "Retry", onClick = onRefresh, variant = ButtonVariant.Secondary, height = 38.dp)
+                            }
                         }
                     }
                 }
@@ -2360,24 +2380,22 @@ fun NativeCloudServicesScreen(
         contentPadding = PaddingValues(top = 4.dp, bottom = bottomInset),
         verticalArrangement = Arrangement.spacedBy(CloudoraSpacing.xs),
     ) {
-        // Slim Header + Overflow Cleanup Menu
+        // Compact status & controls strip (page title lives in LibrarySubPageHeader)
         item {
             Row(
                 modifier = Modifier.fillMaxWidth(),
                 horizontalArrangement = Arrangement.SpaceBetween,
                 verticalAlignment = Alignment.CenterVertically,
             ) {
-                Column(modifier = Modifier.weight(1f)) {
-                    Text("Cloud Services", style = MaterialTheme.typography.titleLarge, color = palette.text)
-                    Text(
-                        if (snapshot != null) "Next: ${snapshot!!.nextOfflineProvider.ifBlank { "None" }} · ${snapshot!!.totalIndexedFiles} indexed"
-                        else "Multi-cloud routing & Drive pool",
-                        style = MaterialTheme.typography.bodySmall,
-                        color = palette.muted,
-                        maxLines = 1,
-                        overflow = TextOverflow.Ellipsis,
-                    )
-                }
+                Text(
+                    text = if (snapshot != null) "Next: ${snapshot!!.nextOfflineProvider.ifBlank { "None" }} · ${snapshot!!.totalIndexedFiles} indexed"
+                    else "Multi-cloud routing & Drive pool",
+                    style = MaterialTheme.typography.bodySmall,
+                    color = palette.muted,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis,
+                    modifier = Modifier.weight(1f).padding(end = CloudoraSpacing.xs),
+                )
                 Row(horizontalArrangement = Arrangement.spacedBy(2.dp), verticalAlignment = Alignment.CenterVertically) {
                     StatusPill(
                         text = if (livePolling) "Live" else "Paused",

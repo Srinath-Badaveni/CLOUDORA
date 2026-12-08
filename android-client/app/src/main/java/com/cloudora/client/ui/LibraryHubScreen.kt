@@ -5,6 +5,7 @@ import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.rounded.ArrowBack
 import androidx.compose.material.icons.rounded.*
@@ -166,10 +167,9 @@ fun LibraryHubScreen(
 
         items(itemsList, key = { it.route.name }) { dest ->
             CloudoraCard(
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .clickable { onNavigate(dest.route) },
+                modifier = Modifier.fillMaxWidth(),
                 contentPadding = PaddingValues(CloudoraSpacing.md),
+                onClick = { onNavigate(dest.route) },
             ) {
                 Row(
                     modifier = Modifier.fillMaxWidth(),
@@ -177,13 +177,12 @@ fun LibraryHubScreen(
                     horizontalArrangement = Arrangement.spacedBy(CloudoraSpacing.md),
                 ) {
                     Surface(
-                        shape = ControlShape,
-                        color = palette.surface2,
-                        border = BorderStroke(1.dp, palette.border),
-                        modifier = Modifier.size(40.dp),
+                        shape = CircleShape,
+                        color = palette.accentSoft,
+                        modifier = Modifier.size(42.dp),
                     ) {
                         Box(contentAlignment = Alignment.Center) {
-                            Icon(dest.icon, contentDescription = null, tint = palette.text, modifier = Modifier.size(20.dp))
+                            Icon(dest.icon, contentDescription = null, tint = palette.accent, modifier = Modifier.size(21.dp))
                         }
                     }
                     Column(modifier = Modifier.weight(1f)) {

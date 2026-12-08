@@ -553,6 +553,7 @@ export const FilesPage: React.FC<Props> = ({
         wrappedFek = await wrapFileKey(vrk, fek, fileId, keyVersion);
       }
 
+      const FULL_VIDEO_CACHE_LIMIT = 40 * 1024 * 1024;
       const uploadVideoB2PreviewAndThumb = async (
         file: File,
         fId: string,
@@ -569,6 +570,7 @@ export const FilesPage: React.FC<Props> = ({
               probe.height <= 360 &&
               probe.durationMs > 0 &&
               probe.durationMs <= PREVIEW_CLIP_DURATION_MS;
+            const isFullOriginalBundle = !isSmall360 && file.size <= FULL_VIDEO_CACHE_LIMIT && !tailChunk;
             let uploadIsPreview = false;
             let bundleItems: Array<{ index: number; bytes: Uint8Array }>;
             if (isSmall360) {
@@ -590,6 +592,7 @@ export const FilesPage: React.FC<Props> = ({
             }
 
             const htBytes = encodeHeadTailBundle(bundleItems);
+            const isPartialCache = !uploadIsPreview && !isFullOriginalBundle;
             const htInit = await apiFetch<{
               alreadyExists?: boolean;
               provider?: string;
@@ -615,19 +618,41 @@ export const FilesPage: React.FC<Props> = ({
                   driveAccountId: htInit.accountId,
                   driveFileId: upDrive.id || htInit.driveFileId || '',
                   headSize: htBytes.length,
-                  headChunkCount: uploadIsPreview ? bundleItems.length : headChunks.length,
-                  tailChunkIndex: uploadIsPreview ? -1 : (tailChunk?.index ?? -1),
+                  headChunkCount: uploadIsPreview || isFullOriginalBundle ? bundleItems.length : headChunks.length,
+                  tailChunkIndex: uploadIsPreview || isFullOriginalBundle ? -1 : (tailChunk?.index ?? -1),
                   isPreview: uploadIsPreview,
-                  isPartialPreview: false,
+                  isPartialPreview: isPartialCache,
                 }),
               });
-            } else if (htInit.uploadUrl) {
-              const putResp = await fetch(htInit.uploadUrl, {
-                method: 'PUT',
-                headers: { 'Content-Type': 'application/octet-stream' },
-                body: new Uint8Array(htBytes),
-              });
-              if (!putResp.ok) throw new Error(`HeadTail PUT failed (${putResp.status})`);
+            } else if (htInit.uploadUrl && htInit.headKey) {
+              let putOk = false;
+              let putStatus = 0;
+              try {
+                const putResp = await fetch(htInit.uploadUrl, {
+                  method: 'PUT',
+                  headers: { 'Content-Type': 'application/octet-stream' },
+                  body: new Uint8Array(htBytes),
+                });
+                putOk = putResp.ok;
+                putStatus = putResp.status;
+              } catch {
+                putOk = false;
+              }
+              if (!putOk) {
+                const proxyQs = new URLSearchParams({
+                  provider: htInit.provider || 'b2_emergency',
+                  headKey: htInit.headKey,
+                });
+                const proxyResp = await fetch(`/api/transfers/video-cache/proxy-upload?${proxyQs.toString()}`, {
+                  method: 'PUT',
+                  credentials: 'include',
+                  headers: { 'Content-Type': 'application/octet-stream' },
+                  body: new Uint8Array(htBytes),
+                });
+                if (!proxyResp.ok) {
+                  throw new Error(`HeadTail PUT failed (${putStatus || proxyResp.status})`);
+                }
+              }
               await apiFetch('/api/transfers/video-cache/headtail-complete', {
                 method: 'POST',
                 body: JSON.stringify({
@@ -637,16 +662,16 @@ export const FilesPage: React.FC<Props> = ({
                   provider: htInit.provider || 'b2_emergency',
                   headKey: htInit.headKey,
                   headSize: htBytes.length,
-                  headChunkCount: uploadIsPreview ? bundleItems.length : headChunks.length,
-                  tailChunkIndex: uploadIsPreview ? -1 : (tailChunk?.index ?? -1),
+                  headChunkCount: uploadIsPreview || isFullOriginalBundle ? bundleItems.length : headChunks.length,
+                  tailChunkIndex: uploadIsPreview || isFullOriginalBundle ? -1 : (tailChunk?.index ?? -1),
                   isPreview: uploadIsPreview,
-                  isPartialPreview: false,
+                  isPartialPreview: isPartialCache,
                 }),
               });
             }
           }
-        } catch {
-          // B2 head/tail cache is optional
+        } catch (vcErr) {
+          console.warn('[video_cache] failed to store video cache on upload:', vcErr);
         }
 
         if (probe.thumbnailBytes) {
@@ -690,7 +715,7 @@ export const FilesPage: React.FC<Props> = ({
             const end = Math.min(plainBufAll.length, off + V2_PLAIN_CHUNK_SIZE);
             const ct = await encryptV2Chunk(fek, fileId, effectiveKeyVersion, idx, plainBufAll.subarray(off, end));
             if (mimeCat === 'video') {
-              if (idx < 4) headChunks.push({ index: idx, bytes: ct });
+              if (job.file.size <= FULL_VIDEO_CACHE_LIMIT || idx < 4) headChunks.push({ index: idx, bytes: ct });
               else tailChunk = { index: idx, bytes: ct };
             }
             cipherParts.push(ct);
@@ -938,7 +963,7 @@ export const FilesPage: React.FC<Props> = ({
           const plainBuf = new Uint8Array(await job.file.slice(plainOffset, end).arrayBuffer());
           const t0 = performance.now();
           const ct = await encryptV2Chunk(fek, fileId, effectiveKeyVersion, chunkIndex, plainBuf);
-          if (chunkIndex < 4) {
+          if (job.file.size <= FULL_VIDEO_CACHE_LIMIT || chunkIndex < 4) {
             headChunks.push({ index: chunkIndex, bytes: ct });
           } else {
             tailChunk = { index: chunkIndex, bytes: ct };
@@ -1557,10 +1582,13 @@ export const FilesPage: React.FC<Props> = ({
         keyWrapNonce?: string;
         wrappedFek: string;
         totalChunks: number;
+        mode?: string;
+        cacheOnly?: boolean;
         isPreview?: boolean;
         isPartialPreview?: boolean;
         headTailUrl?: string;
         headAccessToken?: string;
+        headTailAccessToken?: string;
         stageUrl?: string;
         stageStartChunk?: number;
         stageEndChunk?: number;
@@ -1575,7 +1603,8 @@ export const FilesPage: React.FC<Props> = ({
         encryptionVersion: plan.encryptionVersion,
       });
       const isPreview = Boolean(plan.isPreview);
-      const isPartialPreview = Boolean(isPreview && plan.isPartialPreview);
+      const isPartialPreview = Boolean(plan.isPartialPreview);
+      const cacheOnly = Boolean(plan.cacheOnly || plan.mode === 'preview_only');
       const htFileId = isPreview ? `prev_${entry.entryId}` : entry.entryId;
 
       const directAgentDownload = async (): Promise<{ blob: Blob; isPartialPreview: boolean }> => {
@@ -1612,8 +1641,9 @@ export const FilesPage: React.FC<Props> = ({
       const chunkMap = new Map<number, Uint8Array>();
 
       if (plan.headTailUrl) {
-        const htBuf = plan.headAccessToken
-          ? await downloadFromDriveDirect(plan.headTailUrl, plan.headAccessToken).catch(() => null)
+        const htToken = plan.headAccessToken || plan.headTailAccessToken;
+        const htBuf = htToken
+          ? await downloadFromDriveDirect(plan.headTailUrl, htToken).catch(() => null)
           : await fetch(plan.headTailUrl).then(async (r) => (r.ok ? new Uint8Array(await r.arrayBuffer()) : null)).catch(() => null);
         if (!htBuf) {
           return directAgentDownload();
@@ -1625,11 +1655,11 @@ export const FilesPage: React.FC<Props> = ({
         }
       }
 
-      if (plan.stageStatus === 'direct_agent_fallback') {
+      if (!cacheOnly && plan.stageStatus === 'direct_agent_fallback') {
         return directAgentDownload();
       }
 
-      if ((plan.stageStatus === 'staging' || plan.stageStatus === 'ready') && plan.stageUrl) {
+      if (!cacheOnly && (plan.stageStatus === 'staging' || plan.stageStatus === 'ready') && plan.stageUrl) {
         const startChunk = Math.max(0, plan.stageStartChunk ?? 0);
         const endChunk = plan.stageEndChunk ?? Math.max(0, plan.totalChunks - 1);
         let stageBytes: Uint8Array | null = null;

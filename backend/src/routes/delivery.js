@@ -900,7 +900,15 @@ router.post('/jobs/:id/ack', requireAuthOrAgentDevice, async (req, res) => {
             entry_id: job.file_id,
             parent_id: job.parent_id || 'root',
             relative_path: String(localPath || ''),
-            storage_backend: keptInDriveCache || keptInS3Cache || existingCache?.b2_head_key ? 'hybrid' : 'agent',
+            storage_backend:
+              keptInDriveCache ||
+              keptInS3Cache ||
+              existingCache?.video_cache_file_id ||
+              existingCache?.video_cache_key ||
+              existingCache?.drive_head_id ||
+              existingCache?.b2_head_key
+                ? 'hybrid'
+                : 'agent',
             on_agent: true,
             ...(keptInS3Cache
               ? {

@@ -1241,6 +1241,39 @@ object LocalVaultCrypto {
         )
     }
 
+    fun encryptV2Chunk(
+        fek: ByteArray,
+        fileId: String,
+        keyVersion: Int,
+        chunkIndex: Int,
+        plain: ByteArray,
+        plainLen: Int = plain.size,
+    ): ByteArray {
+        val npub = AEAD.XCHACHA20POLY1305_IETF_NPUBBYTES
+        val abytes = AEAD.XCHACHA20POLY1305_IETF_ABYTES
+        val nonce = ByteArray(npub).also { rng.nextBytes(it) }
+        val ct = ByteArray(plainLen + abytes)
+        val ctLen = longArrayOf(0L)
+        val ad = "v2:$fileId:v$keyVersion:$chunkIndex".toByteArray(Charsets.UTF_8)
+        val ok = sodium.cryptoAeadXChaCha20Poly1305IetfEncrypt(
+            ct,
+            ctLen,
+            plain,
+            plainLen.toLong(),
+            ad,
+            ad.size.toLong(),
+            null,
+            nonce,
+            fek,
+        )
+        check(ok) { "v2 chunk $chunkIndex encryption failed" }
+        val ctInt = ctLen[0].toInt()
+        val out = ByteArray(npub + ctInt)
+        System.arraycopy(nonce, 0, out, 0, npub)
+        System.arraycopy(ct, 0, out, npub, ctInt)
+        return out
+    }
+
     fun encryptV2ChunksWithDigest(
         fek: ByteArray,
         fileId: String,

@@ -206,7 +206,7 @@ async function runTests() {
     const docCount = await cacheCol.countDocuments({ entry_id: 'vid_hybrid_001' });
     assert.equal(docCount, 1);
 
-    // Verify stream-plan dispatches STAGE_TO_B2 for chunks 4..8
+    // Verify quality=standard serves cache-only without STAGE_TO_B2, while quality=original dispatches STAGE_TO_B2 for chunks 4..8
     const stageRpcP = new Promise((resolve) => {
       ws.on('message', function onM(raw, isBin) {
         if (isBin) return;
@@ -214,8 +214,19 @@ async function runTests() {
         if (m.type === MSG.STAGE_TO_B2) { ws.off('message', onM); resolve(m); }
       });
     });
+    const stdHeadPlanRes = await fetch(
+      `${baseUrl}/api/transfers/b2/stream-plan?deviceId=${paired.deviceId}&volumeKey=internal&fileId=vid_hybrid_001&quality=standard`,
+      { headers: { Cookie: cookie } }
+    );
+    assert.equal(stdHeadPlanRes.status, 200);
+    const stdHeadPlan = await stdHeadPlanRes.json();
+    assert.equal(stdHeadPlan.mode, 'preview_only');
+    assert.equal(stdHeadPlan.cacheOnly, true);
+    assert.equal(stdHeadPlan.stageStatus, 'not_needed');
+    assert.ok(stdHeadPlan.headTailUrl.includes('X-Amz-Signature='));
+
     const planRes = await fetch(
-      `${baseUrl}/api/transfers/b2/stream-plan?deviceId=${paired.deviceId}&volumeKey=internal&fileId=vid_hybrid_001`,
+      `${baseUrl}/api/transfers/b2/stream-plan?deviceId=${paired.deviceId}&volumeKey=internal&fileId=vid_hybrid_001&quality=original`,
       { headers: { Cookie: cookie } }
     );
     assert.equal(planRes.status, 200);

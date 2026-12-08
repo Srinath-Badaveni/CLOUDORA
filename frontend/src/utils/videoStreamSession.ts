@@ -171,7 +171,26 @@ export async function canStreamVideoProgressive(
   if (!entry.entryId || entry.encryptionVersion !== E2EE_VERSION_V2) return false;
   const plainSize = Number(entry.plainSize || entry.size || 0);
   if (plainSize <= 2 * 1024 * 1024) return false;
-  if (entry.hasVideoCache && quality !== 'original') return false;
+  if (quality !== 'original') {
+    if (entry.hasVideoCache) return false;
+    // Check live stream-plan so freshly uploaded/cached videos without refreshed DTO still serve only video_cache
+    const deviceIdProbe = entry.deviceId || '';
+    const volumeKeyProbe = entry.volumeKey || 'internal';
+    if (deviceIdProbe) {
+      const qs = new URLSearchParams({
+        deviceId: deviceIdProbe,
+        volumeKey: volumeKeyProbe,
+        fileId: entry.entryId,
+        quality: 'standard',
+      });
+      const probe = await fetch(`/api/transfers/video-cache/stream-plan?${qs.toString()}`, {
+        credentials: 'include',
+      })
+        .then((r) => (r.ok ? r.json() : null))
+        .catch(() => null);
+      if (probe?.headTailUrl) return false;
+    }
+  }
 
   const deviceId = entry.deviceId || '';
   const volumeKey = entry.volumeKey || 'internal';

@@ -275,7 +275,8 @@ class E2eeVideoStreamProxy(
                     val b2WrapNonce = plan.optString("keyWrapNonce", "")
                     val b2EncVer = plan.optString("encryptionVersion", E2eeCrypto.E2EE_VERSION_V2)
                     val isPreview = plan.optBoolean("isPreview", false)
-                    partialPreview.set(isPreview && plan.optBoolean("isPartialPreview", false))
+                    val cacheOnly = plan.optString("mode", "") == "preview_only" || plan.optBoolean("cacheOnly", false)
+                    partialPreview.set(plan.optBoolean("isPartialPreview", false))
                     val htFileId = if (isPreview) "prev_$entryId" else entryId
                     b2Fek = E2eeCrypto.resolveEntryFek(
                         wrappedFekB64 = plan.getString("wrappedFek"),
@@ -287,7 +288,7 @@ class E2eeVideoStreamProxy(
                         vaultKeyVersion = b2VaultKeyVer,
                     )
                     b2CipherSize = plan.optLong("cipherSize", 0L)
-                    val pSize = if (isPreview) -1L else plan.optLong("plainSize", plainSize)
+                    val pSize = if (isPreview || cacheOnly) -1L else plan.optLong("plainSize", plainSize)
                     if (pSize > 0L) {
                         totalPlainSize.set(pSize)
                         synchronized(fileWriteLock) {
@@ -295,7 +296,7 @@ class E2eeVideoStreamProxy(
                                 if (raf.length() < pSize) raf.setLength(pSize)
                             }
                         }
-                    } else if (isPreview) {
+                    } else if (isPreview || cacheOnly) {
                         totalPlainSize.set(-1L)
                     }
                     blockSize = plan.optInt("chunkPlainSize", E2eeCrypto.V2_PLAIN_CHUNK_SIZE)
@@ -347,7 +348,7 @@ class E2eeVideoStreamProxy(
                                     synchronized(dataLock) { dataLock.notifyAll() }
                                 }
                             }
-                            if (isPreview && !stopped.get()) {
+                            if ((isPreview || cacheOnly) && !stopped.get()) {
                                 totalPlainSize.set(writtenBytes.get())
                             }
                         }
@@ -361,6 +362,17 @@ class E2eeVideoStreamProxy(
                         b2Mode.set(false)
                         rangeMode.set(false)
                         runSequentialDownload(file, base, encDevice, encVol, encPath, encEntryId)
+                        return@thread
+                    }
+
+                    // If backend returned cacheOnly (mode=preview_only), stop here and show ONLY the video_cache file
+                    if (cacheOnly && writtenBytes.get() > 0L) {
+                        totalPlainSize.set(writtenBytes.get())
+                        upstreamDone.set(true)
+                        synchronized(dataLock) { dataLock.notifyAll() }
+                        if (!isPreview && !partialPreview.get()) {
+                            checkAndPromoteFullFile(file)
+                        }
                         return@thread
                     }
 

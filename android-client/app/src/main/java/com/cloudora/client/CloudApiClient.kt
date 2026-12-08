@@ -852,7 +852,11 @@ object CloudApiClient {
                         }.toString().toRequestBody("application/json".toMediaType())
                     )
                     .build()
-                http.newCall(compReq).execute().close()
+                http.newCall(compReq).execute().use { compResp ->
+                    if (!compResp.isSuccessful) {
+                        throw IllegalStateException("Drive video cache complete failed (${compResp.code})")
+                    }
+                }
             }
             return
         }
@@ -885,7 +889,95 @@ object CloudApiClient {
                     }.toString().toRequestBody("application/json".toMediaType())
                 )
                 .build()
-            http.newCall(htCompReq).execute().close()
+            http.newCall(htCompReq).execute().use { compResp ->
+                if (!compResp.isSuccessful) {
+                    throw IllegalStateException("Video cache complete failed (${compResp.code})")
+                }
+            }
+        }
+    }
+
+    private fun uploadBestVideoCacheForUri(
+        context: Context,
+        base: String,
+        cookie: String,
+        deviceId: String,
+        volumeKey: String,
+        fileId: String,
+        sourceUri: Uri,
+        fek: ByteArray,
+        keyVersion: Int,
+        plainChunkSize: Int,
+        keepFullOriginalChunks: Boolean,
+        headChunks: List<Pair<Int, ByteArray>>,
+        tailChunk: Pair<Int, ByteArray>?,
+    ) {
+        val vcStatus = getB2Status(base, cookie)
+        if (!vcStatus.first || headChunks.isEmpty()) return
+        runCatching {
+            val previewTmp = java.io.File(context.cacheDir, "prev_${fileId}.mp4")
+            var uploadIsPreview = false
+            var previewChunkCount = 0
+            val durationMs = com.cloudora.client.crypto.VideoTranscoder.getVideoDurationMs(context, sourceUri)
+            val clipPartial = durationMs > com.cloudora.client.crypto.VideoTranscoder.PREVIEW_CLIP_DURATION_MS
+            val clipMs = if (clipPartial) com.cloudora.client.crypto.VideoTranscoder.PREVIEW_CLIP_DURATION_MS else 0L
+            val items: List<Pair<Int, ByteArray>> = try {
+                val transcoded = com.cloudora.client.crypto.VideoTranscoder.transcodeTo360p(
+                    context = context,
+                    sourceUri = sourceUri,
+                    outFile = previewTmp,
+                    maxDurationMs = clipMs,
+                )
+                if (transcoded && previewTmp.length() > 0L) {
+                    val list = mutableListOf<Pair<Int, ByteArray>>()
+                    val pBuf = ByteArray(plainChunkSize)
+                    var pIdx = 0
+                    previewTmp.inputStream().use { pIn ->
+                        while (true) {
+                            var rTotal = 0
+                            while (rTotal < pBuf.size) {
+                                val n = pIn.read(pBuf, rTotal, pBuf.size - rTotal)
+                                if (n < 0) break
+                                rTotal += n
+                            }
+                            if (rTotal <= 0) break
+                            val ct = com.cloudora.client.crypto.E2eeCrypto.encryptV2Chunk(
+                                fek = fek,
+                                fileId = "prev_$fileId",
+                                keyVersion = keyVersion,
+                                chunkIndex = pIdx,
+                                plain = pBuf,
+                                plainLen = rTotal,
+                            )
+                            list.add(pIdx to ct)
+                            pIdx++
+                        }
+                    }
+                    uploadIsPreview = list.isNotEmpty()
+                    previewChunkCount = list.size
+                    list
+                } else {
+                    mutableListOf<Pair<Int, ByteArray>>().apply {
+                        addAll(headChunks)
+                        tailChunk?.let { add(it) }
+                    }
+                }
+            } finally {
+                runCatching { previewTmp.delete() }
+            }
+            val fullFallback = !uploadIsPreview && keepFullOriginalChunks && tailChunk == null
+            uploadVideoHeadTailBundle(
+                base = base,
+                cookie = cookie,
+                deviceId = deviceId,
+                volumeKey = volumeKey,
+                fileId = fileId,
+                items = items,
+                headChunkCount = if (uploadIsPreview) previewChunkCount else headChunks.size,
+                tailChunkIndex = if (uploadIsPreview || fullFallback) -1 else (tailChunk?.first ?: -1),
+                isPreview = uploadIsPreview,
+                isPartialPreview = if (uploadIsPreview) clipPartial else !fullFallback,
+            )
         }
     }
 
@@ -1827,7 +1919,7 @@ object CloudApiClient {
                         )
                     }
                     if (mimeCat == "video") {
-                        if (cIdx < 4) headChunks.add(cIdx to ct) else tailChunk = cIdx to ct
+                        if (resolvedTotalSize <= 40L * 1024L * 1024L || cIdx < 4) headChunks.add(cIdx to ct) else tailChunk = cIdx to ct
                     }
                     baos.write(ct)
                     plainOff += readTotal
@@ -1871,25 +1963,22 @@ object CloudApiClient {
                     uploadEncryptedMediaThumbnail(context, base, cookie, deviceId, cleanVolume, fileId, sourceUri, vrk, isVideo = mimeCat == "video")
                 }
             }
-            if (mimeCat == "video" && headChunks.isNotEmpty() && getB2Status(base, cookie).first) {
-                runCatching {
-                    val items = mutableListOf<Pair<Int, ByteArray>>().apply {
-                        addAll(headChunks)
-                        tailChunk?.let { add(it) }
-                    }
-                    uploadVideoHeadTailBundle(
-                        base = base,
-                        cookie = cookie,
-                        deviceId = deviceId,
-                        volumeKey = cleanVolume,
-                        fileId = fileId,
-                        items = items,
-                        headChunkCount = headChunks.size,
-                        tailChunkIndex = tailChunk?.first ?: -1,
-                        isPreview = false,
-                        isPartialPreview = false,
-                    )
-                }
+            if (mimeCat == "video" && headChunks.isNotEmpty()) {
+                uploadBestVideoCacheForUri(
+                    context = context,
+                    base = base,
+                    cookie = cookie,
+                    deviceId = deviceId,
+                    volumeKey = cleanVolume,
+                    fileId = fileId,
+                    sourceUri = sourceUri,
+                    fek = fek,
+                    keyVersion = keyVersion,
+                    plainChunkSize = com.cloudora.client.crypto.E2eeCrypto.V2_PLAIN_CHUNK_SIZE,
+                    keepFullOriginalChunks = resolvedTotalSize <= 40L * 1024L * 1024L,
+                    headChunks = headChunks,
+                    tailChunk = tailChunk,
+                )
             }
             onProgress(resolvedTotalSize, resolvedTotalSize)
             listEtagCache.clear()
@@ -1969,7 +2058,7 @@ object CloudApiClient {
 
             val headChunks = mutableListOf<Pair<Int, ByteArray>>()
             var tailChunk: Pair<Int, ByteArray>? = null
-            val keepFullInB2 = resolvedTotalSize <= 70L * 1024L * 1024L
+            val keepFullInB2 = resolvedTotalSize <= 40L * 1024L * 1024L
 
             val buf = ByteArray(v2ChunkPlain)
             var v2ChunkIdx = 0
@@ -2057,73 +2146,23 @@ object CloudApiClient {
                 j.optString("sha256", fileSha256)
             }
 
-            // Upload 360p preview (if <= 70 MiB) or Head+Tail (~5 MB) to Backblaze B2 if enabled
-            val b2Status = getB2Status(base, cookie)
-            if (b2Status.first && headChunks.isNotEmpty()) {
-                runCatching {
-                    val previewTmp = java.io.File(context.cacheDir, "prev_${fileId}.mp4")
-                    var uploadIsPreview = false
-                    var previewChunkCount = 0
-                    val durationMs = com.cloudora.client.crypto.VideoTranscoder.getVideoDurationMs(context, sourceUri)
-                    val isPartialPreview = durationMs > com.cloudora.client.crypto.VideoTranscoder.PREVIEW_CLIP_DURATION_MS
-                    val clipMs = if (isPartialPreview) com.cloudora.client.crypto.VideoTranscoder.PREVIEW_CLIP_DURATION_MS else 0L
-                    val items: List<Pair<Int, ByteArray>> = try {
-                        val transcoded = com.cloudora.client.crypto.VideoTranscoder.transcodeTo360p(
-                            context = context,
-                            sourceUri = sourceUri,
-                            outFile = previewTmp,
-                            maxDurationMs = clipMs,
-                        )
-                        if (transcoded && previewTmp.length() > 0L) {
-                            val list = mutableListOf<Pair<Int, ByteArray>>()
-                            val pBuf = ByteArray(v2ChunkPlain)
-                            var pIdx = 0
-                            previewTmp.inputStream().use { pIn ->
-                                while (true) {
-                                    var rTotal = 0
-                                    while (rTotal < pBuf.size) {
-                                        val n = pIn.read(pBuf, rTotal, pBuf.size - rTotal)
-                                        if (n < 0) break
-                                        rTotal += n
-                                    }
-                                    if (rTotal <= 0) break
-                                    val ct = com.cloudora.client.crypto.E2eeCrypto.encryptV2Chunk(
-                                        fek = fek,
-                                        fileId = "prev_$fileId",
-                                        keyVersion = keyVersion,
-                                        chunkIndex = pIdx,
-                                        plain = pBuf,
-                                        plainLen = rTotal,
-                                    )
-                                    list.add(pIdx to ct)
-                                    pIdx++
-                                }
-                            }
-                            uploadIsPreview = list.isNotEmpty()
-                            previewChunkCount = list.size
-                            list
-                        } else {
-                            mutableListOf<Pair<Int, ByteArray>>().apply {
-                                addAll(headChunks)
-                                tailChunk?.let { add(it) }
-                            }
-                        }
-                    } finally {
-                        runCatching { previewTmp.delete() }
-                    }
-                    uploadVideoHeadTailBundle(
-                        base = base,
-                        cookie = cookie,
-                        deviceId = deviceId,
-                        volumeKey = cleanVolume,
-                        fileId = fileId,
-                        items = items,
-                        headChunkCount = if (uploadIsPreview) previewChunkCount else headChunks.size,
-                        tailChunkIndex = if (uploadIsPreview) -1 else (tailChunk?.first ?: -1),
-                        isPreview = uploadIsPreview,
-                        isPartialPreview = uploadIsPreview && isPartialPreview,
-                    )
-                }
+            // Upload compact 360p preview or full/Head+Tail bundle into configured 'video_cache' role storage
+            if (headChunks.isNotEmpty()) {
+                uploadBestVideoCacheForUri(
+                    context = context,
+                    base = base,
+                    cookie = cookie,
+                    deviceId = deviceId,
+                    volumeKey = cleanVolume,
+                    fileId = fileId,
+                    sourceUri = sourceUri,
+                    fek = fek,
+                    keyVersion = keyVersion,
+                    plainChunkSize = v2ChunkPlain,
+                    keepFullOriginalChunks = keepFullInB2,
+                    headChunks = headChunks,
+                    tailChunk = tailChunk,
+                )
             }
 
             runCatching {

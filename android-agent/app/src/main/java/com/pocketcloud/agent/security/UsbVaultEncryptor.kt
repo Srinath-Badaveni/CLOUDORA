@@ -37,6 +37,7 @@ object UsbVaultEncryptor {
     private val PREP_WORKERS = Runtime.getRuntime().availableProcessors().coerceIn(3, 4)
     private const val HASH_BUFFER_BYTES = 256 * 1024
     private const val INLINE_IMAGE_READ_LIMIT = 4L * 1024L * 1024L // Single-read images <= 4 MiB in RAM
+    private const val FULL_VIDEO_CACHE_LIMIT = 40L * 1024L * 1024L // Cache full playable video up to 40 MiB
 
     private val running = AtomicBoolean(false)
 
@@ -66,11 +67,20 @@ object UsbVaultEncryptor {
         val name: String,
     )
 
+    private data class VideoCacheTask(
+        val doc: DocumentFile,
+        val entryId: String,
+        val keyVersion: Int,
+        val plainSize: Long,
+        val fekCopy: ByteArray,
+    )
+
     private data class PreparedVaultFile(
         val payload: JSONObject,
         val indexEntry: PlainIndexStore.PlainIndexEntry,
         val entryId: String,
         val encryptedThumb: String?,
+        val videoCacheTask: VideoCacheTask? = null,
     )
 
     fun ingestAllVolumes(
@@ -98,6 +108,7 @@ object UsbVaultEncryptor {
             if (baseUrl.isBlank()) return IngestSummary()
 
             val trackedPlainPaths = PlainIndexStore.loadTrackedPlainKeys(context)
+            val videoCacheAllowed = checkAgentVideoCacheEnabled(httpClient, baseUrl, creds)
             val targets = if (onlyVolumeKey != null) {
                 adapters.filterKeys { it == onlyVolumeKey }
             } else {
@@ -159,6 +170,7 @@ object UsbVaultEncryptor {
                                             folderBlindCache = folderBlindCache,
                                             vrkVersion = vrkVersion,
                                             pending = pending,
+                                            includeVideoCache = videoCacheAllowed,
                                         )
                                     }.onFailure { err ->
                                         Log.w(TAG, "Failed preparing ${pending.relPath}: ${err.message}")
@@ -340,6 +352,7 @@ object UsbVaultEncryptor {
         folderBlindCache: ConcurrentHashMap<String, String>,
         vrkVersion: Int,
         pending: PendingPlainFile,
+        includeVideoCache: Boolean,
     ): PreparedVaultFile {
         val plainSize = pending.doc.length().coerceAtLeast(0L)
         val modIso = Instant.ofEpochMilli(
@@ -348,6 +361,7 @@ object UsbVaultEncryptor {
         val mimeCat = SafStorageAdapter.categoryFor(pending.name, false)
         val fileId = LocalVaultCrypto.toB64Url(LocalVaultCrypto.randomBytes(16))
         val fek = LocalVaultCrypto.generateFileKey()
+        var videoTask: VideoCacheTask? = null
 
         try {
             val vType = LocalVaultCrypto.categoryToVaultType(mimeCat)
@@ -483,11 +497,22 @@ object UsbVaultEncryptor {
                 userId = vUid,
             )
 
+            if (includeVideoCache && mimeCat == "video" && finalPlainSize > 0L) {
+                videoTask = VideoCacheTask(
+                    doc = pending.doc,
+                    entryId = fileId,
+                    keyVersion = effectiveKeyVersion,
+                    plainSize = finalPlainSize,
+                    fekCopy = fek.copyOf(),
+                )
+            }
+
             return PreparedVaultFile(
                 payload = payload,
                 indexEntry = indexEntry,
                 entryId = fileId,
                 encryptedThumb = encryptedThumb,
+                videoCacheTask = videoTask,
             )
         } finally {
             fek.fill(0)
@@ -545,6 +570,17 @@ object UsbVaultEncryptor {
             // Record plain index mappings immediately after registration so files stay in original format
             // without being re-indexed on later scans and can be encrypted on-the-fly on outbound requests.
             PlainIndexStore.saveBatch(context, batch.map { it.indexEntry })
+
+            // Upload encrypted playable video caches one-by-one into user's configured 'video_cache' storage service
+            for (item in batch) {
+                val task = item.videoCacheTask ?: continue
+                runCatching {
+                    uploadVideoCacheForAgentFile(context, httpClient, baseUrl, creds, volumeKey, task)
+                }.onFailure { err ->
+                    Log.w(TAG, "Video cache upload skipped/failed for ${task.entryId}: ${err.message}")
+                    runCatching { task.fekCopy.fill(0) }
+                }
+            }
 
             // Single fallback batch call to Mongo if Google Drive is not configured
             if (drivePack == null && thumbPairs.isNotEmpty()) {
@@ -677,5 +713,181 @@ object UsbVaultEncryptor {
             .build()
 
         httpClient.newCall(req).execute().use { /* best-effort */ }
+    }
+
+    private fun checkAgentVideoCacheEnabled(
+        httpClient: OkHttpClient,
+        baseUrl: String,
+        creds: PairedCredentials,
+    ): Boolean {
+        return runCatching {
+            val req = Request.Builder()
+                .url("$baseUrl/api/transfers/agent/video-cache/status")
+                .header("x-device-id", creds.deviceId)
+                .header("x-device-token", creds.deviceToken)
+                .get()
+                .build()
+            httpClient.newCall(req).execute().use { resp ->
+                if (!resp.isSuccessful) return@runCatching false
+                val j = JSONObject(resp.body?.string() ?: "{}")
+                j.optBoolean("enabled", false) && j.optBoolean("videoCacheAllowed", false)
+            }
+        }.getOrDefault(false)
+    }
+
+    private fun uploadVideoCacheForAgentFile(
+        context: Context,
+        httpClient: OkHttpClient,
+        baseUrl: String,
+        creds: PairedCredentials,
+        volumeKey: String,
+        task: VideoCacheTask,
+    ) {
+        try {
+            val chunkPlain = LocalVaultCrypto.V2_PLAIN_CHUNK_SIZE
+            val totalChunks = ((task.plainSize + chunkPlain - 1L) / chunkPlain).toInt().coerceAtLeast(1)
+            val cacheFull = task.plainSize <= FULL_VIDEO_CACHE_LIMIT
+            val buf = ByteArray(chunkPlain)
+            val bundleItems = mutableListOf<Pair<Int, ByteArray>>()
+            var headCount = 0
+            var tailIdx = -1
+
+            context.contentResolver.openInputStream(task.doc.uri)?.use { input ->
+                var cIdx = 0
+                while (true) {
+                    var readTotal = 0
+                    while (readTotal < buf.size) {
+                        val n = input.read(buf, readTotal, buf.size - readTotal)
+                        if (n < 0) break
+                        readTotal += n
+                    }
+                    if (readTotal <= 0) break
+                    if (cacheFull || cIdx < 4 || cIdx == totalChunks - 1) {
+                        val ct = LocalVaultCrypto.encryptV2Chunk(
+                            fek = task.fekCopy,
+                            fileId = task.entryId,
+                            keyVersion = task.keyVersion,
+                            chunkIndex = cIdx,
+                            plain = buf,
+                            plainLen = readTotal,
+                        )
+                        bundleItems.add(cIdx to ct)
+                        if (cacheFull || cIdx < 4) headCount++ else tailIdx = cIdx
+                    }
+                    cIdx++
+                }
+            }
+            if (bundleItems.isEmpty()) return
+
+            val htBaos = ByteArrayOutputStream()
+            val dos = java.io.DataOutputStream(htBaos)
+            dos.writeInt(bundleItems.size)
+            for ((idx, bytes) in bundleItems) {
+                dos.writeInt(idx)
+                dos.writeInt(bytes.size)
+                dos.write(bytes)
+            }
+            dos.flush()
+            val htBytes = htBaos.toByteArray()
+
+            val initBody = JSONObject().apply {
+                put("deviceId", creds.deviceId)
+                put("volumeKey", volumeKey)
+                put("fileId", task.entryId)
+                put("headTailSize", htBytes.size)
+            }.toString().toRequestBody(JSON_MEDIA)
+            val initReq = Request.Builder()
+                .url("$baseUrl/api/transfers/agent/video-cache/headtail-init")
+                .header("x-device-id", creds.deviceId)
+                .header("x-device-token", creds.deviceToken)
+                .post(initBody)
+                .build()
+            val initJson = httpClient.newCall(initReq).execute().use { resp ->
+                val raw = resp.body?.string() ?: "{}"
+                val j = JSONObject(raw)
+                if (!resp.isSuccessful) throw IllegalStateException(j.optString("error", "Video cache init failed (${resp.code})"))
+                j
+            }
+            if (initJson.optBoolean("alreadyExists", false)) return
+
+            val provider = initJson.optString("provider", "")
+            val isPartial = !cacheFull
+            if (provider == "gdrive") {
+                val sessionUri = initJson.optString("sessionUri", "").ifBlank { initJson.optString("uploadUrl", "") }
+                val accId = initJson.optString("accountId", "")
+                var driveFileId = initJson.optString("driveFileId", "")
+                if (sessionUri.isBlank() || accId.isBlank()) return
+                val tot = htBytes.size
+                val putReq = Request.Builder()
+                    .url(sessionUri)
+                    .header("Content-Type", "application/octet-stream")
+                    .apply { if (tot > 0) header("Content-Range", "bytes 0-${tot - 1}/$tot") }
+                    .put(htBytes.toRequestBody("application/octet-stream".toMediaType()))
+                    .build()
+                val uploadedId = httpClient.newCall(putReq).execute().use { resp ->
+                    if (!resp.isSuccessful) throw IllegalStateException("Drive video cache PUT failed (${resp.code})")
+                    JSONObject(resp.body?.string() ?: "{}").optString("id", "")
+                }
+                if (uploadedId.isNotBlank()) driveFileId = uploadedId
+                if (driveFileId.isBlank()) throw IllegalStateException("Missing Drive fileId for video cache")
+
+                val compBody = JSONObject().apply {
+                    put("deviceId", creds.deviceId)
+                    put("volumeKey", volumeKey)
+                    put("fileId", task.entryId)
+                    put("provider", "gdrive")
+                    put("driveAccountId", accId)
+                    put("driveFileId", driveFileId)
+                    put("headSize", htBytes.size)
+                    put("headChunkCount", headCount)
+                    put("tailChunkIndex", tailIdx)
+                    put("isPreview", false)
+                    put("isPartialPreview", isPartial)
+                }.toString().toRequestBody(JSON_MEDIA)
+                val compReq = Request.Builder()
+                    .url("$baseUrl/api/transfers/agent/video-cache/headtail-complete")
+                    .header("x-device-id", creds.deviceId)
+                    .header("x-device-token", creds.deviceToken)
+                    .post(compBody)
+                    .build()
+                httpClient.newCall(compReq).execute().use { resp ->
+                    if (!resp.isSuccessful) throw IllegalStateException("Drive video cache complete failed (${resp.code})")
+                }
+            } else {
+                val headKey = initJson.optString("headKey", "")
+                val putUrl = initJson.optString("uploadUrl", "")
+                if (putUrl.isBlank() || headKey.isBlank()) return
+                val putReq = Request.Builder()
+                    .url(putUrl)
+                    .put(htBytes.toRequestBody("application/octet-stream".toMediaType()))
+                    .build()
+                httpClient.newCall(putReq).execute().use { resp ->
+                    if (!resp.isSuccessful) throw IllegalStateException("S3 video cache PUT failed (${resp.code})")
+                }
+                val compBody = JSONObject().apply {
+                    put("deviceId", creds.deviceId)
+                    put("volumeKey", volumeKey)
+                    put("fileId", task.entryId)
+                    put("provider", provider.ifBlank { "b2_emergency" })
+                    put("headKey", headKey)
+                    put("headSize", htBytes.size)
+                    put("headChunkCount", headCount)
+                    put("tailChunkIndex", tailIdx)
+                    put("isPreview", false)
+                    put("isPartialPreview", isPartial)
+                }.toString().toRequestBody(JSON_MEDIA)
+                val compReq = Request.Builder()
+                    .url("$baseUrl/api/transfers/agent/video-cache/headtail-complete")
+                    .header("x-device-id", creds.deviceId)
+                    .header("x-device-token", creds.deviceToken)
+                    .post(compBody)
+                    .build()
+                httpClient.newCall(compReq).execute().use { resp ->
+                    if (!resp.isSuccessful) throw IllegalStateException("S3 video cache complete failed (${resp.code})")
+                }
+            }
+        } finally {
+            task.fekCopy.fill(0)
+        }
     }
 }

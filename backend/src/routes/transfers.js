@@ -1416,12 +1416,13 @@ async function evictOldestB2HeadTails(userId, bytesNeeded) {
 
 async function handleVideoCacheStatus(req, res) {
   try {
-    const vcCfg = await getUserVideoCacheConfig(req.session.userId);
+    const userId = String(req.authUserId || req.session?.userId || '');
+    const vcCfg = await getUserVideoCacheConfig(userId);
     const b2Cfg = vcCfg.b2Fallback;
     const usedBytes = vcCfg.videoCacheAllowed
       ? vcCfg.usedBytes
       : b2Cfg.enabled
-      ? await getUserB2UsedBytes(req.session.userId)
+      ? await getUserB2UsedBytes(userId)
       : 0;
     const quotaBytes = vcCfg.videoCacheAllowed ? vcCfg.quotaBytes : b2Cfg.maxQuotaBytes;
     return res.json({
@@ -1439,6 +1440,7 @@ async function handleVideoCacheStatus(req, res) {
 
 router.get('/b2/status', requireAuth, handleVideoCacheStatus);
 router.get('/video-cache/status', requireAuth, handleVideoCacheStatus);
+router.get('/agent/video-cache/status', requireAuthOrAgentDevice, handleVideoCacheStatus);
 
 router.post('/b2/upload-init', requireAuth, async (req, res) => {
   try {
@@ -1613,12 +1615,13 @@ router.get('/b2/download-url', requireAuth, async (req, res) => {
 // in isolated folder 'cloudora-video-cache' (Google Drive) or prefix 'video-cache/' (S3 / B2).
 async function handleHeadTailInit(req, res) {
   try {
+    const userId = String(req.authUserId || req.session?.userId || '');
     const { deviceId, volumeKey = 'internal', fileId, headTailSize = 0 } = req.body || {};
     if (!deviceId || !fileId) {
       return res.status(400).json({ error: 'deviceId and fileId are required' });
     }
     const devicesCol = await col('devices');
-    const own = await devicesCol.findOne({ id: String(deviceId), user_id: req.session.userId });
+    const own = await devicesCol.findOne({ id: String(deviceId), user_id: userId });
     if (!own) return res.status(404).json({ error: 'Device not found' });
 
     await pruneExpiredVideoStageObjects();
@@ -1641,7 +1644,7 @@ async function handleHeadTailInit(req, res) {
     const incoming = Math.max(0, Number(headTailSize) || 0);
     const isLegacyB2 = req.path.startsWith('/b2/');
     const target = await selectVideoCacheTarget({
-      userId: req.session.userId,
+      userId,
       bytesNeeded: incoming,
       allowLegacyB2: isLegacyB2,
     });
@@ -1674,7 +1677,7 @@ async function handleHeadTailInit(req, res) {
       });
     }
 
-    const headKey = `video-cache/${req.session.userId}/${deviceId}/${cleanFileId}.ht.clde2`;
+    const headKey = `video-cache/${userId}/${deviceId}/${cleanFileId}.ht.clde2`;
     const uploadUrl = await target.provider.presignUpload({
       objectKey: headKey,
       expiresSec: 900,
@@ -1694,6 +1697,7 @@ async function handleHeadTailInit(req, res) {
 
 async function handleHeadTailComplete(req, res) {
   try {
+    const userId = String(req.authUserId || req.session?.userId || '');
     const {
       deviceId,
       volumeKey = 'internal',
@@ -1713,10 +1717,14 @@ async function handleHeadTailComplete(req, res) {
     }
     const cacheCol = await col('file_metadata_cache');
     const existing =
+      (await cacheCol.findOne({ id: `${deviceId}:${volumeKey}:${fileId}`, user_id: userId })) ||
       (await cacheCol.findOne({ id: `${deviceId}:${volumeKey}:${fileId}` })) ||
       (await cacheCol.findOne({ device_id: String(deviceId), entry_id: String(fileId) }));
     if (!existing) {
       return res.status(404).json({ error: 'File metadata not found' });
+    }
+    if (existing.user_id && String(existing.user_id) !== userId) {
+      return res.status(403).json({ error: 'Forbidden' });
     }
 
     const now = new Date();
@@ -1758,6 +1766,19 @@ async function handleHeadTailComplete(req, res) {
         },
       }
     );
+    await invalidateUserPhotoCaches(userId);
+    recordFlowLog({
+      userId,
+      stage: 'video_cache_store',
+      provider: resolvedProvider,
+      accountLabel: isDrive ? String(driveAccountId) : resolvedProvider,
+      role: 'video_cache',
+      deviceId: String(deviceId),
+      fileId: String(fileId),
+      sizeBytes: Number(headSize || 0),
+      status: 'ok',
+      detail: `Stored ${isPreview ? '360p preview' : 'video cache'} (${headChunkCount} chunks)`,
+    }).catch(() => {});
     return res.json({ ok: true, provider: resolvedProvider });
   } catch (err) {
     return res.status(500).json({ error: err.message || 'Head+Tail complete failed' });
@@ -1810,11 +1831,21 @@ async function handleStreamPlan(req, res) {
     const hasHead = Boolean((vcProv === 'gdrive' && vcDriveAccId && vcDriveFileId) || vcS3Key);
 
     const isPreviewCached = Boolean((cached.video_cache_is_preview ?? cached.b2_is_preview) && hasHead);
-    const isPartialPreview = Boolean(isPreviewCached && (cached.video_cache_is_partial_preview ?? cached.b2_is_partial_preview));
-    const forceAgentOriginal = quality === 'original' || mode === 'continue';
-    const usePreviewOnly = !forceAgentOriginal && isPreviewCached;
     const headChunkCount = hasHead ? Number(cached.video_cache_chunks ?? cached.b2_head_chunks ?? 0) : 0;
     const tailChunkIndex = hasHead ? Number(cached.video_cache_tail_index ?? cached.b2_tail_chunk_index ?? -1) : -1;
+    const isFullPlayableCache = Boolean(
+      hasHead &&
+        (isPreviewCached
+          ? !(cached.video_cache_is_partial_preview ?? cached.b2_is_partial_preview)
+          : tailChunkIndex < 0 && totalChunks > 0 && headChunkCount >= totalChunks)
+    );
+    const isPartialPreview = Boolean(
+      hasHead &&
+        (isPreviewCached
+          ? (cached.video_cache_is_partial_preview ?? cached.b2_is_partial_preview)
+          : !isFullPlayableCache)
+    );
+    const forceAgentOriginal = quality === 'original' || mode === 'continue';
 
     let headTailUrl = '';
     let headAccessToken = '';
@@ -1850,24 +1881,26 @@ async function handleStreamPlan(req, res) {
       }
     }
 
+    // Whenever asked for standard playback and a cached file exists in video_cache, serve ONLY that cached file.
+    const useCacheOnly = !forceAgentOriginal && hasHead && Boolean(headTailUrl);
     const hasTail = tailChunkIndex >= 0 && tailChunkIndex === totalChunks - 1;
-    const startChunk = usePreviewOnly
+    const startChunk = useCacheOnly
       ? totalChunks
       : (forceAgentOriginal && isPreviewCached) || !headTailUrl
       ? 0
       : headChunkCount;
-    const endChunk = !usePreviewOnly && !isPreviewCached && headTailUrl && hasTail ? totalChunks - 2 : totalChunks - 1;
+    const endChunk = !useCacheOnly && !isPreviewCached && headTailUrl && hasTail ? totalChunks - 2 : totalChunks - 1;
 
     let stageUrl = '';
     let stageStartChunk = -1;
     let stageEndChunk = -1;
     let stageStatus = 'not_needed';
 
-    if (cached.storage_backend === 'b2' && cached.b2_object_key) {
+    if (!useCacheOnly && cached.storage_backend === 'b2' && cached.b2_object_key) {
       const b2Cfg = vcCfg.b2Fallback;
       stageUrl = presignB2Url({ method: 'GET', objectKey: cached.b2_object_key, expiresSec: 3600, overrideConfig: b2Cfg.overrideConfig });
       stageStatus = 'ready';
-    } else if ((cached.cloud_cache_provider || cached.filebase_object_key) && (cached.cloud_cache_key || cached.filebase_object_key)) {
+    } else if (!useCacheOnly && (cached.cloud_cache_provider || cached.filebase_object_key) && (cached.cloud_cache_key || cached.filebase_object_key)) {
       const lruProvName = cached.cloud_cache_provider || 'filebase';
       const lruKey = cached.cloud_cache_key || cached.filebase_object_key;
       const lruProv = await getEnabledProviderForUser(req.session.userId, lruProvName);
@@ -1989,9 +2022,11 @@ async function handleStreamPlan(req, res) {
       plainSize,
       cipherSize: Number(cached.size || 0),
       chunkPlainSize: chunkPlain,
-      totalChunks: usePreviewOnly ? headChunkCount : totalChunks,
-      isPreview: usePreviewOnly,
-      isPartialPreview,
+      totalChunks: useCacheOnly ? headChunkCount : totalChunks,
+      mode: useCacheOnly ? 'preview_only' : 'full',
+      cacheOnly: useCacheOnly,
+      isPreview: forceAgentOriginal ? false : isPreviewCached,
+      isPartialPreview: useCacheOnly ? isPartialPreview : false,
       headProvider,
       headTailUrl,
       ...(headAccessToken ? { headAccessToken } : {}),
@@ -2039,8 +2074,49 @@ async function handleStageDone(req, res) {
 
 router.post('/b2/headtail-init', requireAuth, handleHeadTailInit);
 router.post('/video-cache/headtail-init', requireAuth, handleHeadTailInit);
+router.post('/agent/video-cache/headtail-init', requireAuthOrAgentDevice, handleHeadTailInit);
 router.post('/b2/headtail-complete', requireAuth, handleHeadTailComplete);
 router.post('/video-cache/headtail-complete', requireAuth, handleHeadTailComplete);
+router.post('/agent/video-cache/headtail-complete', requireAuthOrAgentDevice, handleHeadTailComplete);
+router.put('/video-cache/proxy-upload', requireAuth, async (req, res) => {
+  try {
+    const userId = String(req.session.userId || '');
+    const providerName = String(req.query.provider || '').trim();
+    const headKey = String(req.query.headKey || '').trim();
+    if (!providerName || !headKey) {
+      return res.status(400).json({ error: 'provider and headKey query params are required' });
+    }
+    if (!headKey.startsWith(`video-cache/${userId}/`)) {
+      return res.status(403).json({ error: 'Invalid video cache object key scope' });
+    }
+    const provider = await getEnabledProviderForUser(userId, providerName);
+    if (!provider || !provider.isConfigured()) {
+      return res.status(503).json({ error: `${providerName} is disabled or not configured` });
+    }
+    const uploadUrl = await provider.presignUpload({
+      objectKey: headKey,
+      expiresSec: 900,
+      contentLength: Number(req.headers['content-length'] || 0) || undefined,
+    });
+    const headers = { 'Content-Type': 'application/octet-stream' };
+    if (req.headers['content-length']) {
+      headers['Content-Length'] = String(req.headers['content-length']);
+    }
+    const upRes = await fetch(uploadUrl, {
+      method: 'PUT',
+      headers,
+      body: req,
+      duplex: 'half',
+    });
+    if (!upRes.ok) {
+      const txt = await upRes.text().catch(() => '');
+      return res.status(upRes.status).json({ error: txt || `Upstream video cache upload failed (${upRes.status})` });
+    }
+    return res.json({ ok: true, provider: providerName, headKey });
+  } catch (err) {
+    return res.status(err.status || 500).json({ error: err.message || 'Video cache proxy upload failed' });
+  }
+});
 router.get('/b2/stream-plan', requireAuth, handleStreamPlan);
 router.get('/video-cache/stream-plan', requireAuth, handleStreamPlan);
 router.post('/b2/stage-done', requireAuth, handleStageDone);

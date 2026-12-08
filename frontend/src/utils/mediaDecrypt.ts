@@ -315,6 +315,7 @@ export async function decryptEntryForViewer(
       if (planResp.ok) {
         const plan = (await planResp.json()) as {
           mode?: string;
+          cacheOnly?: boolean;
           isPreview?: boolean;
           isPartialPreview?: boolean;
           wrappedFek?: string;
@@ -324,20 +325,23 @@ export async function decryptEntryForViewer(
           vaultId?: string;
           encryptionVersion?: string;
           headTailUrl?: string;
+          headAccessToken?: string;
           headTailAccessToken?: string;
           stageUrl?: string;
           stageStatus?: string;
           directDeviceUrl?: string;
         };
         if (plan.headTailUrl) {
-          const htBytes = plan.headTailAccessToken
-            ? await downloadFromDriveDirect(plan.headTailUrl, plan.headTailAccessToken).catch(() => null)
+          const htToken = plan.headAccessToken || plan.headTailAccessToken;
+          const htBytes = htToken
+            ? await downloadFromDriveDirect(plan.headTailUrl, htToken).catch(() => null)
             : await fetch(plan.headTailUrl).then(async (r) => (r.ok ? new Uint8Array(await r.arrayBuffer()) : null)).catch(() => null);
           if (htBytes) {
             const decoded = decodeHeadTailBundle(htBytes);
             const partsList = Array.from(decoded.entries()).map(([index, bytes]) => ({ index, bytes }));
+            const cacheOnly = Boolean(plan.cacheOnly || plan.mode === 'preview_only');
             let stageMissing = false;
-            if (plan.stageUrl && (plan.stageStatus === 'staging' || plan.stageStatus === 'ready')) {
+            if (!cacheOnly && plan.stageUrl && (plan.stageStatus === 'staging' || plan.stageStatus === 'ready')) {
               let stBytes: Uint8Array | null = null;
               const maxAttempts = plan.stageStatus === 'staging' ? 30 : 2;
               for (let attempt = 0; attempt < maxAttempts; attempt += 1) {
@@ -355,7 +359,7 @@ export async function decryptEntryForViewer(
               } else {
                 stageMissing = true;
               }
-            } else if (plan.directDeviceUrl) {
+            } else if (!cacheOnly && plan.directDeviceUrl) {
               const dvResp = await fetch(plan.directDeviceUrl, { credentials: 'include' }).catch(() => null);
               if (dvResp?.ok) {
                 const dvMap = decodeHeadTailBundle(new Uint8Array(await dvResp.arrayBuffer()));
@@ -363,7 +367,7 @@ export async function decryptEntryForViewer(
               }
             }
             partsList.sort((a, b) => a.index - b.index);
-            if (partsList.length > 0 && (!stageMissing || plan.isPreview || plan.mode === 'preview_only' || !plan.stageUrl)) {
+            if (partsList.length > 0 && (!stageMissing || cacheOnly || plan.isPreview || !plan.stageUrl)) {
               const keyVer = plan.keyVersion || entry.keyVersion || 1;
               const fek = await resolveFekForEntry(entry, vrk, vaultCtx, plan);
               const fekId = plan.isPreview ? `prev_${entry.entryId}` : entry.entryId;

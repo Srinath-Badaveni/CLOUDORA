@@ -666,13 +666,26 @@ export async function getStagingUsageSummary(userId = null) {
   const b2EmergencyTotalBytes = b2EmergencyActiveBytes + b2LruBytes + b2VideoBytes;
 
   const b2CachedDocs = await cacheCol
-    .find({ $or: [{ storage_backend: 'b2' }, { b2_head_key: { $exists: true, $ne: '' } }] })
+    .find({
+      $or: [
+        { storage_backend: 'b2' },
+        { b2_head_key: { $exists: true, $ne: '' } },
+        { video_cache_key: { $exists: true, $ne: '' } },
+        { video_cache_file_id: { $exists: true, $ne: '' } },
+        { drive_head_id: { $exists: true, $ne: '' } },
+      ],
+    })
     .toArray();
   const b2ActiveBytes = b2CachedDocs.reduce(
-    (sum, d) => sum + (d.storage_backend === 'b2' ? Number(d.size || 0) : 0) + Number(d.b2_head_size || 0),
+    (sum, d) =>
+      sum +
+      (d.storage_backend === 'b2' ? Number(d.size || 0) : 0) +
+      Number(d.b2_head_size || d.video_cache_size || 0),
     0
   );
-  const b2HeadTailCount = b2CachedDocs.filter((d) => Boolean(d.b2_head_key)).length;
+  const b2HeadTailCount = b2CachedDocs.filter((d) =>
+    Boolean(d.b2_head_key || d.video_cache_key || d.video_cache_file_id || d.drive_head_id)
+  ).length;
   const b2FullCount = b2CachedDocs.filter((d) => d.storage_backend === 'b2').length;
   const totalIndexedFiles = await cacheCol.countDocuments({});
 

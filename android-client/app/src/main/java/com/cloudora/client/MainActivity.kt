@@ -1035,6 +1035,7 @@ class MainActivity : ComponentActivity() {
                                         cookie = cookie,
                                     )
                                     LibraryRoute.Progress -> BackupProgressScreen(
+                                        onBack = { libraryRoute = LibraryRoute.Backup },
                                         onBackupNow = {
                                             val c = Constraints.Builder().setRequiredNetworkType(NetworkType.CONNECTED).build()
                                             val req = OneTimeWorkRequestBuilder<FolderBackupWorker>()
@@ -1869,6 +1870,7 @@ class MainActivity : ComponentActivity() {
 
     @Composable
     private fun BackupProgressScreen(
+        onBack: () -> Unit,
         onBackupNow: () -> Unit,
     ) {
         val palette = CloudoraTheme.palette

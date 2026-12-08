@@ -2216,6 +2216,7 @@ fun NativeCloudServicesScreen(
     var managingDrive by remember { mutableStateOf<CloudApiClient.GoogleDriveAccountItem?>(null) }
     var confirmPurgeProvider by remember { mutableStateOf<CloudApiClient.CloudProviderUsage?>(null) }
     var confirmPurgeDrive by remember { mutableStateOf<CloudApiClient.GoogleDriveAccountItem?>(null) }
+    var flowLogs by remember { mutableStateOf<List<CloudApiClient.FlowLogItem>>(emptyList()) }
 
     fun modeLabel(mode: String): String = when (mode) {
         "staging" -> "Staging Only (Delete After Sync)"
@@ -2245,10 +2246,14 @@ fun NativeCloudServicesScreen(
         scope.launch {
             if (!silent) loading = true
             val res = withContext(Dispatchers.IO) { CloudApiClient.fetchCloudServicesState(serverUrl, ck) }
+            val logsRes = withContext(Dispatchers.IO) { CloudApiClient.fetchFlowLogs(serverUrl, ck, 80) }
             if (res.isSuccess) {
                 snapshot = res.getOrNull()
             } else if (!silent) {
                 actionMsg = res.exceptionOrNull()?.message ?: "Failed to load cloud telemetry"
+            }
+            if (logsRes.isSuccess) {
+                flowLogs = logsRes.getOrDefault(emptyList())
             }
             loading = false
         }
@@ -3055,6 +3060,82 @@ fun NativeCloudServicesScreen(
                                     Text(if (item.objectKey.isNotBlank()) "Evict" else "Unpin", color = palette.danger)
                                 }
                             }
+                        }
+                    }
+                }
+            }
+            item {
+                Spacer(Modifier.height(6.dp))
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                    verticalAlignment = Alignment.CenterVertically,
+                ) {
+                    Text("Two-Way Data Flow Logs (${flowLogs.size})", style = MaterialTheme.typography.labelLarge, color = palette.text)
+                    TextButton(
+                        enabled = flowLogs.isNotEmpty(),
+                        onClick = {
+                            scope.launch {
+                                val r = withContext(Dispatchers.IO) { CloudApiClient.clearFlowLogs(serverUrl, cookie) }
+                                if (r.isSuccess) {
+                                    flowLogs = emptyList()
+                                    actionMsg = "Cleared flow logs"
+                                } else {
+                                    actionMsg = r.exceptionOrNull()?.message ?: "Clear failed"
+                                }
+                            }
+                        },
+                    ) {
+                        Text("Clear Logs", color = palette.danger)
+                    }
+                }
+            }
+            if (flowLogs.isEmpty()) {
+                item {
+                    CloudoraCard {
+                        Text(
+                            "No flow events yet. Uploads and photo/video retrievals show here with exact cloud account & direction.",
+                            style = MaterialTheme.typography.bodySmall,
+                            color = palette.muted,
+                        )
+                    }
+                }
+            } else {
+                items(flowLogs, key = { "flow_${it.id}" }) { log ->
+                    val dirLabel = when (log.direction) {
+                        "agent_to_cloud" -> "Agent → Cloud"
+                        "cloud_to_client" -> "Cloud → Client"
+                        "cloud_to_agent" -> "Cloud → Agent"
+                        "client_to_cloud" -> "Client → Cloud"
+                        "agent_to_client_ws" -> "Agent → WS Relay"
+                        else -> log.direction
+                    }
+                    CloudoraCard {
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            horizontalArrangement = Arrangement.SpaceBetween,
+                            verticalAlignment = Alignment.CenterVertically,
+                        ) {
+                            Column(modifier = Modifier.weight(1f)) {
+                                Text(
+                                    "$dirLabel · ${log.accountLabel.ifBlank { log.provider }}",
+                                    style = MaterialTheme.typography.labelLarge,
+                                    color = palette.text,
+                                    maxLines = 1,
+                                    overflow = TextOverflow.Ellipsis,
+                                )
+                                Text(
+                                    "${modeShort(log.role)} · ${if (log.sizeBytes > 0L) formatCloudBytes(log.sizeBytes) else "—"} · ${log.detail}",
+                                    style = MaterialTheme.typography.bodySmall,
+                                    color = palette.muted,
+                                    maxLines = 2,
+                                    overflow = TextOverflow.Ellipsis,
+                                )
+                            }
+                            StatusPill(
+                                text = log.status.uppercase(),
+                                tone = if (log.status == "ok") StatusTone.Ok else StatusTone.Danger,
+                            )
                         }
                     }
                 }

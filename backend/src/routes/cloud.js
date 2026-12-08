@@ -24,6 +24,7 @@ import {
   VALID_PROVIDER_MODES,
 } from '../services/storage/StorageProviderRouter.js';
 import { logAudit } from '../utils/audit.js';
+import { clearFlowLogs, listFlowLogs } from '../services/flowLogger.js';
 import { sealSecret, unsealSecret } from '../utils/secretSeal.js';
 
 const router = Router();
@@ -776,6 +777,26 @@ router.delete('/google-drive/accounts/:id', requireAuthOrAgentDevice, async (req
     return res.json({ ok: true, gdrive: summary.gdrive });
   } catch (err) {
     return res.status(500).json({ error: err.message || 'Failed to disconnect Google Drive account' });
+  }
+});
+
+// Live Two-Way Data Flow Logs (shows direction, cloud service & account/role used per transfer)
+router.get('/flow-logs', requireAuthOrAgentDevice, async (req, res) => {
+  try {
+    const limit = Number(req.query.limit || 100);
+    const logs = await listFlowLogs(req.authUserId, limit);
+    return res.json({ ok: true, logs });
+  } catch (err) {
+    return res.status(500).json({ error: err.message || 'Failed to read flow logs' });
+  }
+});
+
+router.delete('/flow-logs', requireAuthOrAgentDevice, async (req, res) => {
+  try {
+    const deletedCount = await clearFlowLogs(req.authUserId);
+    return res.json({ ok: true, deletedCount });
+  } catch (err) {
+    return res.status(500).json({ error: err.message || 'Failed to clear flow logs' });
   }
 });
 

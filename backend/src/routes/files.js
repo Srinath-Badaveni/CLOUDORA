@@ -17,6 +17,7 @@ import {
   selectCloudTargetForPurpose,
 } from "../services/storage/StorageProviderRouter.js";
 import { logAudit } from "../utils/audit.js";
+import { recordFlowLog } from "../services/flowLogger.js";
 import {
   extractDateBuckets,
   inferMediaKind,
@@ -746,6 +747,19 @@ async function pushDocToPermittedCloud({ userId, deviceId, volumeKey, doc, purpo
     if (!sent) {
       return { ok: false, reason: "Agent disconnected" };
     }
+    recordFlowLog({
+      userId,
+      direction: "agent_to_cloud",
+      stage: purpose === "important" ? "pin_important" : "save_to_cloud",
+      provider: "gdrive",
+      accountLabel: target.driveAccount.email || target.driveAccount.label || target.driveAccount.id,
+      role: target.driveAccount.mode || purpose,
+      deviceId: String(deviceId),
+      fileId: entryId,
+      sizeBytes: docSize,
+      status: "ok",
+      detail: `Agent -> Google Drive (${target.driveAccount.email || target.driveAccount.id})`,
+    }).catch(() => {});
     return {
       ok: true,
       status: "syncing_to_cloud",
@@ -797,6 +811,19 @@ async function pushDocToPermittedCloud({ userId, deviceId, volumeKey, doc, purpo
   );
 
   const now = new Date();
+  recordFlowLog({
+    userId,
+    direction: "agent_to_cloud",
+    stage: purpose === "important" ? "pin_important" : "save_to_cloud",
+    provider: provName,
+    accountLabel: provName,
+    role: purpose === "important" ? "important_only" : "lru_cache",
+    deviceId: String(deviceId),
+    fileId: entryId,
+    sizeBytes: docSize,
+    status: "ok",
+    detail: `Agent -> ${provName}`,
+  }).catch(() => {});
   await cacheCol.updateOne(
     { id: doc.id },
     {

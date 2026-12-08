@@ -374,6 +374,7 @@ export async function decryptEntryForViewer(
     let hdrStreamHeader = '';
     let netCipher: Uint8Array | null = null;
 
+    let cloudFailureReason = '';
     const plan = await apiFetch<{
       mode: string;
       downloadUrl?: string;
@@ -387,10 +388,14 @@ export async function decryptEntryForViewer(
       frameSize?: number;
       streamHeader?: string;
       encryptionVersion?: string;
+      message?: string;
     }>('/api/transfers/resolve-source', {
       method: 'POST',
       body: JSON.stringify({ deviceId, volumeKey, fileId: entry.entryId }),
-    }).catch(() => null);
+    }).catch((err: any) => {
+      cloudFailureReason = err?.message ? `Source resolve failed: ${err.message}` : 'Source resolve failed';
+      return null;
+    });
 
     if (plan) {
       hdrEncVer = plan.encryptionVersion || '';
@@ -401,16 +406,39 @@ export async function decryptEntryForViewer(
       hdrVaultKeyVer = plan.vaultKeyVersion || 0;
       hdrFrameSize = plan.frameSize || 0;
       hdrStreamHeader = plan.streamHeader || '';
+      if (plan.mode === 'offline_unavail' && plan.message) {
+        cloudFailureReason = plan.message;
+      }
     }
 
     if (plan?.mode === 'gdrive_direct' && plan.downloadUrl && plan.accessToken) {
-      netCipher = await downloadFromDriveDirect(plan.downloadUrl, plan.accessToken).catch(() => null);
+      netCipher = await downloadFromDriveDirect(plan.downloadUrl, plan.accessToken).catch((err: any) => {
+        cloudFailureReason = `Google Drive fetch failed: ${err?.message || 'HTTP error'}`;
+        return null;
+      });
     } else if (plan?.mode === 's3_direct' && plan.downloadUrl) {
-      const s3Resp = await fetch(plan.downloadUrl).catch(() => null);
-      if (s3Resp?.ok) netCipher = new Uint8Array(await s3Resp.arrayBuffer());
+      const s3Resp = await fetch(plan.downloadUrl).catch((err: any) => {
+        cloudFailureReason = `Cloud S3 fetch failed: ${err?.message || 'Network error'}`;
+        return null;
+      });
+      if (s3Resp?.ok) {
+        netCipher = new Uint8Array(await s3Resp.arrayBuffer());
+      } else if (s3Resp) {
+        cloudFailureReason = `Cloud S3 fetch returned HTTP ${s3Resp.status}`;
+      }
     } else if (plan?.mode === 'agent_online' && plan.canStageToDrive) {
-      const ready = await triggerOnDemandDrivePull(deviceId, volumeKey, entry.entryId!).catch(() => null);
-      if (ready) netCipher = await downloadFromDriveDirect(ready.downloadUrl, ready.accessToken).catch(() => null);
+      const ready = await triggerOnDemandDrivePull(deviceId, volumeKey, entry.entryId!).catch((err: any) => {
+        cloudFailureReason = `On-demand cloud stage failed: ${err?.message || 'Agent stage error'}`;
+        return null;
+      });
+      if (ready) {
+        netCipher = await downloadFromDriveDirect(ready.downloadUrl, ready.accessToken).catch((err: any) => {
+          cloudFailureReason = `Staged cloud download failed: ${err?.message || 'HTTP error'}`;
+          return null;
+        });
+      }
+    } else if (plan?.mode === 'agent_online' && !plan.canStageToDrive) {
+      cloudFailureReason = 'No active Cloud storage headroom for on-demand stage — trying WebSocket relay';
     }
 
     if (!netCipher) {
@@ -422,7 +450,10 @@ export async function decryptEntryForViewer(
       }
       if (!resp.ok) {
         const errJson = await resp.json().catch(() => ({}));
-        throw new Error(errJson.error || `Download failed (${resp.status})`);
+        const codeTag = errJson.code ? `[${errJson.code}] ` : `[HTTP ${resp.status}] `;
+        const relayMsg = errJson.error || `Relay download failed (${resp.status})`;
+        const extra = cloudFailureReason ? ` (Cloud step: ${cloudFailureReason})` : '';
+        throw new Error(`${codeTag}${relayMsg}${extra}`);
       }
       hdrEncVer = resp.headers.get('X-Cloudora-E2EE') || hdrEncVer;
       hdrWrappedFek = resp.headers.get('X-Cloudora-Wrapped-Fek') || hdrWrappedFek;

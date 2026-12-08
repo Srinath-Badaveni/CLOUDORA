@@ -4,6 +4,7 @@ import { WebSocketServer } from 'ws';
 import { col } from '../db/mongo.js';
 import { config } from '../config.js';
 import { logAudit } from '../utils/audit.js';
+import { recordFlowLog } from '../services/flowLogger.js';
 import { redisCoordinator } from '../services/redisCoordinator.js';
 import { initiateDriveResumableUpload } from '../services/storage/GoogleDrivePoolProvider.js';
 import { evictOldestS3CacheObjects, selectCloudTargetForPurpose } from '../services/storage/StorageProviderRouter.js';
@@ -13,6 +14,29 @@ import { broadcastToUser } from './clientHub.js';
 const activeAgents = new Map();
 const pendingRpcs = new Map();
 const activeDownloads = new Map();
+const onDemandStageOutcomes = new Map();
+
+export function setOnDemandStageOutcome(requestId, outcome) {
+  if (!requestId) return;
+  onDemandStageOutcomes.set(String(requestId), { ...outcome, at: Date.now() });
+  if (onDemandStageOutcomes.size > 300) {
+    const cutoff = Date.now() - 10 * 60 * 1000;
+    for (const [k, v] of onDemandStageOutcomes.entries()) {
+      if ((v.at || 0) < cutoff) onDemandStageOutcomes.delete(k);
+    }
+  }
+}
+
+export function getOnDemandStageOutcome(requestId) {
+  if (!requestId) return null;
+  const entry = onDemandStageOutcomes.get(String(requestId));
+  if (!entry) return null;
+  if (Date.now() - (entry.at || 0) > 10 * 60 * 1000) {
+    onDemandStageOutcomes.delete(String(requestId));
+    return null;
+  }
+  return entry;
+}
 
 const RPC_RESPONSE_TYPES = new Set([
   MSG.FILE_LIST_RESULT,
@@ -781,6 +805,37 @@ export function createAgentWss() {
           });
         }
         return;
+      }
+
+      if (msg.type === MSG.STAGE_TO_DRIVE_RESULT && msg.requestId) {
+        if (msg.status === 'error') {
+          const prev = onDemandStageOutcomes.get(String(msg.requestId)) || {};
+          const errMsg = String(msg.error || 'Agent cloud staging failed');
+          setOnDemandStageOutcome(String(msg.requestId), {
+            ...prev,
+            status: 'error',
+            error: errMsg,
+          });
+          broadcastToUser(authedUserId, {
+            type: 'STAGE_TO_DRIVE_FAILED',
+            requestId: msg.requestId,
+            deviceId: authedDeviceId,
+            error: errMsg,
+          });
+          recordFlowLog({
+            userId: authedUserId,
+            direction: 'agent_to_cloud',
+            stage: 'on_demand_retrieve',
+            provider: prev.provider || 'gdrive',
+            accountLabel: prev.accountLabel || '',
+            role: prev.role || 'agent_retrieve',
+            deviceId: authedDeviceId,
+            fileId: prev.fileId || '',
+            fileName: prev.fileName || '',
+            status: 'failed',
+            detail: errMsg,
+          }).catch(() => {});
+        }
       }
 
       if (RPC_RESPONSE_TYPES.has(msg.type) && msg.requestId) {

@@ -1210,16 +1210,21 @@ class TransferEngine(
                 reqBuilder.header("Authorization", "Bearer $bearerAccessToken")
             }
             val req = reqBuilder.build()
-            var lastIoErr: java.io.IOException? = null
+            var lastErr: Throwable? = null
             var downloaded = false
             for (attempt in 0..2) {
                 received = 0L
                 try {
                     client.newCall(req).execute().use { resp ->
                         if (!resp.isSuccessful) {
-                            throw IllegalStateException("Staging download failed (${resp.code})")
+                            val code = resp.code
+                            val msg = "[Cloud Download Failed HTTP $code] Staged file missing or expired on Cloud ($jobId)"
+                            if (code == 400 || code == 403 || code == 404 || code == 410) {
+                                throw PermanentStagingMissingException(code, msg)
+                            }
+                            throw java.io.IOException(msg)
                         }
-                        val body = resp.body ?: throw IllegalStateException("Empty staging response")
+                        val body = resp.body ?: throw java.io.IOException("Empty staging response")
                         val buf = ByteArray(64 * 1024)
                         adapter.openOutputStream(tempCipherDoc, append = false).use { out ->
                             body.byteStream().use { input ->
@@ -1235,12 +1240,18 @@ class TransferEngine(
                     }
                     downloaded = true
                     break
+                } catch (e: PermanentStagingMissingException) {
+                    runCatching { tempCipherDoc.delete() }
+                    throw e
                 } catch (e: java.io.IOException) {
-                    lastIoErr = e
+                    lastErr = e
                     if (attempt < 2) Thread.sleep(1000L * (attempt + 1))
                 }
             }
-            if (!downloaded) throw lastIoErr ?: java.io.IOException("Staging download failed")
+            if (!downloaded) {
+                runCatching { tempCipherDoc.delete() }
+                throw lastErr ?: java.io.IOException("Staging download failed")
+            }
 
             val vrk = resolveVrk()
             if (
@@ -1387,6 +1398,8 @@ class TransferEngine(
         }
     }
 
+    class PermanentStagingMissingException(val code: Int, message: String) : IllegalStateException(message)
+
     fun stageCipherFileToDriveOnDemand(
         creds: PairedCredentials,
         httpClient: OkHttpClient,
@@ -1394,15 +1407,74 @@ class TransferEngine(
         fileId: String,
         relPath: String,
         requestId: String,
-        driveAccountId: String,
-        sessionUri: String,
+        driveAccountId: String = "",
+        sessionUri: String = "",
         offset: Long = 0L,
         windowLength: Long = 0L,
         isSegmentedWindow: Boolean = false,
+        uploadKind: String = "gdrive",
+        provider: String = "gdrive",
+        uploadUrl: String = "",
+        objectKey: String = "",
     ) {
         val adapter = adapters[volumeKey] ?: throw IllegalArgumentException("Unknown volume: $volumeKey")
         val cipherSource = resolveOutboundEncryptedSource(adapter, volumeKey, relPath, fileId)
         try {
+            val baseUrl = creds.serverUrl.trim().trimEnd('/')
+            val uploadedBytes = if (windowLength > 0L) windowLength else cipherSource.totalSize
+            if (uploadKind == "s3" || (uploadUrl.isNotBlank() && sessionUri.isBlank())) {
+                val targetTotal = cipherSource.totalSize
+                val putBody = object : okhttp3.RequestBody() {
+                    override fun contentType() = "application/octet-stream".toMediaType()
+                    override fun contentLength() = targetTotal
+                    override fun writeTo(sink: okio.BufferedSink) {
+                        val buf = ByteArray(64 * 1024)
+                        cipherSource.inputStream.use { input ->
+                            while (true) {
+                                val n = input.read(buf)
+                                if (n < 0) break
+                                sink.write(buf, 0, n)
+                            }
+                        }
+                    }
+                }
+                val putReq = Request.Builder()
+                    .url(uploadUrl)
+                    .header("Content-Type", "application/octet-stream")
+                    .put(putBody)
+                    .build()
+                httpClient.newCall(putReq).execute().use { resp ->
+                    if (!resp.isSuccessful) {
+                        val err = resp.body?.string() ?: ""
+                        throw IllegalStateException("[Agent → S3 Upload Failed (${resp.code})] $provider: ${err.take(120)}")
+                    }
+                }
+                val bodyJson = JSONObject().apply {
+                    put("deviceId", creds.deviceId)
+                    put("volumeKey", volumeKey)
+                    put("fileId", fileId)
+                    put("requestId", requestId)
+                    put("provider", provider)
+                    put("objectKey", objectKey)
+                    put("size", uploadedBytes)
+                    put("isSegmentedWindow", isSegmentedWindow)
+                    put("offset", offset)
+                }.toString().toRequestBody("application/json".toMediaType())
+                val req = Request.Builder()
+                    .url("$baseUrl/api/transfers/on-demand-complete")
+                    .header("x-device-id", creds.deviceId)
+                    .header("x-device-token", creds.deviceToken)
+                    .post(bodyJson)
+                    .build()
+                httpClient.newCall(req).execute().use { resp ->
+                    if (!resp.isSuccessful) {
+                        val err = resp.body?.string() ?: ""
+                        throw IllegalStateException("on-demand-complete failed (${resp.code}): ${err.take(120)}")
+                    }
+                }
+                return
+            }
+
             val driveFileId = cipherSource.inputStream.use { input ->
                 GoogleDriveTransferHelper.uploadEncryptedStreamToDrive(
                     httpClient = httpClient,
@@ -1416,15 +1488,15 @@ class TransferEngine(
             if (driveFileId.isBlank()) {
                 throw IllegalStateException("Google Drive did not return a fileId for $fileId")
             }
-            val baseUrl = creds.serverUrl.trim().trimEnd('/')
             val bodyJson = JSONObject().apply {
                 put("deviceId", creds.deviceId)
                 put("volumeKey", volumeKey)
                 put("fileId", fileId)
                 put("requestId", requestId)
+                put("provider", "gdrive")
                 put("driveAccountId", driveAccountId)
                 put("driveFileId", driveFileId)
-                put("size", if (windowLength > 0L) windowLength else cipherSource.totalSize)
+                put("size", uploadedBytes)
                 put("isSegmentedWindow", isSegmentedWindow)
                 put("offset", offset)
             }.toString().toRequestBody("application/json".toMediaType())

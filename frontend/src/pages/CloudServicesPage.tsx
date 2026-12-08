@@ -211,11 +211,47 @@ function jobTone(status: string): 'ok' | 'warn' | 'danger' | 'accent' {
   return 'accent';
 }
 
+interface FlowLogDto {
+  id: string;
+  direction: string;
+  stage: string;
+  provider: string;
+  account_label: string;
+  role: string;
+  device_id: string;
+  file_id: string;
+  file_name?: string;
+  size_bytes: number;
+  duration_ms: number;
+  status: string;
+  detail: string;
+  created_at: string;
+}
+
+function flowDirectionLabel(dir: string): string {
+  switch (dir) {
+    case 'agent_to_cloud':
+      return 'Agent → Cloud';
+    case 'cloud_to_client':
+      return 'Cloud → Client';
+    case 'cloud_to_agent':
+      return 'Cloud → Agent';
+    case 'client_to_cloud':
+      return 'Client → Cloud';
+    case 'agent_to_client_ws':
+      return 'Agent → WS Relay';
+    default:
+      return dir || 'Transfer';
+  }
+}
+
 export const CloudServicesPage: React.FC<Props> = ({ devices, onReload }) => {
   const { showToast } = useToast();
   const [usage, setUsage] = useState<UsageSummary | null>(null);
   const [jobs, setJobs] = useState<DeliveryJob[]>([]);
   const [fbItems, setFbItems] = useState<FilebaseCachedItem[]>([]);
+  const [flowLogs, setFlowLogs] = useState<FlowLogDto[]>([]);
+  const [clearingFlowLogs, setClearingFlowLogs] = useState(false);
   const [loading, setLoading] = useState(true);
   const [cleaning, setCleaning] = useState(false);
   const [syncingPinId, setSyncingPinId] = useState<string | null>(null);
@@ -257,14 +293,16 @@ export const CloudServicesPage: React.FC<Props> = ({ devices, onReload }) => {
   const loadCloudState = useCallback(async (silent = false) => {
     if (!silent) setLoading(true);
     try {
-      const [uRes, jRes, fbRes] = await Promise.all([
+      const [uRes, jRes, fbRes, flowRes] = await Promise.all([
         apiFetch<UsageSummary>('/api/delivery/usage'),
         apiFetch<{ jobs: DeliveryJob[] }>('/api/delivery/jobs'),
         apiFetch<{ items: FilebaseCachedItem[] }>('/api/delivery/filebase/cached'),
+        apiFetch<{ logs: FlowLogDto[] }>('/api/cloud/flow-logs?limit=100').catch(() => ({ logs: [] })),
       ]);
       setUsage(uRes);
       setJobs(jRes.jobs || []);
       setFbItems(fbRes.items || []);
+      setFlowLogs(flowRes.logs || []);
       setLastUpdated(new Date());
     } catch (err: any) {
       if (!silent) showToast(err?.message || 'Failed to load cloud telemetry', 'danger');
@@ -653,6 +691,19 @@ export const CloudServicesPage: React.FC<Props> = ({ devices, onReload }) => {
       await loadCloudState(true);
     } catch (err: any) {
       showToast(err?.message || 'Failed to delete Google Drive data', 'danger');
+    }
+  };
+
+  const handleClearFlowLogs = async () => {
+    setClearingFlowLogs(true);
+    try {
+      await apiFetch('/api/cloud/flow-logs', { method: 'DELETE' });
+      setFlowLogs([]);
+      showToast('Cleared data flow logs', 'ok');
+    } catch (err: any) {
+      showToast(err?.message || 'Failed to clear flow logs', 'danger');
+    } finally {
+      setClearingFlowLogs(false);
     }
   };
 
@@ -1171,6 +1222,77 @@ export const CloudServicesPage: React.FC<Props> = ({ devices, onReload }) => {
       {/* TAB 3: JOBS & FILEBASE CACHE */}
       {activeTab === 'activity' && (
         <div style={{ display: 'flex', flexDirection: 'column', gap: 16 }}>
+          <Card title={`Two-Way Data Flow Logs (${flowLogs.length})`}>
+            <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginBottom: 10, gap: 8, flexWrap: 'wrap' }}>
+              <span style={{ fontSize: 'var(--text-xs)', color: 'var(--muted)' }}>
+                Tracks both inbound cloud pushes/deliveries and outbound agent/cloud retrievals with exact account &amp; role.
+              </span>
+              <div style={{ display: 'flex', gap: 6 }}>
+                <Button variant="secondary" size="sm" onClick={() => loadCloudState(true)}>
+                  <RefreshCw size={12} />
+                  <span>Refresh</span>
+                </Button>
+                <Button
+                  variant="danger"
+                  size="sm"
+                  disabled={clearingFlowLogs || flowLogs.length === 0}
+                  onClick={handleClearFlowLogs}
+                >
+                  <Trash2 size={12} />
+                  <span>{clearingFlowLogs ? 'Clearing...' : 'Clear Logs'}</span>
+                </Button>
+              </div>
+            </div>
+            {flowLogs.length === 0 ? (
+              <div style={{ color: 'var(--muted)', fontSize: 'var(--text-sm)' }}>
+                No two-way flow events recorded yet. Open a photo/video or upload to see live routing telemetry.
+              </div>
+            ) : (
+              <div style={{ overflowX: 'auto' }}>
+                <table style={{ width: '100%', borderCollapse: 'collapse', fontSize: 'var(--text-sm)' }}>
+                  <thead>
+                    <tr style={{ textAlign: 'left', color: 'var(--muted)', borderBottom: '1px solid var(--border)' }}>
+                      <th style={{ padding: '6px 8px' }}>Flow</th>
+                      <th style={{ padding: '6px 8px' }}>Cloud Service &amp; Account</th>
+                      <th style={{ padding: '6px 8px' }}>Role</th>
+                      <th style={{ padding: '6px 8px' }}>Size</th>
+                      <th style={{ padding: '6px 8px' }}>Status</th>
+                      <th style={{ padding: '6px 8px' }}>Time</th>
+                    </tr>
+                  </thead>
+                  <tbody>
+                    {flowLogs.map((log) => (
+                      <tr key={log.id} style={{ borderBottom: '1px solid var(--border)' }}>
+                        <td style={{ padding: '8px', fontWeight: 600 }}>{flowDirectionLabel(log.direction)}</td>
+                        <td style={{ padding: '8px' }}>
+                          <div>{PROVIDER_LABELS[log.provider] || log.provider}</div>
+                          {log.account_label && (
+                            <div style={{ fontSize: 'var(--text-xs)', color: 'var(--muted)' }}>{log.account_label}</div>
+                          )}
+                        </td>
+                        <td style={{ padding: '8px' }}>
+                          <StatusPill tone="muted">{MODE_SHORT[log.role] || log.role || log.stage}</StatusPill>
+                        </td>
+                        <td style={{ padding: '8px' }}>{log.size_bytes > 0 ? formatBytes(log.size_bytes) : '—'}</td>
+                        <td style={{ padding: '8px' }}>
+                          <StatusPill tone={log.status === 'ok' ? 'ok' : 'danger'}>{log.status}</StatusPill>
+                          {log.detail && (
+                            <div style={{ fontSize: 'var(--text-xs)', color: 'var(--muted)', marginTop: 2 }}>
+                              {log.detail}
+                            </div>
+                          )}
+                        </td>
+                        <td style={{ padding: '8px', color: 'var(--muted)', fontSize: 'var(--text-xs)' }}>
+                          {log.created_at ? formatTime(log.created_at) : '—'}
+                        </td>
+                      </tr>
+                    ))}
+                  </tbody>
+                </table>
+              </div>
+            )}
+          </Card>
+
           <Card title={`Staging & Routing Jobs (${jobs.length})`}>
             {jobs.length === 0 ? (
               <div style={{ display: 'flex', alignItems: 'center', gap: 8, color: 'var(--muted)', fontSize: 'var(--text-sm)' }}>

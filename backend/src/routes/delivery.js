@@ -32,6 +32,7 @@ import {
   sanitizeCaptureDate,
 } from '../services/photosService.js';
 import { logAudit } from '../utils/audit.js';
+import { recordFlowLog } from '../services/flowLogger.js';
 import { isDeviceConnected, sendDeviceRpc } from '../ws/agentHub.js';
 import { MSG } from '../ws/protocol.js';
 
@@ -710,6 +711,19 @@ router.post('/jobs/:id/download-url', requireAuthOrAgentDevice, async (req, res)
       downloadUrl = await provider.presignDownload({ objectKey: job.object_key, expiresSec: 900 });
     }
     await jobsCol.updateOne({ id: job.id }, { $set: { status: 'DELIVERING', updated_at: new Date() } });
+    recordFlowLog({
+      userId: req.authUserId,
+      direction: 'cloud_to_agent',
+      stage: 'delivery_download',
+      provider: job.provider || 'staging',
+      accountLabel: job.provider === 'gdrive' ? String(job.drive_account_id || 'Google Drive') : String(job.provider || ''),
+      role: 'delivery',
+      deviceId: job.dest_device_id || '',
+      fileId: job.file_id || '',
+      sizeBytes: Number(job.encrypted_size || job.plain_size || 0),
+      status: 'ok',
+      detail: `Agent fetching staged job ${job.id}`,
+    }).catch(() => {});
 
     return res.json({
       downloadUrl,
@@ -958,12 +972,14 @@ router.post('/jobs/:id/ack', requireAuthOrAgentDevice, async (req, res) => {
   }
 });
 
-// Report recoverable or permanent delivery failure
-router.post('/jobs/:id/fail', requireAuth, async (req, res) => {
+// Report recoverable or permanent delivery failure (callable by Web/Client OR Agent device)
+router.post('/jobs/:id/fail', requireAuthOrAgentDevice, async (req, res) => {
   try {
     const { error = 'Delivery failed', permanent = false } = req.body || {};
     const jobsCol = await col('delivery_jobs');
-    const job = await jobsCol.findOne({ id: req.params.id, user_id: req.session.userId });
+    const query = { id: req.params.id, user_id: req.authUserId };
+    if (req.authDeviceId) query.dest_device_id = req.authDeviceId;
+    const job = await jobsCol.findOne(query);
     if (!job) return res.status(404).json({ error: 'Delivery job not found' });
 
     const errStr = String(error || '');
@@ -982,6 +998,19 @@ router.post('/jobs/:id/fail', requireAuth, async (req, res) => {
         },
       }
     );
+    recordFlowLog({
+      userId: req.authUserId,
+      direction: 'cloud_to_agent',
+      stage: 'delivery_download',
+      provider: job.provider || 'staging',
+      accountLabel: job.provider === 'gdrive' ? String(job.drive_account_id || 'Google Drive') : String(job.provider || ''),
+      role: 'delivery',
+      deviceId: job.dest_device_id || '',
+      fileId: job.file_id || '',
+      sizeBytes: Number(job.encrypted_size || job.plain_size || 0),
+      status: 'failed',
+      detail: errStr,
+    }).catch(() => {});
     return res.json({ ok: true, status: nextStatus, retryCount: retries });
   } catch (err) {
     return res.status(500).json({ error: err.message || 'Failed to record failure' });

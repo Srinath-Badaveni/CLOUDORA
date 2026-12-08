@@ -5,6 +5,7 @@ import { BackblazeB2EmergencyProvider } from './BackblazeB2EmergencyProvider.js'
 import { DbbyteStorageProvider } from './DbbyteStorageProvider.js';
 import { FilebaseStorageProvider } from './FilebaseStorageProvider.js';
 import {
+  canPickDriveAccountForWrite,
   getUserDrivePoolStats,
   getUserGoogleOAuthApp,
   isGoogleOAuthAvailable,
@@ -1199,7 +1200,7 @@ export async function selectCloudTargetForPurpose({ userId, encryptedSize = 0, p
 
   if (driveFirst && gdriveEligibleAccounts.length > 0) {
     const pick = await pickDriveAccountForWrite(userId, size, {
-      purpose: purpose === 'important' ? 'important' : 'cache',
+      purpose: purpose === 'important' ? 'important' : purpose === 'agent_retrieve' ? 'agent_retrieve' : 'cache',
       allowScratchZone: true,
     });
     if (pick.ok) {
@@ -1217,7 +1218,7 @@ export async function selectCloudTargetForPurpose({ userId, encryptedSize = 0, p
 
   if (!driveFirst && gdriveEligibleAccounts.length > 0) {
     const pick = await pickDriveAccountForWrite(userId, size, {
-      purpose: purpose === 'important' ? 'important' : 'cache',
+      purpose: purpose === 'important' ? 'important' : purpose === 'agent_retrieve' ? 'agent_retrieve' : 'cache',
       allowScratchZone: true,
     });
     if (pick.ok) {
@@ -1234,4 +1235,136 @@ export async function selectCloudTargetForPurpose({ userId, encryptedSize = 0, p
           : 'No Cloud Service has "Save Important / Pinned Only" or "Keep in Cloud + Auto LRU" enabled.'
         : 'No Cloud Service has "Keep in Cloud + Auto LRU" enabled.',
   };
+}
+
+async function resolveAgentRetrievePlan({
+  userId,
+  encryptedSize = 0,
+  isImportant = false,
+  allowStagingFallback = true,
+  dryRun = true,
+}) {
+  const summary = await getStagingUsageSummary(userId);
+  const controls = summary.providerControls;
+  const rawPrimary = summary.routing?.primaryProvider || 'tigris';
+  const size = Math.max(0, Number(encryptedSize) || 0);
+  const s3NamesAll = ['tigris', 'dbbyte', 'filebase', 'b2_emergency'];
+  const labels = { tigris: 'Tigris', dbbyte: 'DBByte', filebase: 'Filebase', b2_emergency: 'Backblaze B2' };
+
+  const hasDedicatedImportant =
+    isImportant &&
+    (s3NamesAll.some((n) => controls[n]?.enabled && controls[n]?.configured && !controls[n]?.disconnected && controls[n]?.mode === 'important_only') ||
+      (summary.gdrive?.accounts || []).some((a) => a.enabled && a.status !== 'reauth_required' && a.mode === 'important_only'));
+
+  const hasDedicatedRetrieve =
+    !isImportant &&
+    (s3NamesAll.some((n) => controls[n]?.enabled && !controls[n]?.disconnected && controls[n]?.mode === 'agent_retrieve') ||
+      (summary.gdrive?.accounts || []).some((a) => a.enabled && a.mode === 'agent_retrieve'));
+
+  const s3Modes = isImportant
+    ? hasDedicatedImportant
+      ? ['important_only']
+      : ['lru_cache']
+    : hasDedicatedRetrieve
+    ? ['agent_retrieve']
+    : allowStagingFallback
+    ? ['lru_cache', 'staging']
+    : ['lru_cache'];
+
+  const s3Candidates = s3NamesAll
+    .filter((n) => {
+      const c = controls[n];
+      return c && c.enabled && c.configured && !c.disconnected && s3Modes.includes(c.mode);
+    })
+    .sort((a, b) => {
+      if (a === rawPrimary) return -1;
+      if (b === rawPrimary) return 1;
+      return controls[a].priority - controls[b].priority;
+    });
+
+  const drivePurpose = isImportant ? 'important' : 'agent_retrieve';
+  const driveEligibleAccounts = (summary.gdrive?.accounts || []).filter((a) => {
+    if (!a.enabled || a.status === 'reauth_required') return false;
+    if (isImportant) return hasDedicatedImportant ? a.mode === 'important_only' : a.mode === 'lru_cache';
+    if (hasDedicatedRetrieve) return a.mode === 'agent_retrieve';
+    return allowStagingFallback ? ['lru_cache', 'staging'].includes(a.mode) : a.mode === 'lru_cache';
+  });
+
+  const driveFirst = driveEligibleAccounts.length > 0 && (rawPrimary === 'gdrive' || s3Candidates.length === 0);
+
+  const tryDrive = async () => {
+    if (driveEligibleAccounts.length === 0) return null;
+    if (dryRun) {
+      const ok = await canPickDriveAccountForWrite(userId, size, {
+        purpose: drivePurpose,
+        allowScratchZone: true,
+        allowStagingFallback: !isImportant,
+      });
+      if (!ok) return null;
+      const topAcc = driveEligibleAccounts[0];
+      return {
+        ok: true,
+        providerName: 'gdrive',
+        driveAccount: topAcc,
+        role: topAcc.mode,
+        accountLabel: topAcc.email || topAcc.label || 'Google Drive',
+      };
+    }
+    const pick = await pickDriveAccountForWrite(userId, size, {
+      purpose: drivePurpose,
+      allowScratchZone: true,
+      allowStagingFallback: !isImportant,
+    });
+    if (!pick.ok) return null;
+    return {
+      ok: true,
+      providerName: 'gdrive',
+      driveAccount: pick.account,
+      role: pick.account.mode,
+      accountLabel: pick.account.email || pick.account.label || 'Google Drive',
+    };
+  };
+
+  const tryS3 = async () => {
+    for (const name of s3Candidates) {
+      const ctrl = controls[name];
+      const stats = summary[name] || { budgetBytes: ctrl.budgetBytes, remainingBytes: ctrl.budgetBytes };
+      if (size > stats.budgetBytes) continue;
+      const isLru = ['lru_cache', 'agent_retrieve'].includes(ctrl.mode) || name === 'filebase';
+      const fits = isLru
+        ? await canFitS3WithLruEviction(userId, name, size, controls)
+        : size <= stats.remainingBytes;
+      if (!fits) continue;
+      const inst = await getEnabledProviderForUser(userId, name);
+      if (!inst || !inst.isConfigured()) continue;
+      return {
+        ok: true,
+        providerName: name,
+        provider: inst,
+        ctrl,
+        role: ctrl.mode,
+        accountLabel: labels[name] || name,
+      };
+    }
+    return null;
+  };
+
+  const first = driveFirst ? (await tryDrive()) || (await tryS3()) : (await tryS3()) || (await tryDrive());
+  if (first) return first;
+
+  return {
+    ok: false,
+    reason: hasDedicatedRetrieve
+      ? 'Dedicated Agent Retrieve cloud storage is full of protected files or unavailable'
+      : 'No enabled Google Drive or Cloud provider available with enough space',
+  };
+}
+
+export async function canStageAgentRetrieve(userId, encryptedSize = 0, options = {}) {
+  const res = await resolveAgentRetrievePlan({ ...options, userId, encryptedSize, dryRun: true });
+  return res;
+}
+
+export async function selectAgentRetrieveTarget({ userId, encryptedSize = 0, isImportant = false, allowStagingFallback = true }) {
+  return resolveAgentRetrievePlan({ userId, encryptedSize, isImportant, allowStagingFallback, dryRun: false });
 }

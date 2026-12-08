@@ -7,9 +7,10 @@ process.env.SESSION_SECRET = 'test-important-role-routing-secret';
 
 const { createAppServer } = await import('../src/index.js');
 const { col } = await import('../src/db/mongo.js');
-const { pruneUntouchedAgentRetrieveCache, selectCloudTargetForPurpose, selectStagingProvider } = await import(
+const { canStageAgentRetrieve, pruneUntouchedAgentRetrieveCache, selectAgentRetrieveTarget, selectCloudTargetForPurpose, selectStagingProvider } = await import(
   '../src/services/storage/StorageProviderRouter.js'
 );
+const { recordFlowLog } = await import('../src/services/flowLogger.js');
 const { canPickDriveAccountForWrite, pickDriveAccountForWrite } = await import(
   '../src/services/storage/GoogleDrivePoolProvider.js'
 );
@@ -437,6 +438,64 @@ try {
   const freshDoc = await cacheCol.findOne({ id: 'dev1:internal:ret_33_4' });
   assert.equal(staleDoc.drive_file_id, undefined);
   assert.equal(freshDoc.drive_file_id, 'gd_33_4');
+
+  // 11. S3 provider assigned to 'agent_retrieve' is selected per user settings + flow logs two-way read & clear
+  await fetch(`${baseUrl}/api/cloud/google-drive/accounts/${d3Id}`, {
+    method: 'PATCH',
+    headers: { 'Content-Type': 'application/json', Cookie: cookie },
+    body: JSON.stringify({ enabled: false }),
+  });
+  await fetch(`${baseUrl}/api/cloud/providers/tigris`, {
+    method: 'PATCH',
+    headers: { 'Content-Type': 'application/json', Cookie: cookie },
+    body: JSON.stringify({ enabled: true, mode: 'agent_retrieve', priority: 1 }),
+  });
+  const s3RetrieveCheck = await canStageAgentRetrieve(userId, 512, { isImportant: false, allowStagingFallback: true });
+  assert.equal(s3RetrieveCheck.ok, true);
+  assert.equal(s3RetrieveCheck.providerName, 'tigris');
+  assert.equal(s3RetrieveCheck.role, 'agent_retrieve');
+
+  const s3RetrievePick = await selectAgentRetrieveTarget({ userId, encryptedSize: 512, isImportant: false });
+  assert.equal(s3RetrievePick.ok, true);
+  assert.equal(s3RetrievePick.providerName, 'tigris');
+  assert.equal(s3RetrievePick.role, 'agent_retrieve');
+
+  await recordFlowLog({
+    userId,
+    direction: 'agent_to_cloud',
+    stage: 'on_demand_retrieve',
+    provider: 'tigris',
+    accountLabel: 'Tigris',
+    role: 'agent_retrieve',
+    deviceId: 'dev1',
+    fileId: 'ret_flow_test',
+    sizeBytes: 512,
+    status: 'ok',
+    detail: 'Agent -> Tigris',
+  });
+  await recordFlowLog({
+    userId,
+    direction: 'cloud_to_client',
+    stage: 'cache_hit',
+    provider: 'tigris',
+    accountLabel: 'Tigris',
+    role: 'agent_retrieve',
+    deviceId: 'dev1',
+    fileId: 'ret_flow_test',
+    sizeBytes: 512,
+    status: 'ok',
+    detail: 'Tigris -> Client',
+  });
+
+  const logsGet = await fetch(`${baseUrl}/api/cloud/flow-logs`, { headers: { Cookie: cookie } });
+  assert.equal(logsGet.status, 200);
+  const logsJson = await logsGet.json();
+  assert.equal(logsJson.logs.length >= 2, true);
+
+  const logsDel = await fetch(`${baseUrl}/api/cloud/flow-logs`, { method: 'DELETE', headers: { Cookie: cookie } });
+  assert.equal(logsDel.status, 200);
+  const logsAfterClear = await (await fetch(`${baseUrl}/api/cloud/flow-logs`, { headers: { Cookie: cookie } })).json();
+  assert.equal(logsAfterClear.logs.length, 0);
 
   console.log('ALL Dedicated Important & Agent Retrieve Role Routing & Isolation Tests PASSED!');
 } catch (err) {

@@ -66,9 +66,10 @@ export async function downloadFromDriveDirect(
   byteOffset = 0,
   byteLength = 0
 ): Promise<Uint8Array> {
-  const headers: Record<string, string> = {
-    Authorization: `Bearer ${accessToken}`,
-  };
+  const headers: Record<string, string> = {};
+  if (accessToken) {
+    headers.Authorization = `Bearer ${accessToken}`;
+  }
   if (byteLength > 0) {
     headers.Range = `bytes=${byteOffset}-${byteOffset + byteLength - 1}`;
   }
@@ -135,6 +136,31 @@ export async function triggerOnDemandDrivePull(
     const pollTimer = window.setInterval(async () => {
       if (settled) return;
       try {
+        if (targetRequestId) {
+          const stRes = await fetch(`/api/transfers/on-demand-status?requestId=${encodeURIComponent(targetRequestId)}`, {
+            credentials: 'include',
+          });
+          if (stRes.ok) {
+            const st = await stRes.json();
+            if (st.status === 'error') {
+              settled = true;
+              cleanup();
+              reject(new Error(st.error || 'Agent cloud staging failed'));
+              return;
+            }
+            if (st.status === 'ready' && st.downloadUrl) {
+              settled = true;
+              cleanup();
+              resolve({
+                downloadUrl: st.downloadUrl,
+                accessToken: st.accessToken || '',
+                driveFileId: st.driveFileId || '',
+                isSegmentedWindow: false,
+              });
+              return;
+            }
+          }
+        }
         const res = await fetch('/api/transfers/resolve-source', {
           method: 'POST',
           credentials: 'include',
@@ -143,13 +169,16 @@ export async function triggerOnDemandDrivePull(
         });
         if (res.ok) {
           const data = await res.json();
-          if (data.mode === 'gdrive_direct' && data.downloadUrl && data.accessToken) {
+          if (
+            (data.mode === 'gdrive_direct' && data.downloadUrl && data.accessToken) ||
+            (data.mode === 's3_direct' && data.downloadUrl)
+          ) {
             settled = true;
             cleanup();
             resolve({
               downloadUrl: data.downloadUrl,
-              accessToken: data.accessToken,
-              driveFileId: data.driveFileId,
+              accessToken: data.accessToken || '',
+              driveFileId: data.driveFileId || '',
               isSegmentedWindow: false,
             });
           }
@@ -157,12 +186,21 @@ export async function triggerOnDemandDrivePull(
       } catch {
         // ignore poll error
       }
-    }, 3000);
+    }, 1200);
 
     ws.onmessage = (evt) => {
       if (settled) return;
       try {
         const msg = JSON.parse(String(evt.data || '{}'));
+        if (
+          msg.type === 'STAGE_TO_DRIVE_FAILED' &&
+          (!targetRequestId || !msg.requestId || msg.requestId === targetRequestId)
+        ) {
+          settled = true;
+          cleanup();
+          reject(new Error(msg.error || 'Agent cloud staging failed'));
+          return;
+        }
         if (
           msg.type === 'STAGE_TO_DRIVE_READY' &&
           msg.fileId === fileId &&
@@ -172,8 +210,8 @@ export async function triggerOnDemandDrivePull(
           cleanup();
           resolve({
             downloadUrl: msg.downloadUrl,
-            accessToken: msg.accessToken,
-            driveFileId: msg.driveFileId,
+            accessToken: msg.accessToken || '',
+            driveFileId: msg.driveFileId || '',
             isSegmentedWindow: Boolean(msg.isSegmentedWindow),
           });
         }

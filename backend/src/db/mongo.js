@@ -342,6 +342,8 @@ export async function initSchema() {
   );
   await db.collection('device_key_metadata').createIndex({ user_id: 1, enrollment_status: 1 });
   await db.collection('security_events').createIndex({ user_id: 1, created_at: -1 });
+  await db.collection('flow_logs').createIndex({ id: 1 }, { unique: true });
+  await db.collection('flow_logs').createIndex({ user_id: 1, created_at: -1 });
 
   // Reset any stale online devices to offline on server boot
   await db.collection('devices').updateMany({ status: 'online' }, { $set: { status: 'offline' } });

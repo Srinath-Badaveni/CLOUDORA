@@ -62,6 +62,7 @@ class PocketCloudClient(
     private var webSocket: WebSocket? = null
     private val socketLock = Any()
     private val lastHeartbeatAckMs = java.util.concurrent.atomic.AtomicLong(0L)
+    private val activeDeliveryJobs = java.util.concurrent.ConcurrentHashMap.newKeySet<String>()
     private val agentBoxKeyPair = com.pocketcloud.agent.security.LocalVaultCrypto.generateBoxKeyPair()
     private var heartbeatJob: Job? = null
     private var reconnectJob: Job? = null
@@ -553,6 +554,7 @@ class PocketCloudClient(
 
             Protocol.STAGE_TO_DRIVE_ON_DEMAND -> {
                 scope.launch(Dispatchers.IO) {
+                    val reqId = msg.optString("requestId", requestId)
                     val reply = runCatching {
                         transferEngine.stageCipherFileToDriveOnDemand(
                             creds = creds,
@@ -560,20 +562,24 @@ class PocketCloudClient(
                             volumeKey = msg.optString("volumeKey", "internal"),
                             fileId = msg.getString("fileId"),
                             relPath = msg.optString("relativePath", ""),
-                            requestId = msg.optString("requestId", requestId),
-                            driveAccountId = msg.getString("driveAccountId"),
-                            sessionUri = msg.getString("sessionUri"),
+                            requestId = reqId,
+                            driveAccountId = msg.optString("driveAccountId", ""),
+                            sessionUri = msg.optString("sessionUri", ""),
                             offset = msg.optLong("offset", 0L),
                             windowLength = msg.optLong("length", 0L),
                             isSegmentedWindow = msg.optBoolean("isSegmentedWindow", false),
+                            uploadKind = msg.optString("uploadKind", "gdrive"),
+                            provider = msg.optString("provider", "gdrive"),
+                            uploadUrl = msg.optString("uploadUrl", ""),
+                            objectKey = msg.optString("objectKey", ""),
                         )
                         JSONObject().apply {
                             put("protocolVersion", Protocol.VERSION)
                             put("type", Protocol.STAGE_TO_DRIVE_RESULT)
-                            put("requestId", requestId)
+                            put("requestId", reqId)
                             put("status", "ok")
                         }
-                    }.getOrElse { errorReply(Protocol.STAGE_TO_DRIVE_RESULT, requestId, it) }
+                    }.getOrElse { errorReply(Protocol.STAGE_TO_DRIVE_RESULT, reqId, it) }
                     ws.send(reply.toString())
                 }
             }
@@ -582,8 +588,11 @@ class PocketCloudClient(
                 val jobId = msg.optString("jobId", "")
                 val volumeKey = msg.optString("volumeKey", "").ifBlank { adapters.keys.firstOrNull() ?: "primary" }
                 val fileId = msg.optString("fileId", "")
+                if (jobId.isNotBlank() && !activeDeliveryJobs.add(jobId)) {
+                    return
+                }
                 scope.launch(Dispatchers.IO) {
-                    val reply = runCatching {
+                    val reply = try {
                         val localPath = executeDeliveryJob(creds, jobId, volumeKey, fileId)
                         JSONObject().apply {
                             put("protocolVersion", Protocol.VERSION)
@@ -593,7 +602,11 @@ class PocketCloudClient(
                             put("localPath", localPath)
                             put("status", "delivered")
                         }
-                    }.getOrElse { errorReply(Protocol.DELIVERY_ACK, requestId, it) }
+                    } catch (err: Throwable) {
+                        errorReply(Protocol.DELIVERY_ACK, requestId, err)
+                    } finally {
+                        if (jobId.isNotBlank()) activeDeliveryJobs.remove(jobId)
+                    }
                     ws.send(reply.toString())
                 }
             }
@@ -770,24 +783,42 @@ class PocketCloudClient(
             }
             j
         }
-        val localPath = transferEngine.downloadStagedObject(
-            jobId = jobId,
-            volumeKey = volumeKey,
-            fileId = fileId,
-            downloadUrl = metaJson.getString("downloadUrl"),
-            encryptionVersion = metaJson.optString("encryptionVersion", "e2ee-v2"),
-            keyVersion = metaJson.optInt("keyVersion", 1),
-            vaultKeyVersion = metaJson.optInt("vaultKeyVersion", metaJson.optInt("keyVersion", 1)),
-            wrappedFek = metaJson.optString("wrappedFek", ""),
-            keyWrapNonce = metaJson.optString("keyWrapNonce", ""),
-            vaultId = metaJson.optString("vaultId", ""),
-            userId = metaJson.optString("userId", ""),
-            streamHeader = metaJson.optString("streamHeader", ""),
-            encryptedMeta = metaJson.optString("encryptedMeta", ""),
-            plainSha256 = metaJson.optString("plainSha256", ""),
-            expectedCipherSize = metaJson.optLong("encryptedSize", 0L),
-            bearerAccessToken = metaJson.optString("accessToken", ""),
-        )
+        val localPath = try {
+            transferEngine.downloadStagedObject(
+                jobId = jobId,
+                volumeKey = volumeKey,
+                fileId = fileId,
+                downloadUrl = metaJson.getString("downloadUrl"),
+                encryptionVersion = metaJson.optString("encryptionVersion", "e2ee-v2"),
+                keyVersion = metaJson.optInt("keyVersion", 1),
+                vaultKeyVersion = metaJson.optInt("vaultKeyVersion", metaJson.optInt("keyVersion", 1)),
+                wrappedFek = metaJson.optString("wrappedFek", ""),
+                keyWrapNonce = metaJson.optString("keyWrapNonce", ""),
+                vaultId = metaJson.optString("vaultId", ""),
+                userId = metaJson.optString("userId", ""),
+                streamHeader = metaJson.optString("streamHeader", ""),
+                encryptedMeta = metaJson.optString("encryptedMeta", ""),
+                plainSha256 = metaJson.optString("plainSha256", ""),
+                expectedCipherSize = metaJson.optLong("encryptedSize", 0L),
+                bearerAccessToken = metaJson.optString("accessToken", ""),
+            )
+        } catch (err: TransferEngine.PermanentStagingMissingException) {
+            runCatching {
+                val failBody = JSONObject().apply {
+                    put("error", err.message ?: "Staging object missing (${err.code})")
+                    put("permanent", true)
+                }.toString().toRequestBody("application/json".toMediaType())
+                httpClient.newCall(
+                    Request.Builder()
+                        .url("$cleanUrl/api/delivery/jobs/$jobId/fail")
+                        .header("x-device-id", creds.deviceId)
+                        .header("x-device-token", creds.deviceToken)
+                        .post(failBody)
+                        .build()
+                ).execute().close()
+            }
+            throw err
+        }
         val ackBody = JSONObject().apply {
             put("localPath", localPath)
             put("verifiedSha256", metaJson.optString("plainSha256", ""))
@@ -829,7 +860,8 @@ class PocketCloudClient(
                     val volKey = job.optString("volume_key", "").ifBlank { adapters.keys.firstOrNull() ?: "internal" }
                     val fileId = job.optString("file_id", "")
                     if (jobId.isBlank() || fileId.isBlank()) continue
-                    runCatching {
+                    if (!activeDeliveryJobs.add(jobId)) continue
+                    try {
                         val localPath = executeDeliveryJob(creds, jobId, volKey, fileId)
                         ws.send(
                             JSONObject().apply {
@@ -841,8 +873,10 @@ class PocketCloudClient(
                                 put("status", "delivered")
                             }.toString()
                         )
-                    }.onFailure { err ->
+                    } catch (err: Throwable) {
                         AgentStateStore.update { s -> s.copy(lastError = err.message) }
+                    } finally {
+                        activeDeliveryJobs.remove(jobId)
                     }
                 }
             }
@@ -1253,6 +1287,62 @@ class PocketCloudClient(
             val j = JSONObject(resp.body?.string() ?: "{}")
             if (!resp.isSuccessful) throw IllegalStateException(j.optString("error", "Delete failed (${resp.code})"))
             "Deleted ${j.optInt("deletedCount", 0)} file(s)"
+        }
+    }
+
+    data class FlowLogItem(
+        val id: String,
+        val direction: String,
+        val stage: String,
+        val provider: String,
+        val accountLabel: String,
+        val role: String,
+        val deviceId: String,
+        val fileId: String,
+        val sizeBytes: Long,
+        val durationMs: Long,
+        val status: String,
+        val detail: String,
+        val createdAt: String,
+    )
+
+    fun fetchFlowLogs(limit: Int = 80): Result<List<FlowLogItem>> = runCatching {
+        httpClient.newCall(agentRequest("/api/cloud/flow-logs?limit=$limit").get().build()).execute().use { resp ->
+            val j = JSONObject(resp.body?.string() ?: "{}")
+            if (!resp.isSuccessful) throw IllegalStateException(j.optString("error", "Flow logs failed (${resp.code})"))
+            val arr = j.optJSONArray("logs")
+            val out = mutableListOf<FlowLogItem>()
+            if (arr != null) {
+                for (i in 0 until arr.length()) {
+                    val o = arr.optJSONObject(i) ?: continue
+                    out.add(
+                        FlowLogItem(
+                            id = o.optString("id", ""),
+                            direction = o.optString("direction", ""),
+                            stage = o.optString("stage", ""),
+                            provider = o.optString("provider", ""),
+                            accountLabel = o.optString("account_label", ""),
+                            role = o.optString("role", ""),
+                            deviceId = o.optString("device_id", ""),
+                            fileId = o.optString("file_id", ""),
+                            sizeBytes = o.optLong("size_bytes", 0L),
+                            durationMs = o.optLong("duration_ms", 0L),
+                            status = o.optString("status", "ok"),
+                            detail = o.optString("detail", ""),
+                            createdAt = o.optString("created_at", ""),
+                        )
+                    )
+                }
+            }
+            out
+        }
+    }
+
+    fun clearFlowLogs(): Result<Int> = runCatching {
+        httpClient.newCall(agentRequest("/api/cloud/flow-logs").delete().build()).execute().use { resp ->
+            val j = JSONObject(resp.body?.string() ?: "{}")
+            if (!resp.isSuccessful) throw IllegalStateException(j.optString("error", "Clear logs failed (${resp.code})"))
+            j.optInt("deletedCount", 0)
         }
     }
 }

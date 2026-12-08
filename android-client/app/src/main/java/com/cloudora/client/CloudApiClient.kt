@@ -1040,13 +1040,25 @@ object CloudApiClient {
         entryId: String,
         shouldCancel: () -> Boolean = { false },
         maxWaitAttempts: Int = 60,
+        onDiagnostic: ((String) -> Unit)? = null,
     ): DirectCloudTicket? {
-        val plan = postResolveSource(base, cookie, deviceId, volumeKey, entryId) ?: return null
+        val plan = postResolveSource(base, cookie, deviceId, volumeKey, entryId) ?: run {
+            onDiagnostic?.invoke("Source resolve failed or unreachable")
+            return null
+        }
         val pMode = plan.optString("mode", "")
         val pUrl = plan.optString("downloadUrl", "")
         val pToken = plan.optString("accessToken", "")
         if (pUrl.isNotBlank() && (pMode == "s3_direct" || (pMode == "gdrive_direct" && pToken.isNotBlank()))) {
             return DirectCloudTicket(plan, pMode, pUrl, pToken)
+        }
+        if (pMode == "offline_unavail") {
+            onDiagnostic?.invoke(plan.optString("message", "Agent offline and file not in Cloud cache"))
+            return null
+        }
+        if (pMode == "agent_online" && !plan.optBoolean("canStageToDrive", false)) {
+            onDiagnostic?.invoke("Cloud storage unavailable or full for staging — trying Agent WS relay")
+            return null
         }
         if (pMode == "agent_online" && plan.optBoolean("canStageToDrive", false) && !shouldCancel()) {
             val stageInitReq = Request.Builder()
@@ -1063,29 +1075,83 @@ object CloudApiClient {
                 .build()
             val initJson = runCatching {
                 http.newCall(stageInitReq).execute().use { r ->
-                    if (r.isSuccessful) JSONObject(r.body?.string() ?: "{}") else null
+                    val raw = r.body?.string() ?: "{}"
+                    if (r.isSuccessful) JSONObject(raw) else {
+                        onDiagnostic?.invoke(formatHttpDiagnostic("Cloud Stage Init", r.code, raw))
+                        null
+                    }
                 }
-            }.getOrNull() ?: return null
+            }.getOrElse {
+                onDiagnostic?.invoke("Cloud stage request failed: ${it.message ?: "network error"}")
+                null
+            } ?: return null
             if (initJson.optBoolean("isSegmentedWindow", false)) {
+                onDiagnostic?.invoke("File exceeds full cloud slot (segmented window)")
                 return null
             }
+            val requestId = initJson.optString("requestId", "")
             for (attempt in 0 until maxWaitAttempts) {
                 if (shouldCancel()) return null
-                Thread.sleep(1500L)
+                Thread.sleep(1000L)
                 if (shouldCancel()) return null
+                if (requestId.isNotBlank()) {
+                    val stJson = runCatching {
+                        val stReq = Request.Builder()
+                            .url("$base/api/transfers/on-demand-status?requestId=${enc(requestId)}")
+                            .header("Cookie", cookie)
+                            .get()
+                            .build()
+                        http.newCall(stReq).execute().use { r ->
+                            if (r.isSuccessful) JSONObject(r.body?.string() ?: "{}") else null
+                        }
+                    }.getOrNull()
+                    val stStatus = stJson?.optString("status", "").orEmpty()
+                    if (stStatus == "error") {
+                        onDiagnostic?.invoke("[Agent Stage Error] ${stJson?.optString("error", "Upload to Cloud failed")}")
+                        return null
+                    }
+                    if (stStatus == "ready") {
+                        val sUrl = stJson?.optString("downloadUrl", "").orEmpty()
+                        val sTok = stJson?.optString("accessToken", "").orEmpty()
+                        val sMode = stJson?.optString("mode", "gdrive_direct").orEmpty()
+                        if (sUrl.isNotBlank() && (sMode == "s3_direct" || sTok.isNotBlank())) {
+                            return DirectCloudTicket(plan, sMode, sUrl, sTok)
+                        }
+                    }
+                }
                 val pollJson = runCatching {
                     postResolveSource(base, cookie, deviceId, volumeKey, entryId)
                 }.getOrNull()
-                if (pollJson?.optString("mode") == "gdrive_direct") {
-                    val dUrl = pollJson.optString("downloadUrl", "")
-                    val dTok = pollJson.optString("accessToken", "")
-                    if (dUrl.isNotBlank() && dTok.isNotBlank()) {
-                        return DirectCloudTicket(pollJson, "gdrive_direct", dUrl, dTok)
+                val pollMode = pollJson?.optString("mode", "").orEmpty()
+                if (pollMode == "gdrive_direct" || pollMode == "s3_direct") {
+                    val dUrl = pollJson?.optString("downloadUrl", "").orEmpty()
+                    val dTok = pollJson?.optString("accessToken", "").orEmpty()
+                    if (dUrl.isNotBlank() && (pollMode == "s3_direct" || dTok.isNotBlank())) {
+                        return DirectCloudTicket(pollJson!!, pollMode, dUrl, dTok)
                     }
                 }
             }
+            onDiagnostic?.invoke("[Cloud Stage Timeout (${maxWaitAttempts}s)] Agent did not finish cloud push in time")
         }
         return null
+    }
+
+    private fun formatHttpDiagnostic(prefix: String, code: Int, bodyStr: String): String {
+        val j = runCatching { JSONObject(bodyStr) }.getOrNull()
+        val srvCode = j?.optString("code", "").orEmpty()
+        val srvMsg = j?.optString("error", "").orEmpty()
+        val tag = when {
+            srvCode == "DEVICE_NOT_CONNECTED" -> "Agent Offline ($code)"
+            srvCode == "DEVICE_HEARTBEAT_TIMEOUT" -> "Agent Heartbeat Lost ($code)"
+            srvCode == "INSUFFICIENT_CLOUD_STORAGE" || code == 507 -> "Cloud Role Full ($code)"
+            srvCode == "SOURCE_FILE_NOT_FOUND" || code == 404 -> "File Missing on Agent ($code)"
+            srvCode == "TRANSFER_TIMEOUT" || code == 504 -> "Transfer Timed Out ($code)"
+            code == 401 -> "Session Expired ($code)"
+            code == 403 -> "Access Denied ($code)"
+            code == 503 -> "Device/Cloud Unavailable ($code)"
+            else -> "$prefix ($code)"
+        }
+        return if (srvMsg.isNotBlank()) "[$tag] $srvMsg" else "[$tag]"
     }
 
     fun fetchPreviewBytes(
@@ -1098,17 +1164,28 @@ object CloudApiClient {
         encryptionVersion: String = "legacy",
     ): Result<ByteArray> {
         val base = serverUrl.trim().trimEnd('/')
-        if (encryptionVersion in setOf("e2ee-v1", "e2ee-v2", "e2ee-v3") && entryId.isNotBlank()) {
-            val resolved = runCatching {
-                val ticket = resolveOrStageDirectDownload(base, cookie, deviceId, volumeKey, entryId)
-                    ?: return@runCatching null
+        var cloudDiagnostic: String? = null
+        if (encryptionVersion != "legacy" && entryId.isNotBlank()) {
+            val resolvedRes = runCatching {
+                val ticket = resolveOrStageDirectDownload(
+                    base = base,
+                    cookie = cookie,
+                    deviceId = deviceId,
+                    volumeKey = volumeKey,
+                    entryId = entryId,
+                    maxWaitAttempts = 25,
+                    onDiagnostic = { diag -> cloudDiagnostic = diag },
+                ) ?: return@runCatching null
                 val dReq = Request.Builder()
                     .url(ticket.downloadUrl)
                     .apply { if (ticket.accessToken.isNotBlank()) header("Authorization", "Bearer ${ticket.accessToken}") }
                     .get()
                     .build()
                 val rawBytes = streamHttp.newCall(dReq).execute().use { resp ->
-                    if (!resp.isSuccessful) throw IllegalStateException("Cloud preview failed (${resp.code})")
+                    if (!resp.isSuccessful) {
+                        val errRaw = runCatching { resp.body?.string() }.getOrNull().orEmpty()
+                        throw IllegalStateException(formatHttpDiagnostic("Cloud Preview Failed (${ticket.mode})", resp.code, errRaw))
+                    }
                     resp.body?.bytes() ?: ByteArray(0)
                 }
                 val encVer = ticket.plan.optString("encryptionVersion", encryptionVersion)
@@ -1125,10 +1202,14 @@ object CloudApiClient {
                     vkVer = ticket.plan.optInt("vaultKeyVersion", kVer),
                     frameSize = ticket.plan.optInt("frameSize", 0),
                 )
-            }.getOrNull()
-            if (resolved != null) return Result.success(resolved)
+            }
+            resolvedRes.onSuccess { bytes ->
+                if (bytes != null) return Result.success(bytes)
+            }.onFailure { err ->
+                cloudDiagnostic = err.message ?: "Cloud retrieval failed"
+            }
         }
-        val url = if (encryptionVersion in setOf("e2ee-v1", "e2ee-v2", "e2ee-v3") && entryId.isNotBlank()) {
+        val url = if (encryptionVersion != "legacy" && entryId.isNotBlank()) {
             "$base/api/transfers/download?deviceId=${enc(deviceId)}&volumeKey=${enc(volumeKey)}&fileId=${enc(entryId)}"
         } else {
             "$base/api/transfers/download?deviceId=${enc(deviceId)}&volumeKey=${enc(volumeKey)}&path=${enc(path)}&preview=1"
@@ -1146,23 +1227,32 @@ object CloudApiClient {
                 lastResp = resp
                 break
             }
-            (lastResp ?: throw IllegalStateException("Preview failed (503)")).use { resp ->
-                if (!resp.isSuccessful) throw IllegalStateException("Preview failed (${resp.code})")
+            (lastResp ?: throw IllegalStateException("[Agent Offline (503)] Device unreachable after retry")).use { resp ->
+                if (!resp.isSuccessful) {
+                    val errRaw = runCatching { resp.body?.string() }.getOrNull().orEmpty()
+                    val baseErr = formatHttpDiagnostic("Preview Failed", resp.code, errRaw)
+                    val fullMsg = if (!cloudDiagnostic.isNullOrBlank()) "$baseErr · Cloud: $cloudDiagnostic" else baseErr
+                    throw IllegalStateException(fullMsg)
+                }
                 val rawBytes = resp.body?.bytes() ?: ByteArray(0)
                 val e2eeHdr = resp.header("X-Cloudora-E2EE").orEmpty()
                 val kVer = resp.header("X-Cloudora-Key-Version")?.toIntOrNull() ?: 1
-                decryptFetchedE2eeBytes(
-                    rawBytes = rawBytes,
-                    e2eeVer = e2eeHdr,
-                    fId = resp.header("X-Cloudora-File-Id").orEmpty().ifBlank { entryId },
-                    wFek = resp.header("X-Cloudora-Wrapped-Fek").orEmpty(),
-                    sHdr = resp.header("X-Cloudora-Stream-Header").orEmpty(),
-                    kVer = kVer,
-                    vId = resp.header("X-Cloudora-Vault-Id").orEmpty(),
-                    wrapNonce = resp.header("X-Cloudora-Key-Wrap-Nonce").orEmpty(),
-                    vkVer = resp.header("X-Cloudora-Vault-Key-Version")?.toIntOrNull() ?: kVer,
-                    frameSize = resp.header("X-Cloudora-Frame-Size")?.toIntOrNull() ?: 0,
-                )
+                try {
+                    decryptFetchedE2eeBytes(
+                        rawBytes = rawBytes,
+                        e2eeVer = e2eeHdr,
+                        fId = resp.header("X-Cloudora-File-Id").orEmpty().ifBlank { entryId },
+                        wFek = resp.header("X-Cloudora-Wrapped-Fek").orEmpty(),
+                        sHdr = resp.header("X-Cloudora-Stream-Header").orEmpty(),
+                        kVer = kVer,
+                        vId = resp.header("X-Cloudora-Vault-Id").orEmpty(),
+                        wrapNonce = resp.header("X-Cloudora-Key-Wrap-Nonce").orEmpty(),
+                        vkVer = resp.header("X-Cloudora-Vault-Key-Version")?.toIntOrNull() ?: kVer,
+                        frameSize = resp.header("X-Cloudora-Frame-Size")?.toIntOrNull() ?: 0,
+                    )
+                } catch (decErr: Throwable) {
+                    throw IllegalStateException("[Decrypt Failed] ${decErr.message ?: "Unlock Vault in Library → Settings"}", decErr)
+                }
             }
         }
     }
@@ -2937,6 +3027,66 @@ object CloudApiClient {
             val j = JSONObject(resp.body?.string() ?: "{}")
             if (!resp.isSuccessful) throw IllegalStateException(j.optString("error", "Delete failed (${resp.code})"))
             "Deleted ${j.optInt("deletedCount", 0)} file(s)"
+        }
+    }
+
+    data class FlowLogItem(
+        val id: String,
+        val direction: String,
+        val stage: String,
+        val provider: String,
+        val accountLabel: String,
+        val role: String,
+        val deviceId: String,
+        val fileId: String,
+        val sizeBytes: Long,
+        val durationMs: Long,
+        val status: String,
+        val detail: String,
+        val createdAt: String,
+    )
+
+    fun fetchFlowLogs(serverUrl: String, cookie: String, limit: Int = 80): Result<List<FlowLogItem>> = runCatching {
+        val base = serverUrl.trim().trimEnd('/')
+        val req = Request.Builder().url("$base/api/cloud/flow-logs?limit=$limit").header("Cookie", cookie).get().build()
+        http.newCall(req).execute().use { resp ->
+            val j = JSONObject(resp.body?.string() ?: "{}")
+            if (!resp.isSuccessful) throw IllegalStateException(j.optString("error", "Flow logs failed (${resp.code})"))
+            val arr = j.optJSONArray("logs")
+            val out = mutableListOf<FlowLogItem>()
+            if (arr != null) {
+                for (i in 0 until arr.length()) {
+                    val o = arr.optJSONObject(i) ?: continue
+                    out.add(
+                        FlowLogItem(
+                            id = o.optString("id", ""),
+                            direction = o.optString("direction", ""),
+                            stage = o.optString("stage", ""),
+                            provider = o.optString("provider", ""),
+                            accountLabel = o.optString("account_label", ""),
+                            role = o.optString("role", ""),
+                            deviceId = o.optString("device_id", ""),
+                            fileId = o.optString("file_id", ""),
+                            sizeBytes = o.optLong("size_bytes", 0L),
+                            durationMs = o.optLong("duration_ms", 0L),
+                            status = o.optString("status", "ok"),
+                            detail = o.optString("detail", ""),
+                            createdAt = o.optString("created_at", ""),
+                        )
+                    )
+                }
+            }
+            out
+        }
+    }
+
+    fun clearFlowLogs(serverUrl: String, cookie: String): Result<Int> = runCatching {
+        val base = serverUrl.trim().trimEnd('/')
+        val req = Request.Builder().url("$base/api/cloud/flow-logs").header("Cookie", cookie).delete().build()
+        http.newCall(req).execute().use { resp ->
+            val j = JSONObject(resp.body?.string() ?: "{}")
+            if (!resp.isSuccessful) throw IllegalStateException(j.optString("error", "Clear logs failed (${resp.code})"))
+            j.optInt("deletedCount", 0)
         }
     }
 

@@ -9,6 +9,7 @@ import {
   getUserGoogleOAuthApp,
   isGoogleOAuthAvailable,
   pickDriveAccountForWrite,
+  pruneUntouchedAgentRetrieveDriveObjects,
 } from './GoogleDrivePoolProvider.js';
 import { TigrisStorageProvider } from './TigrisStorageProvider.js';
 
@@ -495,6 +496,12 @@ export async function evictOldestS3CacheObjects(userId, providerName, bytesNeede
     activeJobs.reduce((sum, j) => sum + Number(j.encrypted_size || 0), 0);
   if (used + bytesNeeded <= maxQuota) return used;
 
+  // For agent_retrieve role, clear at least 33% (30-35%) of budget when full
+  const isRetrieveRole = controls?.[providerName]?.mode === 'agent_retrieve';
+  const targetMaxUsed = isRetrieveRole
+    ? Math.max(0, Math.min(maxQuota - bytesNeeded, Math.floor(maxQuota * 0.67)))
+    : Math.max(0, maxQuota - bytesNeeded);
+
   const sorted = [...docs]
     .filter((d) => !d.pinned_important && d.on_agent !== false)
     .sort((a, b) => {
@@ -503,7 +510,7 @@ export async function evictOldestS3CacheObjects(userId, providerName, bytesNeede
       return ta - tb;
     });
   for (const doc of sorted) {
-    if (used + bytesNeeded <= maxQuota) break;
+    if (used <= targetMaxUsed) break;
     const key = String(doc.cloud_cache_key || doc.filebase_object_key || '');
     const objBytes = Number(doc.cloud_cache_size || doc.filebase_size || doc.size || 0);
     if (key) {
@@ -531,6 +538,65 @@ export async function evictOldestS3CacheObjects(userId, providerName, bytesNeede
  */
 export async function evictOldestFilebaseObjects(userId, bytesNeeded = 0) {
   return evictOldestS3CacheObjects(userId, 'filebase', bytesNeeded);
+}
+
+const DEFAULT_AGENT_RETRIEVE_TTL_MS =
+  Math.max(30, Number(process.env.AGENT_RETRIEVE_TTL_DAYS || 60)) * 24 * 60 * 60 * 1000;
+
+/**
+ * Deletes untouched (default 60 days) non-pinned files across all 'agent_retrieve'
+ * Google Drive accounts and S3 providers.
+ */
+export async function pruneUntouchedAgentRetrieveCache(maxAgeMs = DEFAULT_AGENT_RETRIEVE_TTL_MS) {
+  const driveRes = await pruneUntouchedAgentRetrieveDriveObjects(maxAgeMs);
+  const effectiveMaxAge = Math.max(1, Number(maxAgeMs) || DEFAULT_AGENT_RETRIEVE_TTL_MS);
+  const cutoffMs = Date.now() - effectiveMaxAge;
+
+  const cfgCol = await col('cloud_provider_configs');
+  const retrieveCfgs = await cfgCol.find({ mode: 'agent_retrieve', enabled: { $ne: false } }).toArray();
+  let s3DeletedCount = 0;
+  let s3FreedBytes = 0;
+
+  if (retrieveCfgs.length > 0) {
+    const cacheCol = await col('file_metadata_cache');
+    for (const cfgDoc of retrieveCfgs) {
+      const provName = cfgDoc.provider;
+      const uid = cfgDoc.user_id;
+      const inst = await getEnabledProviderForUser(uid, provName);
+      if (!inst) continue;
+      const docs = await getS3CachedDocsForProvider(cacheCol, uid, provName);
+      for (const doc of docs) {
+        if (doc.pinned_important || doc.on_agent === false) continue;
+        const lastTouch = new Date(
+          doc.cloud_cache_last_accessed_at || doc.filebase_last_accessed_at || doc.cached_at || doc.updated_at || 0
+        ).getTime();
+        if (!Number.isFinite(lastTouch) || lastTouch >= cutoffMs) continue;
+        const key = String(doc.cloud_cache_key || doc.filebase_object_key || '');
+        const objBytes = Number(doc.cloud_cache_size || doc.filebase_size || doc.size || 0);
+        if (key) {
+          await inst.deleteObject(key).catch(() => {});
+        }
+        const unsetFields = { cloud_cache_provider: '', cloud_cache_key: '', cloud_cache_size: '', cloud_cache_last_accessed_at: '' };
+        if (provName === 'filebase') {
+          Object.assign(unsetFields, { filebase_object_key: '', filebase_size: '', filebase_last_accessed_at: '' });
+        }
+        await cacheCol.updateOne(
+          { id: doc.id },
+          {
+            $unset: unsetFields,
+            $set: { storage_backend: doc.drive_file_id || doc.b2_head_key ? 'hybrid' : 'agent' },
+          }
+        );
+        s3DeletedCount += 1;
+        s3FreedBytes += objBytes;
+      }
+    }
+  }
+
+  return {
+    deletedCount: driveRes.deletedCount + s3DeletedCount,
+    freedBytes: driveRes.freedBytes + s3FreedBytes,
+  };
 }
 
 export async function getStagingUsageSummary(userId = null) {

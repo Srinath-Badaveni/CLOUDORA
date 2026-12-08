@@ -20,6 +20,7 @@ import deliveryRoutes from './routes/delivery.js';
 import deviceRoutes from './routes/devices.js';
 import encryptionRoutes from './routes/encryption.js';
 import { runDeliveryCleanup } from './services/deliveryCleanup.js';
+import { pruneUntouchedAgentRetrieveCache } from './services/storage/StorageProviderRouter.js';
 import fileRoutes from './routes/files.js';
 import healthRoutes from './routes/health.js';
 import keyRoutes from './routes/keys.js';
@@ -291,9 +292,15 @@ export async function createAppServer() {
   }, 15 * 60 * 1000);
   if (typeof cleanupTimer.unref === 'function') cleanupTimer.unref();
 
+  const retrievePruneTimer = setInterval(() => {
+    pruneUntouchedAgentRetrieveCache().catch(() => {});
+  }, 6 * 60 * 60 * 1000);
+  if (typeof retrievePruneTimer.unref === 'function') retrievePruneTimer.unref();
+
   const shutdown = async () => {
     console.log('[Server] Graceful shutdown initiated...');
     clearInterval(cleanupTimer);
+    clearInterval(retrievePruneTimer);
     closeAllAgents();
     closeAllClients();
     agentWss.close();

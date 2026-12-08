@@ -7,7 +7,7 @@ process.env.SESSION_SECRET = 'test-important-role-routing-secret';
 
 const { createAppServer } = await import('../src/index.js');
 const { col } = await import('../src/db/mongo.js');
-const { selectCloudTargetForPurpose, selectStagingProvider } = await import(
+const { pruneUntouchedAgentRetrieveCache, selectCloudTargetForPurpose, selectStagingProvider } = await import(
   '../src/services/storage/StorageProviderRouter.js'
 );
 const { canPickDriveAccountForWrite, pickDriveAccountForWrite } = await import(
@@ -343,6 +343,100 @@ try {
   assert.equal(purgeS3Res.status, 200);
   const purgeS3Json = await purgeS3Res.json();
   assert.equal(purgeS3Json.ok, true);
+
+  // 10. 33% capacity LRU clear when agent_retrieve fills up + 1-2 month untouched expiry sweep
+  await fetch(`${baseUrl}/api/cloud/google-drive/accounts/${d3Id}`, {
+    method: 'PATCH',
+    headers: { 'Content-Type': 'application/json', Cookie: cookie },
+    body: JSON.stringify({ limitBytes: 3000, reservedScratchBytes: 0 }),
+  });
+  const nowMs = Date.now();
+  const sampleRetrieveDocs = [
+    {
+      id: 'dev1:internal:ret_33_1',
+      user_id: userId,
+      device_id: 'dev1',
+      volume_key: 'internal',
+      entry_id: 'ret_33_1',
+      drive_account_id: d3Id,
+      drive_file_id: 'gd_33_1',
+      drive_size: 700,
+      size: 700,
+      on_agent: true,
+      pinned_important: false,
+      drive_last_accessed_at: new Date(nowMs - 400_000),
+    },
+    {
+      id: 'dev1:internal:ret_33_2',
+      user_id: userId,
+      device_id: 'dev1',
+      volume_key: 'internal',
+      entry_id: 'ret_33_2',
+      drive_account_id: d3Id,
+      drive_file_id: 'gd_33_2',
+      drive_size: 700,
+      size: 700,
+      on_agent: true,
+      pinned_important: false,
+      drive_last_accessed_at: new Date(nowMs - 300_000),
+    },
+    {
+      id: 'dev1:internal:ret_33_3',
+      user_id: userId,
+      device_id: 'dev1',
+      volume_key: 'internal',
+      entry_id: 'ret_33_3',
+      drive_account_id: d3Id,
+      drive_file_id: 'gd_33_3',
+      drive_size: 700,
+      size: 700,
+      on_agent: true,
+      pinned_important: false,
+      drive_last_accessed_at: new Date(nowMs - 200_000),
+    },
+    {
+      id: 'dev1:internal:ret_33_4',
+      user_id: userId,
+      device_id: 'dev1',
+      volume_key: 'internal',
+      entry_id: 'ret_33_4',
+      drive_account_id: d3Id,
+      drive_file_id: 'gd_33_4',
+      drive_size: 700,
+      size: 700,
+      on_agent: true,
+      pinned_important: false,
+      drive_last_accessed_at: new Date(nowMs - 100_000),
+    },
+  ];
+  for (const doc of sampleRetrieveDocs) {
+    await cacheCol.insertOne(doc);
+  }
+
+  // Need 400B while 200B free (deficit=200B), but 33% of 3000B = 990B -> MUST clear 2 oldest items (1400B)
+  const pctPick = await pickDriveAccountForWrite(userId, 400, {
+    purpose: 'agent_retrieve',
+    allowScratchZone: true,
+  });
+  assert.equal(pctPick.ok, true);
+  assert.equal(pctPick.evictedCount, 2);
+  assert.equal(pctPick.freedBytes, 1400);
+
+  // Make ret_33_3 stale (65 days untouched) vs ret_33_4 recent (5 days) -> pruneUntouchedAgentRetrieveCache clears only ret_33_3
+  await cacheCol.updateOne(
+    { id: 'dev1:internal:ret_33_3' },
+    { $set: { drive_last_accessed_at: new Date(nowMs - 65 * 24 * 60 * 60 * 1000) } }
+  );
+  await cacheCol.updateOne(
+    { id: 'dev1:internal:ret_33_4' },
+    { $set: { drive_last_accessed_at: new Date(nowMs - 5 * 24 * 60 * 60 * 1000) } }
+  );
+  const ttlRes = await pruneUntouchedAgentRetrieveCache(45 * 24 * 60 * 60 * 1000);
+  assert.equal(ttlRes.deletedCount, 1);
+  const staleDoc = await cacheCol.findOne({ id: 'dev1:internal:ret_33_3' });
+  const freshDoc = await cacheCol.findOne({ id: 'dev1:internal:ret_33_4' });
+  assert.equal(staleDoc.drive_file_id, undefined);
+  assert.equal(freshDoc.drive_file_id, 'gd_33_4');
 
   console.log('ALL Dedicated Important & Agent Retrieve Role Routing & Isolation Tests PASSED!');
 } catch (err) {

@@ -550,6 +550,10 @@ export async function evictOldestDriveObjects(userId, accountStat, bytesNeeded, 
   }
 
   const deficit = bytesNeeded - targetFree;
+  // When dedicated agent_retrieve fills up, clear 30-35% (33%) of that cloud service's capacity via LRU
+  const retrieveClearPercentBytes =
+    accountStat.mode === 'agent_retrieve' ? Math.floor(Number(accountStat.limitBytes || 0) * 0.33) : 0;
+  const clearGoal = Math.max(deficit, retrieveClearPercentBytes);
   const cacheCol = await col('file_metadata_cache');
   const candidates = await cacheCol
     .find({
@@ -590,7 +594,7 @@ export async function evictOldestDriveObjects(userId, accountStat, bytesNeeded, 
   let freedBytes = 0;
   let evictedCount = 0;
   for (const item of evictItems) {
-    if (freedBytes >= deficit) break;
+    if (freedBytes >= clearGoal) break;
     const ok = await deleteDriveFile(accountStat._doc, item.driveFileId);
     if (!ok) continue;
 
@@ -889,4 +893,65 @@ export async function connectDriveAccountWithTokens({
   await drivesCol.updateOne({ id: accountId }, { $set: doc }, { upsert: true });
   accessTokenCache.delete(accountId);
   return doc;
+}
+
+const DEFAULT_AGENT_RETRIEVE_TTL_MS =
+  Math.max(30, Number(process.env.AGENT_RETRIEVE_TTL_DAYS || 60)) * 24 * 60 * 60 * 1000;
+
+/**
+ * Deletes untouched (1-2 months, default 60 days) non-pinned files inside 'agent_retrieve'
+ * Google Drive accounts when their phone original still exists (`on_agent !== false`).
+ */
+export async function pruneUntouchedAgentRetrieveDriveObjects(maxAgeMs = DEFAULT_AGENT_RETRIEVE_TTL_MS) {
+  const drivesCol = await col('google_drive_accounts');
+  const cacheCol = await col('file_metadata_cache');
+  const accounts = await drivesCol.find({ mode: 'agent_retrieve' }).toArray();
+  if (accounts.length === 0) return { deletedCount: 0, freedBytes: 0 };
+
+  const accById = new Map(accounts.map((a) => [a.id, a]));
+  const accIds = accounts.map((a) => a.id);
+  const cutoffMs = Date.now() - Math.max(1, Number(maxAgeMs) || DEFAULT_AGENT_RETRIEVE_TTL_MS);
+
+  const docs = await cacheCol
+    .find({
+      drive_account_id: { $in: accIds },
+      drive_file_id: { $exists: true, $ne: '' },
+      pinned_important: { $ne: true },
+      is_thumb_pack: { $ne: true },
+      on_agent: { $ne: false },
+    })
+    .toArray();
+
+  let deletedCount = 0;
+  let freedBytes = 0;
+  for (const doc of docs) {
+    const lastTouch = new Date(
+      doc.drive_last_accessed_at || doc.cached_at || doc.updated_at || doc.created_at || 0
+    ).getTime();
+    if (!Number.isFinite(lastTouch) || lastTouch >= cutoffMs) continue;
+    const acc = accById.get(doc.drive_account_id);
+    if (!acc) continue;
+    const ok = await deleteDriveFile(acc, doc.drive_file_id);
+    if (!ok) continue;
+
+    await cacheCol.updateOne(
+      { id: doc.id },
+      {
+        $unset: {
+          drive_account_id: '',
+          drive_file_id: '',
+          drive_size: '',
+          drive_last_accessed_at: '',
+        },
+        $set: {
+          storage_backend:
+            doc.video_cache_file_id || doc.b2_head_key || doc.cloud_cache_key ? 'hybrid' : 'agent',
+          catalog_bumped_at: new Date(),
+        },
+      }
+    );
+    deletedCount += 1;
+    freedBytes += Number(doc.drive_size || doc.size || 0);
+  }
+  return { deletedCount, freedBytes };
 }

@@ -131,28 +131,24 @@ class E2eeVideoStreamProxy(
                 val encPath = URLEncoder.encode(path, "UTF-8")
                 val encEntryId = URLEncoder.encode(entryId, "UTF-8")
 
-                // Tier 1: Play directly from Cloud LRU (Google Drive / S3 LRU) if present — zero device contact!
+                // Tier 1: Play directly from Cloud (or stage Agent -> agent_retrieve Google Drive -> Client)
                 val isE2eeEntry = encryptionVersion in setOf("e2ee-v1", E2eeCrypto.E2EE_VERSION_V2, E2eeCrypto.E2EE_VERSION_V3) && entryId.isNotBlank()
                 if (isE2eeEntry) {
-                    val cloudPlan = runCatching {
-                        val resBody = JSONObject().apply {
-                            put("deviceId", deviceId)
-                            put("volumeKey", volumeKey.ifBlank { "internal" })
-                            put("fileId", entryId)
-                        }.toString().toRequestBody("application/json".toMediaType())
-                        val resReq = Request.Builder()
-                            .url("$base/api/transfers/resolve-source")
-                            .header("Cookie", cookie)
-                            .post(resBody)
-                            .build()
-                        CloudApiClient.http.newCall(resReq).execute().use { r ->
-                            if (r.isSuccessful) JSONObject(r.body?.string() ?: "{}") else null
-                        }
+                    val ticket = runCatching {
+                        CloudApiClient.resolveOrStageDirectDownload(
+                            base = base,
+                            cookie = cookie,
+                            deviceId = deviceId,
+                            volumeKey = volumeKey.ifBlank { "internal" },
+                            entryId = entryId,
+                            shouldCancel = { stopped.get() },
+                            maxWaitAttempts = 60,
+                        )
                     }.getOrNull()
-                    val cMode = cloudPlan?.optString("mode", "").orEmpty()
-                    val cUrl = cloudPlan?.optString("downloadUrl", "").orEmpty()
-                    val cToken = cloudPlan?.optString("accessToken", "").orEmpty()
-                    if (cloudPlan != null && cUrl.isNotBlank() && (cMode == "s3_direct" || (cMode == "gdrive_direct" && cToken.isNotBlank()))) {
+                    if (ticket != null) {
+                        val cloudPlan = ticket.plan
+                        val cUrl = ticket.downloadUrl
+                        val cToken = ticket.accessToken
                         val cEncVer = cloudPlan.optString("encryptionVersion", encryptionVersion)
                         val cWrappedFek = cloudPlan.optString("wrappedFek", "")
                         val cKeyVer = cloudPlan.optInt("keyVersion", 1)

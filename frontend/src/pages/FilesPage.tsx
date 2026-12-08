@@ -1420,6 +1420,7 @@ export const FilesPage: React.FC<Props> = ({
         mode: string;
         downloadUrl?: string;
         accessToken?: string;
+        canStageToDrive?: boolean;
         encryptionVersion?: string;
         wrappedFek?: string;
         keyVersion?: number;
@@ -1440,6 +1441,11 @@ export const FilesPage: React.FC<Props> = ({
         const s3Resp = await fetch(cloudPlan.downloadUrl).catch(() => null);
         if (s3Resp && s3Resp.ok) {
           directCloudCipher = new Uint8Array(await s3Resp.arrayBuffer());
+        }
+      } else if (cloudPlan?.mode === 'agent_online' && cloudPlan.canStageToDrive) {
+        const ready = await triggerOnDemandDrivePull(deviceId, volumeKey, entry.entryId).catch(() => null);
+        if (ready) {
+          directCloudCipher = await downloadFromDriveDirect(ready.downloadUrl, ready.accessToken).catch(() => null);
         }
       }
       if (directCloudCipher) {

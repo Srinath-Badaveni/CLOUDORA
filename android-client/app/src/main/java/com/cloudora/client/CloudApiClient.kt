@@ -1002,7 +1002,7 @@ object CloudApiClient {
         }
     }
 
-    private data class DirectCloudTicket(
+    internal data class DirectCloudTicket(
         val plan: JSONObject,
         val mode: String,
         val downloadUrl: String,
@@ -1032,12 +1032,14 @@ object CloudApiClient {
         }
     }
 
-    private fun resolveOrStageDirectDownload(
+    internal fun resolveOrStageDirectDownload(
         base: String,
         cookie: String,
         deviceId: String,
         volumeKey: String,
         entryId: String,
+        shouldCancel: () -> Boolean = { false },
+        maxWaitAttempts: Int = 60,
     ): DirectCloudTicket? {
         val plan = postResolveSource(base, cookie, deviceId, volumeKey, entryId) ?: return null
         val pMode = plan.optString("mode", "")
@@ -1046,7 +1048,7 @@ object CloudApiClient {
         if (pUrl.isNotBlank() && (pMode == "s3_direct" || (pMode == "gdrive_direct" && pToken.isNotBlank()))) {
             return DirectCloudTicket(plan, pMode, pUrl, pToken)
         }
-        if (pMode == "agent_online" && plan.optBoolean("canStageToDrive", false)) {
+        if (pMode == "agent_online" && plan.optBoolean("canStageToDrive", false) && !shouldCancel()) {
             val stageInitReq = Request.Builder()
                 .url("$base/api/transfers/on-demand-stage")
                 .header("Cookie", cookie)
@@ -1067,8 +1069,10 @@ object CloudApiClient {
             if (initJson.optBoolean("isSegmentedWindow", false)) {
                 return null
             }
-            for (attempt in 0 until 30) {
+            for (attempt in 0 until maxWaitAttempts) {
+                if (shouldCancel()) return null
                 Thread.sleep(1500L)
+                if (shouldCancel()) return null
                 val pollJson = runCatching {
                     postResolveSource(base, cookie, deviceId, volumeKey, entryId)
                 }.getOrNull()
@@ -1175,32 +1179,88 @@ object CloudApiClient {
         encryptionVersion: String = "legacy",
         quality: String = "original",
     ): Result<Long> {
-        if (encryptionVersion == "e2ee-v2" && entryId.isNotBlank() && inferCategory(path) == "video") {
-            val directCloudPlan = runCatching {
-                val base = serverUrl.trim().trimEnd('/')
-                val resReq = Request.Builder()
-                    .url("$base/api/transfers/resolve-source")
-                    .header("Cookie", cookie)
-                    .post(
-                        JSONObject().apply {
-                            put("deviceId", deviceId)
-                            put("volumeKey", volumeKey)
-                            put("fileId", entryId)
-                        }.toString().toRequestBody("application/json".toMediaType())
-                    )
-                    .build()
-                http.newCall(resReq).execute().use { r ->
-                    if (r.isSuccessful) JSONObject(r.body?.string() ?: "{}") else null
-                }
+        val base = serverUrl.trim().trimEnd('/')
+        if (encryptionVersion in setOf("e2ee-v1", "e2ee-v2", "e2ee-v3") && entryId.isNotBlank()) {
+            val preTicket = runCatching {
+                resolveOrStageDirectDownload(base, cookie, deviceId, volumeKey, entryId)
             }.getOrNull()
-            val dcMode = directCloudPlan?.optString("mode", "").orEmpty()
-            val b2Plan = if (dcMode == "gdrive_direct" || dcMode == "s3_direct") {
-                null
-            } else {
-                runCatching {
-                    fetchB2StreamPlan(serverUrl, cookie, deviceId, volumeKey, entryId, quality)
-                }.getOrNull()
+            if (preTicket != null) {
+                return runCatching {
+                    val resolvedPlan = preTicket.plan
+                    val directDownloadUrl = preTicket.downloadUrl
+                    val directBearerToken = preTicket.accessToken
+                    val dReq = Request.Builder()
+                        .url(directDownloadUrl)
+                        .apply {
+                            if (directBearerToken.isNotBlank()) header("Authorization", "Bearer $directBearerToken")
+                        }
+                        .get()
+                        .build()
+                    streamHttp.newCall(dReq).execute().use { resp ->
+                        if (!resp.isSuccessful) throw IllegalStateException("Cloud download failed (${resp.code})")
+                        val body = resp.body ?: throw IllegalStateException("Empty cloud response body")
+                        val encVer = resolvedPlan.optString("encryptionVersion", encryptionVersion)
+                        val wFek = resolvedPlan.optString("wrappedFek", "")
+                        val kVer = resolvedPlan.optInt("keyVersion", 1)
+                        val vkVer = resolvedPlan.optInt("vaultKeyVersion", kVer)
+                        val vId = resolvedPlan.optString("vaultId", "")
+                        val wrapNonce = resolvedPlan.optString("keyWrapNonce", "")
+                        val sHdr = resolvedPlan.optString("streamHeader", "")
+                        val fek = com.cloudora.client.crypto.E2eeCrypto.resolveEntryFek(wFek, entryId, kVer, encVer, vId, wrapNonce, vkVer)
+                        try {
+                            var totalPlain = 0L
+                            context.contentResolver.openOutputStream(destUri)?.use { out ->
+                                if (encVer == "e2ee-v2") {
+                                    val buf = ByteArray(com.cloudora.client.crypto.E2eeCrypto.V2_CIPHER_CHUNK_SIZE)
+                                    var cIdx = 0
+                                    body.byteStream().use { input ->
+                                        while (true) {
+                                            var rTot = 0
+                                            while (rTot < buf.size) {
+                                                val n = input.read(buf, rTot, buf.size - rTot)
+                                                if (n < 0) break
+                                                rTot += n
+                                            }
+                                            if (rTot <= 0) break
+                                            val plain = com.cloudora.client.crypto.E2eeCrypto.decryptV2Chunk(fek, entryId, kVer, cIdx, buf, rTot)
+                                            out.write(plain)
+                                            totalPlain += plain.size
+                                            cIdx++
+                                        }
+                                    }
+                                } else {
+                                    val decStream = com.cloudora.client.crypto.E2eeCrypto.DecryptStream.fromFek(fek, sHdr, entryId, kVer)
+                                    val buf = ByteArray(com.cloudora.client.crypto.E2eeCrypto.PLAIN_CHUNK_SIZE + com.cloudora.client.crypto.E2eeCrypto.SECRETSTREAM_ABYTES)
+                                    var cIdx = 0
+                                    body.byteStream().use { input ->
+                                        while (true) {
+                                            var rTot = 0
+                                            while (rTot < buf.size) {
+                                                val n = input.read(buf, rTot, buf.size - rTot)
+                                                if (n < 0) break
+                                                rTot += n
+                                            }
+                                            if (rTot <= 0) break
+                                            val plain = decStream.decryptChunk(buf, rTot, cIdx)
+                                            out.write(plain)
+                                            totalPlain += plain.size
+                                            cIdx++
+                                        }
+                                    }
+                                }
+                            } ?: throw IllegalStateException("Cannot write destination file")
+                            totalPlain
+                        } finally {
+                            fek.fill(0)
+                        }
+                    }
+                }
             }
+        }
+        if (encryptionVersion == "e2ee-v2" && entryId.isNotBlank() && inferCategory(path) == "video") {
+            val b2Plan = runCatching {
+                fetchB2StreamPlan(serverUrl, cookie, deviceId, volumeKey, entryId, quality)
+            }.getOrNull()
             if (b2Plan != null && b2Plan.optString("stageStatus") != "direct_agent_fallback") {
                 return runCatching {
                     val plan = b2Plan

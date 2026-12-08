@@ -85,6 +85,20 @@ export async function putCachedThumbnail(key: string, blob: Blob): Promise<void>
   }
 }
 
+export async function deleteCachedThumbnail(key: string): Promise<void> {
+  try {
+    const db = await openDb();
+    await new Promise<void>((resolve) => {
+      const tx = db.transaction(STORE_THUMBS, 'readwrite');
+      tx.objectStore(STORE_THUMBS).delete(key);
+      tx.oncomplete = () => resolve();
+      tx.onerror = () => resolve();
+    });
+  } catch {
+    // non-fatal cache failure
+  }
+}
+
 export async function getCachedEncryptedFile(key: string): Promise<Uint8Array | null> {
   try {
     const db = await openDb();

@@ -10,6 +10,7 @@ import {
   uploadToDriveResumable,
 } from '../utils/googleDriveClient';
 import { getCachedEncryptedFile, putCachedEncryptedFile } from '../utils/localMediaCache';
+import { evictCachedThumbnail } from '../utils/thumbLoader';
 import { apiFetch, formatBytes } from '../api/client';
 import {
   computeBlindIndex,
@@ -1340,11 +1341,16 @@ export const FilesPage: React.FC<Props> = ({
     setDeleteTargets(null);
     for (const p of paths) {
       const target = entries.find((e) => e.relativePath === p);
-      if (!target?.entryId) continue;
+      if (!target) continue;
       await apiFetch('/api/files', {
         method: 'DELETE',
-        body: JSON.stringify({ deviceId, volumeKey, entryId: target.entryId }),
+        body: JSON.stringify(
+          target.entryId
+            ? { deviceId, volumeKey, entryId: target.entryId }
+            : { deviceId, volumeKey, path: target.relativePath }
+        ),
       });
+      await evictCachedThumbnail(deviceId, volumeKey, target.entryId || target.relativePath).catch(() => {});
     }
     showToast(`Deleted ${paths.length} item(s)`, 'info');
     loadFiles();

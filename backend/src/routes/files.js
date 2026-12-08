@@ -430,6 +430,12 @@ router.get("/thumbnail", requireAuth, async (req, res) => {
     // Prefer direct Google Drive thumbnail (0 MB MongoDB + 0 MB Render transfer)
     const cacheCol = await col("file_metadata_cache");
     const entryDoc = await cacheCol.findOne({ id: cacheKey });
+    if (!entryDoc) {
+      thumbCache.delete(cacheKey);
+      const thumbsColCleanup = await col("file_thumbnails");
+      await thumbsColCleanup.deleteMany({ id: cacheKey }).catch(() => {});
+      return res.status(404).json({ error: "Thumbnail unavailable" });
+    }
     const driveAccId = entryDoc?.drive_thumb_account_id || entryDoc?.drive_account_id;
     const driveThumbFileId = entryDoc?.thumb_pack_drive_id || entryDoc?.drive_thumb_id;
     if (driveAccId && driveThumbFileId) {
@@ -1126,10 +1132,24 @@ router.delete("/", requireAuth, async (req, res) => {
     const agentOnline = isDeviceConnected(deviceId);
     const deleteIds = [];
     const deleteEntryIds = [];
+    const thumbKeys = new Set();
+    const thumbPackRefs = new Map();
 
     for (const doc of docsToDelete) {
       deleteIds.push(doc.id);
-      if (doc.entry_id) deleteEntryIds.push(doc.entry_id);
+      thumbKeys.add(doc.id);
+      const vol = doc.volume_key || volumeKey;
+      if (doc.entry_id) {
+        deleteEntryIds.push(doc.entry_id);
+        thumbKeys.add(`${deviceId}:${vol}:${doc.entry_id}`);
+      }
+      if (doc.relative_path) {
+        const cleanRel = String(doc.relative_path).replace(/^\/+/, "");
+        thumbKeys.add(`${deviceId}:${vol}:${cleanRel}`);
+      }
+      if (doc.thumb_pack_drive_id) {
+        thumbPackRefs.set(doc.thumb_pack_drive_id, doc.drive_thumb_account_id || doc.drive_account_id || "");
+      }
 
       // 1. Delete from Google Drive & S3/B2 cloud caches (including Video Cache & single Drive thumbs)
       if (doc.drive_account_id && doc.drive_file_id) {
@@ -1209,13 +1229,32 @@ router.delete("/", requireAuth, async (req, res) => {
       }
     }
 
-    // 3. Delete from all MongoDB collections & in-memory caches
+    // 3. Delete from all MongoDB collections & in-memory caches (including thumbnails & orphan Drive thumb packs)
     await cacheCol.deleteMany({ id: { $in: deleteIds } });
 
     const thumbsCol = await col("file_thumbnails");
-    await thumbsCol.deleteMany({ id: { $in: deleteIds } });
-    for (const delId of deleteIds) {
-      thumbCache.delete(delId);
+    const thumbOrFilters = [{ id: { $in: Array.from(thumbKeys) } }];
+    if (deleteEntryIds.length > 0) {
+      thumbOrFilters.push({ device_id: deviceId, entry_id: { $in: deleteEntryIds } });
+    }
+    await thumbsCol.deleteMany({ $or: thumbOrFilters });
+    for (const delKey of thumbKeys) {
+      thumbCache.delete(delKey);
+    }
+
+    for (const [packDriveId, packAccId] of thumbPackRefs.entries()) {
+      const remainingRefs = await cacheCol.countDocuments({
+        thumb_pack_drive_id: packDriveId,
+        is_thumb_pack: { $ne: true },
+      });
+      if (remainingRefs === 0) {
+        if (packAccId) {
+          const drivesCol = await col("google_drive_accounts");
+          const pAcc = await drivesCol.findOne({ id: packAccId, user_id: req.session.userId });
+          if (pAcc) await deleteDriveFile(pAcc, packDriveId).catch(() => false);
+        }
+        await cacheCol.deleteMany({ is_thumb_pack: true, drive_file_id: packDriveId }).catch(() => {});
+      }
     }
 
     if (deleteEntryIds.length > 0) {

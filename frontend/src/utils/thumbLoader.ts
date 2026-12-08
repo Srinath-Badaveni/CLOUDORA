@@ -2,7 +2,7 @@ import { apiFetch } from '../api/client';
 import { decryptThumbnail } from '../crypto/e2ee';
 import { FileEntry } from '../types';
 import { downloadFromDriveDirect } from './googleDriveClient';
-import { getCachedThumbnail, putCachedThumbnail } from './localMediaCache';
+import { deleteCachedThumbnail, getCachedThumbnail, putCachedThumbnail } from './localMediaCache';
 import { decryptEntryForViewer, VaultKeyAccess } from './mediaDecrypt';
 
 const MAX_MEM_URLS = 400;
@@ -48,6 +48,16 @@ function releaseSlot() {
 
 export function thumbCacheKey(entry: Pick<FileEntry, 'deviceId' | 'volumeKey' | 'entryId'>): string {
   return `${entry.deviceId || 'dev'}:${entry.volumeKey}:${entry.entryId || ''}`;
+}
+
+export async function evictCachedThumbnail(deviceId: string, volumeKey: string, entryId: string): Promise<void> {
+  const key = `${deviceId || 'dev'}:${volumeKey}:${entryId || ''}`;
+  const existing = urlMemoryLru.get(key);
+  if (existing) {
+    urlMemoryLru.delete(key);
+    URL.revokeObjectURL(existing);
+  }
+  await deleteCachedThumbnail(key);
 }
 
 export function getPeekedMemoryThumb(key: string): string | null {

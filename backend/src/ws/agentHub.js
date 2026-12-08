@@ -6,7 +6,8 @@ import { config } from '../config.js';
 import { logAudit } from '../utils/audit.js';
 import { recordFlowLog } from '../services/flowLogger.js';
 import { redisCoordinator } from '../services/redisCoordinator.js';
-import { initiateDriveResumableUpload } from '../services/storage/GoogleDrivePoolProvider.js';
+import { deleteDriveFile, initiateDriveResumableUpload } from '../services/storage/GoogleDrivePoolProvider.js';
+import { invalidateUserPhotoCaches } from '../services/photosService.js';
 import { evictOldestS3CacheObjects, selectCloudTargetForPurpose } from '../services/storage/StorageProviderRouter.js';
 import { MSG, validateStorageVolumes } from './protocol.js';
 import { broadcastToUser } from './clientHub.js';
@@ -782,14 +783,40 @@ export function createAgentWss() {
         const syncId = typeof msg.syncId === 'string' ? msg.syncId : '';
         if (['internal', 'microsd'].includes(volumeKey) && syncId) {
           const cacheCol = await col('file_metadata_cache');
-          await cacheCol.deleteMany({
+          const staleFilter = {
             device_id: authedDeviceId,
             volume_key: volumeKey,
             encryption_version: { $nin: ['e2ee-v1', 'e2ee-v2', 'e2ee-v3'] },
             storage_backend: { $ne: 'staged' },
             $or: [{ filebase_object_key: { $exists: false } }, { filebase_object_key: '' }],
             sync_id: { $ne: syncId },
-          });
+          };
+          const staleDocs = await cacheCol.find(staleFilter).toArray();
+          if (staleDocs.length > 0) {
+            const staleIds = staleDocs.map((d) => d.id);
+            const staleEntryIds = staleDocs.map((d) => d.entry_id).filter(Boolean);
+            const staleThumbKeys = new Set(staleIds);
+            for (const d of staleDocs) {
+              if (d.entry_id) staleThumbKeys.add(`${authedDeviceId}:${volumeKey}:${d.entry_id}`);
+              if (d.relative_path) staleThumbKeys.add(`${authedDeviceId}:${volumeKey}:${String(d.relative_path).replace(/^\/+/, '')}`);
+              if (d.drive_thumb_account_id && d.drive_thumb_id) {
+                const drivesCol = await col('google_drive_accounts');
+                const tAcc = await drivesCol.findOne({ id: d.drive_thumb_account_id, user_id: authedUserId });
+                if (tAcc) await deleteDriveFile(tAcc, d.drive_thumb_id).catch(() => false);
+              }
+            }
+            const thumbsCol = await col('file_thumbnails');
+            await thumbsCol
+              .deleteMany({
+                $or: [
+                  { id: { $in: Array.from(staleThumbKeys) } },
+                  ...(staleEntryIds.length ? [{ device_id: authedDeviceId, entry_id: { $in: staleEntryIds } }] : []),
+                ],
+              })
+              .catch(() => {});
+            await cacheCol.deleteMany({ id: { $in: staleIds } });
+            await invalidateUserPhotoCaches(authedUserId).catch(() => {});
+          }
           const devicesCol = await col('devices');
           await devicesCol.updateOne(
             { id: authedDeviceId },

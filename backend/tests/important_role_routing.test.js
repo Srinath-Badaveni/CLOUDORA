@@ -497,6 +497,68 @@ try {
   const logsAfterClear = await (await fetch(`${baseUrl}/api/cloud/flow-logs`, { headers: { Cookie: cookie } })).json();
   assert.equal(logsAfterClear.logs.length, 0);
 
+  // 15. Deleting a file purges both entryId and legacy-path thumbnails and evicts in-memory thumb cache
+  const thumbsCol = await col('file_thumbnails');
+  const thumbDelEntryId = 'thumb_del_test_1';
+  const thumbDelRelPath = '.cloudora-vault/thumb_del_test_1.clde3';
+  await cacheCol.insertOne({
+    id: `${deviceId}:internal:${thumbDelEntryId}`,
+    user_id: userId,
+    device_id: deviceId,
+    volume_key: 'internal',
+    entry_id: thumbDelEntryId,
+    parent_id: 'root',
+    relative_path: thumbDelRelPath,
+    storage_backend: 'hybrid',
+    is_dir: false,
+    size: 256,
+    encryption_version: 'e2ee-v3',
+    key_version: 1,
+    wrapped_fek: 'wf_thumb_del',
+    encrypted_meta: 'em_thumb_del',
+    cached_at: new Date(),
+  });
+  await thumbsCol.insertOne({
+    id: `${deviceId}:internal:${thumbDelEntryId}`,
+    device_id: deviceId,
+    volume_key: 'internal',
+    entry_id: thumbDelEntryId,
+    encrypted_thumb: 'cipher_thumb_entry_key',
+    updated_at: new Date(),
+  });
+  await thumbsCol.insertOne({
+    id: `${deviceId}:internal:${thumbDelRelPath}`,
+    device_id: deviceId,
+    volume_key: 'internal',
+    entry_id: thumbDelRelPath,
+    encrypted_thumb: 'cipher_thumb_legacy_path_key',
+    updated_at: new Date(),
+  });
+
+  const thumbBeforeDel = await fetch(
+    `${baseUrl}/api/files/thumbnail?deviceId=${encodeURIComponent(deviceId)}&volumeKey=internal&entryId=${encodeURIComponent(thumbDelEntryId)}`,
+    { headers: { Cookie: cookie } }
+  );
+  assert.equal(thumbBeforeDel.status, 200);
+
+  const fileDelRes = await fetch(`${baseUrl}/api/files`, {
+    method: 'DELETE',
+    headers: { 'Content-Type': 'application/json', Cookie: cookie },
+    body: JSON.stringify({ deviceId, volumeKey: 'internal', entryId: thumbDelEntryId }),
+  });
+  assert.equal(fileDelRes.status, 200);
+
+  const remainingThumbCount = await thumbsCol.countDocuments({
+    id: { $in: [`${deviceId}:internal:${thumbDelEntryId}`, `${deviceId}:internal:${thumbDelRelPath}`] },
+  });
+  assert.equal(remainingThumbCount, 0);
+
+  const thumbAfterDel = await fetch(
+    `${baseUrl}/api/files/thumbnail?deviceId=${encodeURIComponent(deviceId)}&volumeKey=internal&entryId=${encodeURIComponent(thumbDelEntryId)}`,
+    { headers: { Cookie: cookie } }
+  );
+  assert.equal(thumbAfterDel.status, 404);
+
   console.log('ALL Dedicated Important & Agent Retrieve Role Routing & Isolation Tests PASSED!');
 } catch (err) {
   console.error('important_role_routing.test.js FAILED:', err);

@@ -660,7 +660,7 @@ router.post('/google-drive/accounts/:id/purge', requireAuthOrAgentDevice, async 
     const docs = await cacheCol
       .find({
         user_id: userId,
-        $or: [{ drive_account_id: acc.id }, { video_cache_account_id: acc.id }],
+        $or: [{ drive_account_id: acc.id }, { video_cache_account_id: acc.id }, { drive_thumb_account_id: acc.id }],
       })
       .toArray();
 
@@ -693,6 +693,19 @@ router.post('/google-drive/accounts/:id/purge', requireAuthOrAgentDevice, async 
           video_cache_size: '',
           video_cache_last_accessed_at: '',
           drive_head_id: '',
+        });
+      }
+      if (d.drive_thumb_account_id === acc.id && (d.drive_thumb_id || d.thumb_pack_drive_id)) {
+        if (d.drive_thumb_id) {
+          await deleteDriveFile(acc, d.drive_thumb_id).catch(() => {});
+          deletedCount += 1;
+        }
+        Object.assign(unsetSet, {
+          drive_thumb_account_id: '',
+          drive_thumb_id: '',
+          thumb_pack_drive_id: '',
+          thumb_offset: '',
+          thumb_length: '',
         });
       }
       if (Object.keys(unsetSet).length > 0) {

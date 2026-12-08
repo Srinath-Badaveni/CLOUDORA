@@ -442,15 +442,38 @@ class PocketCloudClient(
 
             Protocol.DELETE_FILE -> {
                 val reply = runCatching {
-                    val adapter = adapters[msg.optString("volumeKey")]!!
-                    adapter.deleteEntry(msg.optString("path"))
-                        .apply {
-                            adapter.invalidateCache()
-                            put("protocolVersion", Protocol.VERSION)
-                            put("type", Protocol.DELETE_FILE_RESULT)
-                            put("requestId", requestId)
-                            put("status", "ok")
+                    val volKey = msg.optString("volumeKey")
+                    val reqPath = msg.optString("path")
+                    val adapter = adapters[volKey]!!
+                    val directDelete = runCatching { adapter.deleteEntry(reqPath) }
+                    val fileIdCandidate = msg.optString("fileId", "").ifBlank {
+                        reqPath.substringAfterLast('/').substringBeforeLast('.', "")
+                    }
+                    val plainEntry = if (fileIdCandidate.isNotBlank()) {
+                        com.pocketcloud.agent.security.PlainIndexStore.lookup(context, fileIdCandidate)
+                    } else null
+                    val resultJson = if (directDelete.isSuccess) {
+                        if (plainEntry != null) {
+                            com.pocketcloud.agent.security.PlainIndexStore.remove(context, fileIdCandidate)
                         }
+                        directDelete.getOrThrow()
+                    } else if (plainEntry != null) {
+                        val plainRel = plainEntry.optString("plainRelPath", "")
+                        if (plainRel.isNotBlank()) {
+                            runCatching { adapter.deleteEntry(plainRel) }
+                        }
+                        com.pocketcloud.agent.security.PlainIndexStore.remove(context, fileIdCandidate)
+                        JSONObject().put("deletedPath", plainRel.ifBlank { reqPath })
+                    } else {
+                        JSONObject().put("deletedPath", reqPath)
+                    }
+                    resultJson.apply {
+                        adapter.invalidateCache()
+                        put("protocolVersion", Protocol.VERSION)
+                        put("type", Protocol.DELETE_FILE_RESULT)
+                        put("requestId", requestId)
+                        put("status", "ok")
+                    }
                 }.getOrElse { errorReply(Protocol.DELETE_FILE_RESULT, requestId, it) }
                 ws.send(reply.toString())
             }

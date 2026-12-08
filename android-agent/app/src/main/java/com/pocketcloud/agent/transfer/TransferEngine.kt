@@ -8,6 +8,7 @@ import com.pocketcloud.agent.protocol.Protocol
 import com.pocketcloud.agent.security.LocalVaultCrypto
 import com.pocketcloud.agent.security.PairedCredentials
 import com.pocketcloud.agent.security.PathSanitizer
+import com.pocketcloud.agent.security.PlainIndexStore
 import com.pocketcloud.agent.storage.SafStorageAdapter
 import com.pocketcloud.agent.ui.AgentVaultSession
 import kotlinx.coroutines.flow.MutableStateFlow
@@ -1000,8 +1001,6 @@ class TransferEngine(
         val encryptionVersion: String = "",
     )
 
-    private fun indexFile(): File = File(context.filesDir, "cloudora_plain_index.json")
-
     private fun savePlainIndexEntry(
         fileId: String,
         volumeKey: String,
@@ -1014,37 +1013,25 @@ class TransferEngine(
         keyWrapNonce: String = "",
         userId: String = "",
     ) {
-        if (fileId.isBlank()) return
-        synchronized(this) {
-            val f = indexFile()
-            val root = runCatching { JSONObject(if (f.exists()) f.readText() else "{}") }.getOrElse { JSONObject() }
-            root.put(
-                fileId,
-                JSONObject().apply {
-                    put("volumeKey", volumeKey)
-                    put("plainRelPath", plainRelPath)
-                    put("encryptionVersion", encryptionVersion)
-                    put("keyVersion", keyVersion)
-                    put("wrappedFek", wrappedFek)
-                    if (vaultId.isNotBlank()) put("vaultId", vaultId)
-                    if (vaultKeyVersion > 0) put("vaultKeyVersion", vaultKeyVersion)
-                    if (keyWrapNonce.isNotBlank()) put("keyWrapNonce", keyWrapNonce)
-                    if (userId.isNotBlank()) put("userId", userId)
-                }
-            )
-            f.writeText(root.toString())
-        }
+        PlainIndexStore.save(
+            context,
+            PlainIndexStore.PlainIndexEntry(
+                fileId = fileId,
+                volumeKey = volumeKey,
+                plainRelPath = plainRelPath,
+                encryptionVersion = encryptionVersion,
+                keyVersion = keyVersion,
+                wrappedFek = wrappedFek,
+                vaultId = vaultId,
+                vaultKeyVersion = vaultKeyVersion,
+                keyWrapNonce = keyWrapNonce,
+                userId = userId,
+            ),
+        )
     }
 
-    private fun lookupPlainIndexEntry(fileId: String): JSONObject? {
-        if (fileId.isBlank()) return null
-        synchronized(this) {
-            val f = indexFile()
-            if (!f.exists()) return null
-            val root = runCatching { JSONObject(f.readText()) }.getOrNull() ?: return null
-            return root.optJSONObject(fileId)
-        }
-    }
+    private fun lookupPlainIndexEntry(fileId: String): JSONObject? =
+        PlainIndexStore.lookup(context, fileId)
 
     /**
      * Resolves an outbound transfer source as ENCRYPTED bytes only:

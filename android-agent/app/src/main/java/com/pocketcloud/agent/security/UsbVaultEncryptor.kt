@@ -13,15 +13,16 @@ import okhttp3.Request
 import okhttp3.RequestBody.Companion.toRequestBody
 import org.json.JSONArray
 import org.json.JSONObject
-import java.io.File
+import java.security.MessageDigest
 import java.time.Instant
 import java.util.concurrent.atomic.AtomicBoolean
 
 /**
- * Automatically encrypts unencrypted files copied locally (e.g., via USB/MTP or phone file manager)
- * inside the Agent's granted SAF folders into `.cloudora-vault/<entryId>.<clde3|clde2>`, registers
- * opaque blind-indexed folder & file records on the backend, uploads encrypted thumbnails,
- * and only then deletes the raw plaintext source files.
+ * Indexes unencrypted files added locally (e.g., via USB/MTP or phone file manager) inside the
+ * Agent's granted SAF folders while keeping all original plaintext files and folders intact.
+ * Generates blind-indexed metadata (`e2ee-v2`), wrapped FEKs, SHA-256 digests, encrypted
+ * thumbnails, and local `PlainIndexStore` mappings so outbound reads encrypt on-the-fly without
+ * duplicating or deleting the user's original files.
  */
 object UsbVaultEncryptor {
     private const val TAG = "UsbVaultEncryptor"
@@ -38,24 +39,6 @@ object UsbVaultEncryptor {
         "lost.dir",
         "system volume information",
         "\$recycle.bin",
-    )
-
-    private val STANDARD_ANDROID_TOP_DIRS = setOf(
-        "dcim",
-        "pictures",
-        "download",
-        "downloads",
-        "documents",
-        "movies",
-        "music",
-        "alarms",
-        "audiobooks",
-        "notifications",
-        "podcasts",
-        "ringtones",
-        "recordings",
-        "android",
-        "cloudora",
     )
 
     data class IngestSummary(
@@ -75,9 +58,7 @@ object UsbVaultEncryptor {
 
     private data class PreparedVaultFile(
         val payload: JSONObject,
-        val plainDoc: DocumentFile,
-        val vaultDoc: DocumentFile,
-        val parentPath: String,
+        val indexEntry: PlainIndexStore.PlainIndexEntry,
         val entryId: String,
         val encryptedThumb: String?,
     )
@@ -106,7 +87,7 @@ object UsbVaultEncryptor {
             val baseUrl = creds.serverUrl.trim().trimEnd('/')
             if (baseUrl.isBlank()) return IngestSummary()
 
-            val trackedPlainPaths = loadTrackedPlainPaths(context)
+            val trackedPlainPaths = PlainIndexStore.loadTrackedPlainKeys(context)
             val targets = if (onlyVolumeKey != null) {
                 adapters.filterKeys { it == onlyVolumeKey }
             } else {
@@ -146,9 +127,6 @@ object UsbVaultEncryptor {
                     continue
                 }
 
-                val tempDir = adapter.getOrCreateTempDir()
-                val vaultDir = adapter.resolveDirectory(VAULT_DIR_NAME)
-                val touchedParentDirs = LinkedHashSet<String>()
                 val batch = mutableListOf<PreparedVaultFile>()
 
                 for (pending in plainFiles) {
@@ -159,29 +137,28 @@ object UsbVaultEncryptor {
                     }
 
                     val prepared = runCatching {
-                        encryptSingleFile(
+                        preparePlainVaultEntry(
                             context = context,
                             adapter = adapter,
-                            tempDir = tempDir,
-                            vaultDir = vaultDir,
+                            volumeKey = volKey,
                             vrk = vrk,
                             vrkVersion = vrkVersion,
                             pending = pending,
                         )
                     }.onFailure { err ->
-                        Log.w(TAG, "Failed encrypting ${pending.relPath}: ${err.message}")
+                        Log.w(TAG, "Failed preparing ${pending.relPath}: ${err.message}")
                         totalFailed++
                     }.getOrNull() ?: continue
 
                     batch.add(prepared)
                     if (batch.size >= 15) {
-                        val (okCount, failCount) = commitAndCleanBatch(
+                        val (okCount, failCount) = commitBatch(
+                            context = context,
                             httpClient = httpClient,
                             baseUrl = baseUrl,
                             creds = creds,
                             volumeKey = volKey,
                             batch = batch,
-                            touchedParentDirs = touchedParentDirs,
                         )
                         totalEncrypted += okCount
                         totalFailed += failCount
@@ -190,20 +167,19 @@ object UsbVaultEncryptor {
                 }
 
                 if (batch.isNotEmpty()) {
-                    val (okCount, failCount) = commitAndCleanBatch(
+                    val (okCount, failCount) = commitBatch(
+                        context = context,
                         httpClient = httpClient,
                         baseUrl = baseUrl,
                         creds = creds,
                         volumeKey = volKey,
                         batch = batch,
-                        touchedParentDirs = touchedParentDirs,
                     )
                     totalEncrypted += okCount
                     totalFailed += failCount
                     batch.clear()
                 }
 
-                cleanupEmptiedDirectories(rootDoc, touchedParentDirs)
                 adapter.invalidateCache()
             }
 
@@ -315,11 +291,10 @@ object UsbVaultEncryptor {
         return true
     }
 
-    private fun encryptSingleFile(
+    private fun preparePlainVaultEntry(
         context: Context,
         adapter: SafStorageAdapter,
-        tempDir: DocumentFile,
-        vaultDir: DocumentFile,
+        volumeKey: String,
         vrk: ByteArray,
         vrkVersion: Int,
         pending: PendingPlainFile,
@@ -331,7 +306,6 @@ object UsbVaultEncryptor {
         val mimeCat = SafStorageAdapter.categoryFor(pending.name, false)
         val fileId = LocalVaultCrypto.toB64Url(LocalVaultCrypto.randomBytes(16))
         val fek = LocalVaultCrypto.generateFileKey()
-        var tempDoc: DocumentFile? = null
 
         try {
             val vType = LocalVaultCrypto.categoryToVaultType(mimeCat)
@@ -340,10 +314,10 @@ object UsbVaultEncryptor {
             val vUid = LocalVaultCrypto.activeUserId
             val hasV3Vault = vUid.isNotBlank() && vKeyEntry != null
 
-            val useV3 = hasV3Vault && mimeCat != "video"
+            // Register as seekable e2ee-v2 matching TransferEngine's on-demand plain re-encryption
+            val effectiveEncVer = LocalVaultCrypto.E2EE_VERSION_V2
             val vaultKeyVerForFile = if (hasV3Vault) vKeyEntry!!.second else vrkVersion
-            val effectiveEncVer = if (useV3) LocalVaultCrypto.E2EE_VERSION_V3 else LocalVaultCrypto.E2EE_VERSION_V2
-            val effectiveKeyVersion = if (useV3) vaultKeyVerForFile else vrkVersion
+            val effectiveKeyVersion = if (hasV3Vault) vaultKeyVerForFile else vrkVersion
 
             val (wrappedFek, keyWrapNonce) = if (hasV3Vault) {
                 LocalVaultCrypto.wrapFekWithVaultKey(
@@ -360,7 +334,7 @@ object UsbVaultEncryptor {
             }
             val effectiveVaultId = if (hasV3Vault) vIdCandidate else ""
 
-            // Capture and encrypt thumbnail before removing plaintext USB source
+            // Capture and encrypt thumbnail while original plaintext remains untouched
             val encryptedThumb: String? = if (mimeCat == "image" || mimeCat == "video") {
                 runCatching {
                     val (_, b64) = adapter.generateThumbnailBase64(pending.relPath, 240)
@@ -371,59 +345,32 @@ object UsbVaultEncryptor {
                 null
             }
 
-            val ext = if (useV3) "clde3" else "clde2"
-            val vaultFileName = "$fileId.$ext"
-            tempDoc = tempDir.createFile("application/octet-stream", "$vaultFileName.part")
-                ?: throw IllegalStateException("Cannot create temp encrypted file for $vaultFileName")
-
-            val streamOutcome = context.contentResolver.openInputStream(pending.doc.uri)?.use { plainIn ->
-                adapter.openOutputStream(tempDoc, append = false).use { cipherOut ->
-                    if (useV3) {
-                        LocalVaultCrypto.encryptV3SecretStream(
-                            fek = fek,
-                            fileId = fileId,
-                            keyVersion = effectiveKeyVersion,
-                            plainIn = plainIn,
-                            cipherOut = cipherOut,
-                        )
-                    } else {
-                        LocalVaultCrypto.encryptV2ChunksWithDigest(
-                            fek = fek,
-                            fileId = fileId,
-                            keyVersion = effectiveKeyVersion,
-                            plainIn = plainIn,
-                            cipherOut = cipherOut,
-                        )
+            // Stream plaintext once to measure exact byte count and SHA-256 integrity hash (no duplicate .clde write)
+            val digest = MessageDigest.getInstance("SHA-256")
+            var measuredBytes = 0L
+            val buf = ByteArray(64 * 1024)
+            context.contentResolver.openInputStream(pending.doc.uri)?.use { plainIn ->
+                while (true) {
+                    val n = plainIn.read(buf)
+                    if (n < 0) break
+                    if (n > 0) {
+                        digest.update(buf, 0, n)
+                        measuredBytes += n
                     }
                 }
             } ?: throw IllegalStateException("Cannot read plaintext file ${pending.relPath}")
 
-            vaultDir.findFile(vaultFileName)?.delete()
-            val vaultDoc = vaultDir.createFile("application/octet-stream", vaultFileName)
-                ?: throw IllegalStateException("Cannot create vault file $vaultFileName")
+            val plainSha256Hex = digest.digest().joinToString("") { "%02x".format(it) }
+            val finalPlainSize = measuredBytes.coerceAtLeast(plainSize)
+            val v2Chunks = if (finalPlainSize <= 0L) 1L else (finalPlainSize + 1_048_575L) / 1_048_576L
+            val expectedCipherSize = finalPlainSize + v2Chunks * 40L
 
-            context.contentResolver.openInputStream(tempDoc.uri)?.use { inStream ->
-                adapter.openOutputStream(vaultDoc, append = false).use { outStream ->
-                    inStream.copyTo(outStream, bufferSize = 64 * 1024)
-                    outStream.flush()
-                }
-            } ?: throw IllegalStateException("Cannot finalize ciphertext $vaultFileName")
-
-            runCatching { tempDoc.delete() }
-            tempDoc = null
-
-            val writtenSize = vaultDoc.length()
-            if (!vaultDoc.exists() || writtenSize <= 0L) {
-                runCatching { vaultDoc.delete() }
-                throw IllegalStateException("Encrypted vault file verification failed ($vaultFileName)")
-            }
-
+            val vaultFileName = "$fileId.clde2"
             val parentId = if (pending.parentPath.isEmpty()) {
                 "root"
             } else {
                 LocalVaultCrypto.computeBlindIndex(vrk, pending.parentPath)
             }
-            val finalPlainSize = streamOutcome.plainBytes.coerceAtLeast(plainSize)
             val encryptedMeta = LocalVaultCrypto.encryptMetadata(
                 vrk = vrk,
                 name = pending.name,
@@ -435,7 +382,7 @@ object UsbVaultEncryptor {
                 entryId = fileId,
             )
 
-            val chunkSz = if (useV3) LocalVaultCrypto.PLAIN_CHUNK_SIZE else LocalVaultCrypto.V2_PLAIN_CHUNK_SIZE
+            val chunkSz = LocalVaultCrypto.V2_PLAIN_CHUNK_SIZE
             val payload = JSONObject().apply {
                 put("isDir", false)
                 put("entryId", fileId)
@@ -449,42 +396,54 @@ object UsbVaultEncryptor {
                 if (effectiveVaultId.isNotBlank()) put("vaultId", effectiveVaultId)
                 put("frameSize", chunkSz)
                 put("chunkSize", chunkSz)
-                if (streamOutcome.plainSha256Hex.isNotBlank()) {
-                    put("integrityHash", streamOutcome.plainSha256Hex)
+                if (plainSha256Hex.isNotBlank()) {
+                    put("integrityHash", plainSha256Hex)
                 }
-                put("streamHeader", streamOutcome.streamHeaderB64)
+                put("streamHeader", "")
                 put("encryptedMeta", encryptedMeta)
-                put("size", writtenSize)
+                put("size", expectedCipherSize)
                 put("plainSize", finalPlainSize)
                 put("modifiedAt", modIso)
             }
 
+            val indexEntry = PlainIndexStore.PlainIndexEntry(
+                fileId = fileId,
+                volumeKey = volumeKey,
+                plainRelPath = pending.relPath,
+                encryptionVersion = effectiveEncVer,
+                keyVersion = effectiveKeyVersion,
+                wrappedFek = wrappedFek,
+                vaultId = effectiveVaultId,
+                vaultKeyVersion = vaultKeyVerForFile,
+                keyWrapNonce = keyWrapNonce,
+                userId = vUid,
+            )
+
             return PreparedVaultFile(
                 payload = payload,
-                plainDoc = pending.doc,
-                vaultDoc = vaultDoc,
-                parentPath = pending.parentPath,
+                indexEntry = indexEntry,
                 entryId = fileId,
                 encryptedThumb = encryptedThumb,
             )
-        } catch (t: Throwable) {
-            tempDoc?.let { runCatching { it.delete() } }
-            throw t
         } finally {
             fek.fill(0)
         }
     }
 
-    private fun commitAndCleanBatch(
+    private fun commitBatch(
+        context: Context,
         httpClient: OkHttpClient,
         baseUrl: String,
         creds: PairedCredentials,
         volumeKey: String,
         batch: List<PreparedVaultFile>,
-        touchedParentDirs: LinkedHashSet<String>,
     ): Pair<Int, Int> {
         return try {
             postE2eeBatch(httpClient, baseUrl, creds, volumeKey, batch.map { it.payload })
+
+            // Record plain index mappings immediately after registration so files stay in original format
+            // without being re-indexed on later scans and can be encrypted on-the-fly on outbound requests.
+            PlainIndexStore.saveBatch(context, batch.map { it.indexEntry })
 
             // Prefer uploading batch thumbnails as 1 encrypted pack to Google Drive (0 Mongo blob bytes)
             val thumbPairs = batch.mapNotNull { item ->
@@ -505,29 +464,18 @@ object UsbVaultEncryptor {
                 true
             }
 
-            var ok = 0
-            for (item in batch) {
-                if (!uploadedViaDrive && !item.encryptedThumb.isNullOrBlank()) {
-                    runCatching {
-                        postEncryptedThumbnail(httpClient, baseUrl, creds, volumeKey, item.entryId, item.encryptedThumb)
+            if (!uploadedViaDrive) {
+                for (item in batch) {
+                    if (!item.encryptedThumb.isNullOrBlank()) {
+                        runCatching {
+                            postEncryptedThumbnail(httpClient, baseUrl, creds, volumeKey, item.entryId, item.encryptedThumb)
+                        }
                     }
                 }
-                // Only remove the plaintext USB source after both ciphertext verification and server registration
-                if (item.vaultDoc.exists() && item.vaultDoc.length() > 0L) {
-                    runCatching { item.plainDoc.delete() }
-                    if (item.parentPath.isNotEmpty()) {
-                        addPathAndAncestors(item.parentPath, touchedParentDirs)
-                    }
-                }
-                ok++
             }
-            Pair(ok, 0)
+            Pair(batch.size, 0)
         } catch (err: Throwable) {
-            Log.w(TAG, "Batch E2EE registration failed; keeping plaintext USB source intact: ${err.message}")
-            // Clean up unregistered vault blobs so space isn't wasted before next retry
-            for (item in batch) {
-                runCatching { item.vaultDoc.delete() }
-            }
+            Log.w(TAG, "Batch E2EE registration failed; original files untouched: ${err.message}")
             Pair(0, batch.size)
         }
     }
@@ -588,52 +536,5 @@ object UsbVaultEncryptor {
             .build()
 
         httpClient.newCall(req).execute().use { /* best-effort */ }
-    }
-
-    private fun loadTrackedPlainPaths(context: Context): Set<String> {
-        val f = File(context.filesDir, "cloudora_plain_index.json")
-        if (!f.exists()) return emptySet()
-        val root = runCatching { JSONObject(f.readText()) }.getOrNull() ?: return emptySet()
-        val result = HashSet<String>()
-        val keys = root.keys()
-        while (keys.hasNext()) {
-            val k = keys.next()
-            val obj = root.optJSONObject(k) ?: continue
-            val vk = obj.optString("volumeKey", "").trim()
-            val rel = obj.optString("plainRelPath", "").trim().trim('/')
-            if (vk.isNotEmpty() && rel.isNotEmpty()) {
-                result.add("$vk:$rel")
-            }
-        }
-        return result
-    }
-
-    private fun addPathAndAncestors(relDir: String, out: MutableSet<String>) {
-        val parts = relDir.split('/').filter { it.isNotBlank() }
-        var acc = ""
-        for (p in parts) {
-            acc = if (acc.isEmpty()) p else "$acc/$p"
-            out.add(acc)
-        }
-    }
-
-    private fun cleanupEmptiedDirectories(rootDoc: DocumentFile, candidateDirs: Set<String>) {
-        if (candidateDirs.isEmpty()) return
-        val sorted = candidateDirs.sortedByDescending { it.count { ch -> ch == '/' } }
-        for (relDir in sorted) {
-            if (STANDARD_ANDROID_TOP_DIRS.contains(relDir.lowercase())) continue
-            val dirDoc = resolveExistingDir(rootDoc, relDir) ?: continue
-            if (dirDoc.isDirectory && dirDoc.listFiles().isEmpty()) {
-                runCatching { dirDoc.delete() }
-            }
-        }
-    }
-
-    private fun resolveExistingDir(rootDoc: DocumentFile, relDir: String): DocumentFile? {
-        var cur: DocumentFile? = rootDoc
-        for (seg in relDir.split('/').filter { it.isNotBlank() }) {
-            cur = cur?.findFile(seg) ?: return null
-        }
-        return cur
     }
 }

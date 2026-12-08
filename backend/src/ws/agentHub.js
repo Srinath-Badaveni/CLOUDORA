@@ -8,7 +8,12 @@ import { recordFlowLog } from '../services/flowLogger.js';
 import { redisCoordinator } from '../services/redisCoordinator.js';
 import { deleteDriveFile, initiateDriveResumableUpload } from '../services/storage/GoogleDrivePoolProvider.js';
 import { invalidateUserPhotoCaches } from '../services/photosService.js';
-import { evictOldestS3CacheObjects, selectCloudTargetForPurpose } from '../services/storage/StorageProviderRouter.js';
+import {
+  evictOldestS3CacheObjects,
+  isDocInCloudLruStorage,
+  isDocInDedicatedImportantStorage,
+  selectCloudTargetForPurpose,
+} from '../services/storage/StorageProviderRouter.js';
 import { MSG, validateStorageVolumes } from './protocol.js';
 import { broadcastToUser } from './clientHub.js';
 
@@ -525,11 +530,7 @@ export function createAgentWss() {
                   device_id: deviceId,
                   $or: [
                     { pin_pending_stage: true },
-                    {
-                      fetch_when_online: true,
-                      drive_file_id: { $exists: false },
-                      cloud_cache_key: { $exists: false },
-                    },
+                    { fetch_when_online: true },
                   ],
                 })
                 .limit(20)
@@ -537,6 +538,30 @@ export function createAgentWss() {
               for (const qDoc of queuedCloudDocs) {
                 if (!isDeviceConnected(deviceId)) break;
                 const purpose = qDoc.pin_pending_stage || qDoc.pinned_important ? 'important' : 'cache';
+                if (purpose === 'important') {
+                  const { hasDedicatedImportant, inDedicatedImportant } = await isDocInDedicatedImportantStorage(
+                    device.user_id,
+                    qDoc
+                  );
+                  const alreadyPinSafe = hasDedicatedImportant
+                    ? inDedicatedImportant
+                    : await isDocInCloudLruStorage(device.user_id, qDoc);
+                  if (alreadyPinSafe) {
+                    await cacheCol.updateOne(
+                      { id: qDoc.id },
+                      { $set: { pin_pending_stage: false, fetch_when_online: false } }
+                    );
+                    continue;
+                  }
+                } else {
+                  const alreadyInLru = await isDocInCloudLruStorage(device.user_id, qDoc);
+                  const { inDedicatedImportant } = await isDocInDedicatedImportantStorage(device.user_id, qDoc);
+                  if (alreadyInLru || inDedicatedImportant) {
+                    await cacheCol.updateOne({ id: qDoc.id }, { $set: { fetch_when_online: false } });
+                    continue;
+                  }
+                }
+
                 const tgt = await selectCloudTargetForPurpose({
                   userId: device.user_id,
                   encryptedSize: Number(qDoc.size || 0),
@@ -545,27 +570,59 @@ export function createAgentWss() {
                 if (!tgt.ok) continue;
                 const eid = String(qDoc.entry_id || qDoc.id);
                 const vol = String(qDoc.volume_key || 'internal');
+                const reqId = crypto.randomUUID();
+                const flowStage = purpose === 'important' ? 'pin_important' : 'save_to_cloud';
+                const encHints = {
+                  encryptionVersion: qDoc.encryption_version || '',
+                  wrappedFek: qDoc.wrapped_fek || '',
+                  keyVersion: qDoc.key_version || 1,
+                  vaultId: qDoc.vault_id || '',
+                  vaultKeyVersion: qDoc.vault_key_version || qDoc.key_version || 1,
+                  keyWrapNonce: qDoc.key_wrap_nonce || '',
+                  userId: String(device.user_id),
+                };
+
                 if (tgt.providerName === 'gdrive' && tgt.driveAccount) {
                   try {
+                    const accLabel = tgt.driveAccount.email || tgt.driveAccount.label || tgt.driveAccount.id;
                     const sess = await initiateDriveResumableUpload({
                       accountDoc: tgt.driveAccount._doc,
                       fileName: `${eid}.clde3`,
                       sizeBytes: Number(qDoc.size || 0),
                     });
-                    sendDeviceNotification(deviceId, {
-                      type: MSG.STAGE_TO_DRIVE_ON_DEMAND,
-                      requestId: crypto.randomUUID(),
-                      volumeKey: vol,
+                    setOnDemandStageOutcome(reqId, {
+                      status: 'pending',
+                      stage: flowStage,
+                      provider: 'gdrive',
+                      accountLabel: accLabel,
+                      role: tgt.driveAccount.mode || (purpose === 'important' ? 'important_only' : 'lru_cache'),
                       fileId: eid,
-                      relativePath: qDoc.relative_path || `.cloudora-vault/${eid}.clde3`,
-                      driveAccountId: sess.accountId,
-                      sessionUri: sess.sessionUri,
-                      accessToken: sess.accessToken,
-                      offset: 0,
-                      length: 0,
-                      isSegmentedWindow: false,
+                      fileName: eid,
                     });
-                  } catch { /* ignore */ }
+                    const rpcRes = await sendDeviceRpc(
+                      deviceId,
+                      {
+                        type: MSG.STAGE_TO_DRIVE_ON_DEMAND,
+                        requestId: reqId,
+                        uploadKind: 'gdrive',
+                        provider: 'gdrive',
+                        volumeKey: vol,
+                        fileId: eid,
+                        relativePath: qDoc.relative_path || `.cloudora-vault/${eid}.clde3`,
+                        driveAccountId: sess.accountId,
+                        sessionUri: sess.sessionUri,
+                        accessToken: sess.accessToken,
+                        offset: 0,
+                        length: 0,
+                        isSegmentedWindow: false,
+                        ...encHints,
+                      },
+                      120000
+                    );
+                    if (rpcRes?.status === 'error') {
+                      throw new Error(rpcRes.error || 'Google Drive upload failed on Agent');
+                    }
+                  } catch { /* keep flags for retry on next reconnect */ }
                 } else if (tgt.provider) {
                   try {
                     await evictOldestS3CacheObjects(device.user_id, tgt.providerName, Number(qDoc.size || 0));
@@ -576,41 +633,38 @@ export function createAgentWss() {
                       expiresSec: 900,
                       contentLength: Number(qDoc.size || 0),
                     });
-                    await sendDeviceRpc(
+                    setOnDemandStageOutcome(reqId, {
+                      status: 'pending',
+                      stage: flowStage,
+                      provider: tgt.providerName,
+                      accountLabel: tgt.providerName,
+                      role: purpose === 'important' ? 'important_only' : 'lru_cache',
+                      fileId: eid,
+                      fileName: eid,
+                    });
+                    const rpcRes = await sendDeviceRpc(
                       deviceId,
                       {
-                        type: MSG.STAGE_TO_B2,
-                        volumeKey: vol,
-                        path: qDoc.relative_path || `.cloudora-vault/${eid}.clde2`,
-                        fileId: eid,
-                        encryptionVersion: qDoc.encryption_version || '',
-                        wrappedFek: qDoc.wrapped_fek || '',
-                        keyVersion: qDoc.key_version || 1,
-                        vaultId: qDoc.vault_id || '',
-                        vaultKeyVersion: qDoc.vault_key_version || qDoc.key_version || 1,
-                        keyWrapNonce: qDoc.key_wrap_nonce || '',
-                        userId: String(device.user_id),
+                        type: MSG.STAGE_TO_DRIVE_ON_DEMAND,
+                        requestId: reqId,
+                        uploadKind: 's3',
+                        provider: tgt.providerName,
+                        objectKey,
                         uploadUrl,
-                        startByte: 0,
-                        endByte: -1,
+                        volumeKey: vol,
+                        fileId: eid,
+                        relativePath: qDoc.relative_path || `.cloudora-vault/${eid}.clde3`,
+                        offset: 0,
+                        length: 0,
+                        isSegmentedWindow: false,
+                        ...encHints,
                       },
                       120000
                     );
-                    await cacheCol.updateOne(
-                      { id: qDoc.id },
-                      {
-                        $set: {
-                          cloud_cache_provider: tgt.providerName,
-                          cloud_cache_key: objectKey,
-                          cloud_cache_size: Number(qDoc.size || 0),
-                          cloud_cache_last_accessed_at: new Date(),
-                          storage_backend: 'hybrid',
-                          pin_pending_stage: false,
-                          fetch_when_online: false,
-                        },
-                      }
-                    );
-                  } catch { /* ignore */ }
+                    if (rpcRes?.status === 'error') {
+                      throw new Error(rpcRes.error || `${tgt.providerName} upload failed on Agent`);
+                    }
+                  } catch { /* keep flags for retry on next reconnect */ }
                 }
               }
             } catch { /* ignore */ }
@@ -852,7 +906,7 @@ export function createAgentWss() {
           recordFlowLog({
             userId: authedUserId,
             direction: 'agent_to_cloud',
-            stage: 'on_demand_retrieve',
+            stage: prev.stage || 'on_demand_retrieve',
             provider: prev.provider || 'gdrive',
             accountLabel: prev.accountLabel || '',
             role: prev.role || 'agent_retrieve',

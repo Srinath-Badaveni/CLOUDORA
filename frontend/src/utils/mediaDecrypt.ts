@@ -426,7 +426,44 @@ export async function decryptEntryForViewer(
       } else if (s3Resp) {
         cloudFailureReason = `Cloud S3 fetch returned HTTP ${s3Resp.status}`;
       }
-    } else if (plan?.mode === 'agent_online' && plan.canStageToDrive) {
+    }
+
+    if (!netCipher && plan && (plan.mode === 'gdrive_direct' || plan.mode === 's3_direct')) {
+      const restagePlan = await apiFetch<typeof plan>('/api/transfers/resolve-source', {
+        method: 'POST',
+        body: JSON.stringify({ deviceId, volumeKey, fileId: entry.entryId, skipCloudCache: true }),
+      }).catch(() => null);
+      if (restagePlan?.mode === 'agent_online' && restagePlan.canStageToDrive) {
+        const ready = await triggerOnDemandDrivePull(deviceId, volumeKey, entry.entryId!).catch((err: any) => {
+          cloudFailureReason = `On-demand cloud stage failed: ${err?.message || 'Agent stage error'}`;
+          return null;
+        });
+        if (ready) {
+          netCipher = await downloadFromDriveDirect(ready.downloadUrl, ready.accessToken).catch((err: any) => {
+            cloudFailureReason = `Staged cloud download failed: ${err?.message || 'HTTP error'}`;
+            return null;
+          });
+          if (netCipher) {
+            const refreshed = await apiFetch<typeof plan>('/api/transfers/resolve-source', {
+              method: 'POST',
+              body: JSON.stringify({ deviceId, volumeKey, fileId: entry.entryId }),
+            }).catch(() => null);
+            if (refreshed) {
+              hdrEncVer = refreshed.encryptionVersion || hdrEncVer;
+              hdrWrappedFek = refreshed.wrappedFek || hdrWrappedFek;
+              hdrKeyVer = refreshed.keyVersion || hdrKeyVer;
+              hdrVaultId = refreshed.vaultId || hdrVaultId;
+              hdrWrapNonce = refreshed.keyWrapNonce || hdrWrapNonce;
+              hdrVaultKeyVer = refreshed.vaultKeyVersion || hdrVaultKeyVer;
+              hdrFrameSize = refreshed.frameSize || hdrFrameSize;
+              hdrStreamHeader = refreshed.streamHeader || hdrStreamHeader;
+            }
+          }
+        }
+      }
+    }
+
+    if (!netCipher && plan?.mode === 'agent_online' && plan.canStageToDrive) {
       const ready = await triggerOnDemandDrivePull(deviceId, volumeKey, entry.entryId!).catch((err: any) => {
         cloudFailureReason = `On-demand cloud stage failed: ${err?.message || 'Agent stage error'}`;
         return null;
@@ -436,8 +473,24 @@ export async function decryptEntryForViewer(
           cloudFailureReason = `Staged cloud download failed: ${err?.message || 'HTTP error'}`;
           return null;
         });
+        if (netCipher) {
+          const refreshed = await apiFetch<typeof plan>('/api/transfers/resolve-source', {
+            method: 'POST',
+            body: JSON.stringify({ deviceId, volumeKey, fileId: entry.entryId }),
+          }).catch(() => null);
+          if (refreshed) {
+            hdrEncVer = refreshed.encryptionVersion || hdrEncVer;
+            hdrWrappedFek = refreshed.wrappedFek || hdrWrappedFek;
+            hdrKeyVer = refreshed.keyVersion || hdrKeyVer;
+            hdrVaultId = refreshed.vaultId || hdrVaultId;
+            hdrWrapNonce = refreshed.keyWrapNonce || hdrWrapNonce;
+            hdrVaultKeyVer = refreshed.vaultKeyVersion || hdrVaultKeyVer;
+            hdrFrameSize = refreshed.frameSize || hdrFrameSize;
+            hdrStreamHeader = refreshed.streamHeader || hdrStreamHeader;
+          }
+        }
       }
-    } else if (plan?.mode === 'agent_online' && !plan.canStageToDrive) {
+    } else if (!netCipher && plan?.mode === 'agent_online' && !plan.canStageToDrive) {
       cloudFailureReason = 'No active Cloud storage headroom for on-demand stage — trying WebSocket relay';
     }
 

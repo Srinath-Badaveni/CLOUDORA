@@ -1015,6 +1015,7 @@ object CloudApiClient {
         deviceId: String,
         volumeKey: String,
         entryId: String,
+        skipCloudCache: Boolean = false,
     ): JSONObject? {
         val resReq = Request.Builder()
             .url("$base/api/transfers/resolve-source")
@@ -1024,6 +1025,7 @@ object CloudApiClient {
                     put("deviceId", deviceId)
                     put("volumeKey", volumeKey)
                     put("fileId", entryId)
+                    if (skipCloudCache) put("skipCloudCache", true)
                 }.toString().toRequestBody("application/json".toMediaType())
             )
             .build()
@@ -1040,9 +1042,10 @@ object CloudApiClient {
         entryId: String,
         shouldCancel: () -> Boolean = { false },
         maxWaitAttempts: Int = 60,
+        skipCloudCache: Boolean = false,
         onDiagnostic: ((String) -> Unit)? = null,
     ): DirectCloudTicket? {
-        val plan = postResolveSource(base, cookie, deviceId, volumeKey, entryId) ?: run {
+        val plan = postResolveSource(base, cookie, deviceId, volumeKey, entryId, skipCloudCache = skipCloudCache) ?: run {
             onDiagnostic?.invoke("Source resolve failed or unreachable")
             return null
         }
@@ -1115,7 +1118,8 @@ object CloudApiClient {
                         val sTok = stJson?.optString("accessToken", "").orEmpty()
                         val sMode = stJson?.optString("mode", "gdrive_direct").orEmpty()
                         if (sUrl.isNotBlank() && (sMode == "s3_direct" || sTok.isNotBlank())) {
-                            return DirectCloudTicket(plan, sMode, sUrl, sTok)
+                            val freshPlan = runCatching { postResolveSource(base, cookie, deviceId, volumeKey, entryId) }.getOrNull() ?: plan
+                            return DirectCloudTicket(freshPlan, sMode, sUrl, sTok)
                         }
                     }
                 }
@@ -1271,14 +1275,13 @@ object CloudApiClient {
     ): Result<Long> {
         val base = serverUrl.trim().trimEnd('/')
         if (encryptionVersion in setOf("e2ee-v1", "e2ee-v2", "e2ee-v3") && entryId.isNotBlank()) {
-            val preTicket = runCatching {
-                resolveOrStageDirectDownload(base, cookie, deviceId, volumeKey, entryId)
-            }.getOrNull()
-            if (preTicket != null) {
-                return runCatching {
-                    val resolvedPlan = preTicket.plan
-                    val directDownloadUrl = preTicket.downloadUrl
-                    val directBearerToken = preTicket.accessToken
+            val cloudDownloadRes = runCatching {
+                var ticket = resolveOrStageDirectDownload(base, cookie, deviceId, volumeKey, entryId)
+                    ?: throw IllegalStateException("No direct cloud source available")
+                val fetchAndDecryptFromTicket = { t: DirectCloudTicket ->
+                    val resolvedPlan = t.plan
+                    val directDownloadUrl = t.downloadUrl
+                    val directBearerToken = t.accessToken
                     val dReq = Request.Builder()
                         .url(directDownloadUrl)
                         .apply {
@@ -1296,12 +1299,14 @@ object CloudApiClient {
                         val vId = resolvedPlan.optString("vaultId", "")
                         val wrapNonce = resolvedPlan.optString("keyWrapNonce", "")
                         val sHdr = resolvedPlan.optString("streamHeader", "")
+                        val pFrame = resolvedPlan.optInt("frameSize", 0)
                         val fek = com.cloudora.client.crypto.E2eeCrypto.resolveEntryFek(wFek, entryId, kVer, encVer, vId, wrapNonce, vkVer)
                         try {
                             var totalPlain = 0L
                             context.contentResolver.openOutputStream(destUri)?.use { out ->
-                                if (encVer == "e2ee-v2") {
-                                    val buf = ByteArray(com.cloudora.client.crypto.E2eeCrypto.V2_CIPHER_CHUNK_SIZE)
+                                if (encVer == "e2ee-v2" || sHdr.isBlank()) {
+                                    val v2PlainSz = pFrame.takeIf { it > 0 } ?: com.cloudora.client.crypto.E2eeCrypto.V2_PLAIN_CHUNK_SIZE
+                                    val buf = ByteArray(v2PlainSz + com.cloudora.client.crypto.E2eeCrypto.V2_OVERHEAD_BYTES)
                                     var cIdx = 0
                                     body.byteStream().use { input ->
                                         while (true) {
@@ -1320,7 +1325,8 @@ object CloudApiClient {
                                     }
                                 } else {
                                     val decStream = com.cloudora.client.crypto.E2eeCrypto.DecryptStream.fromFek(fek, sHdr, entryId, kVer)
-                                    val buf = ByteArray(com.cloudora.client.crypto.E2eeCrypto.PLAIN_CHUNK_SIZE + com.cloudora.client.crypto.E2eeCrypto.SECRETSTREAM_ABYTES)
+                                    val v3PlainSz = pFrame.takeIf { it > 0 } ?: com.cloudora.client.crypto.E2eeCrypto.PLAIN_CHUNK_SIZE
+                                    val buf = ByteArray(v3PlainSz + com.cloudora.client.crypto.E2eeCrypto.SECRETSTREAM_ABYTES)
                                     var cIdx = 0
                                     body.byteStream().use { input ->
                                         while (true) {
@@ -1346,7 +1352,13 @@ object CloudApiClient {
                         }
                     }
                 }
+                runCatching { fetchAndDecryptFromTicket(ticket) }.getOrElse {
+                    val freshTicket = resolveOrStageDirectDownload(base, cookie, deviceId, volumeKey, entryId, skipCloudCache = true)
+                        ?: throw it
+                    fetchAndDecryptFromTicket(freshTicket)
+                }
             }
+            if (cloudDownloadRes.isSuccess) return cloudDownloadRes
         }
         if (encryptionVersion == "e2ee-v2" && entryId.isNotBlank() && inferCategory(path) == "video") {
             val b2Plan = runCatching {

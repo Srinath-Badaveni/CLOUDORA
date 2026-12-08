@@ -572,6 +572,13 @@ class PocketCloudClient(
                             provider = msg.optString("provider", "gdrive"),
                             uploadUrl = msg.optString("uploadUrl", ""),
                             objectKey = msg.optString("objectKey", ""),
+                            wrappedFekHint = msg.optString("wrappedFek", ""),
+                            keyVersionHint = msg.optInt("keyVersion", 1),
+                            encryptionVersionHint = msg.optString("encryptionVersion", ""),
+                            vaultIdHint = msg.optString("vaultId", ""),
+                            vaultKeyVersionHint = msg.optInt("vaultKeyVersion", msg.optInt("keyVersion", 1)),
+                            keyWrapNonceHint = msg.optString("keyWrapNonce", ""),
+                            userIdHint = msg.optString("userId", ""),
                         )
                         JSONObject().apply {
                             put("protocolVersion", Protocol.VERSION)

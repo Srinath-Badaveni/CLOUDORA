@@ -949,135 +949,159 @@ export async function selectStagingProvider({
     return { ok, inst, exceedsBudget, reason };
   };
 
-  // Dedicated 'important_only' role MUST take strict precedence and never fall back to 'lru_cache' when configured.
-  const gdriveRoleAccounts = (summary.gdrive?.accounts || []).filter((a) => {
-    if (!a.enabled || a.status === 'reauth_required') return false;
-    if (purpose === 'important') {
-      return hasDedicatedImportant ? a.mode === 'important_only' : a.mode === 'lru_cache';
+  // Dedicated 'important_only' & 'cache' pools strictly enforce role isolation and unified priority across S3 + Drive.
+  if (purpose === 'important' || purpose === 'cache') {
+    const gdriveRoleAccounts = (summary.gdrive?.accounts || []).filter((a) => {
+      if (!a.enabled || a.status === 'reauth_required') return false;
+      if (purpose === 'important') {
+        return hasDedicatedImportant ? a.mode === 'important_only' : a.mode === 'lru_cache';
+      }
+      return a.mode === 'lru_cache';
+    });
+    const s3PriorityPoolNames =
+      purpose === 'important' && hasDedicatedImportant
+        ? s3Names.filter((n) => controls[n].mode === 'important_only')
+        : s3Names.filter((n) => controls[n].mode === 'lru_cache');
+
+    const roleCandidates = s3PriorityPoolNames.map((name) => ({
+      kind: 's3',
+      name,
+      priority: Number(controls[name]?.priority ?? 5),
+      isPrimary: name === rawPrimary,
+    }));
+    if (userId && gdriveRoleAccounts.length > 0) {
+      roleCandidates.push({
+        kind: 'gdrive',
+        name: 'gdrive',
+        priority: Math.min(...gdriveRoleAccounts.map((a) => Number(a.priority ?? 5))),
+        isPrimary: rawPrimary === 'gdrive',
+      });
     }
-    if (purpose === 'agent_retrieve') {
-      return hasDedicatedAgentRetrieve ? a.mode === 'agent_retrieve' : ['lru_cache', 'staging'].includes(a.mode);
+    roleCandidates.sort((a, b) => {
+      if (a.priority !== b.priority) return a.priority - b.priority;
+      if (a.isPrimary !== b.isPrimary) return a.isPrimary ? -1 : 1;
+      return 0;
+    });
+
+    let firstRoleReason = '';
+    let allRoleExceeded = true;
+    for (const cand of roleCandidates) {
+      if (cand.kind === 'gdrive') {
+        const pick = await pickDriveAccountForWrite(userId, size, {
+          purpose: purpose === 'important' ? 'important' : 'cache',
+          allowScratchZone: purpose === 'scratch',
+        });
+        if (pick.ok) {
+          return {
+            ok: true,
+            providerName: 'gdrive',
+            driveAccount: pick.account,
+            evictedCount: pick.evictedCount,
+            freedBytes: pick.freedBytes,
+            reason:
+              pick.evictedCount > 0
+                ? `Google Drive (${pick.account.email}) selected after evicting ${pick.evictedCount} LRU file(s)`
+                : `Google Drive (${pick.account.email}) selected`,
+          };
+        }
+        allRoleExceeded = false;
+        if (!firstRoleReason) firstRoleReason = pick.reason || 'Google Drive role pool full';
+        continue;
+      }
+      const res = await evalS3Candidate(cand.name);
+      if (!firstRoleReason) firstRoleReason = res.reason;
+      if (!res.exceedsBudget) allRoleExceeded = false;
+      if (res.ok) {
+        return {
+          ok: true,
+          providerName: cand.name,
+          provider: res.inst,
+          reason: hasDedicatedImportant ? `${labels[cand.name]} Important Role selected` : `${labels[cand.name]} Cloud LRU selected`,
+        };
+      }
     }
-    return a.mode === 'lru_cache';
+
+    return {
+      ok: false,
+      providerName: null,
+      provider: null,
+      waitingStatus: 'WAITING_FOR_STORAGE',
+      reason:
+        firstRoleReason ||
+        (purpose === 'important' && hasDedicatedImportant
+          ? 'Dedicated "Save Important / Pinned Only" cloud storage is full or unavailable'
+          : 'No cloud storage provider enabled for this role'),
+      exceedsFreeAllowance: roleCandidates.length > 0 && allRoleExceeded,
+    };
+  }
+
+  // Normal Client -> Agent staging ('staging' or 'scratch'): strictly prefer 'staging' providers over 'lru_cache' spillover.
+  const gdriveStagingAccounts = (summary.gdrive?.accounts || []).filter(
+    (a) => a.enabled && a.status !== 'reauth_required' && ['staging', 'lru_cache'].includes(a.mode)
+  );
+  const stagingCandidates = s3Names.map((name) => ({
+    kind: 's3',
+    name,
+    roleRank: controls[name]?.mode === 'staging' ? 0 : 1,
+    priority: Number(controls[name]?.priority ?? 5),
+    isPrimary: name === rawPrimary,
+  }));
+  if (userId && gdriveStagingAccounts.length > 0) {
+    const hasDriveStaging = gdriveStagingAccounts.some((a) => a.mode === 'staging');
+    const stagingTierAccs = hasDriveStaging
+      ? gdriveStagingAccounts.filter((a) => a.mode === 'staging')
+      : gdriveStagingAccounts;
+    stagingCandidates.push({
+      kind: 'gdrive',
+      name: 'gdrive',
+      roleRank: hasDriveStaging ? 0 : 1,
+      priority: Math.min(...stagingTierAccs.map((a) => Number(a.priority ?? 5))),
+      isPrimary: rawPrimary === 'gdrive',
+    });
+  }
+  stagingCandidates.sort((a, b) => {
+    if (a.roleRank !== b.roleRank) return a.roleRank - b.roleRank;
+    if (a.priority !== b.priority) return a.priority - b.priority;
+    if (a.isPrimary !== b.isPrimary) return a.isPrimary ? -1 : 1;
+    return 0;
   });
-  const s3PriorityPoolNames =
-    purpose === 'important' && hasDedicatedImportant
-      ? s3Names.filter((n) => controls[n].mode === 'important_only')
-      : s3Names.filter((n) => controls[n].mode === 'lru_cache');
-  const tryDrivePoolFirst =
-    userId &&
-    gdriveRoleAccounts.length > 0 &&
-    (rawPrimary === 'gdrive' || !s3PriorityPoolNames.includes(rawPrimary));
-
-  if (tryDrivePoolFirst) {
-    const pick = await pickDriveAccountForWrite(userId, size, {
-      purpose: purpose === 'important' ? 'important' : 'cache',
-      allowScratchZone: purpose === 'scratch',
-    });
-    if (pick.ok) {
-      return {
-        ok: true,
-        providerName: 'gdrive',
-        driveAccount: pick.account,
-        evictedCount: pick.evictedCount,
-        freedBytes: pick.freedBytes,
-        reason:
-          pick.evictedCount > 0
-            ? `Google Drive (${pick.account.email}) selected after evicting ${pick.evictedCount} LRU file(s)`
-            : `Google Drive (${pick.account.email}) selected`,
-      };
-    }
-  }
-
-  for (const name of s3PriorityPoolNames) {
-    const res = await evalS3Candidate(name);
-    if (res.ok) {
-      return {
-        ok: true,
-        providerName: name,
-        provider: res.inst,
-        reason: hasDedicatedImportant ? `${labels[name]} Important Role selected` : `${labels[name]} Cloud LRU selected`,
-      };
-    }
-  }
-
-  if (!tryDrivePoolFirst && userId && gdriveRoleAccounts.length > 0) {
-    const pick = await pickDriveAccountForWrite(userId, size, {
-      purpose: purpose === 'important' ? 'important' : 'cache',
-      allowScratchZone: purpose === 'scratch',
-    });
-    if (pick.ok) {
-      return {
-        ok: true,
-        providerName: 'gdrive',
-        driveAccount: pick.account,
-        evictedCount: pick.evictedCount,
-        freedBytes: pick.freedBytes,
-        reason:
-          pick.evictedCount > 0
-            ? `Google Drive (${pick.account.email}) selected after evicting ${pick.evictedCount} LRU file(s)`
-            : `Google Drive (${pick.account.email}) selected`,
-      };
-    }
-  }
-
-  // Check if Google Drive Pool is connected & permitted for staging / important fallback
-  const gdriveActive = (summary.gdrive?.activeAccountCount || 0) > 0;
-  const tryDriveFirst =
-    userId &&
-    gdriveActive &&
-    (rawPrimary === 'gdrive' || purpose === 'important' || purpose === 'cache');
-
-  if (tryDriveFirst) {
-    const pick = await pickDriveAccountForWrite(userId, size, {
-      purpose: purpose === 'important' ? 'important' : purpose === 'cache' ? 'cache' : 'staging',
-      allowScratchZone: purpose === 'scratch',
-    });
-    if (pick.ok) {
-      return {
-        ok: true,
-        providerName: 'gdrive',
-        driveAccount: pick.account,
-        evictedCount: pick.evictedCount,
-        freedBytes: pick.freedBytes,
-        reason:
-          pick.evictedCount > 0
-            ? `Google Drive (${pick.account.email}) selected after evicting ${pick.evictedCount} LRU file(s)`
-            : `Google Drive (${pick.account.email}) selected`,
-      };
-    }
-  }
 
   let firstReason = 'No cloud storage provider enabled';
-  let allExceeded = true;
-  for (let i = 0; i < s3Names.length; i++) {
-    const name = s3Names[i];
-    const res = await evalS3Candidate(name);
+  let allExceeded = s3Names.length > 0;
+  for (let i = 0; i < stagingCandidates.length; i++) {
+    const cand = stagingCandidates[i];
+    if (cand.kind === 'gdrive') {
+      const pick = await pickDriveAccountForWrite(userId, size, {
+        purpose: 'staging',
+        allowScratchZone: purpose === 'scratch',
+      });
+      if (pick.ok) {
+        return {
+          ok: true,
+          providerName: 'gdrive',
+          driveAccount: pick.account,
+          evictedCount: pick.evictedCount,
+          freedBytes: pick.freedBytes,
+          reason:
+            pick.evictedCount > 0
+              ? `Google Drive (${pick.account.email}) selected after evicting ${pick.evictedCount} LRU file(s)`
+              : `Google Drive (${pick.account.email}) selected`,
+        };
+      }
+      allExceeded = false;
+      if (i === 0 && pick.reason) firstReason = pick.reason;
+      continue;
+    }
+    const res = await evalS3Candidate(cand.name);
     if (i === 0) firstReason = res.reason;
     if (!res.exceedsBudget) allExceeded = false;
     if (res.ok) {
       return {
         ok: true,
-        providerName: name,
+        providerName: cand.name,
         provider: res.inst,
-        reason: i === 0 ? `Primary ${labels[name]} staging selected` : `${labels[name]} overflow staging selected (${firstReason})`,
+        reason: i === 0 ? `Primary ${labels[cand.name]} staging selected` : `${labels[cand.name]} overflow staging selected (${firstReason})`,
         fallbackReason: i === 0 ? null : firstReason,
-      };
-    }
-  }
-
-  // Fallback to Google Drive Pool if S3 pools are disabled/full and Drive wasn't tried first
-  if (userId && gdriveActive && !tryDriveFirst && purpose !== 'agent_retrieve') {
-    const pick = await pickDriveAccountForWrite(userId, size, { purpose });
-    if (pick.ok) {
-      return {
-        ok: true,
-        providerName: 'gdrive',
-        driveAccount: pick.account,
-        evictedCount: pick.evictedCount,
-        freedBytes: pick.freedBytes,
-        reason: `Google Drive (${pick.account.email}) overflow selected`,
-        fallbackReason: firstReason,
       };
     }
   }
@@ -1144,6 +1168,32 @@ export async function isDocInDedicatedImportantStorage(userId, doc) {
 }
 
 /**
+ * Checks whether a cached file already resides in an enabled Cloud LRU ('lru_cache')
+ * provider or Google Drive account. Files only residing in 'agent_retrieve' or 'staging'
+ * return false so Save to Cloud LRU / Pin Important still copies them to the durable role.
+ */
+export async function isDocInCloudLruStorage(userId, doc) {
+  if (!doc) return false;
+  const summary = await getStagingUsageSummary(userId);
+  const controls = summary.providerControls;
+  const lruS3 = new Set(
+    ['tigris', 'dbbyte', 'filebase', 'b2_emergency'].filter((name) => {
+      const c = controls[name];
+      return c && c.enabled && c.configured && !c.disconnected && c.mode === 'lru_cache';
+    })
+  );
+  const lruDriveIds = new Set(
+    (summary.gdrive?.accounts || [])
+      .filter((a) => a.enabled && a.status !== 'reauth_required' && a.mode === 'lru_cache')
+      .map((a) => a.id)
+  );
+  const s3Prov = doc.cloud_cache_provider || (doc.filebase_object_key ? 'filebase' : '');
+  const inS3Lru = Boolean((doc.cloud_cache_key || doc.filebase_object_key) && s3Prov && lruS3.has(s3Prov));
+  const inDriveLru = Boolean(doc.drive_file_id && doc.drive_account_id && lruDriveIds.has(doc.drive_account_id));
+  return inS3Lru || inDriveLru;
+}
+
+/**
  * Selects the target cloud ONLY from services the user explicitly permitted for:
  *  - 'cache' (Save to Cloud LRU): strictly uses 'lru_cache' role
  *  - 'important' (Pin Important): uses ONLY dedicated 'important_only' role if any is enabled; falls back to 'lru_cache' only when no 'important_only' service exists.
@@ -1196,34 +1246,45 @@ export async function selectCloudTargetForPurpose({ userId, encryptedSize = 0, p
   const gdriveEligibleAccounts = (summary.gdrive?.accounts || []).filter(
     (a) => a.enabled && a.status !== 'reauth_required' && allowModes.includes(a.mode)
   );
-  const driveFirst = rawPrimary === 'gdrive' || eligibleS3.length === 0;
 
-  if (driveFirst && gdriveEligibleAccounts.length > 0) {
-    const pick = await pickDriveAccountForWrite(userId, size, {
-      purpose: purpose === 'important' ? 'important' : purpose === 'agent_retrieve' ? 'agent_retrieve' : 'cache',
-      allowScratchZone: true,
+  // Order S3 providers and Google Drive pool by explicit user priority (lowest number first),
+  // using primaryProvider only as a tie-breaker when priorities match.
+  const candidates = eligibleS3.map((name) => ({
+    kind: 's3',
+    name,
+    priority: Number(controls[name]?.priority ?? 5),
+    isPrimary: name === rawPrimary,
+  }));
+  if (gdriveEligibleAccounts.length > 0) {
+    candidates.push({
+      kind: 'gdrive',
+      name: 'gdrive',
+      priority: Math.min(...gdriveEligibleAccounts.map((a) => Number(a.priority ?? 5))),
+      isPrimary: rawPrimary === 'gdrive',
     });
-    if (pick.ok) {
-      return { ok: true, providerName: 'gdrive', driveAccount: pick.account, reason: `Google Drive (${pick.account.email})` };
-    }
   }
+  candidates.sort((a, b) => {
+    if (a.priority !== b.priority) return a.priority - b.priority;
+    if (a.isPrimary !== b.isPrimary) return a.isPrimary ? -1 : 1;
+    return 0;
+  });
 
-  for (const name of eligibleS3) {
-    const inst = await getEnabledProviderForUser(userId, name);
+  for (const cand of candidates) {
+    if (cand.kind === 'gdrive') {
+      const pick = await pickDriveAccountForWrite(userId, size, {
+        purpose: purpose === 'important' ? 'important' : purpose === 'agent_retrieve' ? 'agent_retrieve' : 'cache',
+        allowScratchZone: true,
+      });
+      if (pick.ok) {
+        return { ok: true, providerName: 'gdrive', driveAccount: pick.account, reason: `Google Drive (${pick.account.email})` };
+      }
+      continue;
+    }
+    const inst = await getEnabledProviderForUser(userId, cand.name);
     if (!inst) continue;
-    const fits = await canFitS3WithLruEviction(userId, name, size, controls);
+    const fits = await canFitS3WithLruEviction(userId, cand.name, size, controls);
     if (!fits) continue;
-    return { ok: true, providerName: name, provider: inst, reason: `${name} (${controls[name].mode})` };
-  }
-
-  if (!driveFirst && gdriveEligibleAccounts.length > 0) {
-    const pick = await pickDriveAccountForWrite(userId, size, {
-      purpose: purpose === 'important' ? 'important' : purpose === 'agent_retrieve' ? 'agent_retrieve' : 'cache',
-      allowScratchZone: true,
-    });
-    if (pick.ok) {
-      return { ok: true, providerName: 'gdrive', driveAccount: pick.account, reason: `Google Drive (${pick.account.email})` };
-    }
+    return { ok: true, providerName: cand.name, provider: inst, reason: `${cand.name} (${controls[cand.name].mode})` };
   }
 
   return {
@@ -1290,8 +1351,6 @@ async function resolveAgentRetrievePlan({
     return allowStagingFallback ? ['lru_cache', 'staging'].includes(a.mode) : a.mode === 'lru_cache';
   });
 
-  const driveFirst = driveEligibleAccounts.length > 0 && (rawPrimary === 'gdrive' || s3Candidates.length === 0);
-
   const tryDrive = async () => {
     if (driveEligibleAccounts.length === 0) return null;
     if (dryRun) {
@@ -1325,32 +1384,51 @@ async function resolveAgentRetrievePlan({
     };
   };
 
-  const tryS3 = async () => {
-    for (const name of s3Candidates) {
-      const ctrl = controls[name];
-      const stats = summary[name] || { budgetBytes: ctrl.budgetBytes, remainingBytes: ctrl.budgetBytes };
-      if (size > stats.budgetBytes) continue;
-      const isLru = ['lru_cache', 'agent_retrieve'].includes(ctrl.mode) || name === 'filebase';
-      const fits = isLru
-        ? await canFitS3WithLruEviction(userId, name, size, controls)
-        : size <= stats.remainingBytes;
-      if (!fits) continue;
-      const inst = await getEnabledProviderForUser(userId, name);
-      if (!inst || !inst.isConfigured()) continue;
-      return {
-        ok: true,
-        providerName: name,
-        provider: inst,
-        ctrl,
-        role: ctrl.mode,
-        accountLabel: labels[name] || name,
-      };
-    }
-    return null;
+  const trySingleS3 = async (name) => {
+    const ctrl = controls[name];
+    const stats = summary[name] || { budgetBytes: ctrl.budgetBytes, remainingBytes: ctrl.budgetBytes };
+    if (size > stats.budgetBytes) return null;
+    const isLru = ['lru_cache', 'agent_retrieve'].includes(ctrl.mode) || name === 'filebase';
+    const fits = isLru
+      ? await canFitS3WithLruEviction(userId, name, size, controls)
+      : size <= stats.remainingBytes;
+    if (!fits) return null;
+    const inst = await getEnabledProviderForUser(userId, name);
+    if (!inst || !inst.isConfigured()) return null;
+    return {
+      ok: true,
+      providerName: name,
+      provider: inst,
+      ctrl,
+      role: ctrl.mode,
+      accountLabel: labels[name] || name,
+    };
   };
 
-  const first = driveFirst ? (await tryDrive()) || (await tryS3()) : (await tryS3()) || (await tryDrive());
-  if (first) return first;
+  const retrieveCandidates = s3Candidates.map((name) => ({
+    kind: 's3',
+    name,
+    priority: Number(controls[name]?.priority ?? 5),
+    isPrimary: name === rawPrimary,
+  }));
+  if (driveEligibleAccounts.length > 0) {
+    retrieveCandidates.push({
+      kind: 'gdrive',
+      name: 'gdrive',
+      priority: Math.min(...driveEligibleAccounts.map((a) => Number(a.priority ?? 5))),
+      isPrimary: rawPrimary === 'gdrive',
+    });
+  }
+  retrieveCandidates.sort((a, b) => {
+    if (a.priority !== b.priority) return a.priority - b.priority;
+    if (a.isPrimary !== b.isPrimary) return a.isPrimary ? -1 : 1;
+    return 0;
+  });
+
+  for (const cand of retrieveCandidates) {
+    const hit = cand.kind === 'gdrive' ? await tryDrive() : await trySingleS3(cand.name);
+    if (hit) return hit;
+  }
 
   return {
     ok: false,

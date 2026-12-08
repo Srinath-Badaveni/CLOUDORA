@@ -11,9 +11,10 @@ const { canStageAgentRetrieve, pruneUntouchedAgentRetrieveCache, selectAgentRetr
   '../src/services/storage/StorageProviderRouter.js'
 );
 const { recordFlowLog } = await import('../src/services/flowLogger.js');
-const { canPickDriveAccountForWrite, pickDriveAccountForWrite } = await import(
+const { canPickDriveAccountForWrite, initiateDriveResumableUpload, pickDriveAccountForWrite } = await import(
   '../src/services/storage/GoogleDrivePoolProvider.js'
 );
+const { sealSecret } = await import('../src/utils/secretSeal.js');
 
 const { server } = await createAppServer();
 await new Promise((resolve) => server.listen(0, '127.0.0.1', resolve));
@@ -558,6 +559,308 @@ try {
     { headers: { Cookie: cookie } }
   );
   assert.equal(thumbAfterDel.status, 404);
+
+  // 16. Google Drive resumable init MUST omit X-Upload-Content-Length by default to avoid 400 Content-Range mismatches
+  const origFetch = globalThis.fetch;
+  const capturedUploadHeaders = [];
+  try {
+    globalThis.fetch = async (url, init) => {
+      const urlStr = String(url);
+      if (urlStr.startsWith('https://oauth2.googleapis.com/token')) {
+        return new Response(JSON.stringify({ access_token: 'mock_live_tok', expires_in: 3600 }), {
+          status: 200,
+          headers: { 'Content-Type': 'application/json' },
+        });
+      }
+      if (urlStr.startsWith('https://www.googleapis.com/upload/drive/v3/files')) {
+        capturedUploadHeaders.push(init?.headers || {});
+        return new Response('', {
+          status: 200,
+          headers: { location: 'https://www.googleapis.com/upload/drive/v3/files?uploadType=resumable&upload_id=sess_hdr_test' },
+        });
+      }
+      return origFetch(url, init);
+    };
+
+    const hdrAccount = {
+      id: 'acc_hdr_check_1',
+      email: 'hdr_test@gmail.com',
+      enabled: true,
+      mode: 'agent_retrieve',
+      status: 'connected',
+      root_folder_id: 'fld_vault_1',
+      encrypted_refresh_token: sealSecret('fake_refresh_tok'),
+      encrypted_oauth_client_id: sealSecret('fake_client_id'),
+      encrypted_oauth_client_secret: sealSecret('fake_client_secret'),
+    };
+    await initiateDriveResumableUpload({
+      accountDoc: hdrAccount,
+      fileName: 'reenc_photo.clde3',
+      sizeBytes: 98765,
+    });
+    assert.equal(capturedUploadHeaders.length, 1);
+    assert.equal(capturedUploadHeaders[0]['X-Upload-Content-Length'], undefined);
+
+    await initiateDriveResumableUpload({
+      accountDoc: hdrAccount,
+      fileName: 'strict_photo.clde3',
+      sizeBytes: 98765,
+      strictLength: true,
+    });
+    assert.equal(capturedUploadHeaders.length, 2);
+    assert.equal(capturedUploadHeaders[1]['X-Upload-Content-Length'], '98765');
+  } finally {
+    globalThis.fetch = origFetch;
+  }
+
+  // 17. Save to Cloud & Pin Important MUST NOT skip a file that only lives in 'agent_retrieve' role,
+  //     and priority inside a role MUST beat unrelated primaryProvider!
+  await fetch(`${baseUrl}/api/cloud/providers/tigris`, {
+    method: 'PATCH',
+    headers: { 'Content-Type': 'application/json', Cookie: cookie },
+    body: JSON.stringify({ enabled: true, mode: 'agent_retrieve', priority: 1, budgetBytes: 8192 }),
+  });
+  await fetch(`${baseUrl}/api/cloud/providers/dbbyte`, {
+    method: 'PATCH',
+    headers: { 'Content-Type': 'application/json', Cookie: cookie },
+    body: JSON.stringify({ enabled: true, mode: 'important_only', priority: 5, budgetBytes: 8192 }),
+  });
+  await fetch(`${baseUrl}/api/cloud/google-drive/accounts/${d1Id}`, {
+    method: 'PATCH',
+    headers: { 'Content-Type': 'application/json', Cookie: cookie },
+    body: JSON.stringify({ enabled: true, mode: 'lru_cache', priority: 1 }),
+  });
+  await fetch(`${baseUrl}/api/cloud/google-drive/accounts/${d2Id}`, {
+    method: 'PATCH',
+    headers: { 'Content-Type': 'application/json', Cookie: cookie },
+    body: JSON.stringify({ enabled: true, mode: 'important_only', priority: 1 }),
+  });
+
+  // Drive d2 (priority 1 in important_only) MUST beat DBByte (priority 5 in important_only) even though primaryProvider is 'tigris'
+  const impPriPick = await selectCloudTargetForPurpose({ userId, encryptedSize: 512, purpose: 'important' });
+  assert.equal(impPriPick.ok, true);
+  assert.equal(impPriPick.providerName, 'gdrive');
+  assert.equal(impPriPick.driveAccount.id, d2Id);
+
+  // File currently cached ONLY in Tigris ('agent_retrieve') MUST be pushed to 'lru_cache' on save-cloud-lru
+  const retrieveOnlyId = 'retrieve_only_item_1';
+  await cacheCol.insertOne({
+    id: `${deviceId}:internal:${retrieveOnlyId}`,
+    user_id: userId,
+    device_id: deviceId,
+    volume_key: 'internal',
+    entry_id: retrieveOnlyId,
+    parent_id: 'root',
+    relative_path: `.cloudora-vault/${retrieveOnlyId}.clde3`,
+    storage_backend: 'hybrid',
+    cloud_cache_provider: 'tigris',
+    cloud_cache_key: `retrieve/${userId}/${deviceId}/${retrieveOnlyId}.clde`,
+    cloud_cache_size: 512,
+    is_dir: false,
+    size: 512,
+    encryption_version: 'e2ee-v3',
+    key_version: 1,
+    wrapped_fek: 'wf_ret_1',
+    encrypted_meta: 'em_ret_1',
+    pinned_important: false,
+    cached_at: new Date(),
+  });
+  const saveRetrieveToLru = await fetch(`${baseUrl}/api/files/save-cloud-lru`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json', Cookie: cookie },
+    body: JSON.stringify({ deviceId, volumeKey: 'internal', entryId: retrieveOnlyId }),
+  });
+  assert.equal(saveRetrieveToLru.status, 200);
+  const saveRetJson = await saveRetrieveToLru.json();
+  assert.equal(saveRetJson.results[0].status, 'queued_for_agent');
+  assert.equal(saveRetJson.results[0].provider, 'gdrive');
+
+  // 18. Online WS RPC for Pin Important fails loudly if Agent reports error, and marks stored_in_cloud on success
+  const { default: WebSocket } = await import('ws');
+  const devRow = await (await col('devices')).findOne({ id: deviceId });
+  assert.ok(devRow?.auth_token_hash || devRow?.device_token || compRes);
+  // Reset a fresh device pairing so we have the raw deviceToken for WS registration
+  const pairWsRes = await fetch(`${baseUrl}/api/devices/pair`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json', Cookie: cookie },
+    body: JSON.stringify({ deviceName: 'WS Pin Phone' }),
+  });
+  const { code: wsCode } = await pairWsRes.json();
+  const compWsRes = await fetch(`${baseUrl}/api/devices/complete-pairing`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ code: wsCode, deviceName: 'WS Pin Phone' }),
+  });
+  const { deviceId: wsDevId, deviceToken: wsDevTok } = await compWsRes.json();
+  const wsPinFileId = 'ws_pin_drive_file_1';
+  await cacheCol.insertOne({
+    id: `${wsDevId}:internal:${wsPinFileId}`,
+    user_id: userId,
+    device_id: wsDevId,
+    volume_key: 'internal',
+    entry_id: wsPinFileId,
+    parent_id: 'root',
+    relative_path: `.cloudora-vault/${wsPinFileId}.clde3`,
+    storage_backend: 'agent',
+    is_dir: false,
+    size: 512,
+    encryption_version: 'e2ee-v3',
+    key_version: 1,
+    wrapped_fek: 'wf_ws_1',
+    encrypted_meta: 'em_ws_1',
+    pinned_important: false,
+    cached_at: new Date(),
+  });
+
+  const agentWs = new WebSocket(`ws://127.0.0.1:${port}/ws/agent`);
+  await new Promise((resolve, reject) => {
+    agentWs.once('open', resolve);
+    agentWs.once('error', reject);
+  });
+  await new Promise((resolve) => {
+    agentWs.on('message', function onReg(raw) {
+      const m = JSON.parse(raw.toString('utf8'));
+      if (m.type === 'DEVICE_REGISTER_ACK') {
+        agentWs.off('message', onReg);
+        resolve();
+      }
+    });
+    agentWs.send(
+      JSON.stringify({
+        protocolVersion: '1.0',
+        type: 'DEVICE_REGISTER',
+        deviceId: wsDevId,
+        deviceToken: wsDevTok,
+      })
+    );
+  });
+
+  try {
+    let failNextStage = true;
+    agentWs.on('message', async (raw) => {
+      const m = JSON.parse(raw.toString('utf8'));
+      if (m.type === 'STAGE_TO_DRIVE_ON_DEMAND') {
+        if (failNextStage) {
+          agentWs.send(
+            JSON.stringify({
+              protocolVersion: '1.0',
+              type: 'STAGE_TO_DRIVE_RESULT',
+              requestId: m.requestId,
+              status: 'error',
+              error: 'Simulated Google Drive 400 failure',
+            })
+          );
+        } else {
+          await fetch(`${baseUrl}/api/transfers/on-demand-complete`, {
+            method: 'POST',
+            headers: {
+              'Content-Type': 'application/json',
+              'x-device-id': wsDevId,
+              'x-device-token': wsDevTok,
+            },
+            body: JSON.stringify({
+              deviceId: wsDevId,
+              volumeKey: 'internal',
+              fileId: m.fileId,
+              requestId: m.requestId,
+              provider: 'gdrive',
+              driveAccountId: m.driveAccountId,
+              driveFileId: 'gd_pinned_verified_1',
+              size: 560,
+              reencryptedVersion: 'e2ee-v2',
+              chunkSize: 1048576,
+            }),
+          });
+          agentWs.send(
+            JSON.stringify({
+              protocolVersion: '1.0',
+              type: 'STAGE_TO_DRIVE_RESULT',
+              requestId: m.requestId,
+              status: 'ok',
+            })
+          );
+        }
+      }
+    });
+
+    const failedPinRes = await fetch(`${baseUrl}/api/files/${wsPinFileId}/pin`, {
+      method: 'PATCH',
+      headers: { 'Content-Type': 'application/json', Cookie: cookie },
+      body: JSON.stringify({ deviceId: wsDevId, volumeKey: 'internal', pinnedImportant: true }),
+    });
+    assert.equal(failedPinRes.status, 502);
+
+    failNextStage = false;
+    const okPinRes = await fetch(`${baseUrl}/api/files/${wsPinFileId}/pin`, {
+      method: 'PATCH',
+      headers: { 'Content-Type': 'application/json', Cookie: cookie },
+      body: JSON.stringify({ deviceId: wsDevId, volumeKey: 'internal', pinnedImportant: true }),
+    });
+    assert.equal(okPinRes.status, 200);
+    const okPinJson = await okPinRes.json();
+    assert.equal(okPinJson.status, 'stored_in_cloud');
+    assert.equal(okPinJson.provider, 'gdrive');
+    assert.equal(okPinJson.inDrive, true);
+
+    const pinnedDbDoc = await cacheCol.findOne({ id: `${wsDevId}:internal:${wsPinFileId}` });
+    assert.equal(pinnedDbDoc.drive_account_id, d2Id);
+    assert.equal(pinnedDbDoc.drive_file_id, 'gd_pinned_verified_1');
+    assert.equal(pinnedDbDoc.encryption_version, 'e2ee-v2');
+    assert.equal(pinnedDbDoc.chunk_size, 1048576);
+    assert.equal(pinnedDbDoc.pin_pending_stage, false);
+  } finally {
+    agentWs.close();
+  }
+
+  // 19. Staging uploads strictly prefer 'staging' role over 'lru_cache', important never spills to staging,
+  //     and resolve-source honors skipCloudCache + disabled Drive accounts
+  await fetch(`${baseUrl}/api/cloud/providers/tigris`, {
+    method: 'PATCH',
+    headers: { 'Content-Type': 'application/json', Cookie: cookie },
+    body: JSON.stringify({ enabled: true, mode: 'staging', priority: 5, budgetBytes: 8192 }),
+  });
+  await fetch(`${baseUrl}/api/cloud/google-drive/accounts/${d1Id}`, {
+    method: 'PATCH',
+    headers: { 'Content-Type': 'application/json', Cookie: cookie },
+    body: JSON.stringify({ enabled: true, mode: 'lru_cache', priority: 1 }),
+  });
+  const stgPick = await selectStagingProvider({ userId, encryptedSize: 512, destOnline: true, purpose: 'staging' });
+  assert.equal(stgPick.ok, true);
+  assert.equal(stgPick.providerName, 'tigris');
+
+  // Dedicated important full must reject cleanly without spilling into staging/lru/b2
+  await fetch(`${baseUrl}/api/cloud/google-drive/accounts/${d2Id}`, {
+    method: 'PATCH',
+    headers: { 'Content-Type': 'application/json', Cookie: cookie },
+    body: JSON.stringify({ enabled: false }),
+  });
+  await fetch(`${baseUrl}/api/cloud/providers/dbbyte`, {
+    method: 'PATCH',
+    headers: { 'Content-Type': 'application/json', Cookie: cookie },
+    body: JSON.stringify({ enabled: true, mode: 'important_only', budgetBytes: 100 }),
+  });
+  const impNoSpill = await selectStagingProvider({ userId, encryptedSize: 512, destOnline: false, purpose: 'important', allowEmergencyFallback: true });
+  assert.equal(impNoSpill.ok, false);
+
+  // resolve-source with skipCloudCache: true skips cached cloud entry, and disabled Drive account is skipped
+  await fetch(`${baseUrl}/api/cloud/google-drive/accounts/${d2Id}`, {
+    method: 'PATCH',
+    headers: { 'Content-Type': 'application/json', Cookie: cookie },
+    body: JSON.stringify({ enabled: true, mode: 'important_only' }),
+  });
+  const resNormal = await fetch(`${baseUrl}/api/transfers/resolve-source`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json', Cookie: cookie },
+    body: JSON.stringify({ deviceId: wsDevId, volumeKey: 'internal', fileId: wsPinFileId }),
+  });
+  assert.equal((await resNormal.json()).mode, 'gdrive_direct');
+
+  const resSkip = await fetch(`${baseUrl}/api/transfers/resolve-source`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json', Cookie: cookie },
+    body: JSON.stringify({ deviceId: wsDevId, volumeKey: 'internal', fileId: wsPinFileId, skipCloudCache: true }),
+  });
+  assert.equal((await resSkip.json()).mode, 'offline_unavail');
 
   console.log('ALL Dedicated Important & Agent Retrieve Role Routing & Isolation Tests PASSED!');
 } catch (err) {

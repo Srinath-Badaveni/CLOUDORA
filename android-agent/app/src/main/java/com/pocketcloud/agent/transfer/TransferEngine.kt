@@ -902,29 +902,64 @@ class TransferEngine(
             override fun contentType() = null
             override fun contentLength() = totalToSend
             override fun writeTo(sink: okio.BufferedSink) {
-                val fis = if (directDoc != null) {
-                    val pfd = context.contentResolver.openFileDescriptor(directDoc.uri, "r")
-                        ?: throw IllegalStateException("Cannot open file descriptor")
-                    FileInputStream(pfd.fileDescriptor)
-                } else {
-                    FileInputStream(tempReenc!!)
-                }
-                fis.use { stream ->
-                    val ch = stream.channel
-                    ch.position(safeStart)
-                    val buf = ByteArray(128 * 1024)
-                    val bb = ByteBuffer.wrap(buf)
-                    var remaining = totalToSend
-                    while (remaining > 0L) {
-                        bb.clear()
-                        val want = minOf(buf.size.toLong(), remaining).toInt()
-                        bb.limit(want)
-                        val n = ch.read(bb)
-                        if (n <= 0) break
-                        sink.write(buf, 0, n)
-                        remaining -= n
+                val pfd = if (directDoc != null) context.contentResolver.openFileDescriptor(directDoc.uri, "r") else null
+                if (pfd != null) {
+                    pfd.use { fd ->
+                        FileInputStream(fd.fileDescriptor).use { stream ->
+                            var positioned = false
+                            try {
+                                stream.channel.position(safeStart)
+                                positioned = true
+                            } catch (_: Throwable) {
+                                // Non-seekable SAF descriptor: fall back below
+                            }
+                            if (!positioned) {
+                                var skipRem = safeStart
+                                val skipBuf = ByteArray(64 * 1024)
+                                while (skipRem > 0L) {
+                                    val sn = stream.read(skipBuf, 0, minOf(skipBuf.size.toLong(), skipRem).toInt())
+                                    if (sn < 0) break
+                                    skipRem -= sn
+                                }
+                            }
+                            val buf = ByteArray(128 * 1024)
+                            var remaining = totalToSend
+                            while (remaining > 0L) {
+                                val want = minOf(buf.size.toLong(), remaining).toInt()
+                                val n = stream.read(buf, 0, want)
+                                if (n <= 0) break
+                                sink.write(buf, 0, n)
+                                remaining -= n
+                            }
+                            sink.flush()
+                        }
                     }
-                    sink.flush()
+                } else {
+                    val fallbackStream = if (directDoc != null) {
+                        context.contentResolver.openInputStream(directDoc.uri)
+                            ?: throw IllegalStateException("Cannot open input stream for $relPath")
+                    } else {
+                        FileInputStream(tempReenc!!)
+                    }
+                    fallbackStream.use { stream ->
+                        var skipRem = safeStart
+                        val skipBuf = ByteArray(64 * 1024)
+                        while (skipRem > 0L) {
+                            val sn = stream.read(skipBuf, 0, minOf(skipBuf.size.toLong(), skipRem).toInt())
+                            if (sn < 0) break
+                            skipRem -= sn
+                        }
+                        val buf = ByteArray(128 * 1024)
+                        var remaining = totalToSend
+                        while (remaining > 0L) {
+                            val want = minOf(buf.size.toLong(), remaining).toInt()
+                            val n = stream.read(buf, 0, want)
+                            if (n <= 0) break
+                            sink.write(buf, 0, n)
+                            remaining -= n
+                        }
+                        sink.flush()
+                    }
                 }
             }
         }
@@ -1060,9 +1095,14 @@ class TransferEngine(
             null
         } ?: if (fileId.isNotBlank()) adapter.openVaultFileInputStream(fileId) else null
         if (direct != null) {
+            val docSize = direct.first.length().takeIf { it > 0L }
+                ?: runCatching {
+                    context.contentResolver.openAssetFileDescriptor(direct.first.uri, "r")?.use { it.length }
+                }.getOrNull()?.takeIf { it > 0L }
+                ?: 0L
             return OutboundCipherSource(
                 displayName = direct.first.name ?: relPath.substringAfterLast('/'),
-                totalSize = direct.first.length(),
+                totalSize = docSize,
                 inputStream = direct.second,
             )
         }
@@ -1416,12 +1456,36 @@ class TransferEngine(
         provider: String = "gdrive",
         uploadUrl: String = "",
         objectKey: String = "",
+        wrappedFekHint: String = "",
+        keyVersionHint: Int = 1,
+        encryptionVersionHint: String = "",
+        vaultIdHint: String = "",
+        vaultKeyVersionHint: Int = keyVersionHint,
+        keyWrapNonceHint: String = "",
+        userIdHint: String = "",
     ) {
         val adapter = adapters[volumeKey] ?: throw IllegalArgumentException("Unknown volume: $volumeKey")
-        val cipherSource = resolveOutboundEncryptedSource(adapter, volumeKey, relPath, fileId)
+        val cipherSource = resolveOutboundEncryptedSource(
+            adapter = adapter,
+            volumeKey = volumeKey,
+            relPath = relPath,
+            fileId = fileId,
+            wrappedFekHint = wrappedFekHint,
+            keyVersionHint = keyVersionHint,
+            encryptionVersionHint = encryptionVersionHint,
+            vaultIdHint = vaultIdHint,
+            vaultKeyVersionHint = vaultKeyVersionHint,
+            keyWrapNonceHint = keyWrapNonceHint,
+            userIdHint = userIdHint,
+        )
         try {
             val baseUrl = creds.serverUrl.trim().trimEnd('/')
-            val uploadedBytes = if (windowLength > 0L) windowLength else cipherSource.totalSize
+            val uploadedBytes = if (windowLength > 0L) {
+                minOf(windowLength, (cipherSource.totalSize - offset).coerceAtLeast(0L))
+            } else {
+                cipherSource.totalSize
+            }
+            val reencVer = if (cipherSource.cleanupTempFile != null) cipherSource.encryptionVersion else ""
             if (uploadKind == "s3" || (uploadUrl.isNotBlank() && sessionUri.isBlank())) {
                 val targetTotal = cipherSource.totalSize
                 val putBody = object : okhttp3.RequestBody() {
@@ -1456,9 +1520,13 @@ class TransferEngine(
                     put("requestId", requestId)
                     put("provider", provider)
                     put("objectKey", objectKey)
-                    put("size", uploadedBytes)
+                    put("size", cipherSource.totalSize)
                     put("isSegmentedWindow", isSegmentedWindow)
                     put("offset", offset)
+                    if (reencVer.isNotBlank()) {
+                        put("reencryptedVersion", reencVer)
+                        put("chunkSize", LocalVaultCrypto.V2_PLAIN_CHUNK_SIZE)
+                    }
                 }.toString().toRequestBody("application/json".toMediaType())
                 val req = Request.Builder()
                     .url("$baseUrl/api/transfers/on-demand-complete")
@@ -1499,6 +1567,10 @@ class TransferEngine(
                 put("size", uploadedBytes)
                 put("isSegmentedWindow", isSegmentedWindow)
                 put("offset", offset)
+                if (reencVer.isNotBlank()) {
+                    put("reencryptedVersion", reencVer)
+                    put("chunkSize", LocalVaultCrypto.V2_PLAIN_CHUNK_SIZE)
+                }
             }.toString().toRequestBody("application/json".toMediaType())
             val req = Request.Builder()
                 .url("$baseUrl/api/transfers/on-demand-complete")

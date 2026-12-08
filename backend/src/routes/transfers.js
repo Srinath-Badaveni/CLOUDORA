@@ -306,7 +306,7 @@ export async function streamFromAnyCloudCache({ res, userId, deviceId, volumeKey
     try {
       const drivesCol = await col('google_drive_accounts');
       const acc = await drivesCol.findOne({ id: doc.drive_account_id, user_id: userId });
-      if (acc && acc.enabled !== false) {
+      if (acc && acc.enabled !== false && acc.mode !== 'disabled' && acc.status !== 'reauth_required') {
         const ticket = await mintDriveDownloadTicket(acc, doc.drive_file_id);
         const gdResp = await fetch(ticket.downloadUrl, {
           headers: { Authorization: `Bearer ${ticket.accessToken}` },
@@ -1851,7 +1851,7 @@ async function handleStreamPlan(req, res) {
       const s3StageCandidates = ['tigris', 'dbbyte', 'filebase', 'b2_emergency']
         .filter((n) => {
           const c = controls[n];
-          return c && c.enabled && c.configured && !c.disconnected && ['video_cache', 'staging', 'lru_cache'].includes(c.mode);
+          return c && c.enabled && c.configured && !c.disconnected && ['video_cache', 'agent_retrieve', 'staging', 'lru_cache'].includes(c.mode);
         })
         .sort((a, b) => {
           if (a === vcProv) return -1;
@@ -2019,7 +2019,7 @@ router.post('/video-cache/stage-done', requireAuth, handleStageDone);
  */
 router.post('/resolve-source', requireAuth, async (req, res) => {
   try {
-    const { deviceId, volumeKey = 'internal', fileId, queueIfOffline = false } = req.body || {};
+    const { deviceId, volumeKey = 'internal', fileId, queueIfOffline = false, skipCloudCache = false } = req.body || {};
     if (!deviceId || !fileId) {
       return res.status(400).json({ error: 'deviceId and fileId are required' });
     }
@@ -2044,7 +2044,7 @@ router.post('/resolve-source', requireAuth, async (req, res) => {
       vaultKeyVersion: Number(cached.vault_key_version || cached.key_version || 1),
       keyWrapNonce: cached.key_wrap_nonce || '',
       vaultId: cached.vault_id || '',
-      frameSize: Number(cached.frame_size || 0),
+      frameSize: Number(cached.frame_size || cached.chunk_size || 0),
       integrityHash: cached.integrity_hash || '',
       streamHeader: cached.stream_header || '',
       encryptedMeta: cached.encrypted_meta || '',
@@ -2054,10 +2054,10 @@ router.post('/resolve-source', requireAuth, async (req, res) => {
     };
 
     // Tier 1: Directly in Google Drive Pool (Important or LRU-cached)
-    if (cached.drive_account_id && cached.drive_file_id) {
+    if (!skipCloudCache && cached.drive_account_id && cached.drive_file_id) {
       const drivesCol = await col('google_drive_accounts');
       const acc = await drivesCol.findOne({ id: cached.drive_account_id, user_id: req.session.userId });
-      if (acc && acc.enabled !== false) {
+      if (acc && acc.enabled !== false && acc.mode !== 'disabled' && acc.status !== 'reauth_required') {
         const ticket = await mintDriveDownloadTicket(acc, cached.drive_file_id);
         await cacheCol.updateOne(
           { id: cached.id },
@@ -2091,9 +2091,11 @@ router.post('/resolve-source', requireAuth, async (req, res) => {
     // Tier 1B: Cached in any user-permitted S3 cloud (Tigris / DBByte / Filebase / B2)
     const cacheS3ProvName = cached.cloud_cache_provider || (cached.filebase_object_key ? 'filebase' : '');
     const cacheS3Key = cached.cloud_cache_key || cached.filebase_object_key || '';
-    if (cacheS3ProvName && cacheS3Key) {
+    if (!skipCloudCache && cacheS3ProvName && cacheS3Key) {
       const s3Prov = await getEnabledProviderForUser(req.session.userId, cacheS3ProvName);
       if (s3Prov) {
+        const s3Ctrls = await getUserProviderControlMap(req.session.userId).catch(() => ({}));
+        const s3Role = s3Ctrls[cacheS3ProvName]?.mode || 'cloud_cache';
         const downloadUrl = await s3Prov.presignDownload({ objectKey: cacheS3Key, expiresSec: 900 });
         await cacheCol
           .updateOne(
@@ -2112,7 +2114,7 @@ router.post('/resolve-source', requireAuth, async (req, res) => {
           stage: 'cache_hit',
           provider: cacheS3ProvName,
           accountLabel: cacheS3ProvName,
-          role: 'cloud_cache',
+          role: s3Role,
           deviceId: String(deviceId),
           fileId: cached.entry_id,
           sizeBytes: Number(cached.cloud_cache_size || cached.size || 0),
@@ -2347,6 +2349,13 @@ router.post('/on-demand-stage', requireAuth, async (req, res) => {
         offset: Number(offset || 0),
         length: effectiveLength,
         isSegmentedWindow,
+        encryptionVersion: cached.encryption_version || '',
+        wrappedFek: cached.wrapped_fek || '',
+        keyVersion: cached.key_version || 1,
+        vaultId: cached.vault_id || '',
+        vaultKeyVersion: cached.vault_key_version || cached.key_version || 1,
+        keyWrapNonce: cached.key_wrap_nonce || '',
+        userId: String(req.session.userId),
       });
       if (!sent) {
         setOnDemandStageOutcome(reqId, { status: 'error', error: 'Agent disconnected before staging began' });
@@ -2401,6 +2410,13 @@ router.post('/on-demand-stage', requireAuth, async (req, res) => {
       offset: Number(offset || 0),
       length: effectiveLength,
       isSegmentedWindow,
+      encryptionVersion: cached.encryption_version || '',
+      wrappedFek: cached.wrapped_fek || '',
+      keyVersion: cached.key_version || 1,
+      vaultId: cached.vault_id || '',
+      vaultKeyVersion: cached.vault_key_version || cached.key_version || 1,
+      keyWrapNonce: cached.key_wrap_nonce || '',
+      userId: String(req.session.userId),
     });
     if (!sent) return res.status(503).json({ error: 'Failed to contact Agent socket' });
 
@@ -2444,6 +2460,8 @@ router.post('/on-demand-complete', requireAuthOrAgentDevice, async (req, res) =>
       size = 0,
       isSegmentedWindow = false,
       offset = 0,
+      reencryptedVersion = '',
+      chunkSize = 0,
     } = req.body || {};
 
     if (!deviceId || !fileId) {
@@ -2477,6 +2495,7 @@ router.post('/on-demand-complete', requireAuthOrAgentDevice, async (req, res) =>
               pin_pending_stage: false,
               fetch_when_online: false,
               storage_backend: ctrl?.mode === 'staging' ? 'staged' : 'hybrid',
+              ...(reencryptedVersion ? { encryption_version: String(reencryptedVersion), stream_header: '', ...(Number(chunkSize) > 0 ? { chunk_size: Number(chunkSize), frame_size: Number(chunkSize) } : {}) } : {}),
             },
           }
         );
@@ -2494,10 +2513,10 @@ router.post('/on-demand-complete', requireAuthOrAgentDevice, async (req, res) =>
       recordFlowLog({
         userId: req.authUserId,
         direction: 'agent_to_cloud',
-        stage: 'on_demand_retrieve',
+        stage: prevOutcome?.stage || 'on_demand_retrieve',
         provider: String(provider),
         accountLabel: prevOutcome?.accountLabel || String(provider),
-        role: ctrl?.mode || 'agent_retrieve',
+        role: ctrl?.mode || prevOutcome?.role || 'agent_retrieve',
         deviceId: String(deviceId),
         fileId: String(fileId),
         sizeBytes: Number(size || 0),
@@ -2545,6 +2564,7 @@ router.post('/on-demand-complete', requireAuthOrAgentDevice, async (req, res) =>
             pin_pending_stage: false,
             fetch_when_online: false,
             storage_backend: acc.mode === 'staging' ? 'staged' : 'hybrid',
+            ...(reencryptedVersion ? { encryption_version: String(reencryptedVersion), stream_header: '', ...(Number(chunkSize) > 0 ? { chunk_size: Number(chunkSize), frame_size: Number(chunkSize) } : {}) } : {}),
           },
         }
       );
@@ -2563,10 +2583,10 @@ router.post('/on-demand-complete', requireAuthOrAgentDevice, async (req, res) =>
     recordFlowLog({
       userId: req.authUserId,
       direction: 'agent_to_cloud',
-      stage: 'on_demand_retrieve',
+      stage: prevOutcome?.stage || 'on_demand_retrieve',
       provider: 'gdrive',
       accountLabel: accLabel,
-      role: acc.mode || 'agent_retrieve',
+      role: acc.mode || prevOutcome?.role || 'agent_retrieve',
       deviceId: String(deviceId),
       fileId: String(fileId),
       sizeBytes: Number(size || 0),

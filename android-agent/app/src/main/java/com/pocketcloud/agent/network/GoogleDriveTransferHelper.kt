@@ -63,7 +63,7 @@ object GoogleDriveTransferHelper {
             }
         }
 
-        val targetTotal = if (windowLength > 0L) {
+        var targetTotal = if (windowLength > 0L) {
             minOf(windowLength, (totalBytes - offset).coerceAtLeast(0L))
         } else {
             (totalBytes - offset).coerceAtLeast(0L)
@@ -93,19 +93,55 @@ object GoogleDriveTransferHelper {
                 if (n < 0) break
                 readTotal += n
             }
-            if (readTotal <= 0) break
+            if (readTotal <= 0) {
+                if (sent == 0L) {
+                    throw IllegalStateException("Source encrypted stream is empty at offset $offset (expected $targetTotal bytes)")
+                }
+                break
+            }
 
-            val endByte = sent + readTotal - 1
-            val chunkBytes = buf.copyOf(readTotal)
+            // If EOF arrived within the very first chunk (< maxRead), lock total to actual bytes read so Content-Range stays exact
+            if (sent == 0L && readTotal < maxRead) {
+                targetTotal = readTotal.toLong()
+            }
+
+            val chunkStart = sent
+            val chunkEnd = chunkStart + readTotal - 1
             var uploadedFileId: String? = null
             var lastChunkErr: Throwable? = null
+            var chunkCompleted = false
             for (attempt in 1..3) {
+                if (attempt > 1) {
+                    val status = queryCommittedRange(httpClient, sessionUri, targetTotal)
+                    if (status?.second?.isNotBlank() == true) {
+                        return status.second!!
+                    }
+                    val committed = status?.first
+                    if (committed != null) {
+                        if (committed >= chunkStart + readTotal) {
+                            sent = committed
+                            chunkCompleted = true
+                            break
+                        } else if (committed > sent) {
+                            sent = committed
+                        }
+                    }
+                }
+
+                val sliceOffset = (sent - chunkStart).toInt().coerceIn(0, readTotal)
+                val bodyBytes = if (sliceOffset == 0 && readTotal == buf.size) {
+                    buf.copyOf(readTotal)
+                } else {
+                    buf.copyOfRange(sliceOffset, readTotal)
+                }
+                val rangeStr = "bytes $sent-$chunkEnd/$targetTotal"
+
                 try {
                     val req = Request.Builder()
                         .url(sessionUri)
                         .header("Content-Type", "application/octet-stream")
-                        .header("Content-Range", "bytes $sent-$endByte/$targetTotal")
-                        .put(chunkBytes.toRequestBody("application/octet-stream".toMediaType()))
+                        .header("Content-Range", rangeStr)
+                        .put(bodyBytes.toRequestBody("application/octet-stream".toMediaType()))
                         .build()
 
                     var retryableStatus = false
@@ -114,23 +150,30 @@ object GoogleDriveTransferHelper {
                         val raw = resp.body?.string() ?: "{}"
                         when {
                             code == 308 -> {
-                                sent += readTotal
+                                val rangeHdr = resp.header("Range")
+                                val committedEnd = rangeHdr?.substringAfter('-', "")?.toLongOrNull()
+                                sent = if (committedEnd != null && committedEnd + 1L > sent) {
+                                    committedEnd + 1L
+                                } else {
+                                    chunkEnd + 1L
+                                }
                                 lastChunkErr = null
+                                chunkCompleted = sent >= chunkEnd + 1L
                             }
                             resp.isSuccessful -> {
                                 uploadedFileId = JSONObject(raw).optString("id", "")
                             }
                             code == 429 || code in 500..599 -> {
                                 retryableStatus = true
-                                lastChunkErr = IllegalStateException("Google Drive chunk upload failed ($code): ${raw.take(180)}")
+                                lastChunkErr = IllegalStateException("Google Drive chunk upload failed ($code) [$rangeStr]: ${raw.take(240)}")
                             }
                             else -> {
-                                throw IllegalStateException("Google Drive chunk upload failed ($code): ${raw.take(180)}")
+                                throw IllegalStateException("Google Drive chunk upload failed ($code) [$rangeStr]: ${raw.take(240)}")
                             }
                         }
                     }
                     if (uploadedFileId != null) return uploadedFileId!!
-                    if (!retryableStatus) break
+                    if (chunkCompleted || !retryableStatus) break
                 } catch (e: java.io.IOException) {
                     lastChunkErr = e
                 }
@@ -141,6 +184,32 @@ object GoogleDriveTransferHelper {
             if (lastChunkErr != null) throw lastChunkErr!!
         }
         throw IllegalStateException("Google Drive upload finished without file ID")
+    }
+
+    private fun queryCommittedRange(
+        httpClient: OkHttpClient,
+        sessionUri: String,
+        targetTotal: Long,
+    ): Pair<Long, String?>? {
+        return runCatching {
+            val req = Request.Builder()
+                .url(sessionUri)
+                .header("Content-Length", "0")
+                .header("Content-Range", "bytes */$targetTotal")
+                .put(ByteArray(0).toRequestBody("application/octet-stream".toMediaType()))
+                .build()
+            httpClient.newCall(req).execute().use { resp ->
+                val raw = resp.body?.string() ?: "{}"
+                when {
+                    resp.isSuccessful -> Pair(-1L, JSONObject(raw).optString("id", ""))
+                    resp.code == 308 -> {
+                        val endByte = resp.header("Range")?.substringAfter('-', "")?.toLongOrNull()
+                        Pair(if (endByte != null) endByte + 1L else 0L, null)
+                    }
+                    else -> null
+                }
+            }
+        }.getOrNull()
     }
 
     /**

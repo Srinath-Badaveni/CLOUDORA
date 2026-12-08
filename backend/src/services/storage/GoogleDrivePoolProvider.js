@@ -346,6 +346,7 @@ export async function initiateDriveResumableUpload({
   origin = '',
   preGeneratedId = '',
   folderType = 'vault',
+  strictLength = false,
 }) {
   const folderId =
     folderType === 'thumbnails'
@@ -375,7 +376,7 @@ export async function initiateDriveResumableUpload({
     Authorization: `Bearer ${accessToken}`,
     'Content-Type': 'application/json; charset=UTF-8',
     'X-Upload-Content-Type': mimeType,
-    ...(Number(sizeBytes) > 0 ? { 'X-Upload-Content-Length': String(Number(sizeBytes)) } : {}),
+    ...(strictLength && Number(sizeBytes) > 0 ? { 'X-Upload-Content-Length': String(Number(sizeBytes)) } : {}),
     ...(origin ? { Origin: origin } : {}),
   };
 

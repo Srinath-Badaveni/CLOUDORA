@@ -131,24 +131,13 @@ class E2eeVideoStreamProxy(
                 val encPath = URLEncoder.encode(path, "UTF-8")
                 val encEntryId = URLEncoder.encode(entryId, "UTF-8")
 
-                // Tier 1: Play directly from Cloud (or stage Agent -> agent_retrieve Google Drive -> Client)
+                // Tier 1: Play directly from Cloud (or stage Agent -> agent_retrieve Cloud -> Client)
                 val isE2eeEntry = encryptionVersion in setOf("e2ee-v1", E2eeCrypto.E2EE_VERSION_V2, E2eeCrypto.E2EE_VERSION_V3) && entryId.isNotBlank()
                 if (isE2eeEntry) {
-                    val ticket = runCatching {
-                        CloudApiClient.resolveOrStageDirectDownload(
-                            base = base,
-                            cookie = cookie,
-                            deviceId = deviceId,
-                            volumeKey = volumeKey.ifBlank { "internal" },
-                            entryId = entryId,
-                            shouldCancel = { stopped.get() },
-                            maxWaitAttempts = 60,
-                        )
-                    }.getOrNull()
-                    if (ticket != null) {
-                        val cloudPlan = ticket.plan
-                        val cUrl = ticket.downloadUrl
-                        val cToken = ticket.accessToken
+                    val streamFromCloudTicket = { t: CloudApiClient.DirectCloudTicket ->
+                        val cloudPlan = t.plan
+                        val cUrl = t.downloadUrl
+                        val cToken = t.accessToken
                         val cEncVer = cloudPlan.optString("encryptionVersion", encryptionVersion)
                         val cWrappedFek = cloudPlan.optString("wrappedFek", "")
                         val cKeyVer = cloudPlan.optInt("keyVersion", 1)
@@ -156,7 +145,9 @@ class E2eeVideoStreamProxy(
                         val cVaultId = cloudPlan.optString("vaultId", "")
                         val cWrapNonce = cloudPlan.optString("keyWrapNonce", "")
                         val cStreamHdr = cloudPlan.optString("streamHeader", "")
-                        val cFrameSize = cloudPlan.optInt("frameSize", if (cEncVer == E2eeCrypto.E2EE_VERSION_V2) E2eeCrypto.V2_PLAIN_CHUNK_SIZE else E2eeCrypto.PLAIN_CHUNK_SIZE)
+                        val rawFrame = cloudPlan.optInt("frameSize", 0)
+                        val useV2 = cEncVer == E2eeCrypto.E2EE_VERSION_V2 || cStreamHdr.isBlank()
+                        val cFrameSize = rawFrame.takeIf { it > 0 } ?: if (useV2) E2eeCrypto.V2_PLAIN_CHUNK_SIZE else E2eeCrypto.PLAIN_CHUNK_SIZE
                         val fek = E2eeCrypto.resolveEntryFek(cWrappedFek, entryId, cKeyVer, cEncVer, cVaultId, cWrapNonce, cVkVer)
                         try {
                             val dReq = Request.Builder()
@@ -169,7 +160,7 @@ class E2eeVideoStreamProxy(
                                 if (!resp.isSuccessful) throw IllegalStateException("Cloud video download failed (${resp.code})")
                                 val body = resp.body ?: throw IllegalStateException("Empty cloud video response")
                                 FileOutputStream(file).use { fos ->
-                                    if (cEncVer == E2eeCrypto.E2EE_VERSION_V2) {
+                                    if (useV2) {
                                         val buf = ByteArray(cFrameSize + E2eeCrypto.V2_OVERHEAD_BYTES)
                                         var chunkIdx = 0
                                         body.byteStream().use { input ->
@@ -213,14 +204,55 @@ class E2eeVideoStreamProxy(
                                     }
                                 }
                             }
-                            if (!stopped.get() && upstreamError.get() == null && writtenBytes.get() > 0L) {
-                                totalPlainSize.set(writtenBytes.get())
-                                onCompletedCallback?.invoke(file)
-                            }
-                            return@thread
                         } finally {
                             fek.fill(0)
                         }
+                    }
+
+                    val initialTicket = runCatching {
+                        CloudApiClient.resolveOrStageDirectDownload(
+                            base = base,
+                            cookie = cookie,
+                            deviceId = deviceId,
+                            volumeKey = volumeKey.ifBlank { "internal" },
+                            entryId = entryId,
+                            shouldCancel = { stopped.get() },
+                            maxWaitAttempts = 60,
+                        )
+                    }.getOrNull()
+
+                    val cloudOk = if (initialTicket != null) {
+                        val firstAttempt = runCatching { streamFromCloudTicket(initialTicket) }
+                        if (firstAttempt.isSuccess) {
+                            true
+                        } else if (!stopped.get() && writtenBytes.get() == 0L) {
+                            runCatching { file.delete() }
+                            val retryTicket = runCatching {
+                                CloudApiClient.resolveOrStageDirectDownload(
+                                    base = base,
+                                    cookie = cookie,
+                                    deviceId = deviceId,
+                                    volumeKey = volumeKey.ifBlank { "internal" },
+                                    entryId = entryId,
+                                    shouldCancel = { stopped.get() },
+                                    maxWaitAttempts = 60,
+                                    skipCloudCache = true,
+                                )
+                            }.getOrNull()
+                            retryTicket != null && runCatching { streamFromCloudTicket(retryTicket) }.isSuccess
+                        } else {
+                            false
+                        }
+                    } else false
+
+                    if (cloudOk) {
+                        if (!stopped.get() && upstreamError.get() == null && writtenBytes.get() > 0L) {
+                            totalPlainSize.set(writtenBytes.get())
+                            onCompletedCallback?.invoke(file)
+                        }
+                        return@thread
+                    } else if (writtenBytes.get() == 0L) {
+                        runCatching { file.delete() }
                     }
                 }
 

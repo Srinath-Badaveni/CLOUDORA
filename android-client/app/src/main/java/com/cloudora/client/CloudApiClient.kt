@@ -1067,7 +1067,18 @@ object CloudApiClient {
         }
         return runCatching {
             val req = Request.Builder().url(url).header("Cookie", cookie).get().build()
-            streamHttp.newCall(req).execute().use { resp ->
+            var lastResp: okhttp3.Response? = null
+            for (attempt in 0..1) {
+                val resp = streamHttp.newCall(req).execute()
+                if (resp.code == 503 && attempt == 0) {
+                    resp.close()
+                    Thread.sleep(1500L)
+                    continue
+                }
+                lastResp = resp
+                break
+            }
+            (lastResp ?: throw IllegalStateException("Preview failed (503)")).use { resp ->
                 if (!resp.isSuccessful) throw IllegalStateException("Preview failed (${resp.code})")
                 val rawBytes = resp.body?.bytes() ?: ByteArray(0)
                 val e2eeHdr = resp.header("X-Cloudora-E2EE").orEmpty()

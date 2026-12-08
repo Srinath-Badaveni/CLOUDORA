@@ -415,7 +415,11 @@ export async function decryptEntryForViewer(
 
     if (!netCipher) {
       const qs = new URLSearchParams({ deviceId, volumeKey, fileId: entry.entryId! });
-      const resp = await fetch(`/api/transfers/download?${qs.toString()}`, { credentials: 'include' });
+      let resp = await fetch(`/api/transfers/download?${qs.toString()}`, { credentials: 'include' });
+      if (resp.status === 503) {
+        await new Promise((r) => setTimeout(r, 1500));
+        resp = await fetch(`/api/transfers/download?${qs.toString()}`, { credentials: 'include' });
+      }
       if (!resp.ok) {
         const errJson = await resp.json().catch(() => ({}));
         throw new Error(errJson.error || `Download failed (${resp.status})`);

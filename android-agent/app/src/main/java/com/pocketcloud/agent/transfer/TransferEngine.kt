@@ -472,7 +472,7 @@ class TransferEngine(
             userIdHint = userIdHint,
         )
         val totalSize = resolved.totalSize
-        val effectiveChunk = chunkSize.coerceIn(64 * 1024, 512 * 1024)
+        val effectiveChunk = chunkSize.coerceIn(64 * 1024, 256 * 1024)
         val buffer = ByteArray(effectiveChunk)
         val fullDigest = MessageDigest.getInstance("SHA-256")
         var offset = 0L
@@ -497,13 +497,13 @@ class TransferEngine(
                         throw IllegalStateException("Download cancelled")
                     }
 
-                    // Backpressure: pause if OkHttp send queue exceeds 16 MB (bounded wait + cancel check)
+                    // Backpressure: keep queue well below OkHttp's 16 MiB MAX_QUEUE_SIZE so large streams never drop at ~15.5 MB
                     var queueWaitMs = 0L
-                    while (ws.queueSize() > 16L * 1024L * 1024L) {
+                    while (ws.queueSize() > 2L * 1024L * 1024L) {
                         if (cancelled.contains(transferId)) {
                             throw IllegalStateException("Download cancelled")
                         }
-                        if (queueWaitMs >= 30_000L) {
+                        if (queueWaitMs >= 60_000L) {
                             throw IllegalStateException("WebSocket send queue stalled")
                         }
                         Thread.sleep(25)
@@ -633,7 +633,7 @@ class TransferEngine(
     ) {
         prunePlainStreamCache()
         val adapter = adapters[volumeKey] ?: throw IllegalArgumentException("Unknown volume: $volumeKey")
-        val effectiveChunk = chunkSize.coerceIn(64 * 1024, 512 * 1024)
+        val effectiveChunk = chunkSize.coerceIn(64 * 1024, 256 * 1024)
 
         var transitKey: ByteArray? = null
         var fek: ByteArray? = null
@@ -742,9 +742,9 @@ class TransferEngine(
                         throw IllegalStateException("Range download cancelled")
                     }
                     var queueWaitMs = 0L
-                    while (ws.queueSize() > 16L * 1024L * 1024L) {
+                    while (ws.queueSize() > 2L * 1024L * 1024L) {
                         if (cancelled.contains(transferId)) throw IllegalStateException("Range download cancelled")
-                        if (queueWaitMs >= 30_000L) throw IllegalStateException("WebSocket queue stalled")
+                        if (queueWaitMs >= 60_000L) throw IllegalStateException("WebSocket queue stalled")
                         Thread.sleep(25)
                         queueWaitMs += 25L
                     }

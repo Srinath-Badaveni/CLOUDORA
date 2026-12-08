@@ -46,7 +46,16 @@ class PocketCloudClient(
     private val httpClient = OkHttpClient.Builder()
         .connectTimeout(15, TimeUnit.SECONDS)
         .readTimeout(0, TimeUnit.MILLISECONDS) // required for persistent WebSocket
+        .writeTimeout(60, TimeUnit.SECONDS)
         .pingInterval(25, TimeUnit.SECONDS)
+        .build()
+
+    // Dedicated HTTP client with generous timeouts for multi-MB cloud uploads / Drive staging chunks
+    private val transferHttpClient = OkHttpClient.Builder()
+        .connectTimeout(30, TimeUnit.SECONDS)
+        .readTimeout(180, TimeUnit.SECONDS)
+        .writeTimeout(180, TimeUnit.SECONDS)
+        .retryOnConnectionFailure(true)
         .build()
 
     @Volatile
@@ -547,7 +556,7 @@ class PocketCloudClient(
                     val reply = runCatching {
                         transferEngine.stageCipherFileToDriveOnDemand(
                             creds = creds,
-                            httpClient = httpClient,
+                            httpClient = transferHttpClient,
                             volumeKey = msg.optString("volumeKey", "internal"),
                             fileId = msg.getString("fileId"),
                             relPath = msg.optString("relativePath", ""),
@@ -862,7 +871,7 @@ class PocketCloudClient(
                     credentialStore = credentialStore,
                     creds = creds,
                     adapters = adapters,
-                    httpClient = httpClient,
+                    httpClient = transferHttpClient,
                     onlyVolumeKey = onlyVolumeKey,
                 )
                 if (summary.skippedLocked) {

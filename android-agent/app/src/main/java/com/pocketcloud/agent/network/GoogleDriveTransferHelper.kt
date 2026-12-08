@@ -96,24 +96,49 @@ object GoogleDriveTransferHelper {
             if (readTotal <= 0) break
 
             val endByte = sent + readTotal - 1
-            val req = Request.Builder()
-                .url(sessionUri)
-                .header("Content-Type", "application/octet-stream")
-                .header("Content-Range", "bytes $sent-$endByte/$targetTotal")
-                .put(buf.copyOf(readTotal).toRequestBody("application/octet-stream".toMediaType()))
-                .build()
+            val chunkBytes = buf.copyOf(readTotal)
+            var uploadedFileId: String? = null
+            var lastChunkErr: Throwable? = null
+            for (attempt in 1..3) {
+                try {
+                    val req = Request.Builder()
+                        .url(sessionUri)
+                        .header("Content-Type", "application/octet-stream")
+                        .header("Content-Range", "bytes $sent-$endByte/$targetTotal")
+                        .put(chunkBytes.toRequestBody("application/octet-stream".toMediaType()))
+                        .build()
 
-            httpClient.newCall(req).execute().use { resp ->
-                val code = resp.code
-                val raw = resp.body?.string() ?: "{}"
-                if (code == 308) {
-                    sent += readTotal
-                } else if (resp.isSuccessful) {
-                    return JSONObject(raw).optString("id", "")
-                } else {
-                    throw IllegalStateException("Google Drive chunk upload failed ($code): ${raw.take(180)}")
+                    var retryableStatus = false
+                    httpClient.newCall(req).execute().use { resp ->
+                        val code = resp.code
+                        val raw = resp.body?.string() ?: "{}"
+                        when {
+                            code == 308 -> {
+                                sent += readTotal
+                                lastChunkErr = null
+                            }
+                            resp.isSuccessful -> {
+                                uploadedFileId = JSONObject(raw).optString("id", "")
+                            }
+                            code == 429 || code in 500..599 -> {
+                                retryableStatus = true
+                                lastChunkErr = IllegalStateException("Google Drive chunk upload failed ($code): ${raw.take(180)}")
+                            }
+                            else -> {
+                                throw IllegalStateException("Google Drive chunk upload failed ($code): ${raw.take(180)}")
+                            }
+                        }
+                    }
+                    if (uploadedFileId != null) return uploadedFileId!!
+                    if (!retryableStatus) break
+                } catch (e: java.io.IOException) {
+                    lastChunkErr = e
+                }
+                if (attempt < 3) {
+                    Thread.sleep(750L * attempt)
                 }
             }
+            if (lastChunkErr != null) throw lastChunkErr!!
         }
         throw IllegalStateException("Google Drive upload finished without file ID")
     }

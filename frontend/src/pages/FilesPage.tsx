@@ -338,7 +338,7 @@ export const FilesPage: React.FC<Props> = ({
       let list = decrypted;
       if (debouncedSearch.trim()) {
         const q = debouncedSearch.trim().toLowerCase();
-        list = list.filter((e) => e.name.toLowerCase().includes(q));
+        list = list.filter((e) => (e.name ?? '').toLowerCase().includes(q));
       }
       if (isCategoryFiltered) {
         list = list.filter((e) => {

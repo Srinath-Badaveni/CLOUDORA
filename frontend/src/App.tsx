@@ -9,6 +9,7 @@ import { Button, IconButton } from './components/Button';
 import { Card, StatusPill } from './components/Card';
 import { CommandPalette } from './components/CommandPalette';
 import { Skeleton } from './components/Skeleton';
+import { decryptMetadata } from './crypto/e2ee';
 import { useVault, VaultProvider } from './crypto/vaultContext';
 import { usePwa } from './hooks/usePwa';
 import { AuthPage } from './pages/AuthPage';
@@ -324,6 +325,46 @@ const AppAuthed: React.FC<AppAuthedProps> = ({
   handleLogout,
   pwa,
 }) => {
+  const { vrk } = useVault();
+  const [resolvedRecentFiles, setResolvedRecentFiles] = useState<(FileEntry & { deviceName?: string })[]>(recentFiles);
+
+  useEffect(() => {
+    let cancelled = false;
+    const resolveRecent = async () => {
+      const next = await Promise.all(
+        recentFiles.map(async (raw) => {
+          if (
+            vrk &&
+            (raw.encryptionVersion === 'e2ee-v1' ||
+              raw.encryptionVersion === 'e2ee-v2' ||
+              raw.encryptionVersion === 'e2ee-v3') &&
+            raw.encryptedMeta &&
+            raw.entryId
+          ) {
+            try {
+              const meta = await decryptMetadata(vrk, raw.encryptedMeta, raw.entryId);
+              return {
+                ...raw,
+                name: meta.name,
+                relativePath: meta.relativePath,
+                mimeCategory: meta.mimeCategory,
+                size: meta.size,
+                modifiedAt: meta.modifiedAt || raw.modifiedAt,
+              };
+            } catch {
+              return raw;
+            }
+          }
+          return raw;
+        })
+      );
+      if (!cancelled) setResolvedRecentFiles(next);
+    };
+    resolveRecent();
+    return () => {
+      cancelled = true;
+    };
+  }, [recentFiles, vrk]);
 
   const navItems: { id: Tab; label: string; icon: React.ReactNode }[] = [
     { id: 'dashboard', label: 'Overview', icon: <LayoutDashboard size={18} strokeWidth={1.75} /> },
@@ -642,12 +683,12 @@ const AppAuthed: React.FC<AppAuthedProps> = ({
             {tab === 'recent' && (
               <Card>
                 <h3 style={{ marginTop: 0 }}>Recent Files</h3>
-                {recentFiles.length === 0 ? (
+                {resolvedRecentFiles.length === 0 ? (
                   <p style={{ color: 'var(--muted)' }}>No cached recent files yet. Browse a folder in My Files first.</p>
                 ) : (
-                  recentFiles.map((f) => (
+                  resolvedRecentFiles.map((f, idx) => (
                     <div
-                      key={`${f.volumeKey}:${f.relativePath}`}
+                      key={`${f.volumeKey}:${f.entryId || f.relativePath || idx}`}
                       style={{
                         display: 'flex',
                         justifyContent: 'space-between',
@@ -655,7 +696,7 @@ const AppAuthed: React.FC<AppAuthedProps> = ({
                         borderBottom: '1px solid var(--border-subtle)',
                       }}
                     >
-                      <span>{f.name}</span>
+                      <span>{f.name || 'Encrypted file'}</span>
                       <span style={{ color: 'var(--muted)', fontSize: 'var(--text-xs)' }}>{f.volumeKey}</span>
                     </div>
                   ))
@@ -711,7 +752,7 @@ const AppAuthed: React.FC<AppAuthedProps> = ({
       <CommandPalette
         open={cmdOpen}
         onClose={() => setCmdOpen(false)}
-        recentFiles={recentFiles}
+        recentFiles={resolvedRecentFiles}
         onNavigateTab={(next) => setTab(next)}
         onTriggerUpload={() => {
           setTab('files');

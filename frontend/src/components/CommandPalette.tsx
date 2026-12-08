@@ -127,13 +127,18 @@ export const CommandPalette: React.FC<CommandPaletteProps> = ({
 
   const q = query.trim().toLowerCase();
   const filteredActions = useMemo(
-    () => (q ? actions.filter((a) => a.label.toLowerCase().includes(q)) : actions),
+    () => (q ? actions.filter((a) => (a.label ?? '').toLowerCase().includes(q)) : actions),
     [actions, q]
   );
   const filteredFiles = useMemo(
     () =>
       recentFiles
-        .filter((f) => !q || f.name.toLowerCase().includes(q) || f.relativePath.toLowerCase().includes(q))
+        .filter(
+          (f) =>
+            !q ||
+            (f.name ?? '').toLowerCase().includes(q) ||
+            (f.relativePath ?? '').toLowerCase().includes(q)
+        )
         .slice(0, 6),
     [recentFiles, q]
   );
@@ -219,9 +224,9 @@ export const CommandPalette: React.FC<CommandPaletteProps> = ({
               <div style={{ fontSize: 11, fontWeight: 600, textTransform: 'uppercase', letterSpacing: '0.06em', color: 'var(--muted)', padding: '4px 10px' }}>
                 Recent Files
               </div>
-              {filteredFiles.map((f) => (
+              {filteredFiles.map((f, idx) => (
                 <button
-                  key={`${f.volumeKey}:${f.relativePath}`}
+                  key={`${f.volumeKey}:${f.entryId || f.relativePath || idx}`}
                   type="button"
                   onClick={() => {
                     onOpenRecentFile(f);
@@ -232,7 +237,7 @@ export const CommandPalette: React.FC<CommandPaletteProps> = ({
                   <span style={{ display: 'inline-flex', alignItems: 'center', gap: 10, minWidth: 0 }}>
                     <EntryTypeIcon entry={f} size={16} />
                     <span style={{ overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}>
-                      {f.name}
+                      {f.name || 'Encrypted file'}
                     </span>
                   </span>
                   <span className="c-kbd">{f.volumeKey === 'microsd' ? 'SD' : 'Internal'}</span>

@@ -629,6 +629,27 @@ object PhotosApi {
         }
     }
 
+    fun emptyTrash(serverUrl: String, cookie: String, entryIds: List<String>? = null): Result<Int> {
+        val base = serverUrl.trim().trimEnd('/')
+        return runCatching {
+            val body = JSONObject().apply {
+                if (!entryIds.isNullOrEmpty()) {
+                    put("entryIds", JSONArray(entryIds))
+                }
+            }
+            val req = Request.Builder()
+                .url("$base/api/photos/trash/empty")
+                .header("Cookie", cookie)
+                .post(body.toString().toRequestBody(jsonMedia))
+                .build()
+            CloudApiClient.http.newCall(req).execute().use { resp ->
+                val j = JSONObject(resp.body?.string() ?: "{}")
+                if (!resp.isSuccessful) throw IllegalStateException(j.optString("error", "Clear trash failed (${resp.code})"))
+                j.optInt("deleted", 0)
+            }
+        }
+    }
+
     fun getCollections(serverUrl: String, cookie: String): Result<CollectionsOverviewDto> {
         val base = serverUrl.trim().trimEnd('/')
         return runCatching {

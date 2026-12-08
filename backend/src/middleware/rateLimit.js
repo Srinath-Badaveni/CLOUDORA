@@ -11,9 +11,19 @@ export const authLimiter = rateLimit({
 export const apiLimiter = rateLimit({
   windowMs: 1 * 60 * 1000,
   max: 120,
+  skip: (req) => Boolean(req.headers['x-device-id'] && req.headers['x-device-token']),
   standardHeaders: true,
   legacyHeaders: false,
   message: { error: 'Rate limit exceeded, please slow down.' },
+});
+
+export const agentSyncLimiter = rateLimit({
+  windowMs: 1 * 60 * 1000,
+  max: 600,
+  keyGenerator: (req) => String(req.headers['x-device-id'] || req.ip || 'agent'),
+  standardHeaders: true,
+  legacyHeaders: false,
+  message: { error: 'Agent sync rate limit exceeded, please slow down.' },
 });
 
 export const pairingLimiter = rateLimit({

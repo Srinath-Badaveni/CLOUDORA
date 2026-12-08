@@ -674,71 +674,99 @@ class TransferEngine(
                 val keyVersion = keyInfo.optInt("keyVersion", 1)
                 fek = LocalVaultCrypto.fromB64Url(fekB64)
 
-                val directCipher = runCatching { adapter.openFileInputStream(relPath) }.getOrNull()
-                    ?: if (fileId.isNotBlank()) adapter.openVaultFileInputStream(fileId) else null
-
-                if (directCipher != null) {
-                    val doc = directCipher.first
-                    val plainDir = File(context.cacheDir, "stream_plain").apply { if (!exists()) mkdirs() }
-                    val safeId = fileId.replace(Regex("[^A-Za-z0-9_-]"), "_").ifBlank { "vid" }
-                    val cachedPlain = File(plainDir, "${safeId}_${doc.length()}.mp4")
-                    val lock = plainCacheLocks.getOrPut(cachedPlain.name) { Any() }
-                    synchronized(lock) {
-                        if (!cachedPlain.exists() || cachedPlain.length() <= 0L) {
-                            val tmp = File(plainDir, "${cachedPlain.name}.${System.nanoTime()}.tmp")
-                            try {
-                                directCipher.second.use { cIn ->
-                                    FileOutputStream(tmp).use { pOut ->
-                                        LocalVaultCrypto.decryptCldeWithFekToStream(
-                                            fek = fek!!,
-                                            streamHeaderB64 = streamHeader,
-                                            fileId = fileId,
-                                            keyVersion = keyVersion,
-                                            cipherIn = cIn,
-                                            plainOut = pOut,
-                                        )
-                                    }
-                                }
-                                if (cachedPlain.exists()) cachedPlain.delete()
-                                if (!tmp.renameTo(cachedPlain)) {
-                                    tmp.copyTo(cachedPlain, overwrite = true)
-                                    tmp.delete()
-                                }
-                            } catch (e: Throwable) {
-                                runCatching { tmp.delete() }
-                                throw e
-                            }
-                        } else {
-                            runCatching { directCipher.second.close() }
-                        }
-                    }
-                    sourceFile = cachedPlain
-                    directDoc = null
-                } else {
-                    val entry = lookupPlainIndexEntry(fileId)
-                        ?: throw IllegalStateException("File not found in vault or plaintext index ($relPath)")
-                    val plainRelPath = entry.getString("plainRelPath")
+                val plainEntryFirst = if (fileId.isNotBlank()) lookupPlainIndexEntry(fileId) else null
+                if (plainEntryFirst != null) {
+                    val plainRelPath = plainEntryFirst.getString("plainRelPath")
                     directDoc = adapter.openFileInputStream(plainRelPath).also { it.second.close() }.first
                     sourceFile = null
-                }
-            } else {
-                val outbound = resolveOutboundEncryptedSource(adapter, volumeKey, relPath, fileId)
-                runCatching { outbound.inputStream.close() }
-                if (outbound.cleanupTempFile != null) {
-                    outboundCleanup = outbound.cleanupTempFile
-                    sourceFile = outbound.cleanupTempFile
-                    directDoc = null
                 } else {
-                    sourceFile = null
-                    directDoc = runCatching { adapter.openFileInputStream(relPath).also { it.second.close() }.first }
-                        .getOrElse {
-                            if (fileId.isNotBlank()) {
-                                adapter.openVaultFileInputStream(fileId)?.also { it.second.close() }?.first
-                                    ?: throw it
+                    val directCipher = runCatching { adapter.openFileInputStream(relPath) }.getOrNull()
+                        ?: if (fileId.isNotBlank()) adapter.openVaultFileInputStream(fileId) else null
+
+                    if (directCipher != null) {
+                        val doc = directCipher.first
+                        val isV2Doc = doc.name?.endsWith(".clde2", ignoreCase = true) == true ||
+                            relPath.endsWith(".clde2", ignoreCase = true)
+                        val plainDir = File(context.cacheDir, "stream_plain").apply { if (!exists()) mkdirs() }
+                        val safeId = fileId.replace(Regex("[^A-Za-z0-9_-]"), "_").ifBlank { "vid" }
+                        val cachedPlain = File(plainDir, "${safeId}_${doc.length()}.mp4")
+                        val lock = plainCacheLocks.getOrPut(cachedPlain.name) { Any() }
+                        synchronized(lock) {
+                            if (!cachedPlain.exists() || cachedPlain.length() <= 0L) {
+                                val tmp = File(plainDir, "${cachedPlain.name}.${System.nanoTime()}.tmp")
+                                try {
+                                    directCipher.second.use { cIn ->
+                                        FileOutputStream(tmp).use { pOut ->
+                                            if (isV2Doc || streamHeader.isBlank()) {
+                                                LocalVaultCrypto.decryptV2WithFekToStream(
+                                                    fek = fek!!,
+                                                    fileId = fileId,
+                                                    keyVersion = keyVersion,
+                                                    cipherIn = cIn,
+                                                    plainOut = pOut,
+                                                )
+                                            } else {
+                                                LocalVaultCrypto.decryptCldeWithFekToStream(
+                                                    fek = fek!!,
+                                                    streamHeaderB64 = streamHeader,
+                                                    fileId = fileId,
+                                                    keyVersion = keyVersion,
+                                                    cipherIn = cIn,
+                                                    plainOut = pOut,
+                                                )
+                                            }
+                                        }
+                                    }
+                                    if (cachedPlain.exists()) cachedPlain.delete()
+                                    if (!tmp.renameTo(cachedPlain)) {
+                                        tmp.copyTo(cachedPlain, overwrite = true)
+                                        tmp.delete()
+                                    }
+                                } catch (e: Throwable) {
+                                    runCatching { tmp.delete() }
+                                    throw e
+                                }
                             } else {
-                                throw it
+                                runCatching { directCipher.second.close() }
                             }
                         }
+                        sourceFile = cachedPlain
+                        directDoc = null
+                    } else {
+                        throw IllegalStateException("File not found in vault or plaintext index ($relPath)")
+                    }
+                }
+            } else {
+                val plainEntry = if (clientEphPub.isNotBlank() && fileId.isNotBlank()) lookupPlainIndexEntry(fileId) else null
+                if (plainEntry != null) {
+                    val plainRelPath = plainEntry.getString("plainRelPath")
+                    directDoc = adapter.openFileInputStream(plainRelPath).also { it.second.close() }.first
+                    sourceFile = null
+                } else {
+                    val outbound = resolveOutboundEncryptedSource(
+                        adapter = adapter,
+                        volumeKey = volumeKey,
+                        relPath = relPath,
+                        fileId = fileId,
+                        materializeTempFile = true,
+                    )
+                    runCatching { outbound.inputStream.close() }
+                    if (outbound.cleanupTempFile != null) {
+                        outboundCleanup = outbound.cleanupTempFile
+                        sourceFile = outbound.cleanupTempFile
+                        directDoc = null
+                    } else {
+                        sourceFile = null
+                        directDoc = runCatching { adapter.openFileInputStream(relPath).also { it.second.close() }.first }
+                            .getOrElse {
+                                if (fileId.isNotBlank()) {
+                                    adapter.openVaultFileInputStream(fileId)?.also { it.second.close() }?.first
+                                        ?: throw it
+                                } else {
+                                    throw it
+                                }
+                            }
+                    }
                 }
             }
 
@@ -887,6 +915,7 @@ class TransferEngine(
             vaultKeyVersionHint = vaultKeyVersionHint,
             keyWrapNonceHint = keyWrapNonceHint,
             userIdHint = userIdHint,
+            materializeTempFile = true,
         )
         resolved.inputStream.close()
         val tempReenc: File? = resolved.cleanupTempFile
@@ -999,6 +1028,7 @@ class TransferEngine(
         val inputStream: java.io.InputStream,
         val cleanupTempFile: File? = null,
         val encryptionVersion: String = "",
+        val wasReencrypted: Boolean = false,
     )
 
     private fun savePlainIndexEntry(
@@ -1036,8 +1066,8 @@ class TransferEngine(
     /**
      * Resolves an outbound transfer source as ENCRYPTED bytes only:
      * - If the ciphertext blob exists directly in .cloudora-vault/, streams it directly.
-     * - If the file was decrypted & saved in original plaintext format, re-encrypts it on the fly
-     *   using either v3 (Vault Key) or v2 (VRK) before any bytes leave the Agent.
+     * - If the file is kept in original plaintext format, streams e2ee-v2 encryption on-the-fly
+     *   in 1 MiB RAM without creating a duplicate temp file when [materializeTempFile] is false.
      */
     private fun resolveOutboundEncryptedSource(
         adapter: SafStorageAdapter,
@@ -1051,6 +1081,7 @@ class TransferEngine(
         vaultKeyVersionHint: Int = keyVersionHint,
         keyWrapNonceHint: String = "",
         userIdHint: String = "",
+        materializeTempFile: Boolean = false,
     ): OutboundCipherSource {
         val entry = lookupPlainIndexEntry(fileId)
         if (entry != null) {
@@ -1063,7 +1094,41 @@ class TransferEngine(
             val kwNonce = entry.optString("keyWrapNonce", keyWrapNonceHint)
             val uid = entry.optString("userId", userIdHint)
             val encVer = entry.optString("encryptionVersion", encryptionVersionHint.ifBlank { "e2ee-v2" })
-            val (_, plainIn) = adapter.openFileInputStream(plainRelPath)
+            val (plainDoc, plainIn) = adapter.openFileInputStream(plainRelPath)
+            if (!materializeTempFile) {
+                val plainTotal = plainDoc.length().takeIf { it >= 0L }
+                    ?: runCatching {
+                        context.contentResolver.openAssetFileDescriptor(plainDoc.uri, "r")?.use { it.length }
+                    }.getOrNull()
+                    ?: -1L
+                val v2Total = if (plainTotal >= 0L) {
+                    val chunks = if (plainTotal == 0L) 1L else (plainTotal + 1_048_575L) / 1_048_576L
+                    plainTotal + chunks * 40L
+                } else {
+                    0L
+                }
+                val cipherStream = LocalVaultCrypto.openV2EncryptingStream(
+                    vrk = vrk,
+                    wrappedFekB64 = wrappedFek,
+                    fileId = fileId,
+                    keyVersion = keyVersion,
+                    plainIn = plainIn,
+                    knownPlainTotal = plainTotal,
+                    vaultId = vId,
+                    keyWrapNonce = kwNonce,
+                    vaultKeyVersion = vVer,
+                    userIdHint = uid,
+                    encryptionVersion = encVer,
+                )
+                return OutboundCipherSource(
+                    displayName = plainRelPath.substringAfterLast('/'),
+                    totalSize = v2Total,
+                    inputStream = cipherStream,
+                    cleanupTempFile = null,
+                    encryptionVersion = "e2ee-v2",
+                    wasReencrypted = true,
+                )
+            }
             val encDir = File(context.cacheDir, "outbound_enc").apply { mkdirs() }
             val outEnc = File(encDir, "${PathSanitizer.sanitizeName(fileId)}_${System.nanoTime()}.clde2")
             plainIn.use { input ->
@@ -1089,6 +1154,7 @@ class TransferEngine(
                 inputStream = FileInputStream(outEnc),
                 cleanupTempFile = outEnc,
                 encryptionVersion = "e2ee-v2",
+                wasReencrypted = true,
             )
         }
 
@@ -1115,6 +1181,48 @@ class TransferEngine(
             if (plainAttempt != null) {
                 val vrk = resolveVrk()
                 val encVer = encryptionVersionHint.ifBlank { "e2ee-v2" }
+                if (!materializeTempFile) {
+                    val plainTotal = plainAttempt.first.length().takeIf { it >= 0L } ?: -1L
+                    val v2Total = if (plainTotal >= 0L) {
+                        val chunks = if (plainTotal == 0L) 1L else (plainTotal + 1_048_575L) / 1_048_576L
+                        plainTotal + chunks * 40L
+                    } else {
+                        0L
+                    }
+                    val cipherStream = LocalVaultCrypto.openV2EncryptingStream(
+                        vrk = vrk,
+                        wrappedFekB64 = wrappedFekHint,
+                        fileId = fileId,
+                        keyVersion = keyVersionHint,
+                        plainIn = plainAttempt.second,
+                        knownPlainTotal = plainTotal,
+                        vaultId = vaultIdHint,
+                        keyWrapNonce = keyWrapNonceHint,
+                        vaultKeyVersion = vaultKeyVersionHint,
+                        userIdHint = userIdHint,
+                        encryptionVersion = encVer,
+                    )
+                    savePlainIndexEntry(
+                        fileId = fileId,
+                        volumeKey = volumeKey,
+                        plainRelPath = relPath,
+                        encryptionVersion = encVer,
+                        keyVersion = keyVersionHint,
+                        wrappedFek = wrappedFekHint,
+                        vaultId = vaultIdHint,
+                        vaultKeyVersion = vaultKeyVersionHint,
+                        keyWrapNonce = keyWrapNonceHint,
+                        userId = userIdHint,
+                    )
+                    return OutboundCipherSource(
+                        displayName = relPath.substringAfterLast('/'),
+                        totalSize = v2Total,
+                        inputStream = cipherStream,
+                        cleanupTempFile = null,
+                        encryptionVersion = "e2ee-v2",
+                        wasReencrypted = true,
+                    )
+                }
                 val encDir = File(context.cacheDir, "outbound_enc").apply { mkdirs() }
                 val outEnc = File(encDir, "${PathSanitizer.sanitizeName(fileId)}_${System.nanoTime()}.clde2")
                 plainAttempt.second.use { input ->
@@ -1152,6 +1260,7 @@ class TransferEngine(
                     inputStream = FileInputStream(outEnc),
                     cleanupTempFile = outEnc,
                     encryptionVersion = "e2ee-v2",
+                    wasReencrypted = true,
                 )
             }
         }
@@ -1537,7 +1646,7 @@ class TransferEngine(
                 } else {
                     cipherSource.totalSize
                 }
-                val reencVer = if (cipherSource.cleanupTempFile != null) cipherSource.encryptionVersion else ""
+                val reencVer = if (cipherSource.wasReencrypted || cipherSource.cleanupTempFile != null) cipherSource.encryptionVersion else ""
 
                 val stageRes = if (uploadKind == "s3" || (uploadUrl.isNotBlank() && sessionUri.isBlank())) {
                     val targetTotal = cipherSource.totalSize

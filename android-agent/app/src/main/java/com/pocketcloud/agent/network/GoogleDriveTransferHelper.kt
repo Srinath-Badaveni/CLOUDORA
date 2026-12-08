@@ -17,7 +17,7 @@ import java.net.NetworkInterface
  * and Tailscale mesh IP advertisement for cross-network direct P2P access.
  */
 object GoogleDriveTransferHelper {
-    private const val DRIVE_CHUNK_SIZE = 4 * 1024 * 1024 // Exact multiple of 256 KiB required by Google Drive
+    private const val DRIVE_CHUNK_SIZE = 16 * 1024 * 1024 // Exact multiple of 256 KiB (16 MiB) for 4x fewer HTTP 308 round-trips
 
     fun detectTailscaleIpv4(): String? {
         return runCatching {
@@ -55,10 +55,15 @@ object GoogleDriveTransferHelper {
     ): String {
         if (offset > 0L) {
             var remainingSkip = offset
-            val skipBuf = ByteArray(64 * 1024)
             while (remainingSkip > 0L) {
-                val n = inputStream.read(skipBuf, 0, minOf(skipBuf.size.toLong(), remainingSkip).toInt())
-                if (n < 0) break
+                val skipped = runCatching { inputStream.skip(remainingSkip) }.getOrDefault(0L)
+                if (skipped > 0L) {
+                    remainingSkip -= skipped
+                    continue
+                }
+                val b = ByteArray(minOf(64 * 1024L, remainingSkip).toInt())
+                val n = inputStream.read(b)
+                if (n <= 0) break
                 remainingSkip -= n
             }
         }
@@ -212,6 +217,83 @@ object GoogleDriveTransferHelper {
         }.getOrNull()
     }
 
+    data class ThumbPackUploadResult(
+        val driveAccountId: String,
+        val thumbPackDriveId: String,
+        val packSize: Int,
+        val offsets: Map<String, Pair<Int, Int>>,
+    )
+
+    /**
+     * Packs encrypted thumbnail strings into one `.cldt` blob and uploads directly Agent -> Google Drive
+     * (0 bytes on Render), returning the coordinates so callers can inline them directly into `/api/files/e2ee/batch`
+     * without an extra `/api/files/thumbnail` round-trip.
+     */
+    fun uploadThumbPackOnly(
+        httpClient: OkHttpClient,
+        baseUrl: String,
+        creds: PairedCredentials,
+        volumeKey: String,
+        items: List<Pair<String, String>>,
+    ): ThumbPackUploadResult? {
+        if (items.isEmpty()) return null
+        val baos = ByteArrayOutputStream()
+        val offsetsMap = LinkedHashMap<String, Pair<Int, Int>>(items.size)
+        for ((entryId, thumbStr) in items) {
+            val b = thumbStr.toByteArray(Charsets.UTF_8)
+            val start = baos.size()
+            baos.write(b)
+            offsetsMap[entryId] = start to b.size
+        }
+        val packBytes = baos.toByteArray()
+
+        val ticketBodyStr = JSONObject().apply {
+            put("deviceId", creds.deviceId)
+            put("volumeKey", volumeKey)
+            put("fileName", "thumb_pack_${System.currentTimeMillis()}.cldt")
+            put("encryptedSize", packBytes.size)
+        }.toString()
+
+        var ticket: JSONObject? = null
+        for (attempt in 1..3) {
+            val ticketReq = Request.Builder()
+                .url("$baseUrl/api/files/thumbnail/ticket")
+                .header("x-device-id", creds.deviceId)
+                .header("x-device-token", creds.deviceToken)
+                .post(ticketBodyStr.toRequestBody("application/json".toMediaType()))
+                .build()
+
+            httpClient.newCall(ticketReq).execute().use { resp ->
+                if (resp.isSuccessful) {
+                    ticket = JSONObject(resp.body?.string() ?: "{}")
+                } else if (resp.code == 429 && attempt < 3) {
+                    val waitSec = resp.header("Retry-After")?.toLongOrNull()?.coerceIn(1L, 15L) ?: (attempt * 2L)
+                    runCatching { Thread.sleep(waitSec * 1000L) }
+                } else {
+                    return null
+                }
+            }
+            if (ticket != null) break
+        }
+        val tObj = ticket ?: return null
+        if (tObj.optString("provider") != "gdrive") return null
+        val sessionUri = tObj.optString("sessionUri", "")
+        val accountId = tObj.optString("accountId", "")
+        if (sessionUri.isBlank() || accountId.isBlank()) return null
+
+        val driveFileId = packBytes.inputStream().use { input ->
+            uploadEncryptedStreamToDrive(httpClient, sessionUri, input, packBytes.size.toLong())
+        }
+        if (driveFileId.isBlank()) return null
+
+        return ThumbPackUploadResult(
+            driveAccountId = accountId,
+            thumbPackDriveId = driveFileId,
+            packSize = packBytes.size,
+            offsets = offsetsMap,
+        )
+    }
+
     /**
      * Packs a batch of encrypted thumbnail strings into one `.cldt` blob, uploads directly to
      * Google Drive (if a Drive account is linked), and commits byte offsets to MongoDB.
@@ -224,61 +306,24 @@ object GoogleDriveTransferHelper {
         volumeKey: String,
         items: List<Pair<String, String>>, // (entryId, encryptedThumb)
     ): Boolean {
-        if (items.isEmpty()) return false
-        val baos = ByteArrayOutputStream()
-        val offsets = mutableListOf<Triple<String, Int, Int>>()
-        for ((entryId, thumbStr) in items) {
-            val b = thumbStr.toByteArray(Charsets.UTF_8)
-            val start = baos.size()
-            baos.write(b)
-            offsets.add(Triple(entryId, start, b.size))
-        }
-        val packBytes = baos.toByteArray()
-
-        val ticketBody = JSONObject().apply {
-            put("deviceId", creds.deviceId)
-            put("volumeKey", volumeKey)
-            put("fileName", "thumb_pack_${System.currentTimeMillis()}.cldt")
-            put("encryptedSize", packBytes.size)
-        }.toString().toRequestBody("application/json".toMediaType())
-
-        val ticketReq = Request.Builder()
-            .url("$baseUrl/api/files/thumbnail/ticket")
-            .header("x-device-id", creds.deviceId)
-            .header("x-device-token", creds.deviceToken)
-            .post(ticketBody)
-            .build()
-
-        val ticket = httpClient.newCall(ticketReq).execute().use { resp ->
-            if (!resp.isSuccessful) return false
-            JSONObject(resp.body?.string() ?: "{}")
-        }
-        if (ticket.optString("provider") != "gdrive") return false
-        val sessionUri = ticket.optString("sessionUri", "")
-        val accountId = ticket.optString("accountId", "")
-        if (sessionUri.isBlank() || accountId.isBlank()) return false
-
-        val driveFileId = packBytes.inputStream().use { input ->
-            uploadEncryptedStreamToDrive(httpClient, sessionUri, input, packBytes.size.toLong())
-        }
-        if (driveFileId.isBlank()) return false
+        val uploaded = uploadThumbPackOnly(httpClient, baseUrl, creds, volumeKey, items) ?: return false
 
         val packItemsArr = JSONArray()
-        for ((entryId, off, len) in offsets) {
+        for ((entryId, pair) in uploaded.offsets) {
             packItemsArr.put(
                 JSONObject().apply {
                     put("entryId", entryId)
-                    put("offset", off)
-                    put("length", len)
+                    put("offset", pair.first)
+                    put("length", pair.second)
                 }
             )
         }
         val commitBody = JSONObject().apply {
             put("deviceId", creds.deviceId)
             put("volumeKey", volumeKey)
-            put("driveAccountId", accountId)
-            put("thumbPackDriveId", driveFileId)
-            put("packSize", packBytes.size)
+            put("driveAccountId", uploaded.driveAccountId)
+            put("thumbPackDriveId", uploaded.thumbPackDriveId)
+            put("packSize", uploaded.packSize)
             put("packItems", packItemsArr)
         }.toString().toRequestBody("application/json".toMediaType())
 

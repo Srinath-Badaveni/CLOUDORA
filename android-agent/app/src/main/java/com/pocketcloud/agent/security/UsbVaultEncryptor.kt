@@ -1,7 +1,6 @@
 package com.pocketcloud.agent.security
 
 import android.content.Context
-import android.util.Base64
 import android.util.Log
 import androidx.documentfile.provider.DocumentFile
 import com.pocketcloud.agent.network.GoogleDriveTransferHelper
@@ -13,8 +12,13 @@ import okhttp3.Request
 import okhttp3.RequestBody.Companion.toRequestBody
 import org.json.JSONArray
 import org.json.JSONObject
+import java.io.ByteArrayOutputStream
 import java.security.MessageDigest
 import java.time.Instant
+import java.util.concurrent.Callable
+import java.util.concurrent.ConcurrentHashMap
+import java.util.concurrent.Executors
+import java.util.concurrent.Future
 import java.util.concurrent.atomic.AtomicBoolean
 
 /**
@@ -28,6 +32,12 @@ object UsbVaultEncryptor {
     private const val TAG = "UsbVaultEncryptor"
     private const val VAULT_DIR_NAME = ".cloudora-vault"
     private val JSON_MEDIA = "application/json; charset=utf-8".toMediaType()
+    private const val FILE_BATCH_SIZE = 200
+    private const val FOLDER_BATCH_SIZE = 500
+    private val PREP_WORKERS = Runtime.getRuntime().availableProcessors().coerceIn(3, 4)
+    private const val HASH_BUFFER_BYTES = 256 * 1024
+    private const val INLINE_IMAGE_READ_LIMIT = 4L * 1024L * 1024L // Single-read images <= 4 MiB in RAM
+
     private val running = AtomicBoolean(false)
 
     private val SKIP_DIR_NAMES = setOf(
@@ -97,90 +107,106 @@ object UsbVaultEncryptor {
             var totalFolders = 0
             var totalEncrypted = 0
             var totalFailed = 0
+            val folderBlindCache = ConcurrentHashMap<String, String>()
+            val prepPool = Executors.newFixedThreadPool(PREP_WORKERS)
+            val commitPool = Executors.newSingleThreadExecutor()
 
-            for ((volKey, adapter) in targets) {
-                val rootDoc = adapter.resolveRootDoc() ?: continue
-                if (!rootDoc.canWrite()) continue
+            try {
+                LocalVaultCrypto.VrkBatchSubkeys(vrk).use { batchCrypto ->
+                    for ((volKey, adapter) in targets) {
+                        val rootDoc = adapter.resolveRootDoc() ?: continue
+                        if (!rootDoc.canWrite()) continue
 
-                val dirPayloads = LinkedHashMap<String, JSONObject>()
-                val plainFiles = mutableListOf<PendingPlainFile>()
-                walkPlainTree(
-                    rootDoc = rootDoc,
-                    volumeKey = volKey,
-                    vrk = vrk,
-                    trackedPlainPaths = trackedPlainPaths,
-                    dirPayloads = dirPayloads,
-                    plainFiles = plainFiles,
-                )
-
-                // 1. Register the exact E2EE folder hierarchy top-down before uploading files
-                if (dirPayloads.isNotEmpty()) {
-                    val dirList = dirPayloads.values.toList()
-                    for (chunk in dirList.chunked(150)) {
-                        postE2eeBatch(httpClient, baseUrl, creds, volKey, chunk)
-                    }
-                    totalFolders += dirList.size
-                }
-
-                if (plainFiles.isEmpty()) {
-                    adapter.invalidateCache()
-                    continue
-                }
-
-                val batch = mutableListOf<PreparedVaultFile>()
-
-                for (pending in plainFiles) {
-                    if (!pending.doc.exists() || !pending.doc.canRead()) continue
-                    if (!isFileStableForIngest(pending.doc)) {
-                        Log.i(TAG, "Skipping file still being modified: ${pending.relPath}")
-                        continue
-                    }
-
-                    val prepared = runCatching {
-                        preparePlainVaultEntry(
-                            context = context,
-                            adapter = adapter,
+                        val dirPayloads = LinkedHashMap<String, JSONObject>()
+                        val plainFiles = mutableListOf<PendingPlainFile>()
+                        walkPlainTree(
+                            rootDoc = rootDoc,
                             volumeKey = volKey,
-                            vrk = vrk,
-                            vrkVersion = vrkVersion,
-                            pending = pending,
+                            batchCrypto = batchCrypto,
+                            folderBlindCache = folderBlindCache,
+                            trackedPlainPaths = trackedPlainPaths,
+                            dirPayloads = dirPayloads,
+                            plainFiles = plainFiles,
                         )
-                    }.onFailure { err ->
-                        Log.w(TAG, "Failed preparing ${pending.relPath}: ${err.message}")
-                        totalFailed++
-                    }.getOrNull() ?: continue
 
-                    batch.add(prepared)
-                    if (batch.size >= 15) {
-                        val (okCount, failCount) = commitBatch(
-                            context = context,
-                            httpClient = httpClient,
-                            baseUrl = baseUrl,
-                            creds = creds,
-                            volumeKey = volKey,
-                            batch = batch,
-                        )
-                        totalEncrypted += okCount
-                        totalFailed += failCount
-                        batch.clear()
+                        // 1. Register the exact E2EE folder hierarchy top-down before indexing files
+                        if (dirPayloads.isNotEmpty()) {
+                            val dirList = dirPayloads.values.toList()
+                            for (chunk in dirList.chunked(FOLDER_BATCH_SIZE)) {
+                                postE2eeBatch(httpClient, baseUrl, creds, volKey, chunk)
+                            }
+                            totalFolders += dirList.size
+                        }
+
+                        if (plainFiles.isEmpty()) {
+                            adapter.invalidateCache()
+                            continue
+                        }
+
+                        // Check stability across all newly pasted files in ONE single 300ms pause (O(1) instead of O(N))
+                        val stablePending = filterStableFilesBatch(plainFiles)
+                        var pendingCommit: Future<Pair<Int, Int>>? = null
+
+                        for (slice in stablePending.chunked(FILE_BATCH_SIZE)) {
+                            val futures = slice.map { pending ->
+                                prepPool.submit(Callable<PreparedVaultFile?> {
+                                    runCatching {
+                                        preparePlainVaultEntry(
+                                            context = context,
+                                            adapter = adapter,
+                                            volumeKey = volKey,
+                                            batchCrypto = batchCrypto,
+                                            folderBlindCache = folderBlindCache,
+                                            vrkVersion = vrkVersion,
+                                            pending = pending,
+                                        )
+                                    }.onFailure { err ->
+                                        Log.w(TAG, "Failed preparing ${pending.relPath}: ${err.message}")
+                                    }.getOrNull()
+                                })
+                            }
+                            val batch = ArrayList<PreparedVaultFile>(slice.size)
+                            for (fut in futures) {
+                                val res = runCatching { fut.get() }.getOrNull()
+                                if (res != null) {
+                                    batch.add(res)
+                                } else {
+                                    totalFailed++
+                                }
+                            }
+                            // Wait for prior batch upload only right before queuing the next upload (CPU + network overlap)
+                            if (pendingCommit != null) {
+                                val (okCount, failCount) = runCatching { pendingCommit.get() }.getOrElse { 0 to 0 }
+                                totalEncrypted += okCount
+                                totalFailed += failCount
+                                pendingCommit = null
+                            }
+                            if (batch.isNotEmpty()) {
+                                pendingCommit = commitPool.submit(Callable<Pair<Int, Int>> {
+                                    commitBatch(
+                                        context = context,
+                                        httpClient = httpClient,
+                                        baseUrl = baseUrl,
+                                        creds = creds,
+                                        volumeKey = volKey,
+                                        batch = batch,
+                                    )
+                                })
+                            }
+                        }
+
+                        if (pendingCommit != null) {
+                            val (okCount, failCount) = runCatching { pendingCommit.get() }.getOrElse { 0 to 0 }
+                            totalEncrypted += okCount
+                            totalFailed += failCount
+                        }
+
+                        adapter.invalidateCache()
                     }
                 }
-
-                if (batch.isNotEmpty()) {
-                    val (okCount, failCount) = commitBatch(
-                        context = context,
-                        httpClient = httpClient,
-                        baseUrl = baseUrl,
-                        creds = creds,
-                        volumeKey = volKey,
-                        batch = batch,
-                    )
-                    totalEncrypted += okCount
-                    totalFailed += failCount
-                    batch.clear()
-                }
-
-                adapter.invalidateCache()
+            } finally {
+                prepPool.shutdown()
+                commitPool.shutdown()
             }
 
             if (totalFolders > 0 || totalEncrypted > 0 || totalFailed > 0) {
@@ -202,7 +228,8 @@ object UsbVaultEncryptor {
     private fun walkPlainTree(
         rootDoc: DocumentFile,
         volumeKey: String,
-        vrk: ByteArray,
+        batchCrypto: LocalVaultCrypto.VrkBatchSubkeys,
+        folderBlindCache: ConcurrentHashMap<String, String>,
         trackedPlainPaths: Set<String>,
         dirPayloads: LinkedHashMap<String, JSONObject>,
         plainFiles: MutableList<PendingPlainFile>,
@@ -222,17 +249,16 @@ object UsbVaultEncryptor {
                     if (SKIP_DIR_NAMES.contains(name.lowercase())) continue
                     val relDir = if (prefix.isEmpty()) name else "$prefix/$name"
                     val parentPath = prefix
-                    val entryId = LocalVaultCrypto.computeBlindIndex(vrk, relDir)
+                    val entryId = folderBlindCache.getOrPut(relDir) { batchCrypto.computeBlindIndex(relDir) }
                     val parentId = if (parentPath.isEmpty()) {
                         "root"
                     } else {
-                        LocalVaultCrypto.computeBlindIndex(vrk, parentPath)
+                        folderBlindCache.getOrPut(parentPath) { batchCrypto.computeBlindIndex(parentPath) }
                     }
                     val modIso = Instant.ofEpochMilli(
                         child.lastModified().takeIf { it > 0L } ?: System.currentTimeMillis()
                     ).toString()
-                    val encMeta = LocalVaultCrypto.encryptMetadata(
-                        vrk = vrk,
+                    val encMeta = batchCrypto.encryptMetadata(
                         name = name,
                         relativePath = relDir,
                         parentPath = parentPath,
@@ -277,25 +303,41 @@ object UsbVaultEncryptor {
         }
     }
 
-    private fun isFileStableForIngest(doc: DocumentFile): Boolean {
-        val modMs = doc.lastModified()
+    private fun filterStableFilesBatch(plainFiles: List<PendingPlainFile>): List<PendingPlainFile> {
         val now = System.currentTimeMillis()
-        if (modMs > 0L && now - modMs < 3_500L) {
-            val s1 = doc.length()
-            runCatching { Thread.sleep(300L) }
-            val s2 = doc.length()
-            if (s1 != s2 || (s1 == 0L && now - modMs < 2_500L)) {
-                return false
+        val recentInitialSizes = HashMap<String, Long>()
+        val candidates = ArrayList<PendingPlainFile>(plainFiles.size)
+        for (pending in plainFiles) {
+            if (!pending.doc.exists() || !pending.doc.canRead()) continue
+            val modMs = pending.doc.lastModified()
+            if (modMs > 0L && now - modMs < 3_500L) {
+                recentInitialSizes[pending.relPath] = pending.doc.length()
             }
+            candidates.add(pending)
         }
-        return true
+        if (recentInitialSizes.isEmpty()) return candidates
+
+        // Single 300ms pause across ALL newly pasted files instead of sleeping 300ms per file
+        runCatching { Thread.sleep(300L) }
+        val checkNow = System.currentTimeMillis()
+        return candidates.filter { pending ->
+            val initLen = recentInitialSizes[pending.relPath] ?: return@filter true
+            val curLen = pending.doc.length()
+            val modMs = pending.doc.lastModified()
+            val stable = curLen == initLen && !(curLen == 0L && checkNow - modMs < 2_500L)
+            if (!stable) {
+                Log.i(TAG, "Skipping file still being modified: ${pending.relPath}")
+            }
+            stable
+        }
     }
 
     private fun preparePlainVaultEntry(
         context: Context,
         adapter: SafStorageAdapter,
         volumeKey: String,
-        vrk: ByteArray,
+        batchCrypto: LocalVaultCrypto.VrkBatchSubkeys,
+        folderBlindCache: ConcurrentHashMap<String, String>,
         vrkVersion: Int,
         pending: PendingPlainFile,
     ): PreparedVaultFile {
@@ -330,37 +372,60 @@ object UsbVaultEncryptor {
                     encryptionVersion = effectiveEncVer,
                 )
             } else {
-                LocalVaultCrypto.wrapFileKey(vrk, fek, fileId, vrkVersion) to ""
+                batchCrypto.wrapFileKey(fek, fileId, vrkVersion) to ""
             }
             val effectiveVaultId = if (hasV3Vault) vIdCandidate else ""
 
-            // Capture and encrypt thumbnail while original plaintext remains untouched
+            // Single-read fast path: for images <= 4 MiB, read once into memory and reuse for BOTH SHA-256 and thumbnail
+            val digest = MessageDigest.getInstance("SHA-256")
+            var measuredBytes = 0L
+            var preloadedImageBytes: ByteArray? = null
+
+            if (mimeCat == "image" && plainSize in 1L..INLINE_IMAGE_READ_LIMIT) {
+                val baos = ByteArrayOutputStream(plainSize.toInt().coerceAtLeast(1024))
+                val buf = ByteArray(64 * 1024)
+                context.contentResolver.openInputStream(pending.doc.uri)?.use { plainIn ->
+                    while (true) {
+                        val n = plainIn.read(buf)
+                        if (n < 0) break
+                        if (n > 0) {
+                            digest.update(buf, 0, n)
+                            baos.write(buf, 0, n)
+                            measuredBytes += n
+                        }
+                    }
+                } ?: throw IllegalStateException("Cannot read plaintext file ${pending.relPath}")
+                preloadedImageBytes = baos.toByteArray()
+            } else {
+                val buf = ByteArray(HASH_BUFFER_BYTES)
+                context.contentResolver.openInputStream(pending.doc.uri)?.use { plainIn ->
+                    while (true) {
+                        val n = plainIn.read(buf)
+                        if (n < 0) break
+                        if (n > 0) {
+                            digest.update(buf, 0, n)
+                            measuredBytes += n
+                        }
+                    }
+                } ?: throw IllegalStateException("Cannot read plaintext file ${pending.relPath}")
+            }
+
             val encryptedThumb: String? = if (mimeCat == "image" || mimeCat == "video") {
                 runCatching {
-                    val (_, b64) = adapter.generateThumbnailBase64(pending.relPath, 240)
-                    val thumbBytes = Base64.decode(b64, Base64.NO_WRAP)
-                    LocalVaultCrypto.encryptThumbnail(vrk, thumbBytes, fileId)
+                    val thumbBytes = adapter.generateThumbnailBytes(
+                        doc = pending.doc,
+                        relPath = pending.relPath,
+                        maxSize = 240,
+                        preloadedImageBytes = preloadedImageBytes,
+                    )
+                    batchCrypto.encryptThumbnail(thumbBytes, fileId)
                 }.getOrNull()
             } else {
                 null
             }
+            preloadedImageBytes = null
 
-            // Stream plaintext once to measure exact byte count and SHA-256 integrity hash (no duplicate .clde write)
-            val digest = MessageDigest.getInstance("SHA-256")
-            var measuredBytes = 0L
-            val buf = ByteArray(64 * 1024)
-            context.contentResolver.openInputStream(pending.doc.uri)?.use { plainIn ->
-                while (true) {
-                    val n = plainIn.read(buf)
-                    if (n < 0) break
-                    if (n > 0) {
-                        digest.update(buf, 0, n)
-                        measuredBytes += n
-                    }
-                }
-            } ?: throw IllegalStateException("Cannot read plaintext file ${pending.relPath}")
-
-            val plainSha256Hex = digest.digest().joinToString("") { "%02x".format(it) }
+            val plainSha256Hex = LocalVaultCrypto.bytesToHexLower(digest.digest())
             val finalPlainSize = measuredBytes.coerceAtLeast(plainSize)
             val v2Chunks = if (finalPlainSize <= 0L) 1L else (finalPlainSize + 1_048_575L) / 1_048_576L
             val expectedCipherSize = finalPlainSize + v2Chunks * 40L
@@ -369,10 +434,9 @@ object UsbVaultEncryptor {
             val parentId = if (pending.parentPath.isEmpty()) {
                 "root"
             } else {
-                LocalVaultCrypto.computeBlindIndex(vrk, pending.parentPath)
+                folderBlindCache.getOrPut(pending.parentPath) { batchCrypto.computeBlindIndex(pending.parentPath) }
             }
-            val encryptedMeta = LocalVaultCrypto.encryptMetadata(
-                vrk = vrk,
+            val encryptedMeta = batchCrypto.encryptMetadata(
                 name = pending.name,
                 relativePath = pending.relPath,
                 parentPath = pending.parentPath,
@@ -439,36 +503,58 @@ object UsbVaultEncryptor {
         batch: List<PreparedVaultFile>,
     ): Pair<Int, Int> {
         return try {
-            postE2eeBatch(httpClient, baseUrl, creds, volumeKey, batch.map { it.payload })
-
-            // Record plain index mappings immediately after registration so files stay in original format
-            // without being re-indexed on later scans and can be encrypted on-the-fly on outbound requests.
-            PlainIndexStore.saveBatch(context, batch.map { it.indexEntry })
-
-            // Prefer uploading batch thumbnails as 1 encrypted pack to Google Drive (0 Mongo blob bytes)
+            // Upload packed thumbnail sprite directly to Google Drive FIRST so its byte coordinates
+            // piggyback directly onto POST /api/files/e2ee/batch (eliminating the extra /thumbnail HTTP call).
             val thumbPairs = batch.mapNotNull { item ->
                 val encThumb = item.encryptedThumb
                 if (!encThumb.isNullOrBlank()) item.entryId to encThumb else null
             }
-            val uploadedViaDrive = if (thumbPairs.isNotEmpty()) {
+            val drivePack = if (thumbPairs.isNotEmpty()) {
                 runCatching {
-                    GoogleDriveTransferHelper.uploadEncryptedThumbPackToDrive(
+                    GoogleDriveTransferHelper.uploadThumbPackOnly(
                         httpClient = httpClient,
                         baseUrl = baseUrl,
                         creds = creds,
                         volumeKey = volumeKey,
                         items = thumbPairs,
                     )
-                }.getOrDefault(false)
+                }.getOrNull()
             } else {
-                true
+                null
             }
 
-            if (!uploadedViaDrive) {
+            if (drivePack != null) {
                 for (item in batch) {
-                    if (!item.encryptedThumb.isNullOrBlank()) {
+                    val coords = drivePack.offsets[item.entryId] ?: continue
+                    item.payload.put("driveThumbAccountId", drivePack.driveAccountId)
+                    item.payload.put("thumbPackDriveId", drivePack.thumbPackDriveId)
+                    item.payload.put("thumbOffset", coords.first)
+                    item.payload.put("thumbLength", coords.second)
+                }
+            }
+
+            postE2eeBatch(
+                httpClient = httpClient,
+                baseUrl = baseUrl,
+                creds = creds,
+                volumeKey = volumeKey,
+                items = batch.map { it.payload },
+                thumbPack = drivePack,
+            )
+
+            // Record plain index mappings immediately after registration so files stay in original format
+            // without being re-indexed on later scans and can be encrypted on-the-fly on outbound requests.
+            PlainIndexStore.saveBatch(context, batch.map { it.indexEntry })
+
+            // Single fallback batch call to Mongo if Google Drive is not configured
+            if (drivePack == null && thumbPairs.isNotEmpty()) {
+                val fallbackOk = runCatching {
+                    postEncryptedThumbnailBatch(httpClient, baseUrl, creds, volumeKey, thumbPairs)
+                }.getOrDefault(false)
+                if (!fallbackOk) {
+                    for ((eid, encT) in thumbPairs) {
                         runCatching {
-                            postEncryptedThumbnail(httpClient, baseUrl, creds, volumeKey, item.entryId, item.encryptedThumb)
+                            postEncryptedThumbnail(httpClient, baseUrl, creds, volumeKey, eid, encT)
                         }
                     }
                 }
@@ -486,30 +572,85 @@ object UsbVaultEncryptor {
         creds: PairedCredentials,
         volumeKey: String,
         items: List<JSONObject>,
+        thumbPack: GoogleDriveTransferHelper.ThumbPackUploadResult? = null,
     ) {
         if (items.isEmpty()) return
         val arr = JSONArray()
         items.forEach { arr.put(it) }
-        val body = JSONObject().apply {
+        val bodyStr = JSONObject().apply {
             put("deviceId", creds.deviceId)
             put("volumeKey", volumeKey)
             put("items", arr)
+            if (thumbPack != null) {
+                put(
+                    "thumbPack",
+                    JSONObject().apply {
+                        put("driveAccountId", thumbPack.driveAccountId)
+                        put("thumbPackDriveId", thumbPack.thumbPackDriveId)
+                        put("packSize", thumbPack.packSize)
+                    }
+                )
+            }
+        }.toString()
+
+        var lastErr: Throwable? = null
+        for (attempt in 1..3) {
+            val req = Request.Builder()
+                .url("$baseUrl/api/files/e2ee/batch")
+                .header("x-device-id", creds.deviceId)
+                .header("x-device-token", creds.deviceToken)
+                .post(bodyStr.toRequestBody(JSON_MEDIA))
+                .build()
+
+            httpClient.newCall(req).execute().use { resp ->
+                val raw = resp.body?.string() ?: "{}"
+                if (resp.isSuccessful) return
+                if ((resp.code == 429 || resp.code in 500..599) && attempt < 3) {
+                    val retrySec = resp.header("Retry-After")?.toLongOrNull()?.coerceIn(1L, 30L) ?: (attempt * 2L)
+                    lastErr = IllegalStateException("E2EE batch registration failed: HTTP ${resp.code}")
+                    runCatching { Thread.sleep(retrySec * 1000L) }
+                } else {
+                    val errMsg = runCatching { JSONObject(raw).optString("error") }.getOrNull()
+                        ?.takeIf { it.isNotBlank() } ?: "HTTP ${resp.code}"
+                    throw IllegalStateException("E2EE batch registration failed: $errMsg")
+                }
+            }
+        }
+        throw lastErr ?: IllegalStateException("E2EE batch registration failed")
+    }
+
+    private fun postEncryptedThumbnailBatch(
+        httpClient: OkHttpClient,
+        baseUrl: String,
+        creds: PairedCredentials,
+        volumeKey: String,
+        items: List<Pair<String, String>>,
+    ): Boolean {
+        if (items.isEmpty()) return true
+        val arr = JSONArray()
+        for ((entryId, encThumb) in items) {
+            arr.put(
+                JSONObject().apply {
+                    put("entryId", entryId)
+                    put("encryptedThumb", encThumb)
+                }
+            )
+        }
+        val body = JSONObject().apply {
+            put("deviceId", creds.deviceId)
+            put("volumeKey", volumeKey)
+            put("thumbItems", arr)
         }.toString().toRequestBody(JSON_MEDIA)
 
         val req = Request.Builder()
-            .url("$baseUrl/api/files/e2ee/batch")
+            .url("$baseUrl/api/files/thumbnail")
             .header("x-device-id", creds.deviceId)
             .header("x-device-token", creds.deviceToken)
             .post(body)
             .build()
 
         httpClient.newCall(req).execute().use { resp ->
-            val raw = resp.body?.string() ?: "{}"
-            if (!resp.isSuccessful) {
-                val errMsg = runCatching { JSONObject(raw).optString("error") }.getOrNull()
-                    ?.takeIf { it.isNotBlank() } ?: "HTTP ${resp.code}"
-                throw IllegalStateException("E2EE batch registration failed: $errMsg")
-            }
+            return resp.isSuccessful
         }
     }
 

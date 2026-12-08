@@ -694,6 +694,9 @@ async function analyzeDrivePoolForWrite(
     eligible = filterForModeList(['video_cache']);
   } else if (purpose === 'staging') {
     eligible = filterForModeList(['staging', 'lru_cache']);
+  } else if (purpose === 'thumbnails') {
+    const primary = filterForModeList(['lru_cache', 'staging']);
+    eligible = primary.length > 0 ? primary : filterForModeList(['agent_retrieve', 'important_only', 'video_cache']);
   } else if (purpose === 'scratch') {
     eligible = filterForModeList(['lru_cache', 'staging']);
   } else {
@@ -716,6 +719,7 @@ async function analyzeDrivePoolForWrite(
   }
 
   const roleOrder = (mode) => {
+    if (purpose === 'thumbnails') return mode === 'lru_cache' ? 0 : mode === 'staging' ? 1 : 2;
     if (purpose === 'agent_retrieve') return mode === 'agent_retrieve' ? 0 : mode === 'lru_cache' ? 1 : 2;
     if (purpose === 'cache' && allowStagingFallback) return mode === 'lru_cache' ? 0 : 1;
     return 0;

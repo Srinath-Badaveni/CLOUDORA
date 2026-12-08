@@ -459,6 +459,78 @@ export async function decryptV2Chunk(
   return s.crypto_aead_xchacha20poly1305_ietf_decrypt(null, ct, aad, nonce, fek);
 }
 
+/**
+ * Ephemeral X25519 + XChaCha20-Poly1305 Transit E2EE helpers matching `LocalVaultCrypto.kt`
+ * for zero-knowledge Range streaming over `/api/transfers/range`.
+ */
+export async function generateTransitBoxKeyPair(): Promise<{
+  publicKey: Uint8Array;
+  privateKey: Uint8Array;
+  publicKeyB64: string;
+}> {
+  const s = await getSodium();
+  const kp = s.crypto_box_keypair();
+  return {
+    publicKey: kp.publicKey,
+    privateKey: kp.privateKey,
+    publicKeyB64: toB64(kp.publicKey),
+  };
+}
+
+export async function deriveTransitKey(
+  clientPriv: Uint8Array,
+  clientPub: Uint8Array,
+  agentPubB64: string
+): Promise<Uint8Array> {
+  const s = await getSodium();
+  const agentPub = fromB64(agentPubB64);
+  if (agentPub.length !== s.crypto_box_PUBLICKEYBYTES) {
+    throw new Error('Invalid agent transit public key');
+  }
+  const shared = s.crypto_box_beforenm(agentPub, clientPriv);
+  const ctx = new Uint8Array(shared.length + clientPub.length + agentPub.length);
+  ctx.set(shared, 0);
+  ctx.set(clientPub, shared.length);
+  ctx.set(agentPub, shared.length + clientPub.length);
+  zeroizeBytes(shared);
+  try {
+    return s.crypto_generichash(32, ctx, s.from_string('CLDR_TX1'));
+  } finally {
+    zeroizeBytes(ctx);
+  }
+}
+
+export async function sealKeyPayloadForAgent(params: {
+  transitKey: Uint8Array;
+  fek: Uint8Array;
+  streamHeader: string;
+  fileId: string;
+  keyVersion: number;
+}): Promise<string> {
+  const payload = JSON.stringify({
+    fekB64: toB64(params.fek),
+    streamHeader: params.streamHeader || '',
+    keyVersion: params.keyVersion || 1,
+  });
+  const s = await getSodium();
+  return aeadEncrypt(params.transitKey, s.from_string(payload), `seal:${params.fileId}`);
+}
+
+export async function decryptTransitChunk(
+  transitKey: Uint8Array,
+  packed: Uint8Array,
+  aad: string
+): Promise<Uint8Array> {
+  const s = await getSodium();
+  const npub = s.crypto_aead_xchacha20poly1305_ietf_NPUBBYTES;
+  if (packed.length <= npub + s.crypto_aead_xchacha20poly1305_ietf_ABYTES) {
+    throw new Error('INVALID_TRANSIT_FRAME: chunk too short');
+  }
+  const nonce = packed.subarray(0, npub);
+  const ct = packed.subarray(npub);
+  return s.crypto_aead_xchacha20poly1305_ietf_decrypt(null, ct, s.from_string(aad), nonce, transitKey);
+}
+
 // ---------------------------------------------------------------------------
 // Cloudora V3 Hierarchical Key Architecture (ARK -> Category Vault Keys -> FEK)
 // ---------------------------------------------------------------------------

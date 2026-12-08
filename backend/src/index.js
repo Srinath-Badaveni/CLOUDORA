@@ -13,7 +13,7 @@ import { fileURLToPath } from 'url';
 import { config } from './config.js';
 import { closeDb, col, getMongoClient, initSchema } from './db/mongo.js';
 import { csrfOriginGuard } from './middleware/csrf.js';
-import { apiLimiter, authLimiter } from './middleware/rateLimit.js';
+import { agentSyncLimiter, apiLimiter, authLimiter } from './middleware/rateLimit.js';
 import authRoutes from './routes/auth.js';
 import cloudRoutes from './routes/cloud.js';
 import deliveryRoutes from './routes/delivery.js';
@@ -117,6 +117,8 @@ export async function createAppServer() {
   app.use(express.json({ limit: '2mb' }));
 
   app.use('/api', apiLimiter);
+  app.use('/api/files/e2ee/batch', agentSyncLimiter);
+  app.use('/api/files/thumbnail', agentSyncLimiter);
   app.use('/api', csrfOriginGuard);
   app.use('/api/health', healthRoutes);
   app.use('/api/auth', authRoutes);

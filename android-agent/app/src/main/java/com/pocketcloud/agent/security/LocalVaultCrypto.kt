@@ -274,42 +274,58 @@ object LocalVaultCrypto {
             userIdHint = userIdHint,
         )
         try {
-            val npub = AEAD.XCHACHA20POLY1305_IETF_NPUBBYTES
-            val overhead = npub + AEAD.XCHACHA20POLY1305_IETF_ABYTES
-            val maxCipherChunk = (1024 * 1024) + overhead
-            val buf = ByteArray(maxCipherChunk)
-            var chunkIdx = 0
-            while (true) {
-                var readTotal = 0
-                while (readTotal < buf.size) {
-                    val n = cipherIn.read(buf, readTotal, buf.size - readTotal)
-                    if (n < 0) break
-                    readTotal += n
-                }
-                if (readTotal <= 0) break
-                require(readTotal >= overhead) { "Corrupt v2 chunk $chunkIdx ($readTotal bytes)" }
-                val nonce = buf.copyOfRange(0, npub)
-                val ct = buf.copyOfRange(npub, readTotal)
-                val plain = ByteArray(ct.size - AEAD.XCHACHA20POLY1305_IETF_ABYTES)
-                val plainLen = longArrayOf(0L)
-                val ad = "v2:$fileId:v$keyVersion:$chunkIdx".toByteArray(Charsets.UTF_8)
-                val ok = sodium.cryptoAeadXChaCha20Poly1305IetfDecrypt(
-                    plain,
-                    plainLen,
-                    null,
-                    ct,
-                    ct.size.toLong(),
-                    ad,
-                    ad.size.toLong(),
-                    nonce,
-                    fek,
-                )
-                check(ok) { "Authentication failed on v2 chunk $chunkIdx" }
-                plainOut.write(plain, 0, plainLen[0].toInt())
-                chunkIdx++
-            }
+            decryptV2WithFekToStream(
+                fek = fek,
+                fileId = fileId,
+                keyVersion = keyVersion,
+                cipherIn = cipherIn,
+                plainOut = plainOut,
+            )
         } finally {
             fek.fill(0)
+        }
+    }
+
+    fun decryptV2WithFekToStream(
+        fek: ByteArray,
+        fileId: String,
+        keyVersion: Int,
+        cipherIn: InputStream,
+        plainOut: OutputStream,
+    ) {
+        val npub = AEAD.XCHACHA20POLY1305_IETF_NPUBBYTES
+        val overhead = npub + AEAD.XCHACHA20POLY1305_IETF_ABYTES
+        val maxCipherChunk = (1024 * 1024) + overhead
+        val buf = ByteArray(maxCipherChunk)
+        var chunkIdx = 0
+        while (true) {
+            var readTotal = 0
+            while (readTotal < buf.size) {
+                val n = cipherIn.read(buf, readTotal, buf.size - readTotal)
+                if (n < 0) break
+                readTotal += n
+            }
+            if (readTotal <= 0) break
+            require(readTotal >= overhead) { "Corrupt v2 chunk $chunkIdx ($readTotal bytes)" }
+            val nonce = buf.copyOfRange(0, npub)
+            val ct = buf.copyOfRange(npub, readTotal)
+            val plain = ByteArray(ct.size - AEAD.XCHACHA20POLY1305_IETF_ABYTES)
+            val plainLen = longArrayOf(0L)
+            val ad = "v2:$fileId:v$keyVersion:$chunkIdx".toByteArray(Charsets.UTF_8)
+            val ok = sodium.cryptoAeadXChaCha20Poly1305IetfDecrypt(
+                plain,
+                plainLen,
+                null,
+                ct,
+                ct.size.toLong(),
+                ad,
+                ad.size.toLong(),
+                nonce,
+                fek,
+            )
+            check(ok) { "Authentication failed on v2 chunk $chunkIdx" }
+            plainOut.write(plain, 0, plainLen[0].toInt())
+            chunkIdx++
         }
     }
 
@@ -371,6 +387,192 @@ object LocalVaultCrypto {
                 chunkIdx++
             }
             cipherOut.flush()
+        } finally {
+            fek.fill(0)
+        }
+    }
+
+    /**
+     * Zero-temp streaming e2ee-v2 encryptor wrapping a plaintext [InputStream].
+     * Holds a single 1 MiB chunk in RAM and supports fast chunk-stride [skip] without
+     * materializing a duplicate `.clde2` file on disk before uploading.
+     */
+    class V2StreamingEncryptInputStream(
+        private val plainIn: InputStream,
+        fekRaw: ByteArray,
+        private val fileId: String,
+        private val keyVersion: Int,
+        private val knownPlainTotal: Long = -1L,
+    ) : InputStream() {
+        private val fek = fekRaw.copyOf()
+        private val npub = AEAD.XCHACHA20POLY1305_IETF_NPUBBYTES
+        private val abytes = AEAD.XCHACHA20POLY1305_IETF_ABYTES
+        private val plainBuf = ByteArray(V2_PLAIN_CHUNK_SIZE)
+        private val cipherBuf = ByteArray(npub + V2_PLAIN_CHUNK_SIZE + abytes)
+        private var cipherPos = 0
+        private var cipherLen = 0
+        private var chunkIdx = 0
+        private var plainConsumed = 0L
+        private var eof = false
+        private var closed = false
+
+        private fun fillNextChunk(): Boolean {
+            if (eof) return false
+            var readTotal = 0
+            while (readTotal < plainBuf.size) {
+                val n = plainIn.read(plainBuf, readTotal, plainBuf.size - readTotal)
+                if (n < 0) break
+                readTotal += n
+            }
+            if (readTotal <= 0 && chunkIdx > 0) {
+                eof = true
+                return false
+            }
+            if (readTotal > 0) plainConsumed += readTotal
+            val nonce = ByteArray(npub).also { rng.nextBytes(it) }
+            val ct = ByteArray(readTotal + abytes)
+            val ctLen = longArrayOf(0L)
+            val ad = "v2:$fileId:v$keyVersion:$chunkIdx".toByteArray(Charsets.UTF_8)
+            val ok = sodium.cryptoAeadXChaCha20Poly1305IetfEncrypt(
+                ct,
+                ctLen,
+                plainBuf,
+                readTotal.toLong(),
+                ad,
+                ad.size.toLong(),
+                null,
+                nonce,
+                fek,
+            )
+            check(ok) { "v2 streaming chunk $chunkIdx encryption failed" }
+            val ctInt = ctLen[0].toInt()
+            System.arraycopy(nonce, 0, cipherBuf, 0, npub)
+            System.arraycopy(ct, 0, cipherBuf, npub, ctInt)
+            cipherPos = 0
+            cipherLen = npub + ctInt
+            chunkIdx++
+            if (readTotal < plainBuf.size) {
+                eof = true
+            }
+            return true
+        }
+
+        override fun read(): Int {
+            val one = ByteArray(1)
+            val n = read(one, 0, 1)
+            return if (n <= 0) -1 else (one[0].toInt() and 0xFF)
+        }
+
+        override fun read(b: ByteArray, off: Int, len: Int): Int {
+            if (closed || len <= 0) return if (len == 0) 0 else -1
+            if (cipherPos >= cipherLen) {
+                if (!fillNextChunk()) return -1
+            }
+            var copied = 0
+            while (copied < len) {
+                if (cipherPos >= cipherLen) {
+                    if (!fillNextChunk()) break
+                }
+                val avail = cipherLen - cipherPos
+                val take = minOf(len - copied, avail)
+                System.arraycopy(cipherBuf, cipherPos, b, off + copied, take)
+                cipherPos += take
+                copied += take
+            }
+            return if (copied == 0) -1 else copied
+        }
+
+        override fun skip(n: Long): Long {
+            if (closed || n <= 0L) return 0L
+            var skipped = 0L
+            val cipherStride = V2_PLAIN_CHUNK_SIZE.toLong() + npub + abytes
+            // Consume buffered ciphertext first
+            if (cipherPos < cipherLen) {
+                val avail = (cipherLen - cipherPos).toLong()
+                val take = minOf(n, avail)
+                cipherPos += take.toInt()
+                skipped += take
+            }
+            // Fast-skip whole 1 MiB plaintext chunks without invoking AEAD crypto
+            while (n - skipped >= cipherStride && !eof) {
+                val plainRemaining = if (knownPlainTotal >= 0L) (knownPlainTotal - plainConsumed).coerceAtLeast(0L) else -1L
+                if (plainRemaining in 0L..V2_PLAIN_CHUNK_SIZE.toLong()) break
+                var pSkip = V2_PLAIN_CHUNK_SIZE.toLong()
+                while (pSkip > 0L) {
+                    val s = plainIn.skip(pSkip)
+                    if (s > 0L) {
+                        pSkip -= s
+                        plainConsumed += s
+                    } else {
+                        val r = plainIn.read(plainBuf, 0, minOf(plainBuf.size.toLong(), pSkip).toInt())
+                        if (r < 0) {
+                            eof = true
+                            break
+                        }
+                        pSkip -= r
+                        plainConsumed += r
+                    }
+                }
+                if (pSkip > 0L) break
+                chunkIdx++
+                skipped += cipherStride
+            }
+            // Consume remaining sub-chunk delta via normal read
+            if (skipped < n && !eof) {
+                val remBuf = ByteArray(minOf(64 * 1024L, n - skipped).toInt())
+                while (skipped < n) {
+                    val want = minOf(remBuf.size.toLong(), n - skipped).toInt()
+                    val r = read(remBuf, 0, want)
+                    if (r <= 0) break
+                    skipped += r
+                }
+            }
+            return skipped
+        }
+
+        override fun close() {
+            if (!closed) {
+                closed = true
+                fek.fill(0)
+                plainBuf.fill(0)
+                cipherBuf.fill(0)
+                runCatching { plainIn.close() }
+            }
+        }
+    }
+
+    fun openV2EncryptingStream(
+        vrk: ByteArray?,
+        wrappedFekB64: String,
+        fileId: String,
+        keyVersion: Int,
+        plainIn: InputStream,
+        knownPlainTotal: Long = -1L,
+        vaultId: String = "",
+        keyWrapNonce: String = "",
+        vaultKeyVersion: Int = keyVersion,
+        userIdHint: String = "",
+        encryptionVersion: String = E2EE_VERSION_V2,
+    ): V2StreamingEncryptInputStream {
+        val fek = resolveEntryFek(
+            vrk = vrk,
+            wrappedFekB64 = wrappedFekB64,
+            fileId = fileId,
+            keyVersion = keyVersion,
+            encryptionVersion = encryptionVersion,
+            vaultId = vaultId,
+            keyWrapNonce = keyWrapNonce,
+            vaultKeyVersion = vaultKeyVersion,
+            userIdHint = userIdHint,
+        )
+        return try {
+            V2StreamingEncryptInputStream(
+                plainIn = plainIn,
+                fekRaw = fek,
+                fileId = fileId,
+                keyVersion = keyVersion,
+                knownPlainTotal = knownPlainTotal,
+            )
         } finally {
             fek.fill(0)
         }
@@ -826,13 +1028,75 @@ object LocalVaultCrypto {
 
     fun defaultVaultIdForType(vaultType: String): String = "vault_$vaultType"
 
+    private val HEX_DIGITS = "0123456789abcdef".toCharArray()
+
+    fun bytesToHexLower(bytes: ByteArray): String {
+        val out = CharArray(bytes.size * 2)
+        for (i in bytes.indices) {
+            val v = bytes[i].toInt() and 0xFF
+            out[i * 2] = HEX_DIGITS[v ushr 4]
+            out[i * 2 + 1] = HEX_DIGITS[v and 0x0F]
+        }
+        return String(out)
+    }
+
+    /**
+     * Pre-derived VRK subkeys for high-throughput batch USB ingest (avoids 40k KDF calls on 10k files).
+     */
+    class VrkBatchSubkeys(vrk: ByteArray) : java.io.Closeable {
+        private val metaKey = deriveSubkey(vrk, 1L, "CLDRMETA")
+        private val indexKey = deriveSubkey(vrk, 2L, "CLDRINDX")
+        private val thumbKey = deriveSubkey(vrk, 3L, "CLDRTHMB")
+        private val wrapKey = deriveSubkey(vrk, 4L, "CLDRFEKW")
+
+        fun computeBlindIndex(normalizedPath: String): String {
+            val out = ByteArray(GenericHash.BYTES)
+            val msg = normalizedPath.toByteArray(Charsets.UTF_8)
+            sodium.cryptoGenericHash(out, out.size, msg, msg.size.toLong(), indexKey, indexKey.size)
+            return bytesToHexLower(out)
+        }
+
+        fun encryptMetadata(
+            name: String,
+            relativePath: String,
+            parentPath: String,
+            mimeCategory: String,
+            size: Long,
+            modifiedAtIso: String,
+            entryId: String,
+        ): String {
+            val json = JSONObject().apply {
+                put("name", name)
+                put("relativePath", relativePath)
+                put("parentPath", parentPath)
+                put("mimeCategory", mimeCategory)
+                put("size", size)
+                put("modifiedAt", modifiedAtIso)
+            }.toString().toByteArray(Charsets.UTF_8)
+            return aeadEncrypt(metaKey, json, "meta:$entryId")
+        }
+
+        fun encryptThumbnail(thumbBytes: ByteArray, entryId: String): String =
+            aeadEncrypt(thumbKey, thumbBytes, "thumb:$entryId")
+
+        fun wrapFileKey(fek: ByteArray, fileId: String, keyVersion: Int): String =
+            aeadEncrypt(wrapKey, fek, "fek:$fileId:v$keyVersion")
+
+        override fun close() {
+            metaKey.fill(0)
+            indexKey.fill(0)
+            thumbKey.fill(0)
+            wrapKey.fill(0)
+        }
+    }
+
     fun computeBlindIndex(vrk: ByteArray, normalizedPath: String): String {
         val indexKey = deriveSubkey(vrk, 2L, "CLDRINDX")
         return try {
             val out = ByteArray(GenericHash.BYTES)
             val msg = normalizedPath.toByteArray(Charsets.UTF_8)
             sodium.cryptoGenericHash(out, out.size, msg, msg.size.toLong(), indexKey, indexKey.size)
-            out.joinToString("") { "%02x".format(it) }
+            bytesToHexLower(out)
         } finally {
             indexKey.fill(0)
         }

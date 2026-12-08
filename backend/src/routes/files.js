@@ -224,12 +224,45 @@ router.post("/thumbnail/ticket", requireAuthOrAgentDevice, async (req, res) => {
     }
     await assertDeviceOwnership(String(deviceId), req.authUserId);
 
+    // Keep ALL thumbnails (USB, Android Client, Web) consolidated in ONE sticky Google Drive account
+    const usageCol = await col("storage_provider_usage");
+    const cacheCol = await col("file_metadata_cache");
+    const thumbHomeKey = `thumbs:home:${req.authUserId}`;
+    const thumbHomeDoc = await usageCol.findOne({ id: thumbHomeKey });
+    let preferredThumbAccountId = thumbHomeDoc?.drive_account_id ? String(thumbHomeDoc.drive_account_id) : "";
+    if (!preferredThumbAccountId) {
+      const existingThumbDoc = await cacheCol.findOne(
+        { user_id: req.authUserId, drive_thumb_account_id: { $exists: true, $ne: "" } },
+        { projection: { drive_thumb_account_id: 1 } }
+      );
+      if (existingThumbDoc?.drive_thumb_account_id) {
+        preferredThumbAccountId = String(existingThumbDoc.drive_thumb_account_id);
+      }
+    }
+
     const pick = await pickDriveAccountForWrite(req.authUserId, Number(encryptedSize || 256 * 1024), {
-      purpose: "scratch",
+      purpose: "thumbnails",
       allowScratchZone: true,
+      preferAccountId: preferredThumbAccountId,
     });
     if (!pick.ok) {
       return res.json({ provider: "mongo", reason: pick.reason || "No Google Drive connected" });
+    }
+    if (pick.account?.id && pick.account.id !== preferredThumbAccountId) {
+      await usageCol
+        .updateOne(
+          { id: thumbHomeKey },
+          {
+            $set: {
+              id: thumbHomeKey,
+              user_id: req.authUserId,
+              drive_account_id: pick.account.id,
+              updated_at: new Date(),
+            },
+          },
+          { upsert: true }
+        )
+        .catch(() => {});
     }
 
     const session = await initiateDriveResumableUpload({
@@ -269,6 +302,7 @@ router.post("/thumbnail", requireAuthOrAgentDevice, async (req, res) => {
       thumbLength = 0,
       packSize = 0,
       packItems = null,
+      thumbItems = null,
     } = req.body || {};
     if (!deviceId) {
       return res.status(400).json({ error: "deviceId is required" });
@@ -351,7 +385,42 @@ router.post("/thumbnail", requireAuthOrAgentDevice, async (req, res) => {
       }
     }
 
-    // 3. Fallback Mongo storage when Google Drive isn't linked
+    // 3. Batch encrypted thumbnail fallback (Mongo when Google Drive isn't linked; 1 request per batch)
+    if (Array.isArray(thumbItems) && thumbItems.length > 0) {
+      const thumbsCol = await col("file_thumbnails");
+      const now = new Date();
+      const ops = [];
+      for (const t of thumbItems.slice(0, 1000)) {
+        const eid = String(t?.entryId || "").trim();
+        const encT = String(t?.encryptedThumb || "").trim();
+        if (!eid || !encT) continue;
+        const cKey = `${deviceId}:${volumeKey}:${eid}`;
+        putThumbCache(cKey, encT);
+        ops.push({
+          updateOne: {
+            filter: { id: cKey },
+            update: {
+              $set: {
+                id: cKey,
+                device_id: String(deviceId),
+                volume_key: String(volumeKey),
+                entry_id: eid,
+                encrypted_thumb: encT,
+                encryption_version: "e2ee-v2",
+                updated_at: now,
+              },
+            },
+            upsert: true,
+          },
+        });
+      }
+      if (ops.length > 0) {
+        await thumbsCol.bulkWrite(ops, { ordered: false });
+      }
+      return res.status(201).json({ ok: true, provider: "mongo", count: ops.length });
+    }
+
+    // 4. Single encrypted thumbnail fallback (Mongo when Google Drive isn't linked)
     if (!entryId || !encryptedThumb) {
       return res.status(400).json({ error: "entryId and encryptedThumb (or Drive thumbnail coordinates) are required" });
     }
@@ -561,7 +630,7 @@ router.post("/folder", requireAuth, async (req, res) => {
 // Batch-register opaque E2EE folders & files ingested locally on Agent (e.g., via USB)
 router.post("/e2ee/batch", requireAuthOrAgentDevice, async (req, res) => {
   try {
-    const { deviceId, volumeKey = "internal", items = [] } = req.body || {};
+    const { deviceId, volumeKey = "internal", items = [], thumbPack = null } = req.body || {};
     if (!deviceId || !["internal", "microsd"].includes(String(volumeKey)) || !Array.isArray(items)) {
       return res.status(400).json({ error: "deviceId, valid volumeKey, and items array are required" });
     }
@@ -658,10 +727,11 @@ router.post("/e2ee/batch", requireAuthOrAgentDevice, async (req, res) => {
               ...(item?.driveHeadId ? { drive_head_id: String(item.driveHeadId) } : {}),
               ...(item?.thumbPackDriveId
                 ? {
-                    drive_thumb_account_id: String(item?.driveAccountId || ""),
+                    drive_thumb_account_id: String(item?.driveThumbAccountId || item?.driveAccountId || ""),
                     thumb_pack_drive_id: String(item.thumbPackDriveId),
                     thumb_offset: Number(item?.thumbOffset || 0),
                     thumb_length: Number(item?.thumbLength || 0),
+                    thumb_updated_at: now,
                   }
                 : {}),
               ...(item?.packId ? { pack_id: String(item.packId) } : {}),
@@ -693,6 +763,32 @@ router.post("/e2ee/batch", requireAuthOrAgentDevice, async (req, res) => {
               })(),
             },
             $unset: { name: "", parent_path: "", mime_category: "" },
+          },
+          upsert: true,
+        },
+      });
+    }
+
+    if (thumbPack?.driveAccountId && thumbPack?.thumbPackDriveId && Number(thumbPack?.packSize || 0) > 0) {
+      ops.push({
+        updateOne: {
+          filter: { id: `${deviceId}:${volumeKey}:__thumbpack:${thumbPack.thumbPackDriveId}` },
+          update: {
+            $set: {
+              id: `${deviceId}:${volumeKey}:__thumbpack:${thumbPack.thumbPackDriveId}`,
+              user_id: req.authUserId,
+              device_id: String(deviceId),
+              volume_key: String(volumeKey),
+              entry_id: `__thumbpack:${thumbPack.thumbPackDriveId}`,
+              parent_id: "__system",
+              is_dir: false,
+              is_thumb_pack: true,
+              drive_account_id: String(thumbPack.driveAccountId),
+              drive_file_id: String(thumbPack.thumbPackDriveId),
+              drive_size: Number(thumbPack.packSize),
+              pinned_important: true,
+              cached_at: now,
+            },
           },
           upsert: true,
         },
@@ -1108,6 +1204,201 @@ router.post("/move", requireAuth, async (req, res) => {
   }
 });
 
+export async function permanentlyDeleteCacheDocs({
+  userId,
+  docsToDelete = [],
+  defaultDeviceId = "",
+  defaultVolumeKey = "internal",
+  ipAddress = "",
+  auditEventType = "E2EE_ENTRY_DELETED",
+  auditDetails = {},
+}) {
+  if (!Array.isArray(docsToDelete) || docsToDelete.length === 0) return { deletedCount: 0 };
+
+  const cacheCol = await col("file_metadata_cache");
+  const pendingDeletesCol = await col("pending_agent_deletes");
+  const drivesCol = await col("google_drive_accounts");
+  const userDriveAccs = await drivesCol.find({ user_id: userId }).toArray();
+  const driveMap = new Map(userDriveAccs.map((a) => [a.id, a]));
+  const providerCache = new Map();
+  const getCachedProvider = async (provKey) => {
+    if (!provKey) return null;
+    if (providerCache.has(provKey)) return providerCache.get(provKey);
+    const inst = await getProviderInstanceForUser(userId, provKey).catch(() => null);
+    providerCache.set(provKey, inst);
+    return inst;
+  };
+
+  const deleteIds = [];
+  const allEntryIds = [];
+  const entriesByDevice = new Map();
+  const thumbKeys = new Set();
+  const thumbPackRefs = new Map();
+  const touchedDeviceIds = new Set();
+
+  for (const doc of docsToDelete) {
+    const devId = String(doc.device_id || defaultDeviceId || "");
+    const vol = String(doc.volume_key || defaultVolumeKey || "internal");
+    if (devId) touchedDeviceIds.add(devId);
+    deleteIds.push(doc.id);
+    thumbKeys.add(doc.id);
+    if (doc.entry_id) {
+      allEntryIds.push(doc.entry_id);
+      if (devId) {
+        if (!entriesByDevice.has(devId)) entriesByDevice.set(devId, []);
+        entriesByDevice.get(devId).push(doc.entry_id);
+        thumbKeys.add(`${devId}:${vol}:${doc.entry_id}`);
+      }
+    }
+    if (doc.relative_path) {
+      const cleanRel = String(doc.relative_path).replace(/^\/+/, "");
+      if (devId) thumbKeys.add(`${devId}:${vol}:${cleanRel}`);
+    }
+    if (doc.thumb_pack_drive_id) {
+      thumbPackRefs.set(doc.thumb_pack_drive_id, doc.drive_thumb_account_id || doc.drive_account_id || "");
+    }
+
+    // 1. Delete from Google Drive & S3/B2 cloud caches (including Video Cache & single Drive thumbs)
+    if (doc.drive_account_id && doc.drive_file_id) {
+      const acc = driveMap.get(doc.drive_account_id);
+      if (acc) await deleteDriveFile(acc, doc.drive_file_id).catch(() => false);
+    }
+    if (doc.drive_thumb_account_id && doc.drive_thumb_id) {
+      const tAcc = driveMap.get(doc.drive_thumb_account_id);
+      if (tAcc) await deleteDriveFile(tAcc, doc.drive_thumb_id).catch(() => false);
+    }
+    const vcDriveId = doc.video_cache_file_id || doc.drive_head_id;
+    const vcDriveAccId = doc.video_cache_account_id || doc.drive_account_id;
+    if (vcDriveAccId && vcDriveId) {
+      const vAcc = driveMap.get(vcDriveAccId);
+      if (vAcc) await deleteDriveFile(vAcc, vcDriveId).catch(() => false);
+    }
+    if (doc.cloud_cache_provider && doc.cloud_cache_key) {
+      const cProv = await getCachedProvider(doc.cloud_cache_provider);
+      if (cProv?.isConfigured()) await cProv.deleteObject(doc.cloud_cache_key).catch(() => {});
+    }
+    if (doc.video_cache_provider && doc.video_cache_provider !== "gdrive" && doc.video_cache_key) {
+      const vProv = await getCachedProvider(doc.video_cache_provider);
+      if (vProv?.isConfigured()) await vProv.deleteObject(doc.video_cache_key).catch(() => {});
+    }
+    if (doc.video_cache_stage_provider && doc.video_cache_stage_key) {
+      const vsProv = await getCachedProvider(doc.video_cache_stage_provider);
+      if (vsProv?.isConfigured()) await vsProv.deleteObject(doc.video_cache_stage_key).catch(() => {});
+    }
+    const b2Prov = await getCachedProvider("b2_emergency");
+    if (doc.b2_object_key) await (b2Prov?.isConfigured() ? b2Prov.deleteObject(doc.b2_object_key) : deleteB2Object(doc.b2_object_key)).catch(() => {});
+    if (doc.b2_head_key && doc.b2_head_key !== doc.video_cache_key) await (b2Prov?.isConfigured() ? b2Prov.deleteObject(doc.b2_head_key) : deleteB2Object(doc.b2_head_key)).catch(() => {});
+    if (doc.b2_stage_key && doc.b2_stage_key !== doc.video_cache_stage_key) await (b2Prov?.isConfigured() ? b2Prov.deleteObject(doc.b2_stage_key) : deleteB2Object(doc.b2_stage_key)).catch(() => {});
+    if (doc.filebase_object_key && doc.filebase_object_key !== doc.cloud_cache_key) {
+      const fbProv = await getCachedProvider("filebase");
+      await (fbProv?.isConfigured() ? fbProv.deleteObject(doc.filebase_object_key) : new FilebaseStorageProvider().deleteObject(doc.filebase_object_key)).catch(() => {});
+    }
+
+    // 2. Delete from Android Agent (or queue for deletion when Agent reconnects)
+    if (devId) {
+      const fallbackVaultPath =
+        doc.entry_id && !doc.is_dir
+          ? `.cloudora-vault/${doc.entry_id}.${doc.encryption_version === "e2ee-v2" ? "clde2" : "clde"}`
+          : "";
+      const agentPaths = Array.from(new Set([doc.relative_path, fallbackVaultPath].filter(Boolean)));
+      const agentOnline = isDeviceConnected(devId);
+      for (const agentPath of agentPaths) {
+        let sentOk = false;
+        if (agentOnline) {
+          try {
+            await sendDeviceRpc(devId, {
+              type: MSG.DELETE_FILE,
+              volumeKey: vol,
+              path: agentPath,
+              fileId: doc.entry_id || "",
+            });
+            sentOk = true;
+          } catch {
+            sentOk = false;
+          }
+        }
+        if (!sentOk) {
+          await pendingDeletesCol.updateOne(
+            { id: `${devId}:${vol}:${agentPath}` },
+            {
+              $set: {
+                id: `${devId}:${vol}:${agentPath}`,
+                device_id: devId,
+                volume_key: vol,
+                path: agentPath,
+                created_at: new Date(),
+              },
+            },
+            { upsert: true }
+          );
+        }
+      }
+    }
+  }
+
+  // 3. Delete from all MongoDB collections & in-memory caches (including thumbnails & orphan Drive thumb packs)
+  await cacheCol.deleteMany({ id: { $in: deleteIds } });
+
+  const thumbsCol = await col("file_thumbnails");
+  const thumbOrFilters = [{ id: { $in: Array.from(thumbKeys) } }];
+  for (const [devId, entryIds] of entriesByDevice.entries()) {
+    if (entryIds.length > 0) {
+      thumbOrFilters.push({ device_id: devId, entry_id: { $in: entryIds } });
+    }
+  }
+  await thumbsCol.deleteMany({ $or: thumbOrFilters });
+  for (const delKey of thumbKeys) {
+    thumbCache.delete(delKey);
+  }
+
+  for (const [packDriveId, packAccId] of thumbPackRefs.entries()) {
+    const remainingRefs = await cacheCol.countDocuments({
+      thumb_pack_drive_id: packDriveId,
+      is_thumb_pack: { $ne: true },
+    });
+    if (remainingRefs === 0) {
+      if (packAccId) {
+        const pAcc = driveMap.get(packAccId);
+        if (pAcc) await deleteDriveFile(pAcc, packDriveId).catch(() => false);
+      }
+      await cacheCol.deleteMany({ is_thumb_pack: true, drive_file_id: packDriveId }).catch(() => {});
+    }
+  }
+
+  if (allEntryIds.length > 0) {
+    const colItemsCol = await col("collection_items");
+    await colItemsCol.deleteMany({ user_id: userId, entry_id: { $in: allEntryIds } });
+    const sharesCol = await col("shared_links");
+    const transfersCol = await col("transfers");
+    const jobsCol = await col("delivery_jobs");
+    for (const [devId, entryIds] of entriesByDevice.entries()) {
+      if (entryIds.length === 0) continue;
+      await sharesCol.deleteMany({ device_id: devId, file_id: { $in: entryIds } });
+      await transfersCol.deleteMany({ device_id: devId, file_id: { $in: entryIds } });
+      await jobsCol.deleteMany({ dest_device_id: devId, file_id: { $in: entryIds } });
+    }
+  }
+  await invalidateUserPhotoCaches(userId);
+
+  if (touchedDeviceIds.size > 0) {
+    const devicesCol = await col("devices");
+    await devicesCol.updateMany(
+      { id: { $in: Array.from(touchedDeviceIds) } },
+      { $inc: { catalog_version: 1 } }
+    );
+  }
+
+  await logAudit({
+    userId,
+    deviceId: defaultDeviceId || Array.from(touchedDeviceIds)[0] || "",
+    eventType: auditEventType,
+    ipAddress,
+    details: { deletedCount: docsToDelete.length, ...auditDetails },
+  });
+
+  return { deletedCount: docsToDelete.length };
+}
+
 router.delete("/", requireAuth, async (req, res) => {
   try {
     const { deviceId, volumeKey = "internal", entryId, path: legacyPath } = req.body || {};
@@ -1164,156 +1455,14 @@ router.delete("/", requireAuth, async (req, res) => {
       }
     }
 
-    const pendingDeletesCol = await col("pending_agent_deletes");
-    const agentOnline = isDeviceConnected(deviceId);
-    const deleteIds = [];
-    const deleteEntryIds = [];
-    const thumbKeys = new Set();
-    const thumbPackRefs = new Map();
-
-    for (const doc of docsToDelete) {
-      deleteIds.push(doc.id);
-      thumbKeys.add(doc.id);
-      const vol = doc.volume_key || volumeKey;
-      if (doc.entry_id) {
-        deleteEntryIds.push(doc.entry_id);
-        thumbKeys.add(`${deviceId}:${vol}:${doc.entry_id}`);
-      }
-      if (doc.relative_path) {
-        const cleanRel = String(doc.relative_path).replace(/^\/+/, "");
-        thumbKeys.add(`${deviceId}:${vol}:${cleanRel}`);
-      }
-      if (doc.thumb_pack_drive_id) {
-        thumbPackRefs.set(doc.thumb_pack_drive_id, doc.drive_thumb_account_id || doc.drive_account_id || "");
-      }
-
-      // 1. Delete from Google Drive & S3/B2 cloud caches (including Video Cache & single Drive thumbs)
-      if (doc.drive_account_id && doc.drive_file_id) {
-        const drivesCol = await col("google_drive_accounts");
-        const acc = await drivesCol.findOne({ id: doc.drive_account_id, user_id: req.session.userId });
-        if (acc) await deleteDriveFile(acc, doc.drive_file_id).catch(() => false);
-      }
-      if (doc.drive_thumb_account_id && doc.drive_thumb_id) {
-        const drivesCol = await col("google_drive_accounts");
-        const tAcc = await drivesCol.findOne({ id: doc.drive_thumb_account_id, user_id: req.session.userId });
-        if (tAcc) await deleteDriveFile(tAcc, doc.drive_thumb_id).catch(() => false);
-      }
-      const vcDriveId = doc.video_cache_file_id || doc.drive_head_id;
-      const vcDriveAccId = doc.video_cache_account_id || doc.drive_account_id;
-      if (vcDriveAccId && vcDriveId) {
-        const drivesCol = await col("google_drive_accounts");
-        const vAcc = await drivesCol.findOne({ id: vcDriveAccId, user_id: req.session.userId });
-        if (vAcc) await deleteDriveFile(vAcc, vcDriveId).catch(() => false);
-      }
-      if (doc.cloud_cache_provider && doc.cloud_cache_key) {
-        const cProv = await getProviderInstanceForUser(req.session.userId, doc.cloud_cache_provider);
-        if (cProv?.isConfigured()) await cProv.deleteObject(doc.cloud_cache_key).catch(() => {});
-      }
-      if (doc.video_cache_provider && doc.video_cache_provider !== "gdrive" && doc.video_cache_key) {
-        const vProv = await getProviderInstanceForUser(req.session.userId, doc.video_cache_provider);
-        if (vProv?.isConfigured()) await vProv.deleteObject(doc.video_cache_key).catch(() => {});
-      }
-      if (doc.video_cache_stage_provider && doc.video_cache_stage_key) {
-        const vsProv = await getProviderInstanceForUser(req.session.userId, doc.video_cache_stage_provider);
-        if (vsProv?.isConfigured()) await vsProv.deleteObject(doc.video_cache_stage_key).catch(() => {});
-      }
-      const b2Prov = await getProviderInstanceForUser(req.session.userId, "b2_emergency");
-      if (doc.b2_object_key) await (b2Prov?.isConfigured() ? b2Prov.deleteObject(doc.b2_object_key) : deleteB2Object(doc.b2_object_key)).catch(() => {});
-      if (doc.b2_head_key && doc.b2_head_key !== doc.video_cache_key) await (b2Prov?.isConfigured() ? b2Prov.deleteObject(doc.b2_head_key) : deleteB2Object(doc.b2_head_key)).catch(() => {});
-      if (doc.b2_stage_key && doc.b2_stage_key !== doc.video_cache_stage_key) await (b2Prov?.isConfigured() ? b2Prov.deleteObject(doc.b2_stage_key) : deleteB2Object(doc.b2_stage_key)).catch(() => {});
-      if (doc.filebase_object_key && doc.filebase_object_key !== doc.cloud_cache_key) {
-        const fbProv = await getProviderInstanceForUser(req.session.userId, "filebase");
-        await (fbProv?.isConfigured() ? fbProv.deleteObject(doc.filebase_object_key) : new FilebaseStorageProvider().deleteObject(doc.filebase_object_key)).catch(() => {});
-      }
-
-      // 2. Delete from Redmi Agent (or queue for deletion when Agent reconnects)
-      const fallbackVaultPath =
-        doc.entry_id && !doc.is_dir
-          ? `.cloudora-vault/${doc.entry_id}.${doc.encryption_version === "e2ee-v2" ? "clde2" : "clde"}`
-          : "";
-      const agentPaths = Array.from(new Set([doc.relative_path, fallbackVaultPath].filter(Boolean)));
-      for (const agentPath of agentPaths) {
-        const vol = doc.volume_key || volumeKey;
-        let sentOk = false;
-        if (agentOnline) {
-          try {
-            await sendDeviceRpc(deviceId, {
-              type: MSG.DELETE_FILE,
-              volumeKey: vol,
-              path: agentPath,
-            });
-            sentOk = true;
-          } catch {
-            sentOk = false;
-          }
-        }
-        if (!sentOk) {
-          await pendingDeletesCol.updateOne(
-            { id: `${deviceId}:${vol}:${agentPath}` },
-            {
-              $set: {
-                id: `${deviceId}:${vol}:${agentPath}`,
-                device_id: deviceId,
-                volume_key: vol,
-                path: agentPath,
-                created_at: new Date(),
-              },
-            },
-            { upsert: true }
-          );
-        }
-      }
-    }
-
-    // 3. Delete from all MongoDB collections & in-memory caches (including thumbnails & orphan Drive thumb packs)
-    await cacheCol.deleteMany({ id: { $in: deleteIds } });
-
-    const thumbsCol = await col("file_thumbnails");
-    const thumbOrFilters = [{ id: { $in: Array.from(thumbKeys) } }];
-    if (deleteEntryIds.length > 0) {
-      thumbOrFilters.push({ device_id: deviceId, entry_id: { $in: deleteEntryIds } });
-    }
-    await thumbsCol.deleteMany({ $or: thumbOrFilters });
-    for (const delKey of thumbKeys) {
-      thumbCache.delete(delKey);
-    }
-
-    for (const [packDriveId, packAccId] of thumbPackRefs.entries()) {
-      const remainingRefs = await cacheCol.countDocuments({
-        thumb_pack_drive_id: packDriveId,
-        is_thumb_pack: { $ne: true },
-      });
-      if (remainingRefs === 0) {
-        if (packAccId) {
-          const drivesCol = await col("google_drive_accounts");
-          const pAcc = await drivesCol.findOne({ id: packAccId, user_id: req.session.userId });
-          if (pAcc) await deleteDriveFile(pAcc, packDriveId).catch(() => false);
-        }
-        await cacheCol.deleteMany({ is_thumb_pack: true, drive_file_id: packDriveId }).catch(() => {});
-      }
-    }
-
-    if (deleteEntryIds.length > 0) {
-      const sharesCol = await col("shared_links");
-      await sharesCol.deleteMany({ device_id: deviceId, file_id: { $in: deleteEntryIds } });
-      const colItemsCol = await col("collection_items");
-      await colItemsCol.deleteMany({ user_id: req.session.userId, entry_id: { $in: deleteEntryIds } });
-      const transfersCol = await col("transfers");
-      await transfersCol.deleteMany({ device_id: deviceId, file_id: { $in: deleteEntryIds } });
-      const jobsCol = await col("delivery_jobs");
-      await jobsCol.deleteMany({ dest_device_id: deviceId, file_id: { $in: deleteEntryIds } });
-    }
-    await invalidateUserPhotoCaches(req.session.userId);
-
-    const devicesCol = await col("devices");
-    await devicesCol.updateOne({ id: deviceId }, { $inc: { catalog_version: 1 } });
-
-    await logAudit({
+    await permanentlyDeleteCacheDocs({
       userId: req.session.userId,
-      deviceId,
-      eventType: "E2EE_ENTRY_DELETED",
+      docsToDelete,
+      defaultDeviceId: deviceId,
+      defaultVolumeKey: volumeKey,
       ipAddress: req.ip,
-      details: { volumeKey, entryId: existing.entry_id || "legacy", deletedCount: docsToDelete.length },
+      auditEventType: "E2EE_ENTRY_DELETED",
+      auditDetails: { volumeKey, entryId: existing.entry_id || "legacy" },
     });
 
     return res.json({ ok: true, entryId: existing.entry_id || targetKey, deletedCount: docsToDelete.length });

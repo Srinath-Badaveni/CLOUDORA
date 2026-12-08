@@ -21,6 +21,7 @@ import { apiFetch, formatBytes } from '../api/client';
 import { useVault } from '../crypto/vaultContext';
 import { FileEntry } from '../types';
 import { decryptEntryForViewer } from '../utils/mediaDecrypt';
+import { canStreamVideoProgressive, createProgressiveVideoStream } from '../utils/videoStreamSession';
 import { getPeekedMemoryThumb, loadDecryptedThumbnail, prefetchNearbyThumbnails, thumbCacheKey } from '../utils/thumbLoader';
 
 interface PhotoViewerModalProps {
@@ -84,6 +85,9 @@ export const PhotoViewerModal: React.FC<PhotoViewerModalProps> = ({
   const [offset, setOffset] = useState({ x: 0, y: 0 });
   const dragStartRef = useRef<{ x: number; y: number; origX: number; origY: number } | null>(null);
   const touchStartXRef = useRef<number | null>(null);
+  const activeStreamDestroyRef = useRef<(() => void) | null>(null);
+  const loadSeqRef = useRef(0);
+  const streamFallbackRef = useRef<string | null>(null);
 
   const hasPrev = index > 0;
   const hasNext = index < items.length - 1;
@@ -122,7 +126,14 @@ export const PhotoViewerModal: React.FC<PhotoViewerModalProps> = ({
   }, [onClose, goPrev, goNext, infoOpen]);
 
   const loadFullMedia = useCallback(
-    async (target: FileEntry, quality: 'standard' | 'original' = 'standard') => {
+    async (target: FileEntry, quality: 'standard' | 'original' = 'standard', skipProgressive = false) => {
+      const seq = ++loadSeqRef.current;
+      activeStreamDestroyRef.current?.();
+      activeStreamDestroyRef.current = null;
+      if (!skipProgressive) {
+        streamFallbackRef.current = null;
+      }
+
       setLoading(true);
       setError(null);
       setIsPartialPreview(false);
@@ -134,12 +145,40 @@ export const PhotoViewerModal: React.FC<PhotoViewerModalProps> = ({
       setThumbFallbackUrl(memThumb || target.blurDataUrl || null);
       if (!memThumb && vault.vrk) {
         void loadDecryptedThumbnail(target, vault.vrk, undefined, vault).then((u) => {
-          if (u) setThumbFallbackUrl(u);
+          if (u && seq === loadSeqRef.current) setThumbFallbackUrl(u);
         });
       }
 
       try {
+        const targetLower = (target.name || '').toLowerCase();
+        const targetIsVideo =
+          target.mediaKind === 'video' ||
+          target.mimeCategory === 'video' ||
+          /\.(mp4|mkv|webm|mov|avi|3gp|m4v)$/.test(targetLower);
+
+        if (
+          !skipProgressive &&
+          targetIsVideo &&
+          vault.vrk &&
+          (await canStreamVideoProgressive(target, quality))
+        ) {
+          const stream = await createProgressiveVideoStream(target, vault.vrk, vault);
+          if (seq !== loadSeqRef.current) {
+            stream.destroy();
+            return;
+          }
+          activeStreamDestroyRef.current = stream.destroy;
+          setMediaUrl((prev) => {
+            if (prev && prev.startsWith('blob:')) URL.revokeObjectURL(prev);
+            return stream.streamUrl;
+          });
+          setIsPartialPreview(false);
+          setLoading(false);
+          return;
+        }
+
         const res = await decryptEntryForViewer(target, vault.vrk, vault, { quality });
+        if (seq !== loadSeqRef.current) return;
         const tLower = (target.name || '').toLowerCase();
         const tSheet = target.mimeCategory === 'spreadsheet' || /\.(xlsx|xls|ods|csv)$/.test(tLower);
         const tText =
@@ -169,14 +208,18 @@ export const PhotoViewerModal: React.FC<PhotoViewerModalProps> = ({
         }
         const url = URL.createObjectURL(res.blob);
         setMediaUrl((prev) => {
-          if (prev) URL.revokeObjectURL(prev);
+          if (prev && prev.startsWith('blob:')) URL.revokeObjectURL(prev);
           return url;
         });
         setIsPartialPreview(res.isPartialPreview);
       } catch (err) {
-        setError(err instanceof Error ? err.message : 'Unable to decrypt media');
+        if (seq === loadSeqRef.current) {
+          setError(err instanceof Error ? err.message : 'Unable to decrypt media');
+        }
       } finally {
-        setLoading(false);
+        if (seq === loadSeqRef.current) {
+          setLoading(false);
+        }
       }
     },
     [vault]
@@ -184,8 +227,10 @@ export const PhotoViewerModal: React.FC<PhotoViewerModalProps> = ({
 
   useEffect(() => {
     let cancelled = false;
+    activeStreamDestroyRef.current?.();
+    activeStreamDestroyRef.current = null;
     setMediaUrl((prev) => {
-      if (prev) URL.revokeObjectURL(prev);
+      if (prev && prev.startsWith('blob:')) URL.revokeObjectURL(prev);
       return null;
     });
     if (!cancelled) {
@@ -201,8 +246,10 @@ export const PhotoViewerModal: React.FC<PhotoViewerModalProps> = ({
 
   useEffect(() => {
     return () => {
+      activeStreamDestroyRef.current?.();
+      activeStreamDestroyRef.current = null;
       setMediaUrl((prev) => {
-        if (prev) URL.revokeObjectURL(prev);
+        if (prev && prev.startsWith('blob:')) URL.revokeObjectURL(prev);
         return null;
       });
     };
@@ -254,7 +301,7 @@ export const PhotoViewerModal: React.FC<PhotoViewerModalProps> = ({
   const handleDownloadOriginal = async () => {
     try {
       let url = mediaUrl;
-      if (!url || isPartialPreview) {
+      if (!url || isPartialPreview || url.startsWith('/__cloudora_stream/')) {
         const full = await decryptEntryForViewer(entry, vault.vrk, vault, { quality: 'original' });
         url = URL.createObjectURL(full.blob);
       }
@@ -483,6 +530,12 @@ export const PhotoViewerModal: React.FC<PhotoViewerModalProps> = ({
               controls
               autoPlay
               playsInline
+              onError={() => {
+                if (mediaUrl.startsWith('/__cloudora_stream/') && streamFallbackRef.current !== (entry.entryId || 'err')) {
+                  streamFallbackRef.current = entry.entryId || 'err';
+                  void loadFullMedia(entry, 'original', true);
+                }
+              }}
               style={{ maxWidth: '100%', maxHeight: isPartialPreview ? 'calc(100vh - 130px)' : 'calc(100vh - 80px)' }}
             />
             {isPartialPreview && (

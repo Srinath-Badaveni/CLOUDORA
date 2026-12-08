@@ -478,8 +478,16 @@ class SafStorageAdapter(
         return results
     }
 
-    fun generateThumbnailBase64(relPath: String, maxSize: Int = 240): Pair<String, String> {
-        val doc = resolvePath(relPath)
+    /**
+     * Generates raw JPEG thumbnail bytes directly from a resolved [DocumentFile] (avoiding O(N^2) SAF
+     * directory traversal). If [preloadedImageBytes] is supplied for images, decodes from RAM with 0 extra disk opens.
+     */
+    fun generateThumbnailBytes(
+        doc: DocumentFile,
+        relPath: String,
+        maxSize: Int = 240,
+        preloadedImageBytes: ByteArray? = null,
+    ): ByteArray {
         if (doc.isDirectory) throw IllegalArgumentException("Cannot thumbnail a directory")
         val name = doc.name ?: relPath.substringAfterLast('/')
         val cat = categoryFor(name, false)
@@ -494,20 +502,27 @@ class SafStorageAdapter(
         val thumbFile = File(cacheDir, "$keyHash.jpg")
 
         if (thumbFile.exists() && thumbFile.length() > 0) {
-            val b64 = android.util.Base64.encodeToString(thumbFile.readBytes(), android.util.Base64.NO_WRAP)
-            return "image/jpeg" to b64
+            return thumbFile.readBytes()
         }
 
         val bitmap: Bitmap = if (cat == "image") {
             val opts = BitmapFactory.Options().apply { inJustDecodeBounds = true }
-            context.contentResolver.openInputStream(doc.uri)?.use { BitmapFactory.decodeStream(it, null, opts) }
+            if (preloadedImageBytes != null) {
+                BitmapFactory.decodeByteArray(preloadedImageBytes, 0, preloadedImageBytes.size, opts)
+            } else {
+                context.contentResolver.openInputStream(doc.uri)?.use { BitmapFactory.decodeStream(it, null, opts) }
+            }
             var inSample = 1
             while (opts.outWidth / inSample > maxSize * 2 || opts.outHeight / inSample > maxSize * 2) {
                 inSample *= 2
             }
             val decodeOpts = BitmapFactory.Options().apply { inSampleSize = inSample }
-            val raw = context.contentResolver.openInputStream(doc.uri)?.use {
-                BitmapFactory.decodeStream(it, null, decodeOpts)
+            val raw = if (preloadedImageBytes != null) {
+                BitmapFactory.decodeByteArray(preloadedImageBytes, 0, preloadedImageBytes.size, decodeOpts)
+            } else {
+                context.contentResolver.openInputStream(doc.uri)?.use {
+                    BitmapFactory.decodeStream(it, null, decodeOpts)
+                }
             } ?: throw IllegalStateException("Failed to decode image")
             scaleBitmap(raw, maxSize)
         } else {
@@ -528,6 +543,12 @@ class SafStorageAdapter(
         bitmap.recycle()
         val bytes = baos.toByteArray()
         runCatching { thumbFile.writeBytes(bytes) }
+        return bytes
+    }
+
+    fun generateThumbnailBase64(relPath: String, maxSize: Int = 240): Pair<String, String> {
+        val doc = resolvePath(relPath)
+        val bytes = generateThumbnailBytes(doc, relPath, maxSize)
         val b64 = android.util.Base64.encodeToString(bytes, android.util.Base64.NO_WRAP)
         return "image/jpeg" to b64
     }

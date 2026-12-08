@@ -1,6 +1,7 @@
 import React, { useCallback, useEffect, useState } from 'react';
 import {
   Archive,
+  CheckSquare,
   ChevronLeft,
   Clock,
   Edit3,
@@ -68,6 +69,42 @@ export const CollectionsPage: React.FC<CollectionsPageProps> = ({
   const [creatingAlbum, setCreatingAlbum] = useState(false);
   const [renameAlbumTitle, setRenameAlbumTitle] = useState('');
   const [renaming, setRenaming] = useState(false);
+  const [trashBusy, setTrashBusy] = useState(false);
+
+  const allViewIds = viewItems.map((it) => it.entryId || '').filter(Boolean);
+  const allViewSelected = allViewIds.length > 0 && allViewIds.every((id) => selectedIds.has(id));
+  const toggleSelectAllView = () => {
+    setSelectedIds(allViewSelected ? new Set() : new Set(allViewIds));
+  };
+
+  const handleEmptyTrash = async (entryIds?: string[]) => {
+    const isSubset = Array.isArray(entryIds) && entryIds.length > 0;
+    const count = isSubset ? entryIds.length : viewItems.length;
+    if (count <= 0 || trashBusy) return;
+    const msg = isSubset
+      ? `Permanently delete ${count} selected item(s) from Trash, your phone, and cloud backups? This cannot be undone.`
+      : `Clear all ${count} item(s) in Trash permanently from your phone and cloud backups? This cannot be undone.`;
+    if (!window.confirm(msg)) return;
+    setTrashBusy(true);
+    try {
+      await apiFetch('/api/photos/trash/empty', {
+        method: 'POST',
+        body: JSON.stringify(isSubset ? { entryIds } : {}),
+      });
+      if (isSubset) {
+        const dropSet = new Set(entryIds);
+        setViewItems((cur) => cur.filter((it) => !it.entryId || !dropSet.has(it.entryId)));
+        setSelectedIds(new Set());
+        setSmart((s) => ({ ...s, trash: Math.max(0, s.trash - entryIds.length) }));
+      } else {
+        setViewItems([]);
+        setSelectedIds(new Set());
+        setSmart((s) => ({ ...s, trash: 0 }));
+      }
+    } finally {
+      setTrashBusy(false);
+    }
+  };
 
   const decryptEntries = useCallback(
     async (list: FileEntry[]): Promise<FileEntry[]> => {
@@ -316,6 +353,17 @@ export const CollectionsPage: React.FC<CollectionsPageProps> = ({
             <StatusPill tone="muted">{viewItems.length}</StatusPill>
           </div>
 
+          {activeSmart === 'trash' && viewItems.length > 0 && (
+            <div style={{ display: 'flex', alignItems: 'center', gap: 8, flexWrap: 'wrap' }}>
+              <Button variant="secondary" size="sm" disabled={trashBusy} onClick={toggleSelectAllView}>
+                <CheckSquare size={13} /> {allViewSelected ? 'Deselect All' : 'Select All'}
+              </Button>
+              <Button variant="danger" size="sm" disabled={trashBusy} onClick={() => void handleEmptyTrash()}>
+                <Trash2 size={13} /> Clear All
+              </Button>
+            </div>
+          )}
+
           {activeAlbum && (
             <div style={{ display: 'flex', alignItems: 'center', gap: 8, flexWrap: 'wrap' }}>
               <select
@@ -448,21 +496,36 @@ export const CollectionsPage: React.FC<CollectionsPageProps> = ({
                 </Button>
               )}
               {activeSmart === 'trash' && (
-                <Button
-                  variant="primary"
-                  size="sm"
-                  onClick={async () => {
-                    const ids = Array.from(selectedIds);
-                    await apiFetch('/api/photos/restore', {
-                      method: 'POST',
-                      body: JSON.stringify({ entryIds: ids }),
-                    });
-                    setViewItems((cur) => cur.filter((it) => !it.entryId || !selectedIds.has(it.entryId)));
-                    setSelectedIds(new Set());
-                  }}
-                >
-                  <RotateCcw size={13} /> Restore
-                </Button>
+                <>
+                  <Button variant="secondary" size="sm" disabled={trashBusy} onClick={toggleSelectAllView}>
+                    <CheckSquare size={13} /> {allViewSelected ? 'Deselect All' : 'Select All'}
+                  </Button>
+                  <Button
+                    variant="primary"
+                    size="sm"
+                    disabled={trashBusy}
+                    onClick={async () => {
+                      const ids = Array.from(selectedIds);
+                      await apiFetch('/api/photos/restore', {
+                        method: 'POST',
+                        body: JSON.stringify({ entryIds: ids }),
+                      });
+                      setViewItems((cur) => cur.filter((it) => !it.entryId || !selectedIds.has(it.entryId)));
+                      setSelectedIds(new Set());
+                      setSmart((s) => ({ ...s, trash: Math.max(0, s.trash - ids.length) }));
+                    }}
+                  >
+                    <RotateCcw size={13} /> Restore
+                  </Button>
+                  <Button
+                    variant="danger"
+                    size="sm"
+                    disabled={trashBusy}
+                    onClick={() => void handleEmptyTrash(Array.from(selectedIds))}
+                  >
+                    <Trash2 size={13} /> Delete Forever
+                  </Button>
+                </>
               )}
               {onAddToAlbum && (
                 <Button variant="secondary" size="sm" onClick={() => onAddToAlbum(Array.from(selectedIds))}>

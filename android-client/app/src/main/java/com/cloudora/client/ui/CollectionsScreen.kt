@@ -1,8 +1,10 @@
 package com.cloudora.client.ui
 
 import androidx.compose.foundation.BorderStroke
+import androidx.compose.foundation.ExperimentalFoundationApi
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
+import androidx.compose.foundation.combinedClickable
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.grid.GridCells
@@ -27,6 +29,7 @@ import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
+import androidx.compose.foundation.shape.CircleShape
 import coil.compose.AsyncImage
 import com.cloudora.client.AlbumCollectionDto
 import com.cloudora.client.PhotosApi
@@ -56,6 +59,7 @@ private data class SmartBucketUi(
     val icon: ImageVector,
 )
 
+@OptIn(ExperimentalFoundationApi::class)
 @Composable
 fun CollectionsScreen(
     serverUrl: String,
@@ -84,6 +88,10 @@ fun CollectionsScreen(
     var newTitle by remember { mutableStateOf("") }
     var showRenameDialog by remember { mutableStateOf(false) }
     var renameText by remember { mutableStateOf("") }
+    var selectedTrashIds by remember { mutableStateOf<Set<String>>(emptySet()) }
+    var showClearAllTrashConfirm by remember { mutableStateOf(false) }
+    var showDeleteSelectedTrashConfirm by remember { mutableStateOf(false) }
+    var trashBusy by remember { mutableStateOf(false) }
 
     fun reloadOverview() {
         scope.launch {
@@ -104,6 +112,7 @@ fun CollectionsScreen(
     fun openSmart(key: String) {
         activeSmartKey = key
         activeAlbum = null
+        selectedTrashIds = emptySet()
         scope.launch {
             detailLoading = true
             val res = withContext(Dispatchers.IO) {
@@ -258,9 +267,12 @@ fun CollectionsScreen(
             else -> "Collection"
         }
         val detailGridState = rememberLazyGridState()
+        val isTrash = activeSmartKey == "trash"
+        val allTrashIds = remember(detailItems) { detailItems.map { it.entryId }.filter { it.isNotBlank() } }
+        val allTrashSelected = isTrash && allTrashIds.isNotEmpty() && selectedTrashIds.size >= allTrashIds.size
         val chromeVisible = rememberChromeVisibleOnScroll(
             gridState = detailGridState,
-            forceVisible = detailLoading || detailItems.isEmpty(),
+            forceVisible = detailLoading || detailItems.isEmpty() || selectedTrashIds.isNotEmpty(),
             key = activeSmartKey to activeAlbum?.id,
         )
         var topChromePx by remember { mutableIntStateOf(0) }
@@ -283,17 +295,34 @@ fun CollectionsScreen(
                 LazyVerticalGrid(
                     columns = GridCells.Fixed(3),
                     state = detailGridState,
-                    contentPadding = PaddingValues(top = topChromeDp, bottom = bottomInset),
+                    contentPadding = PaddingValues(
+                        top = topChromeDp,
+                        bottom = if (selectedTrashIds.isNotEmpty()) bottomInset + 72.dp else bottomInset,
+                    ),
                     horizontalArrangement = Arrangement.spacedBy(2.dp),
                     verticalArrangement = Arrangement.spacedBy(2.dp),
                     modifier = Modifier.fillMaxSize(),
                 ) {
                     items(detailItems, key = { "${it.deviceId}:${it.volumeKey}:${it.entryId}" }) { item ->
+                        val isSel = isTrash && item.entryId in selectedTrashIds
                         Box(
                             modifier = Modifier
                                 .aspectRatio(1f)
                                 .background(palette.surface2)
-                                .clickable { onOpenViewer(item, detailItems) },
+                                .combinedClickable(
+                                    onClick = {
+                                        if (isTrash && selectedTrashIds.isNotEmpty()) {
+                                            selectedTrashIds = if (isSel) selectedTrashIds - item.entryId else selectedTrashIds + item.entryId
+                                        } else {
+                                            onOpenViewer(item, detailItems)
+                                        }
+                                    },
+                                    onLongClick = {
+                                        if (isTrash && item.entryId.isNotBlank()) {
+                                            selectedTrashIds = if (isSel) selectedTrashIds - item.entryId else selectedTrashIds + item.entryId
+                                        }
+                                    },
+                                ),
                         ) {
                             CloudoraMediaThumbnail(
                                 item = item,
@@ -302,7 +331,27 @@ fun CollectionsScreen(
                                 imageLoader = imageLoader,
                                 modifier = Modifier.fillMaxSize(),
                             )
-                            if (activeSmartKey == "trash") {
+                            if (isTrash && selectedTrashIds.isNotEmpty()) {
+                                Box(
+                                    modifier = Modifier
+                                        .align(Alignment.TopStart)
+                                        .padding(6.dp)
+                                        .size(22.dp)
+                                        .clip(CircleShape)
+                                        .background(if (isSel) palette.accent else Color.Black.copy(alpha = 0.55f)),
+                                    contentAlignment = Alignment.Center,
+                                ) {
+                                    if (isSel) {
+                                        Icon(
+                                            Icons.Rounded.Check,
+                                            contentDescription = "Selected",
+                                            tint = Color.White,
+                                            modifier = Modifier.size(14.dp),
+                                        )
+                                    }
+                                }
+                            }
+                            if (isTrash && selectedTrashIds.isEmpty()) {
                                 Surface(
                                     color = Color.Black.copy(alpha = 0.65f),
                                     shape = RoundedCornerShape(4.dp),
@@ -332,6 +381,7 @@ fun CollectionsScreen(
                 ) {
                     Row(verticalAlignment = Alignment.CenterVertically) {
                         IconButton(onClick = {
+                            selectedTrashIds = emptySet()
                             activeSmartKey = null
                             activeAlbum = null
                             reloadOverview()
@@ -340,7 +390,30 @@ fun CollectionsScreen(
                         }
                         Text(headerTitle, style = MaterialTheme.typography.titleMedium, fontWeight = FontWeight.Bold, color = palette.text)
                     }
-                    if (activeAlbum != null) {
+                    if (isTrash && detailItems.isNotEmpty()) {
+                        Row(
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(6.dp),
+                            modifier = Modifier.padding(end = CloudoraSpacing.xs),
+                        ) {
+                            CloudoraButton(
+                                text = if (allTrashSelected) "None" else "Select All",
+                                variant = ButtonVariant.Secondary,
+                                height = 34.dp,
+                                enabled = !trashBusy,
+                                onClick = {
+                                    selectedTrashIds = if (allTrashSelected) emptySet() else allTrashIds.toSet()
+                                },
+                            )
+                            CloudoraButton(
+                                text = "Clear All",
+                                variant = ButtonVariant.Danger,
+                                height = 34.dp,
+                                enabled = !trashBusy,
+                                onClick = { showClearAllTrashConfirm = true },
+                            )
+                        }
+                    } else if (activeAlbum != null) {
                         Row {
                             IconButton(onClick = { showRenameDialog = true }) {
                                 Icon(Icons.Rounded.Edit, contentDescription = "Rename album", tint = palette.text)
@@ -359,6 +432,138 @@ fun CollectionsScreen(
                     }
                 }
             }
+
+            if (isTrash && selectedTrashIds.isNotEmpty()) {
+                Surface(
+                    modifier = Modifier
+                        .align(Alignment.BottomCenter)
+                        .fillMaxWidth()
+                        .padding(horizontal = CloudoraSpacing.md)
+                        .padding(bottom = bottomInset + 8.dp),
+                    shape = RoundedCornerShape(20.dp),
+                    color = palette.surface.copy(alpha = 0.94f),
+                    border = BorderStroke(1.dp, palette.border),
+                    shadowElevation = 10.dp,
+                ) {
+                    Row(
+                        modifier = Modifier.fillMaxWidth().padding(horizontal = 12.dp, vertical = 8.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                    ) {
+                        Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(4.dp)) {
+                            IconButton(onClick = { selectedTrashIds = emptySet() }, modifier = Modifier.size(32.dp)) {
+                                Icon(Icons.Rounded.Close, contentDescription = "Clear selection", tint = palette.text, modifier = Modifier.size(18.dp))
+                            }
+                            Text(
+                                "${selectedTrashIds.size} selected",
+                                style = MaterialTheme.typography.labelLarge,
+                                fontWeight = FontWeight.SemiBold,
+                                color = palette.text,
+                            )
+                        }
+                        Row(horizontalArrangement = Arrangement.spacedBy(8.dp), verticalAlignment = Alignment.CenterVertically) {
+                            CloudoraButton(
+                                text = "Restore",
+                                variant = ButtonVariant.Secondary,
+                                height = 34.dp,
+                                enabled = !trashBusy,
+                                onClick = {
+                                    val ids = selectedTrashIds.toList()
+                                    scope.launch {
+                                        trashBusy = true
+                                        withContext(Dispatchers.IO) { PhotosApi.restoreItems(serverUrl, cookie, ids) }
+                                        detailItems = detailItems.filterNot { it.entryId in selectedTrashIds }
+                                        selectedTrashIds = emptySet()
+                                        smart = smart.copy(trash = (smart.trash - ids.size).coerceAtLeast(0))
+                                        trashBusy = false
+                                    }
+                                },
+                            )
+                            CloudoraButton(
+                                text = "Delete",
+                                variant = ButtonVariant.Danger,
+                                height = 34.dp,
+                                enabled = !trashBusy,
+                                onClick = { showDeleteSelectedTrashConfirm = true },
+                            )
+                        }
+                    }
+                }
+            }
+        }
+
+        if (showClearAllTrashConfirm) {
+            AlertDialog(
+                onDismissRequest = { showClearAllTrashConfirm = false },
+                containerColor = palette.surface,
+                titleContentColor = palette.text,
+                textContentColor = palette.text,
+                title = { Text("Clear All Trash?") },
+                text = {
+                    Text("Permanently delete all ${detailItems.size} item(s) in Trash from your device and cloud backups? This cannot be undone.")
+                },
+                confirmButton = {
+                    CloudoraButton(
+                        text = "Clear All",
+                        variant = ButtonVariant.Danger,
+                        enabled = !trashBusy,
+                        onClick = {
+                            showClearAllTrashConfirm = false
+                            scope.launch {
+                                trashBusy = true
+                                val res = withContext(Dispatchers.IO) { PhotosApi.emptyTrash(serverUrl, cookie, null) }
+                                if (res.isSuccess) {
+                                    detailItems = emptyList()
+                                    selectedTrashIds = emptySet()
+                                    smart = smart.copy(trash = 0)
+                                }
+                                trashBusy = false
+                            }
+                        },
+                    )
+                },
+                dismissButton = {
+                    TextButton(onClick = { showClearAllTrashConfirm = false }) { Text("Cancel") }
+                },
+            )
+        }
+
+        if (showDeleteSelectedTrashConfirm) {
+            val count = selectedTrashIds.size
+            AlertDialog(
+                onDismissRequest = { showDeleteSelectedTrashConfirm = false },
+                containerColor = palette.surface,
+                titleContentColor = palette.text,
+                textContentColor = palette.text,
+                title = { Text("Delete Permanently?") },
+                text = {
+                    Text("Permanently delete $count selected item(s) from Trash, your device, and cloud backups? This cannot be undone.")
+                },
+                confirmButton = {
+                    CloudoraButton(
+                        text = "Delete",
+                        variant = ButtonVariant.Danger,
+                        enabled = !trashBusy,
+                        onClick = {
+                            showDeleteSelectedTrashConfirm = false
+                            val ids = selectedTrashIds.toList()
+                            scope.launch {
+                                trashBusy = true
+                                val res = withContext(Dispatchers.IO) { PhotosApi.emptyTrash(serverUrl, cookie, ids) }
+                                if (res.isSuccess) {
+                                    detailItems = detailItems.filterNot { it.entryId in selectedTrashIds }
+                                    selectedTrashIds = emptySet()
+                                    smart = smart.copy(trash = (smart.trash - ids.size).coerceAtLeast(0))
+                                }
+                                trashBusy = false
+                            }
+                        },
+                    )
+                },
+                dismissButton = {
+                    TextButton(onClick = { showDeleteSelectedTrashConfirm = false }) { Text("Cancel") }
+                },
+            )
         }
         return
     }

@@ -2,7 +2,7 @@ import { Router } from 'express';
 import { col } from '../db/mongo.js';
 import { requireAuth, requireAuthOrAgentDevice } from '../middleware/auth.js';
 import { isDeviceConnected } from '../ws/agentHub.js';
-import { mapCacheRowToDto } from './files.js';
+import { mapCacheRowToDto, permanentlyDeleteCacheDocs } from './files.js';
 import {
   buildMemoriesForUser,
   buildUserCacheOwnerFilter,
@@ -352,6 +352,39 @@ router.post('/restore', requireAuth, async (req, res) => {
     return res.json({ ok: true, restored: result.modifiedCount });
   } catch (err) {
     return res.status(500).json({ error: err.message || 'Failed to restore items' });
+  }
+});
+
+// POST /api/photos/trash/empty — Permanently delete selected or all items in Trash across device & clouds
+router.post('/trash/empty', requireAuth, async (req, res) => {
+  try {
+    const userId = req.session.userId;
+    const { entryIds = [] } = req.body || {};
+    const hasSpecific = Array.isArray(entryIds) && entryIds.length > 0;
+    const cleanIds = hasSpecific
+      ? entryIds.slice(0, 1000).map((id) => String(id).trim()).filter(Boolean)
+      : [];
+
+    const cacheCol = await col('file_metadata_cache');
+    const query = hasSpecific
+      ? { user_id: userId, is_deleted: true, entry_id: { $in: cleanIds } }
+      : { user_id: userId, is_deleted: true };
+
+    const docsToDelete = await cacheCol.find(query).toArray();
+    if (docsToDelete.length === 0) {
+      return res.json({ ok: true, deleted: 0 });
+    }
+
+    const result = await permanentlyDeleteCacheDocs({
+      userId,
+      docsToDelete,
+      ipAddress: req.ip,
+      auditEventType: 'TRASH_EMPTY',
+      auditDetails: { scope: hasSpecific ? 'selected' : 'all' },
+    });
+    return res.json({ ok: true, deleted: result.deletedCount });
+  } catch (err) {
+    return res.status(500).json({ error: err.message || 'Failed to clear trash' });
   }
 });
 

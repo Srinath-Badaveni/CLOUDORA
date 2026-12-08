@@ -299,6 +299,7 @@ fun CollectionsScreen(
             } else {
                 LazyVerticalGrid(
                     columns = GridCells.Fixed(3),
+                    contentPadding = PaddingValues(bottom = 112.dp),
                     horizontalArrangement = Arrangement.spacedBy(2.dp),
                     verticalArrangement = Arrangement.spacedBy(2.dp),
                     modifier = Modifier.fillMaxSize(),
@@ -352,7 +353,7 @@ fun CollectionsScreen(
     LazyVerticalGrid(
         columns = GridCells.Fixed(2),
         modifier = modifier.fillMaxSize().padding(horizontal = CloudoraSpacing.md),
-        contentPadding = PaddingValues(vertical = CloudoraSpacing.md),
+        contentPadding = PaddingValues(top = CloudoraSpacing.md, bottom = 112.dp),
         horizontalArrangement = Arrangement.spacedBy(CloudoraSpacing.sm),
         verticalArrangement = Arrangement.spacedBy(CloudoraSpacing.sm),
     ) {

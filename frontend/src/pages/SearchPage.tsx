@@ -12,11 +12,22 @@ import { AlbumCollection, FileEntry, TimelineMonthBucket } from '../types';
 
 interface SearchPageProps {
   onOpenViewer: (entry: FileEntry, allItems: FileEntry[]) => void;
+  externalQuery?: string;
+  onExternalQueryChange?: (next: string) => void;
 }
 
-export const SearchPage: React.FC<SearchPageProps> = ({ onOpenViewer }) => {
+export const SearchPage: React.FC<SearchPageProps> = ({
+  onOpenViewer,
+  externalQuery,
+  onExternalQueryChange,
+}) => {
   const { vrk } = useVault();
-  const [query, setQuery] = useState('');
+  const [localQuery, setLocalQuery] = useState('');
+  const query = externalQuery !== undefined ? externalQuery : localQuery;
+  const setQuery = (next: string) => {
+    setLocalQuery(next);
+    onExternalQueryChange?.(next);
+  };
   const [kindFilter, setKindFilter] = useState<'all' | 'photo' | 'video' | 'document'>('all');
   const [favOnly, setFavOnly] = useState(false);
   const [screenshotOnly, setScreenshotOnly] = useState(false);
@@ -177,8 +188,8 @@ export const SearchPage: React.FC<SearchPageProps> = ({ onOpenViewer }) => {
 
   return (
     <div style={{ display: 'flex', flexDirection: 'column', gap: 16 }}>
-      {/* Search Bar */}
-      <div className="c-search">
+      {/* Search Bar (hidden on mobile when Dynamic Island search bar is synced) */}
+      <div className={`c-search ${externalQuery !== undefined ? 'c-search--hide-mobile' : ''}`}>
         <Search size={16} className="c-search__icon" />
         <input
           className="c-input c-search__input"

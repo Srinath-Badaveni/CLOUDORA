@@ -136,6 +136,7 @@ fun MemoriesScreen(
             }
             LazyVerticalGrid(
                 columns = GridCells.Fixed(3),
+                contentPadding = PaddingValues(bottom = 112.dp),
                 horizontalArrangement = Arrangement.spacedBy(2.dp),
                 verticalArrangement = Arrangement.spacedBy(2.dp),
                 modifier = Modifier.fillMaxSize(),
@@ -154,7 +155,7 @@ fun MemoriesScreen(
 
     LazyColumn(
         modifier = modifier.fillMaxSize().padding(horizontal = CloudoraSpacing.md),
-        contentPadding = PaddingValues(vertical = CloudoraSpacing.md),
+        contentPadding = PaddingValues(top = CloudoraSpacing.md, bottom = 112.dp),
         verticalArrangement = Arrangement.spacedBy(CloudoraSpacing.md),
     ) {
         item {

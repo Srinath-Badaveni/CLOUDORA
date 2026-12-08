@@ -44,13 +44,20 @@ fun SearchScreen(
     deviceId: String,
     onOpenViewer: (RemoteEntryDto, List<RemoteEntryDto>) -> Unit,
     modifier: Modifier = Modifier,
+    externalQuery: String? = null,
+    onExternalQueryChange: ((String) -> Unit)? = null,
 ) {
     val palette = CloudoraTheme.palette
     val context = LocalContext.current
     val scope = rememberCoroutineScope()
     val imageLoader = remember(cookie) { buildCloudoraImageLoader(context) { cookie } }
 
-    var query by remember { mutableStateOf("") }
+    var localQuery by remember { mutableStateOf("") }
+    val query = externalQuery ?: localQuery
+    val setQuery: (String) -> Unit = { next ->
+        localQuery = next
+        onExternalQueryChange?.invoke(next)
+    }
     var kindFilter by remember { mutableStateOf("all") } // all | photo | video | document
     var favOnly by remember { mutableStateOf(false) }
     var screenshotOnly by remember { mutableStateOf(false) }
@@ -117,7 +124,7 @@ fun SearchScreen(
             Text("Search", style = MaterialTheme.typography.headlineSmall, fontWeight = FontWeight.Bold, color = palette.text)
             if (hasFilters) {
                 TextButton(onClick = {
-                    query = ""
+                    setQuery("")
                     kindFilter = "all"
                     favOnly = false
                     screenshotOnly = false
@@ -128,12 +135,14 @@ fun SearchScreen(
             }
         }
 
-        SearchField(
-            value = query,
-            onValueChange = { query = it },
-            placeholder = "Filename, 2026-08, videos, favorites…",
-            modifier = Modifier.padding(horizontal = CloudoraSpacing.md),
-        )
+        if (externalQuery == null) {
+            SearchField(
+                value = query,
+                onValueChange = { setQuery(it) },
+                placeholder = "Filename, 2026-08, videos, favorites…",
+                modifier = Modifier.padding(horizontal = CloudoraSpacing.md),
+            )
+        }
 
         LazyRow(
             modifier = Modifier.fillMaxWidth(),
@@ -155,7 +164,7 @@ fun SearchScreen(
             }
             if (query.isBlank()) {
                 items(months.take(4), key = { it.month }) { m ->
-                    CloudoraChip(label = m.month, selected = false, onClick = { query = m.month })
+                    CloudoraChip(label = m.month, selected = query == m.month, onClick = { setQuery(if (query == m.month) "" else m.month) })
                 }
             }
         }
@@ -183,7 +192,7 @@ fun SearchScreen(
                                 text = "Reset Filters",
                                 variant = ButtonVariant.Secondary,
                                 onClick = {
-                                    query = ""
+                                    setQuery("")
                                     kindFilter = "all"
                                     favOnly = false
                                     screenshotOnly = false
@@ -197,6 +206,7 @@ fun SearchScreen(
         } else {
             LazyVerticalGrid(
                 columns = GridCells.Fixed(3),
+                contentPadding = PaddingValues(bottom = 112.dp),
                 horizontalArrangement = Arrangement.spacedBy(2.dp),
                 verticalArrangement = Arrangement.spacedBy(2.dp),
                 modifier = Modifier.fillMaxSize(),

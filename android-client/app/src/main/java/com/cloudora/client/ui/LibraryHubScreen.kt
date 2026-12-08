@@ -93,7 +93,7 @@ fun LibraryHubScreen(
         modifier = modifier
             .fillMaxSize()
             .padding(horizontal = CloudoraSpacing.md),
-        contentPadding = PaddingValues(top = CloudoraSpacing.sm, bottom = CloudoraSpacing.xl),
+        contentPadding = PaddingValues(top = CloudoraSpacing.sm, bottom = 112.dp),
         verticalArrangement = Arrangement.spacedBy(CloudoraSpacing.sm),
     ) {
         item {

@@ -398,7 +398,7 @@ fun PhotosTimelineScreen(
                     columns = GridCells.Fixed(colCount),
                     state = gridState,
                     modifier = Modifier.fillMaxSize(),
-                    contentPadding = PaddingValues(bottom = CloudoraSpacing.xl),
+                    contentPadding = PaddingValues(bottom = 112.dp),
                     horizontalArrangement = Arrangement.spacedBy(2.dp),
                     verticalArrangement = Arrangement.spacedBy(2.dp),
                 ) {

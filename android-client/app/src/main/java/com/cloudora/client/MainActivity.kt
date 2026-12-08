@@ -739,6 +739,7 @@ class MainActivity : ComponentActivity() {
 
                 val tabStateHolder = rememberSaveableStateHolder()
                 val tabPagerState = rememberPagerState(initialPage = selectedTab.coerceIn(0, 4)) { 5 }
+                var islandSearchQuery by remember { mutableStateOf("") }
 
                 LaunchedEffect(selectedTab) {
                     val target = selectedTab.coerceIn(0, 4)
@@ -779,27 +780,10 @@ class MainActivity : ComponentActivity() {
                 }
 
                 AuroraBackground(modifier = Modifier.fillMaxSize()) {
+                Box(modifier = Modifier.fillMaxSize()) {
                 Scaffold(
                     containerColor = Color.Transparent,
                     contentWindowInsets = WindowInsets.safeDrawing.only(WindowInsetsSides.Top + WindowInsetsSides.Horizontal),
-                    bottomBar = {
-                        CloudoraBottomNav(
-                            items = listOf(
-                                DockWheelItem(0, "Photos", Icons.Rounded.PhotoLibrary),
-                                DockWheelItem(1, "Collections", Icons.Rounded.CollectionsBookmark),
-                                DockWheelItem(2, "Memories", Icons.Rounded.History),
-                                DockWheelItem(3, "Search", Icons.Rounded.Search),
-                                DockWheelItem(4, "Library", Icons.Rounded.Folder),
-                            ),
-                            selectedId = selectedTab,
-                            onSelect = { tabId ->
-                                if (tabId == 4 && selectedTab == 4) {
-                                    libraryRoute = LibraryRoute.Hub
-                                }
-                                selectedTab = tabId
-                            },
-                        )
-                    },
                 ) { padding ->
                     HorizontalPager(
                         state = tabPagerState,
@@ -868,6 +852,8 @@ class MainActivity : ComponentActivity() {
                                 serverUrl = serverUrl,
                                 cookie = cookie ?: "",
                                 deviceId = cloudState.activeDeviceId,
+                                externalQuery = islandSearchQuery,
+                                onExternalQueryChange = { islandSearchQuery = it },
                                 onOpenViewer = { entry, list -> mediaViewerState = entry to list },
                             )
                             4 -> Column(modifier = Modifier.fillMaxSize()) {
@@ -1100,6 +1086,27 @@ class MainActivity : ComponentActivity() {
                             }
                         }
                     }
+                }
+                CloudoraBottomNav(
+                    items = listOf(
+                        DockWheelItem(0, "Photos", Icons.Rounded.PhotoLibrary),
+                        DockWheelItem(1, "Collections", Icons.Rounded.CollectionsBookmark),
+                        DockWheelItem(2, "Memories", Icons.Rounded.History),
+                        DockWheelItem(3, "Search", Icons.Rounded.Search),
+                        DockWheelItem(4, "Library", Icons.Rounded.Folder),
+                    ),
+                    selectedId = selectedTab,
+                    onSelect = { tabId ->
+                        if (tabId == 4 && selectedTab == 4) {
+                            libraryRoute = LibraryRoute.Hub
+                        }
+                        selectedTab = tabId
+                    },
+                    searchTabId = 3,
+                    searchQuery = islandSearchQuery,
+                    onSearchQueryChange = { islandSearchQuery = it },
+                    modifier = Modifier.align(Alignment.BottomCenter),
+                )
                 }
                 }
 

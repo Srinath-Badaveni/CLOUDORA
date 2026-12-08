@@ -79,7 +79,13 @@ data class CloudoraPalette(
         get() = if (isDark) Color(0x1FFFFFFF) else Color(0x1409090B)
 
     val highlightBorder: Color
-        get() = border
+        get() = if (isDark) Color(0x33FFFFFF) else Color(0x1FFFFFFF)
+
+    val glassSurface: Color
+        get() = if (isDark) Color(0xD9131317) else Color(0xE0FAFAFC)
+
+    val glassElevated: Color
+        get() = if (isDark) Color(0xE61A1A20) else Color(0xEBFFFFFF)
 }
 
 val DarkCloudoraPalette = CloudoraPalette(

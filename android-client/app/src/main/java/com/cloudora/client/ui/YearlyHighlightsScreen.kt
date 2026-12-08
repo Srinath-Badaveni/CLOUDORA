@@ -66,7 +66,7 @@ fun YearlyHighlightsScreen(
 
     LazyColumn(
         modifier = modifier.fillMaxSize().padding(horizontal = CloudoraSpacing.md),
-        contentPadding = PaddingValues(vertical = CloudoraSpacing.md),
+        contentPadding = PaddingValues(top = CloudoraSpacing.md, bottom = 112.dp),
         verticalArrangement = Arrangement.spacedBy(CloudoraSpacing.md),
     ) {
         item {

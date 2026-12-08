@@ -33,11 +33,14 @@ import androidx.compose.foundation.interaction.collectIsPressedAsState
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.text.BasicTextField
 import androidx.compose.foundation.text.KeyboardActions
 import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.rounded.ArrowBack
 import androidx.compose.material.icons.rounded.Close
 import androidx.compose.material.icons.rounded.CloudUpload
+import androidx.compose.material.icons.rounded.Search
 import androidx.compose.material3.*
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.Immutable
@@ -62,6 +65,7 @@ import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.Outline
 import androidx.compose.ui.graphics.Path
 import androidx.compose.ui.graphics.Shape
+import androidx.compose.ui.graphics.SolidColor
 import androidx.compose.ui.graphics.StrokeCap
 import androidx.compose.ui.graphics.drawscope.Stroke
 import androidx.compose.ui.graphics.graphicsLayer
@@ -77,7 +81,9 @@ import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.semantics.selected
 import androidx.compose.ui.semantics.semantics
+import androidx.compose.ui.text.TextStyle
 import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.input.ImeAction
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.Density
 import androidx.compose.ui.unit.Dp
@@ -120,67 +126,251 @@ fun CloudoraBottomNav(
     selectedId: Int,
     onSelect: (Int) -> Unit,
     modifier: Modifier = Modifier,
+    searchTabId: Int = 3,
+    searchQuery: String = "",
+    onSearchQueryChange: ((String) -> Unit)? = null,
 ) {
     val palette = CloudoraTheme.palette
     val haptics = LocalHapticFeedback.current
-    Surface(
-        modifier = modifier.fillMaxWidth(),
-        color = palette.surface,
-        tonalElevation = 0.dp,
-        shadowElevation = 0.dp,
-        border = BorderStroke(1.dp, palette.border),
-    ) {
-        Row(
-            modifier = Modifier
-                .fillMaxWidth()
-                .windowInsetsPadding(WindowInsets.navigationBars)
-                .heightIn(min = 60.dp)
-                .padding(horizontal = 4.dp, vertical = 4.dp),
-            horizontalArrangement = Arrangement.SpaceEvenly,
-            verticalAlignment = Alignment.CenterVertically,
-        ) {
-            items.forEach { item ->
-                val isSelected = item.id == selectedId
-                Column(
-                    modifier = Modifier
-                        .weight(1f)
-                        .defaultMinSize(minHeight = 50.dp)
-                        .clip(RoundedCornerShape(10.dp))
-                        .semantics {
-                            contentDescription = item.label
-                            selected = isSelected
-                        }
-                        .clickable(role = Role.Tab) {
-                            haptics.performHapticFeedback(HapticFeedbackType.TextHandleMove)
-                            onSelect(item.id)
-                        }
-                        .padding(horizontal = 2.dp, vertical = 6.dp),
-                    horizontalAlignment = Alignment.CenterHorizontally,
-                    verticalArrangement = Arrangement.Center,
-                ) {
-                    Box(
-                        modifier = Modifier
-                            .clip(PillShape)
-                            .background(if (isSelected) palette.accentSoft else Color.Transparent)
-                            .padding(horizontal = 14.dp, vertical = 3.dp),
-                        contentAlignment = Alignment.Center,
-                    ) {
-                        Icon(
-                            imageVector = item.icon,
-                            contentDescription = null,
-                            tint = if (isSelected) palette.text else palette.muted,
-                            modifier = Modifier.size(21.dp),
-                        )
-                    }
-                    Spacer(Modifier.height(2.dp))
-                    Text(
-                        text = item.label,
-                        style = MaterialTheme.typography.labelSmall,
-                        color = if (isSelected) palette.text else palette.muted,
-                        fontWeight = if (isSelected) FontWeight.SemiBold else FontWeight.Normal,
-                        maxLines = 1,
-                        overflow = TextOverflow.Ellipsis,
+    val navItems = remember(items, searchTabId) { items.filter { it.id != searchTabId } }
+    val searchItem = remember(items, searchTabId) { items.firstOrNull { it.id == searchTabId } }
+    val searchExpanded = selectedId == searchTabId && onSearchQueryChange != null
+    val islandShape = RoundedCornerShape(32.dp)
+    val islandBorder = Brush.verticalGradient(
+        listOf(
+            palette.highlightBorder,
+            palette.border,
+        )
+    )
+
+    Box(
+        modifier = modifier
+            .fillMaxWidth()
+            .background(
+                Brush.verticalGradient(
+                    listOf(
+                        Color.Transparent,
+                        palette.bg.copy(alpha = 0.55f),
+                        palette.bg.copy(alpha = 0.88f),
                     )
+                )
+            )
+            .windowInsetsPadding(WindowInsets.navigationBars)
+            .padding(horizontal = 14.dp, vertical = 10.dp),
+        contentAlignment = Alignment.Center,
+    ) {
+        AnimatedContent(
+            targetState = searchExpanded,
+            transitionSpec = {
+                (fadeIn(tween(180)) + scaleIn(initialScale = 0.94f, animationSpec = spring(stiffness = Spring.StiffnessMediumLow)))
+                    .togetherWith(fadeOut(tween(120)) + scaleOut(targetScale = 0.94f))
+            },
+            label = "dyIslandMorph",
+        ) { expanded ->
+            if (expanded) {
+                // Morph into Dynamic Island Live Search Bar
+                Surface(
+                    shape = islandShape,
+                    color = palette.glassElevated,
+                    border = BorderStroke(1.dp, islandBorder),
+                    shadowElevation = 14.dp,
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .widthIn(max = 520.dp)
+                        .height(58.dp),
+                ) {
+                    Row(
+                        modifier = Modifier
+                            .fillMaxSize()
+                            .padding(horizontal = 8.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(8.dp),
+                    ) {
+                        Box(
+                            modifier = Modifier
+                                .size(42.dp)
+                                .clip(CircleShape)
+                                .background(palette.accentSoft)
+                                .clickable {
+                                    haptics.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+                                    onSelect(navItems.firstOrNull()?.id ?: 0)
+                                },
+                            contentAlignment = Alignment.Center,
+                        ) {
+                            Icon(
+                                imageVector = Icons.Rounded.ArrowBack,
+                                contentDescription = "Back to dock",
+                                tint = palette.text,
+                                modifier = Modifier.size(19.dp),
+                            )
+                        }
+
+                        Icon(
+                            imageVector = Icons.Rounded.Search,
+                            contentDescription = null,
+                            tint = palette.muted,
+                            modifier = Modifier.size(19.dp),
+                        )
+
+                        Box(
+                            modifier = Modifier.weight(1f),
+                            contentAlignment = Alignment.CenterStart,
+                        ) {
+                            if (searchQuery.isEmpty()) {
+                                Text(
+                                    text = "Search photos, 2026-08, videos…",
+                                    style = MaterialTheme.typography.bodyMedium,
+                                    color = palette.muted,
+                                    maxLines = 1,
+                                    overflow = TextOverflow.Ellipsis,
+                                )
+                            }
+                            BasicTextField(
+                                value = searchQuery,
+                                onValueChange = { onSearchQueryChange?.invoke(it) },
+                                singleLine = true,
+                                cursorBrush = SolidColor(palette.accent),
+                                textStyle = TextStyle(
+                                    color = palette.text,
+                                    fontSize = MaterialTheme.typography.bodyMedium.fontSize,
+                                    fontWeight = FontWeight.Medium,
+                                ),
+                                keyboardOptions = KeyboardOptions(imeAction = ImeAction.Search),
+                                modifier = Modifier.fillMaxWidth(),
+                            )
+                        }
+
+                        if (searchQuery.isNotEmpty()) {
+                            Box(
+                                modifier = Modifier
+                                    .size(38.dp)
+                                    .clip(CircleShape)
+                                    .background(palette.accentSoft)
+                                    .clickable { onSearchQueryChange?.invoke("") },
+                                contentAlignment = Alignment.Center,
+                            ) {
+                                Icon(
+                                    imageVector = Icons.Rounded.Close,
+                                    contentDescription = "Clear search",
+                                    tint = palette.text,
+                                    modifier = Modifier.size(17.dp),
+                                )
+                            }
+                        }
+                    }
+                }
+            } else {
+                // Floating Dynamic Island Dock + Paired Search Orb
+                Row(
+                    modifier = Modifier.widthIn(max = 520.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(10.dp),
+                ) {
+                    Surface(
+                        shape = islandShape,
+                        color = palette.glassSurface,
+                        border = BorderStroke(1.dp, islandBorder),
+                        shadowElevation = 14.dp,
+                        modifier = Modifier
+                            .weight(1f)
+                            .height(62.dp),
+                    ) {
+                        Row(
+                            modifier = Modifier
+                                .fillMaxSize()
+                                .padding(horizontal = 6.dp, vertical = 5.dp),
+                            horizontalArrangement = Arrangement.SpaceEvenly,
+                            verticalAlignment = Alignment.CenterVertically,
+                        ) {
+                            navItems.forEach { item ->
+                                val isSelected = item.id == selectedId
+                                val pillBg by animateColorAsState(
+                                    targetValue = if (isSelected) palette.accent else Color.Transparent,
+                                    animationSpec = tween(180),
+                                    label = "islandPillBg",
+                                )
+                                val iconTint by animateColorAsState(
+                                    targetValue = if (isSelected) palette.onAccent else palette.muted,
+                                    animationSpec = tween(180),
+                                    label = "islandIconTint",
+                                )
+                                val itemScale by animateFloatAsState(
+                                    targetValue = if (isSelected) 1.02f else 1f,
+                                    animationSpec = spring(stiffness = Spring.StiffnessMedium),
+                                    label = "islandScale",
+                                )
+
+                                Box(
+                                    modifier = Modifier
+                                        .weight(1f)
+                                        .fillMaxHeight()
+                                        .scale(itemScale)
+                                        .clip(PillShape)
+                                        .background(pillBg)
+                                        .semantics {
+                                            contentDescription = item.label
+                                            selected = isSelected
+                                        }
+                                        .clickable(role = Role.Tab) {
+                                            haptics.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+                                            onSelect(item.id)
+                                        },
+                                    contentAlignment = Alignment.Center,
+                                ) {
+                                    Column(
+                                        horizontalAlignment = Alignment.CenterHorizontally,
+                                        verticalArrangement = Arrangement.Center,
+                                    ) {
+                                        Icon(
+                                            imageVector = item.icon,
+                                            contentDescription = null,
+                                            tint = iconTint,
+                                            modifier = Modifier.size(20.dp),
+                                        )
+                                        Spacer(Modifier.height(1.dp))
+                                        Text(
+                                            text = item.label,
+                                            style = MaterialTheme.typography.labelSmall,
+                                            color = iconTint,
+                                            fontWeight = if (isSelected) FontWeight.SemiBold else FontWeight.Medium,
+                                            maxLines = 1,
+                                            overflow = TextOverflow.Ellipsis,
+                                        )
+                                    }
+                                }
+                            }
+                        }
+                    }
+
+                    if (searchItem != null) {
+                        val isSearchSelected = selectedId == searchItem.id
+                        Surface(
+                            shape = CircleShape,
+                            color = if (isSearchSelected) palette.accent else palette.glassSurface,
+                            border = BorderStroke(1.dp, islandBorder),
+                            shadowElevation = 14.dp,
+                            modifier = Modifier
+                                .size(60.dp)
+                                .clip(CircleShape)
+                                .semantics {
+                                    contentDescription = searchItem.label
+                                    selected = isSearchSelected
+                                }
+                                .clickable(role = Role.Tab) {
+                                    haptics.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+                                    onSelect(searchItem.id)
+                                },
+                        ) {
+                            Box(contentAlignment = Alignment.Center) {
+                                Icon(
+                                    imageVector = searchItem.icon,
+                                    contentDescription = searchItem.label,
+                                    tint = if (isSearchSelected) palette.onAccent else palette.text,
+                                    modifier = Modifier.size(24.dp),
+                                )
+                            }
+                        }
+                    }
                 }
             }
         }
@@ -199,11 +389,12 @@ fun GlassCard(
     val borderBrush = Brush.verticalGradient(
         listOf(palette.highlightBorder, palette.border),
     )
-    val bg = if (elevated) palette.surface2 else palette.surface
+    val bg = if (elevated) palette.glassElevated else palette.glassSurface
     Surface(
         shape = CardShape,
         color = bg,
         border = BorderStroke(1.dp, borderBrush),
+        shadowElevation = if (elevated) 8.dp else 3.dp,
         tonalElevation = 0.dp,
         modifier = modifier
             .fillMaxWidth()

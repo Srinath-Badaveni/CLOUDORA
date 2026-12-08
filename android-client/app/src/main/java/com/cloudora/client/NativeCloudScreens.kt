@@ -1080,7 +1080,7 @@ fun NativeCloudBrowserScreen(
                     columns = GridCells.Adaptive(minSize = 156.dp),
                     verticalArrangement = Arrangement.spacedBy(CloudoraSpacing.sm),
                     horizontalArrangement = Arrangement.spacedBy(CloudoraSpacing.sm),
-                    contentPadding = PaddingValues(bottom = 88.dp),
+                    contentPadding = PaddingValues(bottom = 112.dp),
                 ) {
                     val sections = dateSections
                     if (sections != null) {
@@ -1167,7 +1167,7 @@ fun NativeCloudBrowserScreen(
                 LazyColumn(
                     state = listState,
                     verticalArrangement = Arrangement.spacedBy(CloudoraSpacing.xs),
-                    contentPadding = PaddingValues(bottom = 88.dp),
+                    contentPadding = PaddingValues(bottom = 112.dp),
                 ) {
                     val sections = dateSections
                     if (sections != null) {

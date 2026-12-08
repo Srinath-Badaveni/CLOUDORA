@@ -1,8 +1,8 @@
 import React, { Suspense, lazy, useCallback, useEffect, useState } from 'react';
 import {
-  ArrowUpDown, ChevronLeft, ChevronRight, Clock, Cloud, Download, FolderOpen,
+  ArrowLeft, ArrowUpDown, ChevronLeft, ChevronRight, Clock, Cloud, Download, FolderOpen,
   Image, Layers, LayoutDashboard, Library, Lock, LogOut, Moon, RefreshCw, Search, Settings, Share2, ShieldCheck,
-  Smartphone, Sparkles, Sun, Upload, Wifi, WifiOff,
+  Smartphone, Sparkles, Sun, Upload, Wifi, WifiOff, X,
 } from 'lucide-react';
 import { apiFetch } from './api/client';
 import { Button, IconButton } from './components/Button';
@@ -412,6 +412,7 @@ const AppAuthed: React.FC<AppAuthedProps> = ({
   const [photosRefreshNonce, setPhotosRefreshNonce] = useState(0);
   const [albumPickerIds, setAlbumPickerIds] = useState<string[] | null>(null);
   const [shareStatusMsg, setShareStatusMsg] = useState<string | null>(null);
+  const [dockSearchQuery, setDockSearchQuery] = useState('');
 
   const handleShareMediaEntry = useCallback(
     async (f: FileEntry) => {
@@ -761,9 +762,6 @@ const AppAuthed: React.FC<AppAuthedProps> = ({
             <span style={{ fontSize: 'var(--text-base)' }}>{TAB_TITLES[tab]}</span>
           </div>
           <div style={{ display: 'flex', alignItems: 'center', gap: 8 }}>
-            <IconButton aria-label="Search" onClick={() => setTab('search')} style={{ width: 36, height: 36 }}>
-              <Search size={16} strokeWidth={1.75} />
-            </IconButton>
             {!online && (
               <StatusPill tone="warn" dot>
                 Offline
@@ -871,7 +869,11 @@ const AppAuthed: React.FC<AppAuthedProps> = ({
               />
             )}
             {tab === 'search' && (
-              <SearchPage onOpenViewer={(entry, list) => setViewerState({ entry, items: list })} />
+              <SearchPage
+                externalQuery={dockSearchQuery}
+                onExternalQueryChange={setDockSearchQuery}
+                onOpenViewer={(entry, list) => setViewerState({ entry, items: list })}
+              />
             )}
             {tab === 'library' && (
               <LibraryPage
@@ -938,23 +940,69 @@ const AppAuthed: React.FC<AppAuthedProps> = ({
         </main>
       </div>
 
-      {/* Mobile Bottom Nav with 5 Primary Sections */}
+      {/* Floating Dynamic Island Mobile Bottom Nav + Integrated Search */}
       <nav className="c-mobile-nav" aria-label="Mobile navigation">
-        {navItems.map((item) => {
-          const active = tab === item.id || (item.id === 'library' && isLibrarySubRoute);
-          return (
+        {tab === 'search' ? (
+          <div className="c-dy-search-bar">
             <button
-              key={item.id}
               type="button"
-              aria-current={active ? 'page' : undefined}
-              className={`c-mobile-nav__btn ${active ? 'is-active' : ''}`}
-              onClick={() => setTab(item.id)}
+              className="c-dy-search-back"
+              aria-label="Back to navigation dock"
+              onClick={() => setTab('photos')}
             >
-              <span className="c-mobile-nav__pill">{item.icon}</span>
-              <span>{item.label}</span>
+              <ArrowLeft size={18} strokeWidth={1.75} />
             </button>
-          );
-        })}
+            <Search size={16} strokeWidth={1.75} style={{ color: 'var(--muted)', flexShrink: 0 }} />
+            <input
+              type="search"
+              autoFocus
+              className="c-dy-search-input"
+              placeholder="Search photos, 2026-08, videos…"
+              value={dockSearchQuery}
+              onChange={(e) => setDockSearchQuery(e.target.value)}
+            />
+            {dockSearchQuery && (
+              <button
+                type="button"
+                className="c-dy-search-clear"
+                aria-label="Clear search"
+                onClick={() => setDockSearchQuery('')}
+              >
+                <X size={16} strokeWidth={1.75} />
+              </button>
+            )}
+          </div>
+        ) : (
+          <div className="c-dy-dock">
+            <div className="c-dy-island">
+              {navItems
+                .filter((i) => i.id !== 'search')
+                .map((item) => {
+                  const active = tab === item.id || (item.id === 'library' && isLibrarySubRoute);
+                  return (
+                    <button
+                      key={item.id}
+                      type="button"
+                      aria-current={active ? 'page' : undefined}
+                      className={`c-mobile-nav__btn ${active ? 'is-active' : ''}`}
+                      onClick={() => setTab(item.id)}
+                    >
+                      <span className="c-mobile-nav__pill">{item.icon}</span>
+                      <span>{item.label}</span>
+                    </button>
+                  );
+                })}
+            </div>
+            <button
+              type="button"
+              aria-label="Search media"
+              className="c-dy-search-orb"
+              onClick={() => setTab('search')}
+            >
+              <Search size={20} strokeWidth={1.75} />
+            </button>
+          </div>
+        )}
       </nav>
 
       {viewerState && (

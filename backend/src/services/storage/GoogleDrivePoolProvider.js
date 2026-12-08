@@ -651,38 +651,48 @@ export async function evictOldestDriveObjects(userId, accountStat, bytesNeeded, 
   };
 }
 
-/**
- * Selects the best Google Drive account for storing or temporarily staging `bytesNeeded`.
- * Tries accounts with free headroom first; then triggers Important-protected LRU eviction.
- */
-export async function pickDriveAccountForWrite(
+async function analyzeDrivePoolForWrite(
   userId,
   bytesNeeded,
-  { purpose = 'staging', allowScratchZone = false, preferAccountId = '' } = {}
+  { purpose = 'staging', allowScratchZone = false, preferAccountId = '', allowStagingFallback = false } = {}
 ) {
   const pool = await getUserDrivePoolStats(userId);
   const size = Math.max(0, Number(bytesNeeded) || 0);
-
   const hasDedicatedImportant = pool.accounts.some(
     (acc) => acc.enabled && acc.mode === 'important_only' && acc.status !== 'reauth_required'
   );
 
-  const eligible = pool.accounts.filter((acc) => {
-    if (!acc.enabled || acc.mode === 'disabled') return false;
-    if (acc.status === 'reauth_required') return false;
-    if (purpose === 'important') {
-      return hasDedicatedImportant ? acc.mode === 'important_only' : acc.mode === 'lru_cache';
-    }
-    if (purpose === 'cache') return acc.mode === 'lru_cache';
-    if (purpose === 'video_cache') return acc.mode === 'video_cache';
-    if (purpose === 'staging') return ['staging', 'lru_cache'].includes(acc.mode);
-    if (purpose === 'scratch') return ['lru_cache', 'staging'].includes(acc.mode);
-    return acc.mode !== 'emergency';
-  });
+  const filterForModeList = (modes) =>
+    pool.accounts.filter((acc) => {
+      if (!acc.enabled || acc.mode === 'disabled') return false;
+      if (acc.status === 'reauth_required') return false;
+      return modes.includes(acc.mode);
+    });
+
+  let eligible;
+  if (purpose === 'important') {
+    eligible = filterForModeList(hasDedicatedImportant ? ['important_only'] : ['lru_cache']);
+  } else if (purpose === 'cache') {
+    const lruList = filterForModeList(['lru_cache']);
+    eligible = allowStagingFallback ? [...lruList, ...filterForModeList(['staging'])] : lruList;
+  } else if (purpose === 'video_cache') {
+    eligible = filterForModeList(['video_cache']);
+  } else if (purpose === 'staging') {
+    eligible = filterForModeList(['staging', 'lru_cache']);
+  } else if (purpose === 'scratch') {
+    eligible = filterForModeList(['lru_cache', 'staging']);
+  } else {
+    eligible = pool.accounts.filter(
+      (acc) => acc.enabled && acc.mode !== 'disabled' && acc.mode !== 'emergency' && acc.status !== 'reauth_required'
+    );
+  }
 
   if (eligible.length === 0) {
     return {
       ok: false,
+      ordered: [],
+      lruOrdered: [],
+      size,
       reason:
         purpose === 'important' && hasDedicatedImportant
           ? 'No enabled Google Drive account in the Important role is available'
@@ -690,9 +700,15 @@ export async function pickDriveAccountForWrite(
     };
   }
 
+  const roleOrder = (mode) => {
+    if (purpose === 'cache' && allowStagingFallback) return mode === 'lru_cache' ? 0 : 1;
+    return 0;
+  };
   const ordered = [...eligible].sort((a, b) => {
     if (preferAccountId && a.id === preferAccountId) return -1;
     if (preferAccountId && b.id === preferAccountId) return 1;
+    const rDiff = roleOrder(a.mode) - roleOrder(b.mode);
+    if (rDiff !== 0) return rDiff;
     const pDiff = a.priority - b.priority;
     if (pDiff !== 0) return pDiff;
     return b.freeUsableBytes - a.freeUsableBytes;
@@ -702,7 +718,7 @@ export async function pickDriveAccountForWrite(
   for (const acc of ordered) {
     const avail = allowScratchZone ? acc.freeWithScratchBytes : acc.freeUsableBytes;
     if (avail >= size) {
-      return { ok: true, account: acc, evictedCount: 0, freedBytes: 0 };
+      return { ok: true, immediateAccount: acc, ordered, lruOrdered: [], size };
     }
   }
 
@@ -757,9 +773,50 @@ export async function pickDriveAccountForWrite(
       return a.priority - b.priority;
     });
 
-  for (const acc of lruOrdered) {
-    const ev = await evictOldestDriveObjects(userId, acc, size, { allowScratchZone });
-    if (ev.remainingFree >= size) {
+  return {
+    ok: lruOrdered.length > 0,
+    immediateAccount: null,
+    ordered,
+    lruOrdered,
+    size,
+    reason: 'Google Drive pool is full of protected Important/pending files; add another Google account or unpin old files',
+  };
+}
+
+/**
+ * Non-mutating readiness check: reports whether ANY eligible Google Drive account
+ * can currently store `bytesNeeded` (with free headroom or LRU eviction), without evicting files.
+ */
+export async function canPickDriveAccountForWrite(userId, bytesNeeded, options = {}) {
+  const analysis = await analyzeDrivePoolForWrite(userId, bytesNeeded, options);
+  return Boolean(analysis.immediateAccount || analysis.lruOrdered.length > 0);
+}
+
+/**
+ * Selects the best Google Drive account for storing or temporarily staging `bytesNeeded`.
+ * Tries accounts with free headroom first; then triggers Important-protected LRU eviction.
+ */
+export async function pickDriveAccountForWrite(
+  userId,
+  bytesNeeded,
+  { purpose = 'staging', allowScratchZone = false, preferAccountId = '', allowStagingFallback = false } = {}
+) {
+  const analysis = await analyzeDrivePoolForWrite(userId, bytesNeeded, {
+    purpose,
+    allowScratchZone,
+    preferAccountId,
+    allowStagingFallback,
+  });
+  if (analysis.immediateAccount) {
+    return { ok: true, account: analysis.immediateAccount, evictedCount: 0, freedBytes: 0 };
+  }
+  if (analysis.lruOrdered.length === 0) {
+    return { ok: false, reason: analysis.reason };
+  }
+
+  for (const acc of analysis.lruOrdered) {
+    const ev = await evictOldestDriveObjects(userId, acc, analysis.size, { allowScratchZone });
+    if (ev.remainingFree >= analysis.size) {
       return {
         ok: true,
         account: acc,

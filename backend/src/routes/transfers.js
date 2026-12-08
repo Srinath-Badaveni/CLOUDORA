@@ -8,8 +8,8 @@ import { BackblazeB2EmergencyProvider } from '../services/storage/BackblazeB2Eme
 import { DbbyteStorageProvider } from '../services/storage/DbbyteStorageProvider.js';
 import { FilebaseStorageProvider } from '../services/storage/FilebaseStorageProvider.js';
 import {
+  canPickDriveAccountForWrite,
   deleteDriveFile,
-  getUserDrivePoolStats,
   initiateDriveResumableUpload,
   mintDriveDownloadTicket,
   pickDriveAccountForWrite,
@@ -605,28 +605,25 @@ export async function streamFileFromDevice({
       failTransfer(err?.message || 'HTTP response error', 'CLIENT_DISCONNECTED', 500);
     });
 
-    sendDeviceRpc(
-      deviceId,
-      {
-        type: MSG.DOWNLOAD_REQUEST,
-        transferId,
-        volumeKey,
-        path: relPath,
-        fileId: fileId || '',
-        encryptionVersion: e2eeMeta?.encryptionVersion || '',
-        wrappedFek: e2eeMeta?.wrappedFek || '',
-        keyVersion: e2eeMeta?.keyVersion || 1,
-        vaultId: e2eeMeta?.vaultId || '',
-        vaultKeyVersion: e2eeMeta?.vaultKeyVersion || e2eeMeta?.keyVersion || 1,
-        keyWrapNonce: e2eeMeta?.keyWrapNonce || '',
-        userId: String(userId || ''),
-        offset: 0,
-        chunkSize: CHUNK_SIZE,
-      },
-      10000
-    ).catch((err) => {
-      failTransfer(err?.message || 'Failed to dispatch download request', err?.code || 'DEVICE_NOT_CONNECTED', 503);
+    const dispatched = sendDeviceNotification(deviceId, {
+      type: MSG.DOWNLOAD_REQUEST,
+      transferId,
+      volumeKey,
+      path: relPath,
+      fileId: fileId || '',
+      encryptionVersion: e2eeMeta?.encryptionVersion || '',
+      wrappedFek: e2eeMeta?.wrappedFek || '',
+      keyVersion: e2eeMeta?.keyVersion || 1,
+      vaultId: e2eeMeta?.vaultId || '',
+      vaultKeyVersion: e2eeMeta?.vaultKeyVersion || e2eeMeta?.keyVersion || 1,
+      keyWrapNonce: e2eeMeta?.keyWrapNonce || '',
+      userId: String(userId || ''),
+      offset: 0,
+      chunkSize: CHUNK_SIZE,
     });
+    if (!dispatched) {
+      failTransfer('Device is offline', 'DEVICE_NOT_CONNECTED', 503);
+    }
   });
 }
 
@@ -651,10 +648,14 @@ router.get('/download', requireAuth, async (req, res) => {
   let storagePath = rawPath;
   let e2eeMeta = null;
 
+  let effectiveVolumeKey = volumeKey;
   if (fileId) {
     const cacheCol = await col('file_metadata_cache');
-    const cached = await cacheCol.findOne({ id: `${deviceId}:${volumeKey}:${fileId}` });
+    const cached =
+      (await cacheCol.findOne({ id: `${deviceId}:${volumeKey}:${fileId}` })) ||
+      (await cacheCol.findOne({ user_id: req.session.userId, device_id: deviceId, entry_id: fileId }));
     if (cached) {
+      effectiveVolumeKey = cached.volume_key || volumeKey;
       storagePath = cached.relative_path || `.cloudora-vault/${fileId}.clde`;
       if (['e2ee-v1', 'e2ee-v2', 'e2ee-v3'].includes(cached.encryption_version)) {
         e2eeMeta = {
@@ -716,7 +717,7 @@ router.get('/download', requireAuth, async (req, res) => {
     }
 
     // Fetch strictly from Cloud first (Google Drive or any S3 LRU) whenever present — never touch Agent device!
-    if (await streamFromAnyCloudCache({ res, userId: req.session.userId, deviceId, volumeKey, fileId })) {
+    if (await streamFromAnyCloudCache({ res, userId: req.session.userId, deviceId, volumeKey: effectiveVolumeKey, fileId })) {
       return;
     }
   }
@@ -725,7 +726,7 @@ router.get('/download', requireAuth, async (req, res) => {
     res,
     userId: req.session.userId,
     deviceId,
-    volumeKey,
+    volumeKey: effectiveVolumeKey,
     relPath: storagePath,
     fileId: fileId || null,
     e2eeMeta,
@@ -763,10 +764,14 @@ router.get('/e2ee-meta', requireAuth, async (req, res) => {
   let vaultId = '';
   let keyWrapNonce = '';
 
+  let effectiveVolumeKey = volumeKey;
   if (fileId) {
     const cacheCol = await col('file_metadata_cache');
-    const cached = await cacheCol.findOne({ id: `${deviceId}:${volumeKey}:${fileId}` });
+    const cached =
+      (await cacheCol.findOne({ id: `${deviceId}:${volumeKey}:${fileId}` })) ||
+      (await cacheCol.findOne({ user_id: req.session.userId, device_id: deviceId, entry_id: fileId }));
     if (cached) {
+      effectiveVolumeKey = cached.volume_key || volumeKey;
       storagePath = cached.relative_path || `.cloudora-vault/${fileId}.clde`;
       if (['e2ee-v1', 'e2ee-v2', 'e2ee-v3'].includes(cached.encryption_version)) {
         encryptionVersion = cached.encryption_version;
@@ -2111,8 +2116,25 @@ router.post('/resolve-source', requireAuth, async (req, res) => {
     const online = isDeviceConnected(String(deviceId));
     if (online) {
       const endpoints = getDeviceDirectEndpoints(String(deviceId));
-      const pool = await getUserDrivePoolStats(req.session.userId);
-      const canStageToDrive = pool.accounts.some((a) => a.enabled && a.status !== 'reauth_required');
+      const fileSize = Number(cached.size || 0);
+      const effectivePurpose = cached.pinned_important ? 'important' : 'cache';
+      const canWhole = await canPickDriveAccountForWrite(req.session.userId, fileSize, {
+        purpose: effectivePurpose,
+        allowScratchZone: true,
+        allowStagingFallback: !cached.pinned_important,
+      });
+      const canWindow =
+        !canWhole &&
+        fileSize > 16 * 1024 * 1024 &&
+        ((await canPickDriveAccountForWrite(req.session.userId, Math.min(64 * 1024 * 1024, fileSize), {
+          purpose: 'scratch',
+          allowScratchZone: true,
+        })) ||
+          (await canPickDriveAccountForWrite(req.session.userId, 16 * 1024 * 1024, {
+            purpose: 'scratch',
+            allowScratchZone: true,
+          })));
+      const canStageToDrive = Boolean(canWhole || canWindow);
       return res.json({
         ...baseEnvelope,
         mode: 'agent_online',
@@ -2172,25 +2194,31 @@ router.post('/on-demand-stage', requireAuth, async (req, res) => {
     const segmentSize = Number(length || 0);
     const neededBytes = segmentSize > 0 ? segmentSize : totalSize;
 
-    // Try fitting whole file first (honors 'important' role if file is pinned Important or requested as important)
-    const effectivePurpose = purpose === 'important' || cached.pinned_important ? 'important' : 'cache';
+    // Try fitting whole file first (honors 'important' role if pinned Important; allows 'staging' Drive fallback for temporary non-important pulls)
+    const isImportantPull = purpose === 'important' || Boolean(cached.pinned_important);
+    const effectivePurpose = isImportantPull ? 'important' : 'cache';
     let pick = await pickDriveAccountForWrite(req.session.userId, neededBytes, {
       purpose: effectivePurpose,
       allowScratchZone: true,
+      allowStagingFallback: !isImportantPull,
     });
 
-    // Sliding-Window Fallback for 1 Google Account: if whole file > free + scratch space, allocate 64 MiB window
+    // Sliding-Window Fallback: if whole file > free + scratch space, try 64 MiB then 16 MiB window
     let isSegmentedWindow = false;
     let effectiveLength = segmentSize;
-    if (!pick.ok && segmentSize === 0 && totalSize > 64 * 1024 * 1024) {
-      const windowBytes = 64 * 1024 * 1024;
-      pick = await pickDriveAccountForWrite(req.session.userId, windowBytes, {
-        purpose: 'scratch',
-        allowScratchZone: true,
-      });
-      if (pick.ok) {
-        isSegmentedWindow = true;
-        effectiveLength = windowBytes;
+    if (!pick.ok && segmentSize === 0 && totalSize > 16 * 1024 * 1024) {
+      for (const candidateWindow of [64 * 1024 * 1024, 16 * 1024 * 1024]) {
+        if (totalSize <= candidateWindow) continue;
+        const winPick = await pickDriveAccountForWrite(req.session.userId, candidateWindow, {
+          purpose: 'scratch',
+          allowScratchZone: true,
+        });
+        if (winPick.ok) {
+          pick = winPick;
+          isSegmentedWindow = true;
+          effectiveLength = candidateWindow;
+          break;
+        }
       }
     }
 
@@ -2274,7 +2302,7 @@ router.post('/on-demand-complete', requireAuthOrAgentDevice, async (req, res) =>
             drive_last_accessed_at: new Date(),
             pin_pending_stage: false,
             fetch_when_online: false,
-            storage_backend: 'hybrid',
+            storage_backend: acc.mode === 'staging' ? 'staged' : 'hybrid',
           },
         }
       );

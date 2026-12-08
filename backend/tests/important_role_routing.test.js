@@ -10,7 +10,9 @@ const { col } = await import('../src/db/mongo.js');
 const { selectCloudTargetForPurpose, selectStagingProvider } = await import(
   '../src/services/storage/StorageProviderRouter.js'
 );
-const { pickDriveAccountForWrite } = await import('../src/services/storage/GoogleDrivePoolProvider.js');
+const { canPickDriveAccountForWrite, pickDriveAccountForWrite } = await import(
+  '../src/services/storage/GoogleDrivePoolProvider.js'
+);
 
 const { server } = await createAppServer();
 await new Promise((resolve) => server.listen(0, '127.0.0.1', resolve));
@@ -229,6 +231,37 @@ try {
   const fallbackImp = await selectCloudTargetForPurpose({ userId, encryptedSize: 512, purpose: 'important' });
   assert.equal(fallbackImp.ok, true);
   assert.equal(fallbackImp.providerName, 'tigris');
+
+  // 7. canPickDriveAccountForWrite MUST return false when Drive is important_only for non-important 'cache' (avoids doomed 507 on-demand-stage),
+  //    and allow 'staging' Drive fallback when allowStagingFallback = true!
+  await fetch(`${baseUrl}/api/cloud/google-drive/accounts/${d1Id}`, {
+    method: 'PATCH',
+    headers: { 'Content-Type': 'application/json', Cookie: cookie },
+    body: JSON.stringify({ enabled: true, mode: 'important_only' }),
+  });
+  await fetch(`${baseUrl}/api/cloud/google-drive/accounts/${d2Id}`, {
+    method: 'PATCH',
+    headers: { 'Content-Type': 'application/json', Cookie: cookie },
+    body: JSON.stringify({ enabled: false }),
+  });
+  const canCacheOnImportantOnly = await canPickDriveAccountForWrite(userId, 512, {
+    purpose: 'cache',
+    allowScratchZone: true,
+    allowStagingFallback: true,
+  });
+  assert.equal(canCacheOnImportantOnly, false);
+
+  await fetch(`${baseUrl}/api/cloud/google-drive/accounts/${d1Id}`, {
+    method: 'PATCH',
+    headers: { 'Content-Type': 'application/json', Cookie: cookie },
+    body: JSON.stringify({ enabled: true, mode: 'staging' }),
+  });
+  const canCacheOnStagingDrive = await canPickDriveAccountForWrite(userId, 512, {
+    purpose: 'cache',
+    allowScratchZone: true,
+    allowStagingFallback: true,
+  });
+  assert.equal(canCacheOnStagingDrive, true);
 
   console.log('ALL Dedicated Important Role Routing & Isolation Tests PASSED!');
 } catch (err) {

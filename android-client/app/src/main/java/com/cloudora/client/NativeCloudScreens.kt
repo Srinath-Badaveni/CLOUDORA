@@ -620,6 +620,7 @@ fun NativeCloudBrowserScreen(
     onShare: (RemoteEntryDto) -> Unit,
     onRename: (RemoteEntryDto, String) -> Unit,
     onDelete: (RemoteEntryDto) -> Unit,
+    onDeleteBatch: ((List<RemoteEntryDto>) -> Unit)? = null,
 ) {
     val palette = CloudoraTheme.palette
     val context = LocalContext.current
@@ -1130,13 +1131,18 @@ fun NativeCloudBrowserScreen(
                                         },
                                     )
                                 }
-                                if (isOnline) {
+                                if (isOnline || selectedPaths.isNotEmpty()) {
                                     CloudoraChip(
                                         label = "Delete",
                                         selected = false,
                                         leadingIcon = Icons.Rounded.DeleteOutline,
                                         onClick = {
-                                            filtered.filter { it.relativePath in selectedPaths }.forEach(onDelete)
+                                            val targets = filtered.filter { it.relativePath in selectedPaths }
+                                            if (onDeleteBatch != null) {
+                                                onDeleteBatch(targets)
+                                            } else {
+                                                targets.forEach(onDelete)
+                                            }
                                             selectedPaths = emptySet()
                                         },
                                     )

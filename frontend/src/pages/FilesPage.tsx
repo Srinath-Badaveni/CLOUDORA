@@ -1413,20 +1413,36 @@ export const FilesPage: React.FC<Props> = ({
     if (!deleteTargets || deleteTargets.length === 0) return;
     const paths = deleteTargets;
     setDeleteTargets(null);
-    for (const p of paths) {
-      const target = entries.find((e) => e.relativePath === p);
-      if (!target) continue;
-      await apiFetch('/api/files', {
-        method: 'DELETE',
-        body: JSON.stringify(
-          target.entryId
-            ? { deviceId, volumeKey, entryId: target.entryId }
-            : { deviceId, volumeKey, path: target.relativePath }
-        ),
-      });
-      await evictCachedThumbnail(deviceId, volumeKey, target.entryId || target.relativePath).catch(() => {});
+    const pathSet = new Set(paths);
+    const targets = entries.filter((e) => pathSet.has(e.relativePath));
+    if (targets.length === 0) return;
+
+    // Optimistic removal so UI responds instantaneously on 1,000+ selections
+    setEntries((prev) => prev.filter((e) => !pathSet.has(e.relativePath)));
+    setSelected(new Set());
+
+    try {
+      const CHUNK_SZ = 1000;
+      for (let i = 0; i < targets.length; i += CHUNK_SZ) {
+        const chunk = targets.slice(i, i + CHUNK_SZ);
+        await apiFetch('/api/files/delete-batch', {
+          method: 'POST',
+          body: JSON.stringify({
+            deviceId,
+            volumeKey,
+            items: chunk.map((t) =>
+              t.entryId ? { entryId: t.entryId } : { path: t.relativePath }
+            ),
+          }),
+        });
+      }
+      await Promise.allSettled(
+        targets.map((t) => evictCachedThumbnail(deviceId, volumeKey, t.entryId || t.relativePath))
+      );
+      showToast(`Deleted ${targets.length} item(s)`, 'info');
+    } catch (err) {
+      showToast(err instanceof Error ? err.message : 'Batch delete failed', 'danger');
     }
-    showToast(`Deleted ${paths.length} item(s)`, 'info');
     loadFiles();
   };
 

@@ -364,7 +364,7 @@ router.post('/batch-flags', requireAuth, async (req, res) => {
     if (!Array.isArray(entryIds) || entryIds.length === 0) {
       return res.status(400).json({ error: 'entryIds array is required' });
     }
-    const cleanIds = entryIds.slice(0, 500).map((id) => String(id).trim()).filter(Boolean);
+    const cleanIds = entryIds.slice(0, 2500).map((id) => String(id).trim()).filter(Boolean);
     const updateSet = { updated_at: new Date() };
     if (isFavorite !== undefined) updateSet.is_favorite = Boolean(isFavorite);
     if (isArchived !== undefined) updateSet.is_archived = Boolean(isArchived);
@@ -393,7 +393,7 @@ router.post('/restore', requireAuth, async (req, res) => {
     if (!Array.isArray(entryIds) || entryIds.length === 0) {
       return res.status(400).json({ error: 'entryIds array is required' });
     }
-    const cleanIds = entryIds.slice(0, 500).map((id) => String(id).trim()).filter(Boolean);
+    const cleanIds = entryIds.slice(0, 2500).map((id) => String(id).trim()).filter(Boolean);
     const cacheCol = await col('file_metadata_cache');
     const result = await cacheCol.updateMany(
       { user_id: userId, entry_id: { $in: cleanIds } },
@@ -413,7 +413,7 @@ router.post('/trash/empty', requireAuth, async (req, res) => {
     const { entryIds = [] } = req.body || {};
     const hasSpecific = Array.isArray(entryIds) && entryIds.length > 0;
     const cleanIds = hasSpecific
-      ? entryIds.slice(0, 1000).map((id) => String(id).trim()).filter(Boolean)
+      ? entryIds.slice(0, 2500).map((id) => String(id).trim()).filter(Boolean)
       : [];
 
     const cacheCol = await col('file_metadata_cache');
@@ -433,7 +433,7 @@ router.post('/trash/empty', requireAuth, async (req, res) => {
       auditEventType: 'TRASH_EMPTY',
       auditDetails: { scope: hasSpecific ? 'selected' : 'all' },
     });
-    return res.json({ ok: true, deleted: result.deletedCount });
+    return res.json({ ok: true, deleted: result.deletedCount, purgeQueued: Boolean(result.purgeQueued) });
   } catch (err) {
     return res.status(500).json({ error: err.message || 'Failed to clear trash' });
   }

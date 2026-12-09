@@ -1016,6 +1016,19 @@ class MainActivity : ComponentActivity() {
                                                 withContext(Dispatchers.Main) { cloudViewModel.reloadCloud(serverUrl, ck, prefs) }
                                             }
                                         },
+                                        onDeleteBatch = { list ->
+                                            val ck = cookie ?: return@NativeCloudBrowserScreen
+                                            lifecycleScope.launch(Dispatchers.IO) {
+                                                CloudApiClient.deleteEntriesBatch(
+                                                    serverUrl,
+                                                    ck,
+                                                    cloudState.activeDeviceId,
+                                                    cloudState.activeVolume,
+                                                    list,
+                                                )
+                                                withContext(Dispatchers.Main) { cloudViewModel.reloadCloud(serverUrl, ck, prefs) }
+                                            }
+                                        },
                                     )
                                     LibraryRoute.Backup -> AutoBackupTab(
                                         prefs = prefs,

@@ -278,9 +278,12 @@ try {
   assert.ok(chDelJson.removedIds.includes(entryA));
 
   console.log('ALL THUMB PACK & FAST LOAD TESTS PASSED');
+} catch (err) {
+  console.error('TEST FAILED:', err);
+  process.exitCode = 1;
 } finally {
   globalThis.fetch = origFetch;
   server.closeAllConnections?.();
   await new Promise((resolve) => server.close(resolve));
-  process.exit(0);
+  process.exit(process.exitCode || 0);
 }

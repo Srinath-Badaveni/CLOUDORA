@@ -696,6 +696,60 @@ object CloudApiClient {
         }
     }
 
+    fun deleteEntriesBatch(
+        serverUrl: String,
+        cookie: String,
+        deviceId: String,
+        volumeKey: String,
+        entries: List<RemoteEntryDto>,
+    ): Result<Int> {
+        val base = serverUrl.trim().trimEnd('/')
+        if (entries.isEmpty()) return Result.success(0)
+        return runCatching {
+            var totalDeleted = 0
+            for (chunk in entries.chunked(2000)) {
+                val arr = JSONArray()
+                for (item in chunk) {
+                    val obj = JSONObject()
+                    val resolvedId = when {
+                        item.entryId.isNotBlank() -> item.entryId
+                        item.encryptionVersion !in setOf("e2ee-v1", "e2ee-v2", "e2ee-v3") -> item.relativePath.trim('/')
+                        else -> {
+                            val vrk = com.cloudora.client.crypto.E2eeCrypto.activeVrk
+                                ?: throw IllegalStateException("E2EE Vault locked")
+                            com.cloudora.client.crypto.E2eeCrypto.computeBlindIndex(vrk, item.relativePath.trim('/'))
+                        }
+                    }
+                    if (resolvedId.isNotBlank() && item.entryId.isNotBlank()) {
+                        obj.put("entryId", resolvedId)
+                    } else if (item.encryptionVersion in setOf("e2ee-v1", "e2ee-v2", "e2ee-v3")) {
+                        obj.put("entryId", resolvedId)
+                    } else {
+                        obj.put("path", resolvedId)
+                    }
+                    arr.put(obj)
+                }
+                val body = JSONObject().apply {
+                    put("deviceId", deviceId)
+                    put("volumeKey", volumeKey)
+                    put("items", arr)
+                }
+                val req = Request.Builder()
+                    .url("$base/api/files/delete-batch")
+                    .header("Cookie", cookie)
+                    .post(body.toString().toRequestBody("application/json".toMediaType()))
+                    .build()
+                http.newCall(req).execute().use { resp ->
+                    val raw = resp.body?.string().orEmpty()
+                    if (!resp.isSuccessful) throw IllegalStateException("Batch delete failed (${resp.code})")
+                    totalDeleted += JSONObject(raw.ifBlank { "{}" }).optInt("deletedCount", chunk.size)
+                }
+            }
+            listEtagCache.clear()
+            totalDeleted
+        }
+    }
+
     fun createEncryptedShare(
         serverUrl: String,
         cookie: String,

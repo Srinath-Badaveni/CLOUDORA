@@ -478,6 +478,51 @@ class PocketCloudClient(
                 ws.send(reply.toString())
             }
 
+            Protocol.DELETE_FILES_BATCH -> {
+                scope.launch(Dispatchers.IO) {
+                    val reply = runCatching {
+                        val itemsArr = msg.optJSONArray("items") ?: org.json.JSONArray()
+                        val fileIds = ArrayList<String>(itemsArr.length())
+                        val requestedPaths = ArrayList<Triple<String, String, String>>(itemsArr.length())
+                        for (i in 0 until itemsArr.length()) {
+                            val obj = itemsArr.optJSONObject(i) ?: continue
+                            val volKey = obj.optString("volumeKey", "internal")
+                            val reqPath = obj.optString("path", "")
+                            val fId = obj.optString("fileId", "").ifBlank {
+                                reqPath.substringAfterLast('/').substringBeforeLast('.', "")
+                            }
+                            if (fId.isNotBlank()) fileIds.add(fId)
+                            requestedPaths.add(Triple(volKey, reqPath, fId))
+                        }
+                        val plainMap = com.pocketcloud.agent.security.PlainIndexStore.lookupMany(context, fileIds)
+                        val pathsByVol = HashMap<String, MutableList<String>>()
+                        val toRemoveIds = HashSet<String>(fileIds.size)
+
+                        for ((volKey, reqPath, fId) in requestedPaths) {
+                            val list = pathsByVol.getOrPut(volKey) { ArrayList() }
+                            if (reqPath.isNotBlank()) list.add(reqPath)
+                            val plainRel = plainMap[fId]?.optString("plainRelPath", "").orEmpty()
+                            if (plainRel.isNotBlank() && plainRel != reqPath) list.add(plainRel)
+                            if (fId.isNotBlank()) toRemoveIds.add(fId)
+                        }
+                        var totalDeleted = 0
+                        for ((volKey, paths) in pathsByVol) {
+                            val adapter = adapters[volKey] ?: continue
+                            totalDeleted += adapter.deleteEntriesBatch(paths)
+                        }
+                        com.pocketcloud.agent.security.PlainIndexStore.removeBatch(context, toRemoveIds)
+                        JSONObject().apply {
+                            put("protocolVersion", Protocol.VERSION)
+                            put("type", Protocol.DELETE_FILES_BATCH_RESULT)
+                            put("requestId", requestId)
+                            put("status", "ok")
+                            put("deletedCount", totalDeleted)
+                        }
+                    }.getOrElse { errorReply(Protocol.DELETE_FILES_BATCH_RESULT, requestId, it) }
+                    ws.send(reply.toString())
+                }
+            }
+
             Protocol.GET_THUMBNAIL -> {
                 scope.launch(Dispatchers.IO) {
                     val reply = runCatching {

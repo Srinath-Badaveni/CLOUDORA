@@ -566,22 +566,45 @@ export function createAgentWss() {
             lastSeenAt: now.toISOString(),
           });
 
-          // Flush any pending file deletions queued while this Agent was offline
+          // Flush any pending file deletions queued while this Agent was offline (chunked batch RPC)
           setImmediate(async () => {
             try {
               const pendingCol = await col('pending_agent_deletes');
               const pending = await pendingCol.find({ device_id: deviceId }).toArray();
-              for (const item of pending) {
+              const BATCH_SZ = 200;
+              for (let i = 0; i < pending.length; i += BATCH_SZ) {
                 if (!isDeviceConnected(deviceId)) break;
+                const chunk = pending.slice(i, i + BATCH_SZ);
                 try {
-                  await sendDeviceRpc(deviceId, {
-                    type: MSG.DELETE_FILE,
-                    volumeKey: item.volume_key || 'internal',
-                    path: item.path,
-                  });
-                  await pendingCol.deleteOne({ id: item.id });
+                  await sendDeviceRpc(
+                    deviceId,
+                    {
+                      type: MSG.DELETE_FILES_BATCH,
+                      items: chunk.map((it) => ({
+                        volumeKey: it.volume_key || 'internal',
+                        path: it.path,
+                        fileId: it.file_id || '',
+                      })),
+                    },
+                    60000
+                  );
+                  await pendingCol.deleteMany({ id: { $in: chunk.map((c) => c.id) } });
                 } catch {
-                  // Keep in queue for next reconnect if Agent failed or disconnected
+                  // Fallback to single DELETE_FILE RPCs for legacy APKs that don't support DELETE_FILES_BATCH
+                  for (const item of chunk) {
+                    if (!isDeviceConnected(deviceId)) break;
+                    try {
+                      await sendDeviceRpc(deviceId, {
+                        type: MSG.DELETE_FILE,
+                        volumeKey: item.volume_key || 'internal',
+                        path: item.path,
+                        fileId: item.file_id || '',
+                      });
+                      await pendingCol.deleteOne({ id: item.id });
+                    } catch {
+                      // Keep in queue for next reconnect
+                    }
+                  }
                 }
               }
 

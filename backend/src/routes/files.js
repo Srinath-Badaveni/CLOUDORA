@@ -1471,6 +1471,28 @@ router.post("/move", requireAuth, async (req, res) => {
   }
 });
 
+const activeDeletePurges = new Set();
+
+export async function waitForPendingDeletePurges() {
+  while (activeDeletePurges.size > 0) {
+    await Promise.allSettled(Array.from(activeDeletePurges));
+  }
+}
+
+async function runWithConcurrency(items, concurrency, fn) {
+  if (!Array.isArray(items) || items.length === 0) return;
+  const workers = Math.min(Math.max(1, concurrency), items.length);
+  let idx = 0;
+  await Promise.all(
+    Array.from({ length: workers }, async () => {
+      while (idx < items.length) {
+        const cur = items[idx++];
+        await fn(cur).catch(() => {});
+      }
+    })
+  );
+}
+
 export async function permanentlyDeleteCacheDocs({
   userId,
   docsToDelete = [],
@@ -1479,6 +1501,7 @@ export async function permanentlyDeleteCacheDocs({
   ipAddress = "",
   auditEventType = "E2EE_ENTRY_DELETED",
   auditDetails = {},
+  waitForPurge = null,
 }) {
   if (!Array.isArray(docsToDelete) || docsToDelete.length === 0) return { deletedCount: 0 };
 
@@ -1503,6 +1526,26 @@ export async function permanentlyDeleteCacheDocs({
   const thumbPackRefs = new Map();
   const touchedDeviceIds = new Set();
 
+  // Deduplicated purge task lists (never run sequentially inside doc collection!)
+  const driveDeletesMap = new Map(); // `${accId}:${fileId}` -> { acc, fileId }
+  const cloudDeletesMap = new Map(); // `${provKey}:${objectKey}` -> { provKey, objectKey }
+  const agentTasksByDevice = new Map(); // devId -> [{ pendingId, vol, path, fileId }]
+  const seenPendingIds = new Set();
+
+  const queueDriveDelete = (accId, fileId) => {
+    if (!accId || !fileId) return;
+    const acc = driveMap.get(accId);
+    if (!acc) return;
+    const k = `${accId}:${fileId}`;
+    if (!driveDeletesMap.has(k)) driveDeletesMap.set(k, { acc, fileId: String(fileId) });
+  };
+
+  const queueCloudDelete = (provKey, objectKey) => {
+    if (!provKey || !objectKey) return;
+    const k = `${provKey}:${objectKey}`;
+    if (!cloudDeletesMap.has(k)) cloudDeletesMap.set(k, { provKey: String(provKey), objectKey: String(objectKey) });
+  };
+
   for (const doc of docsToDelete) {
     const devId = String(doc.device_id || defaultDeviceId || "");
     const vol = String(doc.volume_key || defaultVolumeKey || "internal");
@@ -1525,85 +1568,45 @@ export async function permanentlyDeleteCacheDocs({
       thumbPackRefs.set(doc.thumb_pack_drive_id, doc.drive_thumb_account_id || doc.drive_account_id || "");
     }
 
-    // 1. Delete from Google Drive & S3/B2 cloud caches (including Video Cache & single Drive thumbs)
-    if (doc.drive_account_id && doc.drive_file_id) {
-      const acc = driveMap.get(doc.drive_account_id);
-      if (acc) await deleteDriveFile(acc, doc.drive_file_id).catch(() => false);
-    }
-    if (doc.drive_thumb_account_id && doc.drive_thumb_id) {
-      const tAcc = driveMap.get(doc.drive_thumb_account_id);
-      if (tAcc) await deleteDriveFile(tAcc, doc.drive_thumb_id).catch(() => false);
-    }
-    const vcDriveId = doc.video_cache_file_id || doc.drive_head_id;
-    const vcDriveAccId = doc.video_cache_account_id || doc.drive_account_id;
-    if (vcDriveAccId && vcDriveId) {
-      const vAcc = driveMap.get(vcDriveAccId);
-      if (vAcc) await deleteDriveFile(vAcc, vcDriveId).catch(() => false);
-    }
-    if (doc.cloud_cache_provider && doc.cloud_cache_key) {
-      const cProv = await getCachedProvider(doc.cloud_cache_provider);
-      if (cProv?.isConfigured()) await cProv.deleteObject(doc.cloud_cache_key).catch(() => {});
-    }
-    if (doc.video_cache_provider && doc.video_cache_provider !== "gdrive" && doc.video_cache_key) {
-      const vProv = await getCachedProvider(doc.video_cache_provider);
-      if (vProv?.isConfigured()) await vProv.deleteObject(doc.video_cache_key).catch(() => {});
-    }
-    if (doc.video_cache_stage_provider && doc.video_cache_stage_key) {
-      const vsProv = await getCachedProvider(doc.video_cache_stage_provider);
-      if (vsProv?.isConfigured()) await vsProv.deleteObject(doc.video_cache_stage_key).catch(() => {});
-    }
-    const b2Prov = await getCachedProvider("b2_emergency");
-    if (doc.b2_object_key) await (b2Prov?.isConfigured() ? b2Prov.deleteObject(doc.b2_object_key) : deleteB2Object(doc.b2_object_key)).catch(() => {});
-    if (doc.b2_head_key && doc.b2_head_key !== doc.video_cache_key) await (b2Prov?.isConfigured() ? b2Prov.deleteObject(doc.b2_head_key) : deleteB2Object(doc.b2_head_key)).catch(() => {});
-    if (doc.b2_stage_key && doc.b2_stage_key !== doc.video_cache_stage_key) await (b2Prov?.isConfigured() ? b2Prov.deleteObject(doc.b2_stage_key) : deleteB2Object(doc.b2_stage_key)).catch(() => {});
-    if (doc.filebase_object_key && doc.filebase_object_key !== doc.cloud_cache_key) {
-      const fbProv = await getCachedProvider("filebase");
-      await (fbProv?.isConfigured() ? fbProv.deleteObject(doc.filebase_object_key) : new FilebaseStorageProvider().deleteObject(doc.filebase_object_key)).catch(() => {});
-    }
+    queueDriveDelete(doc.drive_account_id, doc.drive_file_id);
+    queueDriveDelete(doc.drive_thumb_account_id, doc.drive_thumb_id);
+    queueDriveDelete(doc.video_cache_account_id || doc.drive_account_id, doc.video_cache_file_id || doc.drive_head_id);
 
-    // 2. Delete from Android Agent (or queue for deletion when Agent reconnects)
+    queueCloudDelete(doc.cloud_cache_provider, doc.cloud_cache_key);
+    if (doc.video_cache_provider && doc.video_cache_provider !== "gdrive") {
+      queueCloudDelete(doc.video_cache_provider, doc.video_cache_key);
+    }
+    queueCloudDelete(doc.video_cache_stage_provider, doc.video_cache_stage_key);
+    queueCloudDelete("b2_emergency", doc.b2_object_key);
+    if (doc.b2_head_key !== doc.video_cache_key) queueCloudDelete("b2_emergency", doc.b2_head_key);
+    if (doc.b2_stage_key !== doc.video_cache_stage_key) queueCloudDelete("b2_emergency", doc.b2_stage_key);
+    if (doc.filebase_object_key !== doc.cloud_cache_key) queueCloudDelete("filebase", doc.filebase_object_key);
+
     if (devId) {
+      const hasVaultRel = Boolean(doc.relative_path && String(doc.relative_path).startsWith(".cloudora-vault/"));
       const fallbackVaultPath =
-        doc.entry_id && !doc.is_dir
+        doc.entry_id && !doc.is_dir && !hasVaultRel
           ? `.cloudora-vault/${doc.entry_id}.${doc.encryption_version === "e2ee-v2" ? "clde2" : "clde"}`
           : "";
       const agentPaths = Array.from(new Set([doc.relative_path, fallbackVaultPath].filter(Boolean)));
-      const agentOnline = isDeviceConnected(devId);
       for (const agentPath of agentPaths) {
-        let sentOk = false;
-        if (agentOnline) {
-          try {
-            await sendDeviceRpc(devId, {
-              type: MSG.DELETE_FILE,
-              volumeKey: vol,
-              path: agentPath,
-              fileId: doc.entry_id || "",
-            });
-            sentOk = true;
-          } catch {
-            sentOk = false;
-          }
-        }
-        if (!sentOk) {
-          await pendingDeletesCol.updateOne(
-            { id: `${devId}:${vol}:${agentPath}` },
-            {
-              $set: {
-                id: `${devId}:${vol}:${agentPath}`,
-                device_id: devId,
-                volume_key: vol,
-                path: agentPath,
-                created_at: new Date(),
-              },
-            },
-            { upsert: true }
-          );
-        }
+        const pendingId = `${devId}:${vol}:${agentPath}`;
+        if (seenPendingIds.has(pendingId)) continue;
+        seenPendingIds.add(pendingId);
+        if (!agentTasksByDevice.has(devId)) agentTasksByDevice.set(devId, []);
+        agentTasksByDevice.get(devId).push({
+          pendingId,
+          devId,
+          vol,
+          path: agentPath,
+          fileId: doc.entry_id || "",
+        });
       }
     }
   }
 
-  // 3. Delete from all MongoDB collections & in-memory caches (including thumbnails & orphan Drive thumb packs)
+  // PHASE A (Fast synchronous MongoDB + pending durability pass):
+  // Delete metadata, thumbnails, shares, transfers, delivery jobs in bulk (<50ms for 1,000+ docs)
   await cacheCol.deleteMany({ id: { $in: deleteIds } });
 
   const thumbsCol = await col("file_thumbnails");
@@ -1618,35 +1621,70 @@ export async function permanentlyDeleteCacheDocs({
     thumbCache.delete(delKey);
   }
 
-  for (const [packDriveId, packAccId] of thumbPackRefs.entries()) {
-    const remainingRefs = await cacheCol.countDocuments({
-      thumb_pack_drive_id: packDriveId,
-      is_thumb_pack: { $ne: true },
-    });
-    if (remainingRefs === 0) {
-      if (packAccId) {
-        const pAcc = driveMap.get(packAccId);
-        if (pAcc) await deleteDriveFile(pAcc, packDriveId).catch(() => false);
+  // Single query to find which shared thumb packs now have zero remaining references
+  if (thumbPackRefs.size > 0) {
+    const packIds = Array.from(thumbPackRefs.keys());
+    const remainingPackDocs = await cacheCol
+      .find({ thumb_pack_drive_id: { $in: packIds }, is_thumb_pack: { $ne: true } })
+      .project({ thumb_pack_drive_id: 1 })
+      .toArray();
+    const stillReferenced = new Set(remainingPackDocs.map((r) => r.thumb_pack_drive_id).filter(Boolean));
+    const orphanPackIds = [];
+    for (const [packDriveId, packAccId] of thumbPackRefs.entries()) {
+      if (!stillReferenced.has(packDriveId)) {
+        orphanPackIds.push(packDriveId);
+        thumbPackCache.delete(`${userId}:${packDriveId}`);
+        queueDriveDelete(packAccId, packDriveId);
       }
-      await cacheCol.deleteMany({ is_thumb_pack: true, drive_file_id: packDriveId }).catch(() => {});
+    }
+    if (orphanPackIds.length > 0) {
+      await cacheCol.deleteMany({ is_thumb_pack: true, drive_file_id: { $in: orphanPackIds } }).catch(() => {});
     }
   }
 
   if (allEntryIds.length > 0) {
     const colItemsCol = await col("collection_items");
-    await colItemsCol.deleteMany({ user_id: userId, entry_id: { $in: allEntryIds } });
     const sharesCol = await col("shared_links");
     const transfersCol = await col("transfers");
     const jobsCol = await col("delivery_jobs");
+    const secondaryOps = [colItemsCol.deleteMany({ user_id: userId, entry_id: { $in: allEntryIds } })];
     for (const [devId, entryIds] of entriesByDevice.entries()) {
       if (entryIds.length === 0) continue;
-      await sharesCol.deleteMany({ device_id: devId, file_id: { $in: entryIds } });
-      await transfersCol.deleteMany({ device_id: devId, file_id: { $in: entryIds } });
-      await jobsCol.deleteMany({ dest_device_id: devId, file_id: { $in: entryIds } });
+      secondaryOps.push(sharesCol.deleteMany({ device_id: devId, file_id: { $in: entryIds } }));
+      secondaryOps.push(transfersCol.deleteMany({ device_id: devId, file_id: { $in: entryIds } }));
+      secondaryOps.push(jobsCol.deleteMany({ dest_device_id: devId, file_id: { $in: entryIds } }));
+    }
+    await Promise.all(secondaryOps);
+  }
+
+  // Durably upsert all pending Agent deletes in ONE bulkWrite before returning
+  const pendingBulkOps = [];
+  const now = new Date();
+  for (const tasks of agentTasksByDevice.values()) {
+    for (const t of tasks) {
+      pendingBulkOps.push({
+        updateOne: {
+          filter: { id: t.pendingId },
+          update: {
+            $set: {
+              id: t.pendingId,
+              device_id: t.devId,
+              volume_key: t.vol,
+              path: t.path,
+              file_id: t.fileId,
+              created_at: now,
+            },
+          },
+          upsert: true,
+        },
+      });
     }
   }
-  await invalidateUserPhotoCaches(userId);
+  if (pendingBulkOps.length > 0) {
+    await pendingDeletesCol.bulkWrite(pendingBulkOps, { ordered: false }).catch(() => {});
+  }
 
+  await invalidateUserPhotoCaches(userId);
   if (touchedDeviceIds.size > 0) {
     const devicesCol = await col("devices");
     await devicesCol.updateMany(
@@ -1654,6 +1692,7 @@ export async function permanentlyDeleteCacheDocs({
       { $inc: { catalog_version: 1 } }
     );
   }
+  broadcastToUser(userId, { type: "CATALOG_UPDATED", deletedCount: docsToDelete.length });
 
   await logAudit({
     userId,
@@ -1663,8 +1702,241 @@ export async function permanentlyDeleteCacheDocs({
     details: { deletedCount: docsToDelete.length, ...auditDetails },
   });
 
-  return { deletedCount: docsToDelete.length };
+  // PHASE B (Fast Parallel Cloud & Batched Agent Purge):
+  const executePurge = async () => {
+    const driveTasks = Array.from(driveDeletesMap.values());
+    const cloudTasks = Array.from(cloudDeletesMap.values());
+
+    // Pre-warm unique storage providers cleanly
+    const provKeys = Array.from(new Set(cloudTasks.map((t) => t.provKey)));
+    await Promise.all(provKeys.map((k) => getCachedProvider(k)));
+
+    const drivePromise = runWithConcurrency(driveTasks, 16, async ({ acc, fileId }) => {
+      await deleteDriveFile(acc, fileId).catch(() => false);
+    });
+
+    const cloudPromise = runWithConcurrency(cloudTasks, 20, async ({ provKey, objectKey }) => {
+      const prov = await getCachedProvider(provKey);
+      if (prov?.isConfigured()) {
+        await prov.deleteObject(objectKey).catch(() => false);
+      } else if (provKey === "b2_emergency") {
+        await deleteB2Object(objectKey).catch(() => false);
+      } else if (provKey === "filebase") {
+        await new FilebaseStorageProvider().deleteObject(objectKey).catch(() => false);
+      }
+    });
+
+    const agentPromise = Promise.all(
+      Array.from(agentTasksByDevice.entries()).map(async ([devId, tasks]) => {
+        if (!isDeviceConnected(devId) || tasks.length === 0) return;
+        const BATCH_SZ = 200;
+        for (let i = 0; i < tasks.length; i += BATCH_SZ) {
+          if (!isDeviceConnected(devId)) break;
+          const chunk = tasks.slice(i, i + BATCH_SZ);
+          try {
+            await sendDeviceRpc(
+              devId,
+              {
+                type: MSG.DELETE_FILES_BATCH,
+                items: chunk.map((t) => ({
+                  volumeKey: t.vol,
+                  path: t.path,
+                  fileId: t.fileId,
+                })),
+              },
+              60000
+            );
+            await pendingDeletesCol.deleteMany({ id: { $in: chunk.map((t) => t.pendingId) } }).catch(() => {});
+          } catch {
+            // Fallback to bounded parallel single DELETE_FILE RPCs for legacy APK versions
+            await runWithConcurrency(chunk, 10, async (t) => {
+              if (!isDeviceConnected(devId)) return;
+              await sendDeviceRpc(devId, {
+                type: MSG.DELETE_FILE,
+                volumeKey: t.vol,
+                path: t.path,
+                fileId: t.fileId,
+              });
+              await pendingDeletesCol.deleteOne({ id: t.pendingId }).catch(() => {});
+            });
+          }
+        }
+      })
+    );
+
+    await Promise.all([drivePromise, cloudPromise, agentPromise]);
+  };
+
+  const shouldWaitInline = waitForPurge !== null ? Boolean(waitForPurge) : docsToDelete.length <= 20;
+  if (shouldWaitInline) {
+    await executePurge();
+    return { deletedCount: docsToDelete.length, purgeQueued: false };
+  }
+
+  const bgTask = Promise.resolve()
+    .then(() => executePurge())
+    .catch((err) => {
+      console.error("[DeletePurge] Background purge warning:", err?.message || err);
+    })
+    .finally(() => {
+      activeDeletePurges.delete(bgTask);
+    });
+  activeDeletePurges.add(bgTask);
+
+  return { deletedCount: docsToDelete.length, purgeQueued: true };
 }
+
+async function expandFolderDescendants(cacheCol, deviceId, volumeKey, seedDocs = []) {
+  const seenIds = new Set();
+  const docsToDelete = [];
+  const folderQueue = [];
+  const folderPaths = [];
+
+  for (const doc of seedDocs) {
+    if (!doc || seenIds.has(doc.id)) continue;
+    seenIds.add(doc.id);
+    docsToDelete.push(doc);
+    if (doc.is_dir) {
+      if (doc.entry_id) folderQueue.push(doc.entry_id);
+      if (doc.relative_path) folderPaths.push(String(doc.relative_path));
+    }
+  }
+
+  // BFS in batches of parent_id values instead of 1 query per folder
+  while (folderQueue.length > 0) {
+    const parentBatch = folderQueue.splice(0, 200);
+    const children = await cacheCol
+      .find({ device_id: deviceId, volume_key: volumeKey, parent_id: { $in: parentBatch } })
+      .toArray();
+    for (const child of children) {
+      if (!seenIds.has(child.id)) {
+        seenIds.add(child.id);
+        docsToDelete.push(child);
+        if (child.is_dir && child.entry_id) folderQueue.push(child.entry_id);
+      }
+    }
+  }
+
+  if (folderPaths.length > 0) {
+    const pathChildren = await cacheCol
+      .find({
+        device_id: deviceId,
+        volume_key: volumeKey,
+        $or: folderPaths.slice(0, 100).map((rp) => {
+          const escaped = rp.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+          return { relative_path: { $regex: `^${escaped}/` } };
+        }),
+      })
+      .toArray();
+    for (const child of pathChildren) {
+      if (!seenIds.has(child.id)) {
+        seenIds.add(child.id);
+        docsToDelete.push(child);
+      }
+    }
+  }
+  return docsToDelete;
+}
+
+// High-speed bulk delete endpoint for Web & Android multi-selection (up to 2,500 items per request)
+router.post("/delete-batch", requireAuth, async (req, res) => {
+  try {
+    const {
+      deviceId,
+      volumeKey = "internal",
+      items = [],
+      entryIds = [],
+      paths = [],
+    } = req.body || {};
+    if (!deviceId) {
+      return res.status(400).json({ error: "deviceId is required" });
+    }
+    await assertDeviceOwnership(String(deviceId), req.session.userId);
+
+    const cleanEntryIds = [];
+    const cleanPaths = [];
+    const directIds = [];
+
+    if (Array.isArray(items)) {
+      for (const it of items.slice(0, 2500)) {
+        const eid = String(it?.entryId || "").trim();
+        const p = String(it?.path || it?.relativePath || "").trim();
+        if (eid) {
+          cleanEntryIds.push(eid);
+          directIds.push(`${deviceId}:${volumeKey}:${eid}`);
+        } else if (p) {
+          cleanPaths.push(p);
+          directIds.push(`${deviceId}:${volumeKey}:${p}`);
+          directIds.push(p);
+        }
+      }
+    }
+    if (Array.isArray(entryIds)) {
+      for (const id of entryIds.slice(0, 2500)) {
+        const eid = String(id || "").trim();
+        if (eid) {
+          cleanEntryIds.push(eid);
+          directIds.push(`${deviceId}:${volumeKey}:${eid}`);
+        }
+      }
+    }
+    if (Array.isArray(paths)) {
+      for (const p of paths.slice(0, 2500)) {
+        const cleanP = String(p || "").trim();
+        if (cleanP) {
+          cleanPaths.push(cleanP);
+          directIds.push(`${deviceId}:${volumeKey}:${cleanP}`);
+        }
+      }
+    }
+
+    if (directIds.length === 0 && cleanEntryIds.length === 0 && cleanPaths.length === 0) {
+      return res.status(400).json({ error: "No entries specified for deletion" });
+    }
+
+    const cacheCol = await col("file_metadata_cache");
+    const orClauses = [];
+    if (directIds.length > 0) orClauses.push({ id: { $in: Array.from(new Set(directIds)) } });
+    if (cleanEntryIds.length > 0) {
+      orClauses.push({
+        device_id: String(deviceId),
+        volume_key: String(volumeKey),
+        entry_id: { $in: Array.from(new Set(cleanEntryIds)) },
+      });
+    }
+    if (cleanPaths.length > 0) {
+      orClauses.push({
+        device_id: String(deviceId),
+        volume_key: String(volumeKey),
+        relative_path: { $in: Array.from(new Set(cleanPaths)) },
+      });
+    }
+
+    const seedDocs = await cacheCol.find({ $or: orClauses }).toArray();
+    if (seedDocs.length === 0) {
+      return res.json({ ok: true, deletedCount: 0, purgeQueued: false });
+    }
+
+    const docsToDelete = await expandFolderDescendants(cacheCol, String(deviceId), String(volumeKey), seedDocs);
+    const result = await permanentlyDeleteCacheDocs({
+      userId: req.session.userId,
+      docsToDelete,
+      defaultDeviceId: String(deviceId),
+      defaultVolumeKey: String(volumeKey),
+      ipAddress: req.ip,
+      auditEventType: "E2EE_BATCH_DELETED",
+      auditDetails: { volumeKey, requestedCount: Math.max(cleanEntryIds.length, cleanPaths.length, directIds.length) },
+    });
+
+    return res.json({
+      ok: true,
+      deletedCount: result.deletedCount,
+      purgeQueued: Boolean(result.purgeQueued),
+    });
+  } catch (err) {
+    return res.status(err.status || 500).json({ error: err.message || "Batch delete failed" });
+  }
+});
 
 router.delete("/", requireAuth, async (req, res) => {
   try {

@@ -87,10 +87,19 @@ export const CollectionsPage: React.FC<CollectionsPageProps> = ({
     if (!window.confirm(msg)) return;
     setTrashBusy(true);
     try {
-      await apiFetch('/api/photos/trash/empty', {
-        method: 'POST',
-        body: JSON.stringify(isSubset ? { entryIds } : {}),
-      });
+      if (isSubset && entryIds.length > 2000) {
+        for (let i = 0; i < entryIds.length; i += 2000) {
+          await apiFetch('/api/photos/trash/empty', {
+            method: 'POST',
+            body: JSON.stringify({ entryIds: entryIds.slice(i, i + 2000) }),
+          });
+        }
+      } else {
+        await apiFetch('/api/photos/trash/empty', {
+          method: 'POST',
+          body: JSON.stringify(isSubset ? { entryIds } : {}),
+        });
+      }
       if (isSubset) {
         const dropSet = new Set(entryIds);
         setViewItems((cur) => cur.filter((it) => !it.entryId || !dropSet.has(it.entryId)));

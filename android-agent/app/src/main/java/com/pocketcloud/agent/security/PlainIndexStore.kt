@@ -70,14 +70,41 @@ object PlainIndexStore {
 
     fun remove(context: Context, fileId: String): Boolean {
         if (fileId.isBlank()) return false
+        return removeBatch(context, listOf(fileId)) > 0
+    }
+
+    fun lookupMany(context: Context, fileIds: Collection<String>): Map<String, JSONObject> {
+        if (fileIds.isEmpty()) return emptyMap()
         synchronized(this) {
             val f = indexFile(context)
-            if (!f.exists()) return false
-            val root = runCatching { JSONObject(f.readText()) }.getOrNull() ?: return false
-            if (!root.has(fileId)) return false
-            root.remove(fileId)
-            f.writeText(root.toString())
-            return true
+            if (!f.exists()) return emptyMap()
+            val root = runCatching { JSONObject(f.readText()) }.getOrNull() ?: return emptyMap()
+            val out = HashMap<String, JSONObject>(fileIds.size)
+            for (fid in fileIds) {
+                if (fid.isBlank()) continue
+                root.optJSONObject(fid)?.let { out[fid] = it }
+            }
+            return out
+        }
+    }
+
+    fun removeBatch(context: Context, fileIds: Collection<String>): Int {
+        if (fileIds.isEmpty()) return 0
+        synchronized(this) {
+            val f = indexFile(context)
+            if (!f.exists()) return 0
+            val root = runCatching { JSONObject(f.readText()) }.getOrNull() ?: return 0
+            var removed = 0
+            for (fid in fileIds) {
+                if (fid.isNotBlank() && root.has(fid)) {
+                    root.remove(fid)
+                    removed++
+                }
+            }
+            if (removed > 0) {
+                f.writeText(root.toString())
+            }
+            return removed
         }
     }
 

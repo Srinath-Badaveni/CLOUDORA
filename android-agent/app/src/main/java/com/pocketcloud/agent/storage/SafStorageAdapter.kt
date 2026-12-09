@@ -396,6 +396,51 @@ class SafStorageAdapter(
         }
     }
 
+    /**
+     * Fast O(dirs + files) batch deletion: groups target files by parent folder so each folder
+     * is resolved and listed via SAF once instead of repeating N segment walks.
+     */
+    fun deleteEntriesBatch(relPaths: List<String>): Int {
+        if (relPaths.isEmpty()) return 0
+        val root = resolveRootDoc() ?: return 0
+        val dirCacheLocal = HashMap<String, DocumentFile?>()
+        dirCacheLocal[""] = root
+        val dirChildrenCache = HashMap<String, Map<String, DocumentFile>>()
+
+        fun getDirChildren(dirPath: String): Map<String, DocumentFile> {
+            dirChildrenCache[dirPath]?.let { return it }
+            val dirDoc = dirCacheLocal.getOrPut(dirPath) {
+                if (dirPath.isEmpty()) root
+                else {
+                    val parentPath = dirPath.substringBeforeLast('/', "")
+                    val folderName = dirPath.substringAfterLast('/')
+                    getDirChildren(parentPath)[folderName]?.takeIf { it.isDirectory }
+                }
+            } ?: return emptyMap()
+            val map = HashMap<String, DocumentFile>()
+            for (child in runCatching { dirDoc.listFiles() }.getOrDefault(emptyArray())) {
+                val n = child.name ?: continue
+                map[n] = child
+            }
+            dirChildrenCache[dirPath] = map
+            return map
+        }
+
+        var deleted = 0
+        for (raw in relPaths) {
+            val segments = runCatching { PathSanitizer.normalizeRelativePath(raw) }.getOrNull() ?: continue
+            if (segments.isEmpty()) continue
+            val parentPath = if (segments.size == 1) "" else segments.dropLast(1).joinToString("/")
+            val targetName = segments.last()
+            val targetDoc = getDirChildren(parentPath)[targetName]
+            if (targetDoc != null && runCatching { targetDoc.delete() }.getOrDefault(false)) {
+                deleted++
+            }
+        }
+        invalidateCache()
+        return deleted
+    }
+
     fun openFileInputStream(relPath: String): Pair<DocumentFile, InputStream> {
         val doc = resolvePath(relPath)
         if (doc.isDirectory) throw IllegalArgumentException("Cannot download a directory")

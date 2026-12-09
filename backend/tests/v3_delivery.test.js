@@ -64,6 +64,14 @@ async function runTests() {
     assert.equal(pairRes.status, 201);
     const paired = await pairRes.json();
 
+    const filebaseCachedRes = await fetch(`${baseUrl}/api/delivery/filebase/cached`, {
+      headers: { Cookie: cookie },
+    });
+    assert.equal(filebaseCachedRes.status, 200);
+    const filebaseCached = await filebaseCachedRes.json();
+    assert.equal(filebaseCached.available, false);
+    assert.deepEqual(filebaseCached.items, []);
+
     // 2. Normal offline delivery selects Tigris (NOT B2)
     const createRes = await fetch(`${baseUrl}/api/delivery/jobs`, {
       method: 'POST',

@@ -1248,7 +1248,11 @@ router.post('/filebase/cache-complete', requireAuth, async (req, res) => {
 router.get('/filebase/cached', requireAuthOrAgentDevice, async (req, res) => {
   try {
     if (!(await getEnabledProviderForUser(req.authUserId, 'filebase', ['lru_cache']))) {
-      return res.status(503).json({ error: 'Filebase is disabled or not assigned the LRU cache role', code: 'FILEBASE_NOT_CONFIGURED' });
+      return res.json({
+        available: false,
+        reason: 'FILEBASE_NOT_CONFIGURED',
+        items: [],
+      });
     }
     const cacheCol = await col('file_metadata_cache');
     const docs = await cacheCol
@@ -1262,6 +1266,7 @@ router.get('/filebase/cached', requireAuthOrAgentDevice, async (req, res) => {
       .sort({ filebase_last_accessed_at: -1, filebase_pin_requested_at: -1, cached_at: -1 })
       .toArray();
     return res.json({
+      available: true,
       items: docs.map((d) => ({
         id: d.id,
         deviceId: d.device_id,

@@ -98,6 +98,12 @@ async function runTests() {
       },
       { upsert: true }
     );
+    const pauseB2 = await fetch(`${baseUrl}/api/cloud/providers/b2_emergency`, {
+      method: 'PATCH',
+      headers: { 'Content-Type': 'application/json', Cookie: cookie },
+      body: JSON.stringify({ enabled: false }),
+    });
+    assert.equal(pauseB2.status, 200);
     const b2PurgeRes = await fetch(`${baseUrl}/api/cloud/providers/b2_emergency/purge`, {
       method: 'POST',
       headers: { Cookie: cookie },
@@ -111,6 +117,12 @@ async function runTests() {
     const purgedB2Doc = await cacheCol.findOne({ id: `${paired.deviceId}:internal:b2_purge_legacy` });
     assert.equal(purgedB2Doc.b2_object_key, undefined);
     assert.equal(purgedB2Doc.storage_backend, 'agent');
+    const resumeB2 = await fetch(`${baseUrl}/api/cloud/providers/b2_emergency`, {
+      method: 'PATCH',
+      headers: { 'Content-Type': 'application/json', Cookie: cookie },
+      body: JSON.stringify({ enabled: true }),
+    });
+    assert.equal(resumeB2.status, 200);
 
     await cacheCol.updateOne(
       { id: `${paired.deviceId}:internal:b2_purge_legacy` },
@@ -130,6 +142,42 @@ async function runTests() {
     const failedPurgeDoc = await cacheCol.findOne({ id: `${paired.deviceId}:internal:b2_purge_legacy` });
     assert.equal(failedPurgeDoc.b2_object_key, b2ObjectKey);
     await cacheCol.deleteOne({ id: `${paired.deviceId}:internal:b2_purge_legacy` });
+
+    // B2 usage excludes other users and unrelated Drive head/tail metadata.
+    await cacheCol.insertOne({
+      id: `${paired.deviceId}:internal:drive_only`,
+      user_id: userId,
+      storage_backend: 'hybrid',
+      drive_head_id: 'drive-head',
+      video_cache_size: 9876,
+    });
+    await cacheCol.insertOne({
+      id: `${paired.deviceId}:internal:other_user_b2`,
+      user_id: 'another-user',
+      storage_backend: 'b2',
+      size: 4321,
+    });
+    await cacheCol.insertOne({
+      id: `${paired.deviceId}:internal:stale_b2_metadata`,
+      user_id: userId,
+      storage_backend: 'b2',
+      size: 5678,
+    });
+    const usageRes = await fetch(`${baseUrl}/api/delivery/usage`, { headers: { Cookie: cookie } });
+    assert.equal(usageRes.status, 200);
+    const usageJson = await usageRes.json();
+    assert.equal(usageJson.b2.activeBytes, 0);
+    assert.equal(usageJson.b2.headTailCount, 0);
+    assert.equal(usageJson.b2.fullObjectCount, 0);
+    await cacheCol.deleteMany({
+      id: {
+        $in: [
+          `${paired.deviceId}:internal:drive_only`,
+          `${paired.deviceId}:internal:other_user_b2`,
+          `${paired.deviceId}:internal:stale_b2_metadata`,
+        ],
+      },
+    });
 
     // 3. B2 Status
     const statusRes = await fetch(`${baseUrl}/api/transfers/b2/status`, {

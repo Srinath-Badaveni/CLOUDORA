@@ -687,26 +687,34 @@ export async function getStagingUsageSummary(userId = null) {
 
   const b2CachedDocs = await cacheCol
     .find({
+      ...(userId ? { user_id: String(userId) } : {}),
       $or: [
-        { storage_backend: 'b2' },
+        { b2_object_key: { $exists: true, $ne: '' } },
         { b2_head_key: { $exists: true, $ne: '' } },
-        { video_cache_key: { $exists: true, $ne: '' } },
-        { video_cache_file_id: { $exists: true, $ne: '' } },
-        { drive_head_id: { $exists: true, $ne: '' } },
+        { cloud_cache_provider: 'b2_emergency', cloud_cache_key: { $exists: true, $ne: '' } },
+        { video_cache_provider: 'b2_emergency', video_cache_key: { $exists: true, $ne: '' } },
       ],
     })
     .toArray();
-  const b2ActiveBytes = b2CachedDocs.reduce(
-    (sum, d) =>
-      sum +
-      (d.storage_backend === 'b2' ? Number(d.size || 0) : 0) +
-      Number(d.b2_head_size || d.video_cache_size || 0),
-    0
-  );
+  const b2ObjectSizes = new Map();
+  for (const d of b2CachedDocs) {
+    if (d.b2_object_key) b2ObjectSizes.set(d.b2_object_key, Number(d.size || 0));
+    if (d.b2_head_key) b2ObjectSizes.set(d.b2_head_key, Number(d.b2_head_size || 0));
+    if (d.cloud_cache_provider === 'b2_emergency' && d.cloud_cache_key) {
+      b2ObjectSizes.set(d.cloud_cache_key, Number(d.cloud_cache_size || d.size || 0));
+    }
+    if (d.video_cache_provider === 'b2_emergency' && d.video_cache_key) {
+      b2ObjectSizes.set(d.video_cache_key, Number(d.video_cache_size || 0));
+    }
+  }
+  const b2ActiveBytes = [...b2ObjectSizes.values()].reduce((sum, size) => sum + Math.max(0, size), 0);
   const b2HeadTailCount = b2CachedDocs.filter((d) =>
-    Boolean(d.b2_head_key || d.video_cache_key || d.video_cache_file_id || d.drive_head_id)
+    Boolean(
+      d.b2_head_key ||
+        (d.video_cache_provider === 'b2_emergency' && d.video_cache_key)
+    )
   ).length;
-  const b2FullCount = b2CachedDocs.filter((d) => d.storage_backend === 'b2').length;
+  const b2FullCount = b2CachedDocs.filter((d) => Boolean(d.b2_object_key)).length;
   const totalIndexedFiles = await cacheCol.countDocuments({});
 
   const m = currentMonth();

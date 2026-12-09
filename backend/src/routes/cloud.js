@@ -549,10 +549,11 @@ router.post('/providers/:provider/purge', requireAuthOrAgentDevice, async (req, 
     if (!VALID_S3_PROVIDERS.has(provider)) {
       return res.status(400).json({ error: 'Unsupported provider' });
     }
-    const inst = await getEnabledProviderForUser(userId, provider);
+    // Purging is a cleanup action and must remain available when a configured provider is paused.
+    const inst = await getProviderInstanceForUser(userId, provider);
     if (!inst?.isConfigured()) {
       return res.status(503).json({
-        error: `${provider} is disabled or not configured`,
+        error: `${provider} is disconnected or not configured`,
         code: 'PROVIDER_NOT_ENABLED',
       });
     }

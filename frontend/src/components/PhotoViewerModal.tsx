@@ -162,7 +162,7 @@ export const PhotoViewerModal: React.FC<PhotoViewerModalProps> = ({
           vault.vrk &&
           (await canStreamVideoProgressive(target, quality))
         ) {
-          const stream = await createProgressiveVideoStream(target, vault.vrk, vault);
+          const stream = await createProgressiveVideoStream(target, vault.vrk, vault, quality);
           if (seq !== loadSeqRef.current) {
             stream.destroy();
             return;

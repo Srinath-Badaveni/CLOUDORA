@@ -66,6 +66,21 @@ const MAX_CONCURRENT_DOWNLOADS_TOTAL = parseInt(process.env.MAX_DOWNLOADS_TOTAL 
 const TRANSFER_IDLE_TIMEOUT_MS = parseInt(process.env.TRANSFER_IDLE_TIMEOUT_MS || '45000', 10);
 const MAX_HTTP_WRITE_BUFFER_BYTES = 8 * 1024 * 1024; // 8 MiB cap per stream for 512 MB Render Free
 
+function getCloudCacheRole(doc) {
+  if (doc?.cloud_cache_role) return doc.cloud_cache_role;
+  if (doc?.pinned_important) return 'important_only';
+  const key = String(doc?.cloud_cache_key || doc?.filebase_object_key || '');
+  if (key.startsWith('retrieve/')) return 'agent_retrieve';
+  if (key.startsWith('important/')) return 'important_only';
+  return 'lru_cache';
+}
+
+function getDeliveryJobRole(job) {
+  if (job?.provider_role) return job.provider_role;
+  if (job?.pinned_important) return 'important_only';
+  return job?.provider === 'b2_emergency' ? 'emergency' : 'staging';
+}
+
 router.get('/', requireAuth, async (req, res) => {
   try {
     const transfersCol = await col('transfers');
@@ -311,7 +326,12 @@ export async function streamFromAnyCloudCache({ res, userId, deviceId, volumeKey
     try {
       const drivesCol = await col('google_drive_accounts');
       const acc = await drivesCol.findOne({ id: doc.drive_account_id, user_id: userId });
-      if (acc && acc.enabled !== false && acc.mode !== 'disabled' && acc.status !== 'reauth_required') {
+      if (
+        acc &&
+        acc.enabled !== false &&
+        acc.mode === getCloudCacheRole(doc) &&
+        acc.status !== 'reauth_required'
+      ) {
         const ticket = await mintDriveDownloadTicket(acc, doc.drive_file_id);
         const gdResp = await fetch(ticket.downloadUrl, {
           headers: { Authorization: `Bearer ${ticket.accessToken}` },
@@ -344,7 +364,7 @@ export async function streamFromAnyCloudCache({ res, userId, deviceId, volumeKey
   const objectKey = doc.cloud_cache_key || doc.filebase_object_key || '';
   if (!provName || !objectKey) return false;
 
-  const prov = await getEnabledProviderForUser(userId, provName);
+  const prov = await getEnabledProviderForUser(userId, provName, [getCloudCacheRole(doc)]);
   if (!prov) return false;
   try {
     const s3Url = await prov.presignDownload({ objectKey, expiresSec: 600 });
@@ -762,7 +782,12 @@ router.get('/download', requireAuth, async (req, res) => {
       try {
         const drivesCol = await col('google_drive_accounts');
         const acc = await drivesCol.findOne({ id: stagedJob.drive_account_id, user_id: req.session.userId });
-        if (acc && acc.enabled !== false) {
+        if (
+          acc &&
+          acc.enabled !== false &&
+          acc.mode === getDeliveryJobRole(stagedJob) &&
+          acc.status !== 'reauth_required'
+        ) {
           const ticket = await mintDriveDownloadTicket(acc, stagedJob.drive_file_id);
           const gdResp = await fetch(ticket.downloadUrl, {
             headers: { Authorization: `Bearer ${ticket.accessToken}` },
@@ -775,7 +800,9 @@ router.get('/download', requireAuth, async (req, res) => {
         // Fall through to Cloud cache / device stream
       }
     } else if (stagedJob?.object_key) {
-      const provider = await getEnabledProviderForUser(req.session.userId, stagedJob.provider);
+      const provider = await getEnabledProviderForUser(req.session.userId, stagedJob.provider, [
+        getDeliveryJobRole(stagedJob),
+      ]);
       if (provider && provider.isConfigured()) {
         try {
           const dlUrl = await provider.presignDownload({ objectKey: stagedJob.object_key, expiresSec: 600 });
@@ -1424,8 +1451,10 @@ async function getUserB2UsedBytes(userId) {
   );
 }
 
-async function evictOldestB2HeadTails(userId, bytesNeeded) {
-  return evictOldestVideoCacheObjects(userId, 'b2_emergency', bytesNeeded);
+async function getUserB2LruUsedBytes(userId) {
+  const cacheCol = await col('file_metadata_cache');
+  const rows = await cacheCol.find({ user_id: userId, storage_backend: 'b2' }).toArray();
+  return rows.reduce((acc, row) => acc + Number(row.size || 0), 0);
 }
 
 async function handleVideoCacheStatus(req, res) {
@@ -1458,6 +1487,9 @@ router.get('/agent/video-cache/status', requireAuthOrAgentDevice, handleVideoCac
 
 router.post('/b2/upload-init', requireAuth, async (req, res) => {
   try {
+    if (!(await getEnabledProviderForUser(req.session.userId, 'b2_emergency', ['lru_cache']))) {
+      return res.status(503).json({ error: 'Backblaze B2 is not assigned the LRU cache role', code: 'B2_NOT_CONFIGURED' });
+    }
     const b2Cfg = await getUserB2RuntimeConfig(req.session.userId);
     if (!b2Cfg.enabled) {
       return res.status(503).json({ error: 'Backblaze B2 is disabled or not configured', code: 'B2_NOT_CONFIGURED' });
@@ -1472,7 +1504,7 @@ router.post('/b2/upload-init', requireAuth, async (req, res) => {
     if (own.status === 'revoked') return res.status(403).json({ error: 'Device revoked' });
 
     const incoming = Math.max(0, Number(totalSize) || 0);
-    const usedBytes = await evictOldestB2HeadTails(req.session.userId, incoming, b2Cfg);
+    const usedBytes = await getUserB2LruUsedBytes(req.session.userId);
     if (usedBytes + incoming > b2Cfg.maxQuotaBytes) {
       return res.status(507).json({
         error: 'Cloud storage quota reached (9.5 GB free cap)',
@@ -1506,6 +1538,9 @@ router.post('/b2/upload-init', requireAuth, async (req, res) => {
 
 router.post('/b2/upload-complete', requireAuth, async (req, res) => {
   try {
+    if (!(await getEnabledProviderForUser(req.session.userId, 'b2_emergency', ['lru_cache']))) {
+      return res.status(503).json({ error: 'Backblaze B2 is not assigned the LRU cache role', code: 'B2_NOT_CONFIGURED' });
+    }
     const {
       deviceId,
       volumeKey = 'internal',
@@ -1574,6 +1609,9 @@ router.post('/b2/upload-complete', requireAuth, async (req, res) => {
 
 router.get('/b2/download-url', requireAuth, async (req, res) => {
   try {
+    if (!(await getEnabledProviderForUser(req.session.userId, 'b2_emergency', ['lru_cache']))) {
+      return res.status(503).json({ error: 'Backblaze B2 is not assigned the LRU cache role', code: 'B2_NOT_CONFIGURED' });
+    }
     const b2Cfg = await getUserB2RuntimeConfig(req.session.userId);
     if (!b2Cfg.enabled) {
       return res.status(503).json({ error: 'Backblaze B2 is disabled or not configured', code: 'B2_NOT_CONFIGURED' });
@@ -1644,10 +1682,29 @@ async function handleHeadTailInit(req, res) {
     const existing =
       (await cacheCol.findOne({ id: `${deviceId}:${volumeKey}:${cleanFileId}` })) ||
       (await cacheCol.findOne({ device_id: String(deviceId), entry_id: cleanFileId }));
-    if (existing?.video_cache_file_id || existing?.video_cache_key || existing?.b2_head_key) {
+    const existingVideoProvider =
+      existing?.video_cache_provider ||
+      (existing?.video_cache_file_id || existing?.drive_head_id ? 'gdrive' : existing?.b2_head_key ? 'b2_emergency' : '');
+    let existingVideoRoleActive = false;
+    if (existingVideoProvider === 'gdrive') {
+      const drivesCol = await col('google_drive_accounts');
+      const existingAccountId = existing.video_cache_account_id || existing.drive_account_id;
+      const account = await drivesCol.findOne({ id: existingAccountId, user_id: userId });
+      existingVideoRoleActive = Boolean(
+        account?.enabled !== false && account?.status !== 'reauth_required' && account?.mode === 'video_cache'
+      );
+    } else if (existingVideoProvider) {
+      existingVideoRoleActive = Boolean(
+        await getEnabledProviderForUser(userId, existingVideoProvider, ['video_cache'])
+      );
+    }
+    if (
+      existingVideoRoleActive &&
+      (existing?.video_cache_file_id || existing?.video_cache_key || existing?.b2_head_key)
+    ) {
       return res.status(200).json({
         alreadyExists: true,
-        provider: existing.video_cache_provider || (existing.video_cache_file_id ? 'gdrive' : 'b2_emergency'),
+        provider: existingVideoProvider,
         fileId: cleanFileId,
         headKey: existing.video_cache_key || existing.b2_head_key || '',
         driveFileId: existing.video_cache_file_id || existing.drive_head_id || '',
@@ -1660,7 +1717,6 @@ async function handleHeadTailInit(req, res) {
     const target = await selectVideoCacheTarget({
       userId,
       bytesNeeded: incoming,
-      allowLegacyB2: isLegacyB2,
     });
     if (!target.ok) {
       const code = target.reason?.includes('quota') ? 'STORAGE_QUOTA_EXCEEDED' : 'VIDEO_CACHE_NOT_ENABLED';
@@ -1744,6 +1800,23 @@ async function handleHeadTailComplete(req, res) {
     const now = new Date();
     const isDrive = provider === 'gdrive' || Boolean(driveAccountId && driveFileId);
     const resolvedProvider = isDrive ? 'gdrive' : (provider || 'b2_emergency');
+    if (isDrive) {
+      const drivesCol = await col('google_drive_accounts');
+      const account = await drivesCol.findOne({ id: String(driveAccountId), user_id: userId });
+      if (
+        !account ||
+        account.enabled === false ||
+        account.status === 'reauth_required' ||
+        account.mode !== 'video_cache'
+      ) {
+        return res.status(503).json({ error: 'Google Drive account is not assigned the video cache role' });
+      }
+    } else if (!(await getEnabledProviderForUser(userId, resolvedProvider, ['video_cache']))) {
+      return res.status(503).json({ error: `${resolvedProvider} is not assigned the video cache role` });
+    }
+    if (!isDrive && !String(headKey).startsWith(`video-cache/${userId}/`)) {
+      return res.status(403).json({ error: 'Invalid video cache object key scope' });
+    }
 
     await cacheCol.updateOne(
       { id: existing.id },
@@ -1844,9 +1917,30 @@ async function handleStreamPlan(req, res) {
     }
 
     const vcCfg = await getUserVideoCacheConfig(req.session.userId);
-    const hasStoredVc = Boolean(
-      cached.video_cache_file_id || cached.drive_head_id || cached.video_cache_key || cached.b2_head_key || cached.storage_backend === 'b2'
-    );
+    const vcProv =
+      cached.video_cache_provider ||
+      (cached.video_cache_file_id || cached.drive_head_id ? 'gdrive' : cached.b2_head_key ? 'b2_emergency' : '');
+    const vcDriveFileId = cached.video_cache_file_id || cached.drive_head_id || '';
+    const vcDriveAccId = cached.video_cache_account_id || cached.drive_account_id || '';
+    const vcS3Key = cached.video_cache_key || cached.b2_head_key || '';
+    let activeVideoCacheHead = false;
+    if (vcProv === 'gdrive' && vcDriveAccId && vcDriveFileId) {
+      const drivesCol = await col('google_drive_accounts');
+      const account = await drivesCol.findOne({ id: vcDriveAccId, user_id: req.session.userId });
+      activeVideoCacheHead = Boolean(
+        account?.enabled !== false && account?.status !== 'reauth_required' && account?.mode === 'video_cache'
+      );
+    } else if (vcProv && vcS3Key) {
+      activeVideoCacheHead = Boolean(
+        await getEnabledProviderForUser(req.session.userId, vcProv, ['video_cache'])
+      );
+    }
+    const b2FileCacheActive =
+      cached.storage_backend === 'b2' &&
+      Boolean(cached.b2_object_key) &&
+      Boolean(await getEnabledProviderForUser(req.session.userId, 'b2_emergency', ['lru_cache']));
+    const hasStoredVc =
+      (activeVideoCacheHead && Boolean(vcDriveFileId || vcS3Key)) || b2FileCacheActive;
     if (!vcCfg.enabled && !hasStoredVc) {
       return res.status(503).json({ error: 'No video cache cloud enabled or configured', code: 'VIDEO_CACHE_NOT_CONFIGURED' });
     }
@@ -1856,11 +1950,7 @@ async function handleStreamPlan(req, res) {
     const plainSize = Number(cached.plain_size || cached.size || 0);
     const totalChunks = plainSize <= 0 ? 1 : Math.ceil(plainSize / chunkPlain);
 
-    const vcProv = cached.video_cache_provider || (cached.video_cache_file_id || cached.drive_head_id ? 'gdrive' : cached.b2_head_key ? 'b2_emergency' : '');
-    const vcDriveFileId = cached.video_cache_file_id || cached.drive_head_id || '';
-    const vcDriveAccId = cached.video_cache_account_id || cached.drive_account_id || '';
-    const vcS3Key = cached.video_cache_key || cached.b2_head_key || '';
-    const hasHead = Boolean((vcProv === 'gdrive' && vcDriveAccId && vcDriveFileId) || vcS3Key);
+    const hasHead = Boolean(activeVideoCacheHead && ((vcProv === 'gdrive' && vcDriveAccId && vcDriveFileId) || vcS3Key));
 
     const isPreviewCached = Boolean((cached.video_cache_is_preview ?? cached.b2_is_preview) && hasHead);
     const headChunkCount = hasHead ? Number(cached.video_cache_chunks ?? cached.b2_head_chunks ?? 0) : 0;
@@ -1895,7 +1985,7 @@ async function handleStreamPlan(req, res) {
           }
         }
       } else if (vcS3Key) {
-        const inst = await getProviderInstanceForUser(req.session.userId, vcProv || 'b2_emergency');
+        const inst = await getEnabledProviderForUser(req.session.userId, vcProv, ['video_cache']);
         if (inst && inst.isConfigured()) {
           headTailUrl = await inst.presignDownload({ objectKey: vcS3Key, expiresSec: 3600 });
         }
@@ -1933,7 +2023,13 @@ async function handleStreamPlan(req, res) {
     if (!useCacheOnly && cached.drive_account_id && cached.drive_file_id) {
       const drivesCol = await col('google_drive_accounts');
       const dAcc = await drivesCol.findOne({ id: cached.drive_account_id, user_id: req.session.userId });
-      if (dAcc && dAcc.enabled !== false && dAcc.mode !== 'disabled' && dAcc.status !== 'reauth_required') {
+      const driveRole = cached.pinned_important ? 'important_only' : cached.cloud_cache_role || 'lru_cache';
+      if (
+        dAcc &&
+        dAcc.enabled !== false &&
+        dAcc.mode === driveRole &&
+        dAcc.status !== 'reauth_required'
+      ) {
         const ticket = await mintDriveDownloadTicket(dAcc, cached.drive_file_id).catch(() => null);
         if (ticket?.downloadUrl) {
           stageUrl = ticket.downloadUrl;
@@ -1945,7 +2041,7 @@ async function handleStreamPlan(req, res) {
         }
       }
     }
-    if (!useCacheOnly && stageStatus === 'not_needed' && cached.storage_backend === 'b2' && cached.b2_object_key) {
+    if (!useCacheOnly && stageStatus === 'not_needed' && b2FileCacheActive) {
       const b2Cfg = vcCfg.b2Fallback;
       stageUrl = presignB2Url({ method: 'GET', objectKey: cached.b2_object_key, expiresSec: 3600, overrideConfig: b2Cfg.overrideConfig });
       stageProvider = 'b2_emergency';
@@ -1953,7 +2049,8 @@ async function handleStreamPlan(req, res) {
     } else if (!useCacheOnly && stageStatus === 'not_needed' && (cached.cloud_cache_provider || cached.filebase_object_key) && (cached.cloud_cache_key || cached.filebase_object_key)) {
       const lruProvName = cached.cloud_cache_provider || 'filebase';
       const lruKey = cached.cloud_cache_key || cached.filebase_object_key;
-      const lruProv = await getEnabledProviderForUser(req.session.userId, lruProvName);
+      const lruRole = cached.pinned_important ? 'important_only' : cached.cloud_cache_role || 'lru_cache';
+      const lruProv = await getEnabledProviderForUser(req.session.userId, lruProvName, [lruRole]);
       if (lruProv && lruProv.isConfigured()) {
         stageUrl = await lruProv.presignDownload({ objectKey: lruKey, expiresSec: 3600 });
         stageProvider = lruProvName;
@@ -1966,22 +2063,27 @@ async function handleStreamPlan(req, res) {
       stageStartChunk = startChunk;
       stageEndChunk = endChunk;
 
-      // Pick an enabled S3/B2 provider for transient middle-chunk staging (video_cache -> staging -> lru_cache -> b2Fallback)
+      // Transient video chunks are only staged through a provider assigned the video_cache role.
       const controls = await getUserProviderControlMap(req.session.userId);
       const s3StageCandidates = ['tigris', 'dbbyte', 'filebase', 'b2_emergency']
         .filter((n) => {
           const c = controls[n];
-          return c && c.enabled && c.configured && !c.disconnected && ['video_cache', 'agent_retrieve', 'staging', 'lru_cache'].includes(c.mode);
+          return c && c.enabled && c.configured && !c.disconnected && c.mode === 'video_cache';
         })
         .sort((a, b) => {
-          if (a === vcProv) return -1;
-          if (b === vcProv) return 1;
+          const preferredStageProvider = cached.video_cache_stage_provider || (cached.b2_stage_key ? 'b2_emergency' : '');
+          if (a === preferredStageProvider) return -1;
+          if (b === preferredStageProvider) return 1;
           return controls[a].priority - controls[b].priority;
         });
 
-      let stageProvName = req.path.startsWith('/b2/') && vcCfg.b2Fallback.enabled ? 'b2_emergency' : (s3StageCandidates[0] || '');
-      if (!stageProvName && vcCfg.b2Fallback.enabled) stageProvName = 'b2_emergency';
-      const stageInst = stageProvName ? await getProviderInstanceForUser(req.session.userId, stageProvName) : null;
+      const preferredStageProvider = cached.video_cache_stage_provider || (cached.b2_stage_key ? 'b2_emergency' : '');
+      const stageProvName = s3StageCandidates.includes(preferredStageProvider)
+        ? preferredStageProvider
+        : s3StageCandidates[0] || '';
+      const stageInst = stageProvName
+        ? await getEnabledProviderForUser(req.session.userId, stageProvName, ['video_cache'])
+        : null;
 
       const stageKey = `video-stage/${req.session.userId}/${deviceId}/${cached.entry_id}.st.clde2`;
       const existingStageKey = cached.video_cache_stage_key || cached.b2_stage_key || '';
@@ -1989,6 +2091,8 @@ async function handleStreamPlan(req, res) {
       const isClearedLegacyB2 = req.path.startsWith('/b2/') && !cached.b2_stage_at;
       const recentlyStaged =
         !isClearedLegacyB2 &&
+        Boolean(stageInst) &&
+        cached.video_cache_stage_provider === stageProvName &&
         existingStageKey === stageKey &&
         existingStageAt &&
         Date.now() - new Date(existingStageAt).getTime() < 5 * 60 * 1000;
@@ -2002,8 +2106,9 @@ async function handleStreamPlan(req, res) {
           file_id: cached.entry_id,
           status: { $in: ['STAGED', 'WAITING_FOR_AGENT', 'AGENT_CONNECTED', 'DELIVERING', 'FAILED_RETRYABLE'] },
         });
+        const stagedRole = stagedJob?.provider_role || (stagedJob?.pinned_important ? 'important_only' : stagedJob?.provider === 'b2_emergency' ? 'emergency' : 'staging');
         const stagedProvider = stagedJob?.provider
-          ? await getEnabledProviderForUser(req.session.userId, stagedJob.provider)
+          ? await getEnabledProviderForUser(req.session.userId, stagedJob.provider, [stagedRole])
           : null;
         if (stagedJob?.object_key && stagedProvider?.isConfigured()) {
           stageUrl = await stagedProvider.presignDownload({ objectKey: stagedJob.object_key, expiresSec: 3600 });
@@ -2243,7 +2348,7 @@ router.put('/video-cache/proxy-upload', requireAuth, async (req, res) => {
     if (!headKey.startsWith(`video-cache/${userId}/`)) {
       return res.status(403).json({ error: 'Invalid video cache object key scope' });
     }
-    const provider = await getEnabledProviderForUser(userId, providerName);
+    const provider = await getEnabledProviderForUser(userId, providerName, ['video_cache']);
     if (!provider || !provider.isConfigured()) {
       return res.status(503).json({ error: `${providerName} is disabled or not configured` });
     }
@@ -2293,26 +2398,43 @@ router.get('/drive-proxy', requireAuth, async (req, res) => {
       ],
     });
     let candidateAccIds = [];
+    let requiredDriveRole = '';
     if (doc) {
-      for (const id of [doc.drive_thumb_account_id, doc.video_cache_account_id, doc.drive_account_id]) {
-        if (id && !candidateAccIds.includes(id)) candidateAccIds.push(id);
+      if (doc.thumb_pack_drive_id === driveFileId || doc.drive_thumb_id === driveFileId) {
+        candidateAccIds = [doc.drive_thumb_account_id || doc.drive_account_id].filter(Boolean);
+        requiredDriveRole = 'lru_cache';
+      } else if (doc.video_cache_file_id === driveFileId || doc.drive_head_id === driveFileId) {
+        candidateAccIds = [doc.video_cache_account_id || doc.drive_account_id].filter(Boolean);
+        requiredDriveRole = 'video_cache';
+      } else if (doc.drive_file_id === driveFileId) {
+        candidateAccIds = [doc.drive_account_id].filter(Boolean);
+        requiredDriveRole = getCloudCacheRole(doc);
       }
     } else {
       const jobsCol = await col('delivery_jobs');
       const job = await jobsCol.findOne({ user_id: userId, drive_file_id: driveFileId });
-      if (job?.drive_account_id) candidateAccIds.push(job.drive_account_id);
+      if (job?.drive_account_id) {
+        candidateAccIds.push(job.drive_account_id);
+        requiredDriveRole = getDeliveryJobRole(job);
+      }
+    }
+    if (!requiredDriveRole || candidateAccIds.length === 0) {
+      return res.status(404).json({ error: 'Google Drive file is not available for its assigned role' });
     }
 
     const allUserAccounts = await drivesCol.find({ user_id: userId }).toArray();
     if (allUserAccounts.length === 0) {
       return res.status(404).json({ error: 'No Google Drive accounts linked' });
     }
-    const orderedAccounts = [
-      ...candidateAccIds
-        .map((id) => allUserAccounts.find((a) => a.id === id))
-        .filter((a) => a && a.enabled !== false),
-      ...allUserAccounts.filter((a) => a.enabled !== false && !candidateAccIds.includes(a.id)),
-    ];
+    const orderedAccounts = candidateAccIds
+      .map((id) => allUserAccounts.find((a) => a.id === id))
+      .filter(
+        (a) =>
+          a &&
+          a.enabled !== false &&
+          a.mode === requiredDriveRole &&
+          a.status !== 'reauth_required'
+      );
 
     const rangeHdr = req.headers.range ? String(req.headers.range) : '';
     let lastStatus = 502;
@@ -2326,10 +2448,11 @@ router.get('/drive-proxy', requireAuth, async (req, res) => {
         },
       }).catch(() => null);
       if (!upstream) continue;
-      if (upstream.ok || upstream.status === 206) {
+      if (upstream.status === 206 || (!rangeHdr && upstream.ok)) {
         res.status(upstream.status);
         res.setHeader('Content-Type', upstream.headers.get('content-type') || 'application/octet-stream');
         res.setHeader('Cache-Control', 'no-store');
+        if (rangeHdr) res.setHeader('Accept-Ranges', 'bytes');
         const cl = upstream.headers.get('content-length');
         const cr = upstream.headers.get('content-range');
         if (cl) res.setHeader('Content-Length', cl);
@@ -2337,6 +2460,11 @@ router.get('/drive-proxy', requireAuth, async (req, res) => {
         if (!upstream.body) return res.end();
         const { Readable } = await import('stream');
         return Readable.fromWeb(upstream.body).pipe(res);
+      }
+      if (rangeHdr && upstream.status === 200) {
+        await upstream.body?.cancel();
+        lastStatus = 502;
+        continue;
       }
       lastStatus = upstream.status;
       if (upstream.status !== 401 && upstream.status !== 403 && upstream.status !== 404) break;
@@ -2396,7 +2524,12 @@ router.post('/resolve-source', requireAuth, async (req, res) => {
     if (!skipCloudCache && cached.drive_account_id && cached.drive_file_id) {
       const drivesCol = await col('google_drive_accounts');
       const acc = await drivesCol.findOne({ id: cached.drive_account_id, user_id: req.session.userId });
-      if (acc && acc.enabled !== false && acc.mode !== 'disabled' && acc.status !== 'reauth_required') {
+      if (
+        acc &&
+        acc.enabled !== false &&
+        acc.mode === getCloudCacheRole(cached) &&
+        acc.status !== 'reauth_required'
+      ) {
         const ticket = await mintDriveDownloadTicket(acc, cached.drive_file_id);
         await cacheCol.updateOne(
           { id: cached.id },
@@ -2431,10 +2564,11 @@ router.post('/resolve-source', requireAuth, async (req, res) => {
     const cacheS3ProvName = cached.cloud_cache_provider || (cached.filebase_object_key ? 'filebase' : '');
     const cacheS3Key = cached.cloud_cache_key || cached.filebase_object_key || '';
     if (!skipCloudCache && cacheS3ProvName && cacheS3Key) {
-      const s3Prov = await getEnabledProviderForUser(req.session.userId, cacheS3ProvName);
+      const cacheRole = getCloudCacheRole(cached);
+      const s3Prov = await getEnabledProviderForUser(req.session.userId, cacheS3ProvName, [cacheRole]);
       if (s3Prov) {
         const s3Ctrls = await getUserProviderControlMap(req.session.userId).catch(() => ({}));
-        const s3Role = s3Ctrls[cacheS3ProvName]?.mode || 'cloud_cache';
+        const s3Role = cacheRole;
         const downloadUrl = await s3Prov.presignDownload({ objectKey: cacheS3Key, expiresSec: 900 });
         await cacheCol
           .updateOne(
@@ -2480,7 +2614,12 @@ router.post('/resolve-source', requireAuth, async (req, res) => {
     if (stagedJob?.provider === 'gdrive' && stagedJob.drive_account_id && stagedJob.drive_file_id) {
       const drivesCol = await col('google_drive_accounts');
       const acc = await drivesCol.findOne({ id: stagedJob.drive_account_id, user_id: req.session.userId });
-      if (acc && acc.enabled !== false) {
+      if (
+        acc &&
+        acc.enabled !== false &&
+        acc.mode === getDeliveryJobRole(stagedJob) &&
+        acc.status !== 'reauth_required'
+      ) {
         const ticket = await mintDriveDownloadTicket(acc, stagedJob.drive_file_id);
         return res.json({
           ...baseEnvelope,
@@ -2493,7 +2632,9 @@ router.post('/resolve-source', requireAuth, async (req, res) => {
         });
       }
     } else if (stagedJob?.object_key && stagedJob.provider) {
-      const stProv = await getEnabledProviderForUser(req.session.userId, stagedJob.provider);
+      const stProv = await getEnabledProviderForUser(req.session.userId, stagedJob.provider, [
+        getDeliveryJobRole(stagedJob),
+      ]);
       if (stProv) {
         const downloadUrl = await stProv.presignDownload({ objectKey: stagedJob.object_key, expiresSec: 900 });
         return res.json({
@@ -2510,7 +2651,7 @@ router.post('/resolve-source', requireAuth, async (req, res) => {
     if (cached.drive_account_id && cached.drive_head_id) {
       const drivesCol = await col('google_drive_accounts');
       const acc = await drivesCol.findOne({ id: cached.drive_account_id, user_id: req.session.userId });
-      if (acc && acc.enabled !== false) {
+      if (acc && acc.enabled !== false && acc.mode === 'video_cache' && acc.status !== 'reauth_required') {
         headTicket = await mintDriveDownloadTicket(acc, cached.drive_head_id).catch(() => null);
       }
     }
@@ -2642,7 +2783,12 @@ router.post('/on-demand-stage', requireAuth, async (req, res) => {
       if (cached.drive_account_id && cached.drive_file_id) {
         const drivesCol = await col('google_drive_accounts');
         const acc = await drivesCol.findOne({ id: cached.drive_account_id, user_id: req.session.userId });
-        if (acc && acc.enabled !== false && acc.mode !== 'disabled' && acc.status !== 'reauth_required') {
+        if (
+          acc &&
+          acc.enabled !== false &&
+          acc.mode === getCloudCacheRole(cached) &&
+          acc.status !== 'reauth_required'
+        ) {
           const ticket = await mintDriveDownloadTicket(acc, cached.drive_file_id);
           const readyReqId = crypto.randomUUID();
           const accLabel = acc.email || acc.label || acc.id;
@@ -2680,10 +2826,10 @@ router.post('/on-demand-stage', requireAuth, async (req, res) => {
       const cacheS3ProvName = cached.cloud_cache_provider || (cached.filebase_object_key ? 'filebase' : '');
       const cacheS3Key = cached.cloud_cache_key || cached.filebase_object_key || '';
       if (cacheS3ProvName && cacheS3Key) {
-        const s3Prov = await getEnabledProviderForUser(req.session.userId, cacheS3ProvName);
+        const cacheRole = getCloudCacheRole(cached);
+        const s3Prov = await getEnabledProviderForUser(req.session.userId, cacheS3ProvName, [cacheRole]);
         if (s3Prov) {
-          const s3Ctrls = await getUserProviderControlMap(req.session.userId).catch(() => ({}));
-          const s3Role = s3Ctrls[cacheS3ProvName]?.mode || 'agent_retrieve';
+          const s3Role = cacheRole;
           const dlUrl = await s3Prov.presignDownload({ objectKey: cacheS3Key, expiresSec: 900 });
           const readyReqId = crypto.randomUUID();
           setOnDemandStageOutcome(readyReqId, {
@@ -2748,9 +2894,8 @@ router.post('/on-demand-stage', requireAuth, async (req, res) => {
         for (const candidateWindow of [64 * 1024 * 1024, 16 * 1024 * 1024]) {
           if (totalSize <= candidateWindow) continue;
           const winPick = await pickDriveAccountForWrite(req.session.userId, candidateWindow, {
-            purpose: isImportantPull ? 'scratch' : 'agent_retrieve',
+            purpose: isImportantPull ? 'important' : 'agent_retrieve',
             allowScratchZone: true,
-            allowStagingFallback: !isImportantPull,
           });
           if (winPick.ok) {
             pick = {
@@ -2963,6 +3108,10 @@ router.post('/on-demand-complete', requireAuthOrAgentDevice, async (req, res) =>
     const existingDoc =
       (await cacheCol.findOne(cacheQuery)) ||
       (await cacheCol.findOne({ device_id: String(deviceId), entry_id: String(fileId) }));
+    const requiredRole = prevOutcome?.role || (existingDoc?.pinned_important ? 'important_only' : 'agent_retrieve');
+    if (!['agent_retrieve', 'important_only'].includes(requiredRole)) {
+      return res.status(409).json({ error: 'The on-demand transfer has no valid retrieval storage role' });
+    }
     const keepV3 = existingDoc?.encryption_version === 'e2ee-v3' || Boolean(existingDoc?.vault_id && existingDoc?.key_wrap_nonce);
     const resolvedReencVer = reencryptedVersion
       ? keepV3
@@ -2985,8 +3134,8 @@ router.post('/on-demand-complete', requireAuthOrAgentDevice, async (req, res) =>
     };
 
     if (provider !== 'gdrive' && objectKey) {
-      const s3Prov = await getEnabledProviderForUser(req.authUserId, String(provider));
-      if (!s3Prov) return res.status(503).json({ error: `Provider ${provider} is unavailable` });
+      const s3Prov = await getEnabledProviderForUser(req.authUserId, String(provider), [requiredRole]);
+      if (!s3Prov) return res.status(503).json({ error: `Provider ${provider} is disabled or no longer assigned the ${requiredRole} role` });
       const controls = await getUserProviderControlMap(req.authUserId);
       const ctrl = controls[String(provider)];
       const dlUrl = await s3Prov.presignDownload({ objectKey: String(objectKey), expiresSec: 900 });
@@ -2999,6 +3148,7 @@ router.post('/on-demand-complete', requireAuthOrAgentDevice, async (req, res) =>
               on_agent: true,
               cloud_cache_provider: String(provider),
               cloud_cache_key: String(objectKey),
+              cloud_cache_role: requiredRole,
               cloud_cache_size: Number(size || 0),
               cloud_cache_last_accessed_at: now,
               ...(String(provider) === 'filebase'
@@ -3062,6 +3212,9 @@ router.post('/on-demand-complete', requireAuthOrAgentDevice, async (req, res) =>
     const drivesCol = await col('google_drive_accounts');
     const acc = await drivesCol.findOne({ id: String(driveAccountId), user_id: req.authUserId });
     if (!acc) return res.status(404).json({ error: 'Google Drive account not found' });
+    if (acc.enabled === false || acc.status === 'reauth_required' || acc.mode !== requiredRole) {
+      return res.status(503).json({ error: `Google Drive is disabled or no longer assigned the ${requiredRole} role` });
+    }
 
     const ticket = await mintDriveDownloadTicket(acc, driveFileId);
     const accLabel = acc.email || acc.label || acc.id;
@@ -3074,6 +3227,7 @@ router.post('/on-demand-complete', requireAuthOrAgentDevice, async (req, res) =>
             on_agent: true,
             drive_account_id: String(driveAccountId),
             drive_file_id: String(driveFileId),
+            cloud_cache_role: requiredRole,
             drive_size: Number(size || 0),
             drive_last_accessed_at: new Date(),
             pin_pending_stage: false,

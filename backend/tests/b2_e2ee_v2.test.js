@@ -56,6 +56,13 @@ async function runTests() {
     assert.ok(paired.deviceId.startsWith('redmi-'));
     assert.ok(paired.deviceToken.length >= 32);
 
+    const b2LruRole = await fetch(`${baseUrl}/api/cloud/providers/b2_emergency`, {
+      method: 'PATCH',
+      headers: { 'Content-Type': 'application/json', Cookie: cookie },
+      body: JSON.stringify({ enabled: true, mode: 'lru_cache' }),
+    });
+    assert.equal(b2LruRole.status, 200);
+
     // 3. B2 Status
     const statusRes = await fetch(`${baseUrl}/api/transfers/b2/status`, {
       headers: { Cookie: cookie },
@@ -177,6 +184,13 @@ async function runTests() {
       },
       { upsert: true }
     );
+
+    const b2VideoCacheRole = await fetch(`${baseUrl}/api/cloud/providers/b2_emergency`, {
+      method: 'PATCH',
+      headers: { 'Content-Type': 'application/json', Cookie: cookie },
+      body: JSON.stringify({ enabled: true, mode: 'video_cache' }),
+    });
+    assert.equal(b2VideoCacheRole.status, 200);
 
     const htInit = await fetch(`${baseUrl}/api/transfers/b2/headtail-init`, {
       method: 'POST',
@@ -311,7 +325,7 @@ async function runTests() {
         deviceId: paired.deviceId,
         volumeKey: 'internal',
         fileId: 'vid_prev_001',
-        headKey: 'u/d/vid_prev_001.ht.clde2',
+        headKey: `video-cache/${(await cacheCol.findOne({ entry_id: 'vid_v2_001' })).user_id}/${paired.deviceId}/vid_prev_001.ht.clde2`,
         headSize: 3 * (plainChunk + 40),
         headChunkCount: 3,
         tailChunkIndex: -1,

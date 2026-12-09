@@ -48,6 +48,7 @@ import {
   PREVIEW_CLIP_DURATION_MS,
   probeVideoAndThumb,
 } from '../utils/videoPreview';
+import { canStreamVideoProgressive, createProgressiveVideoStream } from '../utils/videoStreamSession';
 import { useVault } from '../crypto/vaultContext';
 import { BottomSheet } from '../components/BottomSheet';
 import { Button, IconButton } from '../components/Button';
@@ -146,6 +147,8 @@ export const FilesPage: React.FC<Props> = ({
   const [previewBlobUrl, setPreviewBlobUrl] = useState<string | null>(null);
   const [previewIsPartial, setPreviewIsPartial] = useState(false);
   const [previewSeekSec, setPreviewSeekSec] = useState(0);
+  const previewStreamDestroyRef = useRef<(() => void) | null>(null);
+  const previewLoadSeqRef = useRef(0);
   const [previewText, setPreviewText] = useState<string>('');
   const [downloadQualityTarget, setDownloadQualityTarget] = useState<FileEntry | null>(null);
   const fullVault = useVault();
@@ -2022,6 +2025,26 @@ export const FilesPage: React.FC<Props> = ({
     }
   };
 
+  const closePreview = useCallback(() => {
+    previewLoadSeqRef.current += 1;
+    previewStreamDestroyRef.current?.();
+    previewStreamDestroyRef.current = null;
+    setPreviewEntry(null);
+    setPreviewBlobUrl((current) => {
+      if (current?.startsWith('blob:')) URL.revokeObjectURL(current);
+      return null;
+    });
+  }, []);
+
+  useEffect(
+    () => () => {
+      previewLoadSeqRef.current += 1;
+      previewStreamDestroyRef.current?.();
+      previewStreamDestroyRef.current = null;
+    },
+    []
+  );
+
   const toggleSelectAll = useCallback(() => {
     setSelected((prev) => {
       if (prev.size === entries.length && entries.length > 0) return new Set();
@@ -2040,8 +2063,11 @@ export const FilesPage: React.FC<Props> = ({
 
   const openPreview = useCallback(
     async (entry: FileEntry, quality: 'standard' | 'original' = 'standard', mode: '' | 'continue' = '', seekSec = 0) => {
+      const loadSeq = ++previewLoadSeqRef.current;
+      previewStreamDestroyRef.current?.();
+      previewStreamDestroyRef.current = null;
       if (previewBlobUrl) {
-        URL.revokeObjectURL(previewBlobUrl);
+        if (previewBlobUrl.startsWith('blob:')) URL.revokeObjectURL(previewBlobUrl);
         setPreviewBlobUrl(null);
       }
       setPreviewEntry(entry);
@@ -2052,6 +2078,27 @@ export const FilesPage: React.FC<Props> = ({
       setActiveSheetIdx(0);
       setSheetError('');
       try {
+        const streamEntry = {
+          ...entry,
+          deviceId: entry.deviceId || deviceId,
+          volumeKey: entry.volumeKey || volumeKey,
+        };
+        if (isVideoPreview(entry) && vrk) {
+          const canProgressiveStream = await canStreamVideoProgressive(streamEntry, quality);
+          if (loadSeq !== previewLoadSeqRef.current) return;
+          if (canProgressiveStream) {
+            const stream = await createProgressiveVideoStream(streamEntry, vrk, fullVault, quality);
+            if (loadSeq !== previewLoadSeqRef.current) {
+              stream.destroy();
+              return;
+            }
+            previewStreamDestroyRef.current = stream.destroy;
+            setPreviewBlobUrl(stream.streamUrl);
+            return;
+          }
+        }
+
+        if (loadSeq !== previewLoadSeqRef.current) return;
         let decryptedRes: { blob: Blob; isPartialPreview: boolean };
         try {
           decryptedRes = await fetchAndDecryptEntry(entry, quality, mode);
@@ -2067,6 +2114,7 @@ export const FilesPage: React.FC<Props> = ({
             { quality, mode }
           );
         }
+        if (loadSeq !== previewLoadSeqRef.current) return;
         const { blob, isPartialPreview } = decryptedRes;
         setPreviewIsPartial(isPartialPreview);
         if (isSpreadsheetEntry(entry)) {
@@ -2094,7 +2142,9 @@ export const FilesPage: React.FC<Props> = ({
           setPreviewBlobUrl(URL.createObjectURL(blob));
         }
       } catch (err) {
-        setSheetError(err instanceof Error ? err.message : 'Unable to decrypt preview');
+        if (loadSeq === previewLoadSeqRef.current) {
+          setSheetError(err instanceof Error ? err.message : 'Unable to decrypt preview');
+        }
       }
     },
     [fetchAndDecryptEntry, previewBlobUrl, vrk, deviceId, volumeKey, fullVault]
@@ -3009,7 +3059,7 @@ export const FilesPage: React.FC<Props> = ({
             aria-label={previewEntry.name}
             tabIndex={-1}
             onKeyDown={(ev) => {
-              if (ev.key === 'Escape') setPreviewEntry(null);
+              if (ev.key === 'Escape') closePreview();
               else if (ev.key === 'ArrowLeft') goPrev();
               else if (ev.key === 'ArrowRight') goNext();
             }}
@@ -3039,7 +3089,7 @@ export const FilesPage: React.FC<Props> = ({
               }}
             >
               <div style={{ display: 'flex', alignItems: 'center', gap: 10, minWidth: 0, flex: 1 }}>
-                <IconButton aria-label="Close viewer" onClick={() => setPreviewEntry(null)}>
+                <IconButton aria-label="Close viewer" onClick={closePreview}>
                   <X size={18} strokeWidth={1.75} />
                 </IconButton>
                 <div style={{ minWidth: 0 }}>

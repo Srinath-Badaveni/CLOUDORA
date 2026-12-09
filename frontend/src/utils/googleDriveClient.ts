@@ -82,17 +82,22 @@ export async function downloadFromDriveDirect(
   let directStatus = 0;
   try {
     const resp = await fetch(downloadUrl, { method: 'GET', headers });
-    if (resp.ok || resp.status === 206) {
-      return new Uint8Array(await resp.arrayBuffer());
+    if ((!rangeHdr && resp.ok) || resp.status === 206) {
+      const bytes = new Uint8Array(await resp.arrayBuffer());
+      if (rangeHdr && bytes.byteLength !== byteLength) {
+        throw new Error(`Google Drive range returned ${bytes.byteLength} bytes; expected ${byteLength}`);
+      }
+      return bytes;
     }
     directStatus = resp.status;
+    await resp.body?.cancel();
   } catch {
     directStatus = 0;
   }
 
-  // Fallback to authenticated server Drive proxy when Google Drive returns 401/403 (or CORS failure)
+  // Fallback to authenticated server Drive proxy when Google Drive returns 401/403, ignores Range, or CORS fails.
   const fileMatch = /\/files\/([^/?]+)/.exec(downloadUrl);
-  if (fileMatch && (directStatus === 403 || directStatus === 401 || directStatus === 0)) {
+  if (fileMatch && (directStatus === 403 || directStatus === 401 || directStatus === 0 || (rangeHdr && directStatus === 200))) {
     const driveFileId = decodeURIComponent(fileMatch[1]);
     const proxyResp = await fetch(
       `/api/transfers/drive-proxy?driveFileId=${encodeURIComponent(driveFileId)}`,
@@ -102,9 +107,14 @@ export async function downloadFromDriveDirect(
         headers: rangeHdr ? { Range: rangeHdr } : {},
       }
     );
-    if (proxyResp.ok || proxyResp.status === 206) {
-      return new Uint8Array(await proxyResp.arrayBuffer());
+    if ((!rangeHdr && proxyResp.ok) || proxyResp.status === 206) {
+      const bytes = new Uint8Array(await proxyResp.arrayBuffer());
+      if (rangeHdr && bytes.byteLength !== byteLength) {
+        throw new Error(`Google Drive proxy range returned ${bytes.byteLength} bytes; expected ${byteLength}`);
+      }
+      return bytes;
     }
+    await proxyResp.body?.cancel();
     throw new Error(`Google Drive proxy failed (${proxyResp.status})`);
   }
 

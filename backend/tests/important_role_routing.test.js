@@ -224,18 +224,16 @@ try {
   const fullImpDeny = await selectCloudTargetForPurpose({ userId, encryptedSize: 512, purpose: 'important' });
   assert.equal(fullImpDeny.ok, false);
 
-  // 6. Fallback to 'lru_cache' only when ZERO 'important_only' providers exist
+  // 6. Important writes never fall back to another provider role
   await fetch(`${baseUrl}/api/cloud/providers/dbbyte`, {
     method: 'PATCH',
     headers: { 'Content-Type': 'application/json', Cookie: cookie },
     body: JSON.stringify({ enabled: false }),
   });
   const fallbackImp = await selectCloudTargetForPurpose({ userId, encryptedSize: 512, purpose: 'important' });
-  assert.equal(fallbackImp.ok, true);
-  assert.equal(fallbackImp.providerName, 'tigris');
+  assert.equal(fallbackImp.ok, false);
 
-  // 7. canPickDriveAccountForWrite MUST return false when Drive is important_only for non-important 'cache' (avoids doomed 507 on-demand-stage),
-  //    and allow 'staging' Drive fallback when allowStagingFallback = true!
+  // 7. Drive cache writes require the exact lru_cache role, regardless of fallback flags.
   await fetch(`${baseUrl}/api/cloud/google-drive/accounts/${d1Id}`, {
     method: 'PATCH',
     headers: { 'Content-Type': 'application/json', Cookie: cookie },
@@ -263,7 +261,7 @@ try {
     allowScratchZone: true,
     allowStagingFallback: true,
   });
-  assert.equal(canCacheOnStagingDrive, true);
+  assert.equal(canCacheOnStagingDrive, false);
 
   // 8. Dedicated 'agent_retrieve' role: isolates retrieval to its dedicated Drive and supports LRU capacity recovery when full
   const d3Res = await fetch(`${baseUrl}/api/cloud/google-drive/connect-token`, {
@@ -828,6 +826,18 @@ try {
   const stgPick = await selectStagingProvider({ userId, encryptedSize: 512, destOnline: true, purpose: 'staging' });
   assert.equal(stgPick.ok, true);
   assert.equal(stgPick.providerName, 'tigris');
+  await fetch(`${baseUrl}/api/cloud/providers/tigris`, {
+    method: 'PATCH',
+    headers: { 'Content-Type': 'application/json', Cookie: cookie },
+    body: JSON.stringify({ enabled: true, mode: 'disabled' }),
+  });
+  const noLruStagingSpill = await selectStagingProvider({
+    userId,
+    encryptedSize: 512,
+    destOnline: true,
+    purpose: 'staging',
+  });
+  assert.equal(noLruStagingSpill.ok, false);
 
   // Dedicated important full must reject cleanly without spilling into staging/lru/b2
   await fetch(`${baseUrl}/api/cloud/google-drive/accounts/${d2Id}`, {

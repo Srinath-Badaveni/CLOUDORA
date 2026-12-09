@@ -22,6 +22,7 @@ import {
 } from '../services/storage/StorageProviderRouter.js';
 import {
   deleteDriveFile,
+  getUserDrivePoolStats,
   initiateDriveResumableUpload,
   mintDriveDownloadTicket,
 } from '../services/storage/GoogleDrivePoolProvider.js';
@@ -67,6 +68,27 @@ function getProvider(providerName) {
 function canTransition(from, to) {
   if (from === to) return true;
   return Boolean(VALID_TRANSITIONS[from]?.has(to));
+}
+
+function getDeliveryProviderRole(job) {
+  if (job.provider_role) return job.provider_role;
+  if (job.pinned_important) return 'important_only';
+  return job.provider === 'b2_emergency' ? 'emergency' : 'staging';
+}
+
+async function isDeliveryProviderRoleActive(userId, job) {
+  const requiredRole = getDeliveryProviderRole(job);
+  if (job.provider === 'gdrive') {
+    const pool = await getUserDrivePoolStats(userId);
+    return pool.accounts.some(
+      (account) =>
+        account.id === job.drive_account_id &&
+        account.enabled &&
+        account.status !== 'reauth_required' &&
+        account.mode === requiredRole
+    );
+  }
+  return Boolean(await getEnabledProviderForUser(userId, job.provider, [requiredRole]));
 }
 
 async function assertUserOwnsDevice(userId, deviceId) {
@@ -210,6 +232,24 @@ router.post('/jobs', requireAuth, async (req, res) => {
     const idemKey = String(idempotencyKey || `${destDeviceId}:${volumeKey}:${fileId}`);
     const existing = await jobsCol.findOne({ user_id: req.session.userId, idempotency_key: idemKey });
     if (existing) {
+      const terminalStatuses = new Set(['DELIVERED', 'FAILED_PERMANENT', 'EXPIRED']);
+      if (
+        existing.provider &&
+        !terminalStatuses.has(existing.status) &&
+        !(await isDeliveryProviderRoleActive(req.session.userId, existing))
+      ) {
+        await jobsCol.updateOne(
+          { id: existing.id },
+          {
+            $set: {
+              status: 'FAILED_PERMANENT',
+              last_error: 'The assigned storage provider role changed; create a new delivery upload.',
+              updated_at: new Date(),
+            },
+          }
+        );
+        existing.status = 'FAILED_PERMANENT';
+      }
       const retryableFailed = new Set([
         'WAITING_FOR_STORAGE',
         'FAILED_RETRYABLE',
@@ -255,7 +295,9 @@ router.post('/jobs', requireAuth, async (req, res) => {
 
             const prov =
               existing.provider !== 'gdrive'
-                ? (await getProviderInstanceForUser(req.session.userId, existing.provider)) || getProvider(existing.provider)
+                ? await getEnabledProviderForUser(req.session.userId, existing.provider, [
+                    getDeliveryProviderRole(existing),
+                  ])
                 : null;
             if (prov && prov.isConfigured()) {
               retryUploadUrl = await prov.presignUpload({
@@ -408,6 +450,12 @@ router.post('/jobs', requireAuth, async (req, res) => {
       parent_id: String(parentId),
       idempotency_key: idemKey,
       provider: selection.providerName,
+      provider_role:
+        selection.providerName === 'b2_emergency'
+          ? 'emergency'
+          : pinnedImportant
+          ? 'important_only'
+          : 'staging',
       object_key: objectKey,
       ...(driveAccountId ? { drive_account_id: driveAccountId } : {}),
       ...(driveFileId ? { drive_file_id: driveFileId } : {}),
@@ -475,7 +523,12 @@ router.put('/jobs/:id/proxy-upload', requireAuth, async (req, res) => {
     if (!job.provider || !job.object_key) {
       return res.status(400).json({ error: 'Delivery job has no staging target' });
     }
-    const provider = await getEnabledProviderForUser(req.session.userId, job.provider);
+    if (!(await isDeliveryProviderRoleActive(req.session.userId, job))) {
+      return res.status(503).json({ error: 'The delivery provider is disabled or no longer assigned its required role' });
+    }
+    const provider = await getEnabledProviderForUser(req.session.userId, job.provider, [
+      getDeliveryProviderRole(job),
+    ]);
     if (!provider || !provider.isConfigured()) {
       return res.status(503).json({ error: `${job.provider} is disabled or not configured` });
     }
@@ -513,7 +566,12 @@ router.post('/jobs/:id/multipart-complete', requireAuth, async (req, res) => {
     if (!job.multipart_upload_id) return res.status(400).json({ error: 'Job is not a multipart upload' });
 
     const { parts = [] } = req.body || {};
-    const provider = await getEnabledProviderForUser(req.session.userId, job.provider);
+    if (!(await isDeliveryProviderRoleActive(req.session.userId, job))) {
+      return res.status(503).json({ error: 'The delivery provider is disabled or no longer assigned its required role' });
+    }
+    const provider = await getEnabledProviderForUser(req.session.userId, job.provider, [
+      getDeliveryProviderRole(job),
+    ]);
     if (!provider) return res.status(503).json({ error: 'Provider disabled or unavailable' });
 
     await provider.completeMultipart({
@@ -533,6 +591,9 @@ router.post('/jobs/:id/staged', requireAuth, async (req, res) => {
     const jobsCol = await col('delivery_jobs');
     const job = await jobsCol.findOne({ id: req.params.id, user_id: req.session.userId });
     if (!job) return res.status(404).json({ error: 'Delivery job not found' });
+    if (!(await isDeliveryProviderRoleActive(req.session.userId, job))) {
+      return res.status(503).json({ error: 'The delivery provider is disabled or no longer assigned its required role' });
+    }
     if (!canTransition(job.status, 'WAITING_FOR_AGENT')) {
       return res.status(409).json({ error: `Invalid transition from ${job.status}` });
     }
@@ -689,6 +750,9 @@ router.post('/jobs/:id/download-url', requireAuthOrAgentDevice, async (req, res)
     if (req.authDeviceId) query.dest_device_id = req.authDeviceId;
     const job = await jobsCol.findOne(query);
     if (!job) return res.status(404).json({ error: 'Delivery job not found' });
+    if (!(await isDeliveryProviderRoleActive(req.authUserId, job))) {
+      return res.status(503).json({ error: 'The delivery provider is disabled or no longer assigned its required role' });
+    }
 
     let downloadUrl = '';
     let driveAccessToken = '';
@@ -785,20 +849,42 @@ router.get('/jobs/:id/drive-proxy', async (req, res) => {
     if (!job || job.provider !== 'gdrive' || !job.drive_account_id || !job.drive_file_id) {
       return res.status(404).json({ error: 'Google Drive delivery job not found' });
     }
+    if (!(await isDeliveryProviderRoleActive(parsed.userId, job))) {
+      return res.status(503).json({ error: 'The Google Drive account is disabled or no longer assigned its required role' });
+    }
     const drivesCol = await col('google_drive_accounts');
     const acc = await drivesCol.findOne({ id: job.drive_account_id, user_id: parsed.userId });
     if (!acc) return res.status(503).json({ error: 'Google Drive account unavailable' });
 
     const ticket = await mintDriveDownloadTicket(acc, job.drive_file_id);
+    const rangeHeader = String(req.headers.range || '');
     const upstream = await fetch(ticket.downloadUrl, {
-      headers: { Authorization: `Bearer ${ticket.accessToken}` },
+      headers: {
+        Authorization: `Bearer ${ticket.accessToken}`,
+        ...(rangeHeader ? { Range: rangeHeader } : {}),
+      },
     });
+    if (rangeHeader && upstream.status !== 206) {
+      await upstream.body?.cancel();
+      if (upstream.status === 416) {
+        const contentRange = upstream.headers.get('content-range');
+        if (contentRange) res.setHeader('Content-Range', contentRange);
+        return res.status(416).end();
+      }
+      if (upstream.ok) {
+        return res.status(502).json({ error: 'Google Drive ignored the requested byte range' });
+      }
+    }
     if (!upstream.ok || !upstream.body) {
       return res.status(upstream.status || 502).json({ error: `Google Drive fetch failed (${upstream.status})` });
     }
+    res.status(upstream.status);
     res.setHeader('Content-Type', 'application/octet-stream');
     const cl = upstream.headers.get('content-length');
     if (cl) res.setHeader('Content-Length', cl);
+    const cr = upstream.headers.get('content-range');
+    if (cr) res.setHeader('Content-Range', cr);
+    if (rangeHeader) res.setHeader('Accept-Ranges', 'bytes');
     const { Readable } = await import('stream');
     Readable.fromWeb(upstream.body).pipe(res);
   } catch (err) {
@@ -841,8 +927,11 @@ router.post('/jobs/:id/ack', requireAuthOrAgentDevice, async (req, res) => {
     if (job.provider === 'gdrive' && job.drive_account_id && driveFileId) {
       const drivesCol = await col('google_drive_accounts');
       const acc = await drivesCol.findOne({ id: job.drive_account_id, user_id: req.authUserId });
-      const keepInCache = Boolean(job.pinned_important) || ['lru_cache', 'important_only', 'agent_retrieve'].includes(acc?.mode);
-      if (keepInCache && acc && acc.enabled !== false) {
+      const keepInCache =
+        getDeliveryProviderRole(job) === 'important_only' &&
+        acc?.enabled !== false &&
+        acc?.mode === 'important_only';
+      if (keepInCache && acc) {
         keptInDriveCache = true;
       } else if (immediateCleanup && acc) {
         stagingCleaned = await deleteDriveFile(acc, driveFileId);
@@ -852,7 +941,10 @@ router.post('/jobs/:id/ack', requireAuthOrAgentDevice, async (req, res) => {
       const ctrl = controls[job.provider];
       const keepInS3 = Boolean(
         job.object_key &&
-          (Boolean(job.pinned_important) || ['lru_cache', 'important_only', 'agent_retrieve'].includes(ctrl?.mode))
+          getDeliveryProviderRole(job) === 'important_only' &&
+          ctrl?.mode === 'important_only' &&
+          ctrl?.enabled &&
+          !ctrl?.disconnected
       );
       const shouldClean = !keepInS3 && immediateCleanup && (ctrl?.autoDeleteAfterAck ?? true);
       const provider = (await getProviderInstanceForUser(req.authUserId, job.provider)) || getProvider(job.provider);
@@ -915,6 +1007,7 @@ router.post('/jobs/:id/ack', requireAuthOrAgentDevice, async (req, res) => {
               ? {
                   cloud_cache_provider: keptS3Provider,
                   cloud_cache_key: job.object_key,
+                  cloud_cache_role: getDeliveryProviderRole(job),
                   cloud_cache_size: Number(job.encrypted_size || 0),
                   cloud_cache_last_accessed_at: now,
                   ...(keptS3Provider === 'filebase'
@@ -930,6 +1023,7 @@ router.post('/jobs/:id/ack', requireAuthOrAgentDevice, async (req, res) => {
               ? {
                   drive_account_id: job.drive_account_id,
                   drive_file_id: driveFileId,
+                  cloud_cache_role: getDeliveryProviderRole(job),
                   drive_size: Number(job.encrypted_size || 0),
                   drive_last_accessed_at: now,
                 }
@@ -1060,7 +1154,7 @@ router.post('/jobs/:id/fail', requireAuthOrAgentDevice, async (req, res) => {
 // Long-term Filebase LRU cache endpoints (optional & zero-knowledge)
 router.post('/filebase/cache-init', requireAuth, async (req, res) => {
   try {
-    const fb = await getEnabledProviderForUser(req.session.userId, 'filebase');
+    const fb = await getEnabledProviderForUser(req.session.userId, 'filebase', ['lru_cache']);
     if (!fb) {
       return res.status(503).json({ error: 'Filebase is disabled or not configured', code: 'FILEBASE_NOT_CONFIGURED' });
     }
@@ -1088,7 +1182,7 @@ router.post('/filebase/cache-init', requireAuth, async (req, res) => {
 // Streaming encrypted proxy upload fallback for Filebase LRU cache when browser CORS blocks OPTIONS
 router.put('/filebase/proxy-upload', requireAuth, async (req, res) => {
   try {
-    const fb = await getEnabledProviderForUser(req.session.userId, 'filebase');
+    const fb = await getEnabledProviderForUser(req.session.userId, 'filebase', ['lru_cache']);
     if (!fb) {
       return res.status(503).json({ error: 'Filebase is disabled or not configured', code: 'FILEBASE_NOT_CONFIGURED' });
     }
@@ -1120,6 +1214,9 @@ router.put('/filebase/proxy-upload', requireAuth, async (req, res) => {
 
 router.post('/filebase/cache-complete', requireAuth, async (req, res) => {
   try {
+    if (!(await getEnabledProviderForUser(req.session.userId, 'filebase', ['lru_cache']))) {
+      return res.status(503).json({ error: 'Filebase is disabled or not assigned the LRU cache role', code: 'FILEBASE_NOT_CONFIGURED' });
+    }
     const { deviceId, volumeKey = 'internal', fileId, objectKey, encryptedSize = 0 } = req.body || {};
     if (!deviceId || !fileId || !objectKey) {
       return res.status(400).json({ error: 'deviceId, fileId, and objectKey are required' });
@@ -1150,6 +1247,9 @@ router.post('/filebase/cache-complete', requireAuth, async (req, res) => {
 // List all files currently stored in Filebase LRU cache or pending pin sync
 router.get('/filebase/cached', requireAuthOrAgentDevice, async (req, res) => {
   try {
+    if (!(await getEnabledProviderForUser(req.authUserId, 'filebase', ['lru_cache']))) {
+      return res.status(503).json({ error: 'Filebase is disabled or not assigned the LRU cache role', code: 'FILEBASE_NOT_CONFIGURED' });
+    }
     const cacheCol = await col('file_metadata_cache');
     const docs = await cacheCol
       .find({
@@ -1186,6 +1286,9 @@ router.post('/filebase/pin', requireAuth, async (req, res) => {
   try {
     const rawItems = Array.isArray(req.body?.items) ? req.body.items : [req.body || {}];
     const pinned = req.body?.pinned !== false;
+    if (pinned && !(await getEnabledProviderForUser(req.session.userId, 'filebase', ['lru_cache']))) {
+      return res.status(503).json({ error: 'Filebase is disabled or not assigned the LRU cache role', code: 'FILEBASE_NOT_CONFIGURED' });
+    }
     const cacheCol = await col('file_metadata_cache');
     const now = new Date();
     let updated = 0;
@@ -1240,6 +1343,9 @@ router.post('/filebase/pin', requireAuth, async (req, res) => {
 // Pending pin requests for an Agent that just came back online
 router.get('/filebase/pending-pins', requireAuthOrAgentDevice, async (req, res) => {
   try {
+    if (!(await getEnabledProviderForUser(req.authUserId, 'filebase', ['lru_cache']))) {
+      return res.status(503).json({ error: 'Filebase is disabled or not assigned the LRU cache role', code: 'FILEBASE_NOT_CONFIGURED' });
+    }
     const deviceId = req.agentDevice ? req.agentDevice.id : String(req.query.deviceId || '');
     const cacheCol = await col('file_metadata_cache');
     const query = {
@@ -1267,7 +1373,7 @@ router.get('/filebase/pending-pins', requireAuthOrAgentDevice, async (req, res) 
 // Presigned download URL from Filebase (refreshes LRU timestamp)
 router.post('/filebase/download-url', requireAuth, async (req, res) => {
   try {
-    const fb = await getEnabledProviderForUser(req.session.userId, 'filebase');
+    const fb = await getEnabledProviderForUser(req.session.userId, 'filebase', ['lru_cache']);
     if (!fb) {
       return res.status(503).json({ error: 'Filebase is disabled or not configured', code: 'FILEBASE_NOT_CONFIGURED' });
     }
@@ -1344,6 +1450,7 @@ router.post('/jobs/initiate-batch', requireAuth, async (req, res) => {
       items = [],
       pinnedImportant = false,
       allowEmergencyFallback = false,
+      onlineDirectProbe = false,
     } = req.body || {};
 
     if (!destDeviceId || !Array.isArray(items) || items.length === 0) {
@@ -1432,6 +1539,12 @@ router.post('/jobs/initiate-batch', requireAuth, async (req, res) => {
       pack_id: bundlePackId,
       bundle_items: sanitizedItems,
       provider: selection.providerName,
+      provider_role:
+        selection.providerName === 'b2_emergency'
+          ? 'emergency'
+          : pinnedImportant
+          ? 'important_only'
+          : 'staging',
       object_key: objectKey,
       ...(driveAccountId ? { drive_account_id: driveAccountId } : {}),
       ...(driveFileId ? { drive_file_id: driveFileId } : {}),

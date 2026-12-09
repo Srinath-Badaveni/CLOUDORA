@@ -27,6 +27,15 @@ const ACTIVE_STAGING_STATUSES = [
 
 export const VALID_PROVIDER_MODES = ['staging', 'lru_cache', 'important_only', 'video_cache', 'agent_retrieve', 'emergency', 'disabled'];
 
+function getCloudCacheRole(doc) {
+  if (doc?.cloud_cache_role) return doc.cloud_cache_role;
+  if (doc?.pinned_important) return 'important_only';
+  const key = String(doc?.cloud_cache_key || doc?.filebase_object_key || '');
+  if (key.startsWith('retrieve/')) return 'agent_retrieve';
+  if (key.startsWith('important/')) return 'important_only';
+  return 'lru_cache';
+}
+
 function getS3ProviderDefaults() {
   return {
     tigris: {
@@ -187,13 +196,14 @@ export async function getProviderInstanceForUser(userId, providerName) {
 /**
  * Strict lookup: returns a configured provider ONLY if the user has NOT disabled, paused, or disconnected it.
  */
-export async function getEnabledProviderForUser(userId, providerName) {
+export async function getEnabledProviderForUser(userId, providerName, allowedModes = null) {
   if (!userId) return buildProviderFromCreds(providerName, null);
   const controls = await getUserProviderControlMap(userId);
   const ctrl = controls[providerName];
   if (!ctrl || !ctrl.enabled || !ctrl.configured || ctrl.disconnected || ctrl.mode === 'disabled') {
     return null;
   }
+  if (allowedModes && !allowedModes.includes(ctrl.mode)) return null;
   return buildProviderFromCreds(providerName, ctrl.credentials || null);
 }
 
@@ -291,7 +301,7 @@ async function getVideoCacheDocsForS3(cacheCol, userId, providerName) {
 }
 
 export async function evictOldestVideoCacheObjects(userId, providerName, bytesNeeded = 0) {
-  const inst = await getProviderInstanceForUser(userId, providerName);
+  const inst = await getEnabledProviderForUser(userId, providerName, ['video_cache']);
   const controls = userId ? await getUserProviderControlMap(userId) : null;
   const maxQuota = controls?.[providerName]?.budgetBytes || config.b2.maxQuotaBytes;
   if (!inst || !inst.isConfigured()) return 0;
@@ -355,7 +365,8 @@ export async function evictOldestVideoCacheObjects(userId, providerName, bytesNe
 async function canFitVideoCacheS3WithEviction(userId, providerName, bytesNeeded, controlsOverride = null) {
   const controls = controlsOverride || (userId ? await getUserProviderControlMap(userId) : {});
   const ctrl = controls?.[providerName];
-  if (!ctrl || !ctrl.enabled || !ctrl.configured || ctrl.disconnected) return false;
+  if (!ctrl || !ctrl.enabled || !ctrl.configured || ctrl.disconnected || ctrl.mode !== 'video_cache') return false;
+  if (!(await getEnabledProviderForUser(userId, providerName, [ctrl.mode]))) return false;
   const maxQuota = Number(ctrl.budgetBytes || 0);
   if (maxQuota > 0 && bytesNeeded > maxQuota) return false;
 
@@ -377,7 +388,7 @@ async function canFitVideoCacheS3WithEviction(userId, providerName, bytesNeeded,
  * Selects the best target cloud for storing Video Fast-Start Cache (.ht.clde2 / 360p preview)
  * strictly obeying user-permitted 'video_cache' role across Drive Pool + Tigris + DBByte + Filebase + B2.
  */
-export async function selectVideoCacheTarget({ userId, bytesNeeded = 0, allowLegacyB2 = false }) {
+export async function selectVideoCacheTarget({ userId, bytesNeeded = 0 }) {
   const summary = await getStagingUsageSummary(userId);
   const controls = summary.providerControls;
   const rawPrimary = summary.routing?.primaryProvider || 'tigris';
@@ -407,7 +418,7 @@ export async function selectVideoCacheTarget({ userId, bytesNeeded = 0, allowLeg
   }
 
   for (const name of s3VcNames) {
-    const inst = await getEnabledProviderForUser(userId, name);
+    const inst = await getEnabledProviderForUser(userId, name, ['video_cache']);
     if (!inst) continue;
     const fits = await canFitVideoCacheS3WithEviction(userId, name, size, controls);
     if (fits) {
@@ -423,20 +434,12 @@ export async function selectVideoCacheTarget({ userId, bytesNeeded = 0, allowLeg
     }
   }
 
-  if (allowLegacyB2 && driveVcAccounts.length === 0 && s3VcNames.length === 0) {
-    const b2Cfg = await getUserB2RuntimeConfig(userId);
-    if (b2Cfg.enabled) {
-      const inst = await getProviderInstanceForUser(userId, 'b2_emergency');
-      if (inst && inst.isConfigured()) {
-        await evictOldestVideoCacheObjects(userId, 'b2_emergency', size);
-        return { ok: true, providerName: 'b2_emergency', provider: inst, legacyFallback: true };
-      }
-    }
-  }
-
   return {
     ok: false,
-    reason: 'No Cloud Service has "Video Cache (Fast-Start & Streaming)" enabled or quota is full.',
+    reason:
+      driveVcAccounts.length > 0 || s3VcNames.length > 0
+        ? 'Video cache providers assigned the video_cache role are full or unavailable.'
+        : 'No Cloud Service has "Video Cache (Fast-Start & Streaming)" enabled.',
   };
 }
 
@@ -471,7 +474,7 @@ export async function canFitS3WithLruEviction(userId, providerName, bytesNeeded 
   if (!maxQuota || used + bytesNeeded <= maxQuota) return true;
 
   const evictableBytes = docs
-    .filter((d) => !d.pinned_important && d.on_agent !== false)
+    .filter((d) => getCloudCacheRole(d) === ctrl.mode && !d.pinned_important && d.on_agent !== false)
     .reduce((sum, d) => sum + Number(d.cloud_cache_size || d.filebase_size || d.size || 0), 0);
   return used - evictableBytes + bytesNeeded <= maxQuota;
 }
@@ -481,9 +484,14 @@ export async function canFitS3WithLruEviction(userId, providerName, bytesNeeded 
  * (`tigris`, `dbbyte`, `filebase`, `b2_emergency`) until `usedBytes + bytesNeeded <= budgetBytes`.
  */
 export async function evictOldestS3CacheObjects(userId, providerName, bytesNeeded = 0) {
-  const inst = await getEnabledProviderForUser(userId, providerName);
-  if (!inst) return 0;
   const controls = userId ? await getUserProviderControlMap(userId) : null;
+  const requiredMode = controls?.[providerName]?.mode;
+  const inst = await getEnabledProviderForUser(
+    userId,
+    providerName,
+    requiredMode ? [requiredMode] : null
+  );
+  if (!inst) return 0;
   const maxQuota = controls?.[providerName]?.budgetBytes || config.filebase.maxQuotaBytes;
 
   const cacheCol = await col('file_metadata_cache');
@@ -504,7 +512,12 @@ export async function evictOldestS3CacheObjects(userId, providerName, bytesNeede
     : Math.max(0, maxQuota - bytesNeeded);
 
   const sorted = [...docs]
-    .filter((d) => !d.pinned_important && d.on_agent !== false)
+    .filter(
+      (d) =>
+        getCloudCacheRole(d) === requiredMode &&
+        !d.pinned_important &&
+        d.on_agent !== false
+    )
     .sort((a, b) => {
       const ta = new Date(a.cloud_cache_last_accessed_at || a.filebase_last_accessed_at || a.cached_at || 0).getTime();
       const tb = new Date(b.cloud_cache_last_accessed_at || b.filebase_last_accessed_at || b.cached_at || 0).getTime();
@@ -517,7 +530,13 @@ export async function evictOldestS3CacheObjects(userId, providerName, bytesNeede
     if (key) {
       await inst.deleteObject(key);
     }
-    const unsetFields = { cloud_cache_provider: '', cloud_cache_key: '', cloud_cache_size: '', cloud_cache_last_accessed_at: '' };
+    const unsetFields = {
+      cloud_cache_provider: '',
+      cloud_cache_key: '',
+      cloud_cache_role: '',
+      cloud_cache_size: '',
+      cloud_cache_last_accessed_at: '',
+    };
     if (providerName === 'filebase') {
       Object.assign(unsetFields, { filebase_object_key: '', filebase_size: '', filebase_last_accessed_at: '' });
     }
@@ -563,10 +582,11 @@ export async function pruneUntouchedAgentRetrieveCache(maxAgeMs = DEFAULT_AGENT_
     for (const cfgDoc of retrieveCfgs) {
       const provName = cfgDoc.provider;
       const uid = cfgDoc.user_id;
-      const inst = await getEnabledProviderForUser(uid, provName);
+      const inst = await getEnabledProviderForUser(uid, provName, ['agent_retrieve']);
       if (!inst) continue;
       const docs = await getS3CachedDocsForProvider(cacheCol, uid, provName);
       for (const doc of docs) {
+        if (getCloudCacheRole(doc) !== 'agent_retrieve') continue;
         if (doc.pinned_important || doc.on_agent === false) continue;
         const lastTouch = new Date(
           doc.cloud_cache_last_accessed_at || doc.filebase_last_accessed_at || doc.cached_at || doc.updated_at || 0
@@ -744,10 +764,10 @@ export async function getStagingUsageSummary(userId = null) {
   );
   const hasCapacity = (name) => {
     if (name === 'gdrive') {
-      return gdriveEnabledAccounts.some((a) => ['staging', 'lru_cache'].includes(a.mode));
+      return gdriveEnabledAccounts.some((a) => a.mode === 'staging');
     }
     const ctrl = controls[name];
-    if (!ctrl || !ctrl.enabled || !ctrl.configured || !['staging', 'lru_cache'].includes(ctrl.mode)) {
+    if (!ctrl || !ctrl.enabled || !ctrl.configured || ctrl.mode !== 'staging') {
       return false;
     }
     if (name === 'tigris') return tigrisTotalBytes < tigrisBudget;
@@ -771,6 +791,7 @@ export async function getStagingUsageSummary(userId = null) {
   if (
     !nextOfflineProvider &&
     controls.b2_emergency.enabled &&
+    controls.b2_emergency.mode === 'emergency' &&
     (config.staging.enableB2OfflineSharingFallback || controls.b2_emergency.hasCustomCredentials) &&
     b2Configured
   ) {
@@ -898,40 +919,30 @@ export async function selectStagingProvider({
   const controls = summary.providerControls;
   const rawPrimary = summary.routing?.primaryProvider || 'tigris';
 
-  // Strict permission filtering: use ONLY providers permitted for this operation (never hardcoded video->B2 or Filebase rules)
+  // Strict permission filtering: each task can only use providers assigned its matching role.
   const s3CandidatesAll = ['tigris', 'dbbyte', 'filebase', 'b2_emergency'];
-  const hasDedicatedImportant =
-    purpose === 'important' &&
-    (s3CandidatesAll.some((name) => {
-      const c = controls[name];
-      return c && c.enabled && c.configured && !c.disconnected && c.mode === 'important_only';
-    }) ||
-      (summary.gdrive?.accounts || []).some(
-        (a) => a.enabled && a.status !== 'reauth_required' && a.mode === 'important_only'
-      ));
-  const hasDedicatedAgentRetrieve =
-    purpose === 'agent_retrieve' &&
-    (s3CandidatesAll.some((name) => {
-      const c = controls[name];
-      return c && c.enabled && c.configured && !c.disconnected && c.mode === 'agent_retrieve';
-    }) ||
-      (summary.gdrive?.accounts || []).some(
-        (a) => a.enabled && a.status !== 'reauth_required' && a.mode === 'agent_retrieve'
-      ));
+  const roleByPurpose = {
+    staging: 'staging',
+    important: 'important_only',
+    agent_retrieve: 'agent_retrieve',
+    cache: 'lru_cache',
+    video_cache: 'video_cache',
+  };
+  const requiredMode = roleByPurpose[purpose];
+  if (!requiredMode) {
+    return {
+      ok: false,
+      providerName: null,
+      provider: null,
+      waitingStatus: 'WAITING_FOR_STORAGE',
+      reason: `Unsupported storage task purpose: ${purpose}`,
+    };
+  }
 
   const s3Names = s3CandidatesAll.filter((name) => {
     const ctrl = controls[name];
     if (!ctrl || !ctrl.enabled || !ctrl.configured || ctrl.disconnected) return false;
-    if (ctrl.mode === 'disabled' || ctrl.mode === 'emergency') return false;
-    if (purpose === 'important') {
-      return hasDedicatedImportant ? ctrl.mode === 'important_only' : ctrl.mode === 'lru_cache';
-    }
-    if (purpose === 'agent_retrieve') {
-      return hasDedicatedAgentRetrieve ? ctrl.mode === 'agent_retrieve' : ['lru_cache', 'staging'].includes(ctrl.mode);
-    }
-    if (purpose === 'cache') return ctrl.mode === 'lru_cache';
-    if (ctrl.mode === 'important_only' || ctrl.mode === 'agent_retrieve') return false;
-    return ['staging', 'lru_cache'].includes(ctrl.mode);
+    return ctrl.mode === requiredMode;
   });
 
   s3Names.sort((a, b) => {
@@ -945,7 +956,7 @@ export async function selectStagingProvider({
     const inst = buildProviderFromCreds(name, controls[name].credentials || null);
     const stats = summary[name] || { budgetBytes: controls[name].budgetBytes, remainingBytes: controls[name].budgetBytes, classARequests: 0, classALimit: 0, classBRequests: 0, classBLimit: 0 };
     const exceedsBudget = size > stats.budgetBytes;
-    const isLru = ['lru_cache', 'agent_retrieve'].includes(controls[name].mode) || name === 'filebase';
+    const isLru = ['lru_cache', 'agent_retrieve', 'video_cache'].includes(controls[name].mode);
     const fitsRemaining = isLru
       ? await canFitS3WithLruEviction(userId, name, size, controls)
       : size <= stats.remainingBytes;
@@ -963,18 +974,11 @@ export async function selectStagingProvider({
   };
 
   // Dedicated 'important_only' & 'cache' pools strictly enforce role isolation and unified priority across S3 + Drive.
-  if (purpose === 'important' || purpose === 'cache') {
+  if (purpose !== 'staging') {
     const gdriveRoleAccounts = (summary.gdrive?.accounts || []).filter((a) => {
-      if (!a.enabled || a.status === 'reauth_required') return false;
-      if (purpose === 'important') {
-        return hasDedicatedImportant ? a.mode === 'important_only' : a.mode === 'lru_cache';
-      }
-      return a.mode === 'lru_cache';
+      return a.enabled && a.status !== 'reauth_required' && a.mode === requiredMode;
     });
-    const s3PriorityPoolNames =
-      purpose === 'important' && hasDedicatedImportant
-        ? s3Names.filter((n) => controls[n].mode === 'important_only')
-        : s3Names.filter((n) => controls[n].mode === 'lru_cache');
+    const s3PriorityPoolNames = s3Names;
 
     const roleCandidates = s3PriorityPoolNames.map((name) => ({
       kind: 's3',
@@ -1001,8 +1005,7 @@ export async function selectStagingProvider({
     for (const cand of roleCandidates) {
       if (cand.kind === 'gdrive') {
         const pick = await pickDriveAccountForWrite(userId, size, {
-          purpose: purpose === 'important' ? 'important' : 'cache',
-          allowScratchZone: purpose === 'scratch',
+          purpose,
         });
         if (pick.ok) {
           return {
@@ -1029,7 +1032,7 @@ export async function selectStagingProvider({
           ok: true,
           providerName: cand.name,
           provider: res.inst,
-          reason: hasDedicatedImportant ? `${labels[cand.name]} Important Role selected` : `${labels[cand.name]} Cloud LRU selected`,
+          reason: `${labels[cand.name]} ${requiredMode} role selected`,
         };
       }
     }
@@ -1041,34 +1044,28 @@ export async function selectStagingProvider({
       waitingStatus: 'WAITING_FOR_STORAGE',
       reason:
         firstRoleReason ||
-        (purpose === 'important' && hasDedicatedImportant
-          ? 'Dedicated "Save Important / Pinned Only" cloud storage is full or unavailable'
-          : 'No cloud storage provider enabled for this role'),
+        `No cloud storage provider assigned the ${requiredMode} role is available`,
       exceedsFreeAllowance: roleCandidates.length > 0 && allRoleExceeded,
     };
   }
 
-  // Normal Client -> Agent staging ('staging' or 'scratch'): strictly prefer 'staging' providers over 'lru_cache' spillover.
+  // Normal Client -> Agent staging uses only providers assigned the staging role.
   const gdriveStagingAccounts = (summary.gdrive?.accounts || []).filter(
-    (a) => a.enabled && a.status !== 'reauth_required' && ['staging', 'lru_cache'].includes(a.mode)
+    (a) => a.enabled && a.status !== 'reauth_required' && a.mode === 'staging'
   );
   const stagingCandidates = s3Names.map((name) => ({
     kind: 's3',
     name,
-    roleRank: controls[name]?.mode === 'staging' ? 0 : 1,
+    roleRank: 0,
     priority: Number(controls[name]?.priority ?? 5),
     isPrimary: name === rawPrimary,
   }));
   if (userId && gdriveStagingAccounts.length > 0) {
-    const hasDriveStaging = gdriveStagingAccounts.some((a) => a.mode === 'staging');
-    const stagingTierAccs = hasDriveStaging
-      ? gdriveStagingAccounts.filter((a) => a.mode === 'staging')
-      : gdriveStagingAccounts;
     stagingCandidates.push({
       kind: 'gdrive',
       name: 'gdrive',
-      roleRank: hasDriveStaging ? 0 : 1,
-      priority: Math.min(...stagingTierAccs.map((a) => Number(a.priority ?? 5))),
+      roleRank: 0,
+      priority: Math.min(...gdriveStagingAccounts.map((a) => Number(a.priority ?? 5))),
       isPrimary: rawPrimary === 'gdrive',
     });
   }
@@ -1119,10 +1116,15 @@ export async function selectStagingProvider({
     }
   }
 
-  // Emergency Backblaze B2 fallback
+  // Emergency B2 is a separate, explicit role and is only valid for ordinary staging fallback.
   const b2Ctrl = controls.b2_emergency;
   const b2Inst = buildProviderFromCreds('b2_emergency', b2Ctrl.credentials || null);
-  const b2Allowed = b2Ctrl.enabled && b2Ctrl.configured && (config.staging.enableB2OfflineSharingFallback || b2Ctrl.hasCustomCredentials);
+  const b2Allowed =
+    purpose === 'staging' &&
+    b2Ctrl.enabled &&
+    b2Ctrl.configured &&
+    b2Ctrl.mode === 'emergency' &&
+    (config.staging.enableB2OfflineSharingFallback || b2Ctrl.hasCustomCredentials);
   if (
     b2Allowed &&
     allowEmergencyFallback &&
@@ -1172,8 +1174,18 @@ export async function isDocInDedicatedImportantStorage(userId, doc) {
     return { hasDedicatedImportant, inDedicatedImportant: false };
   }
   const s3Prov = doc.cloud_cache_provider || (doc.filebase_object_key ? 'filebase' : '');
-  const inS3Important = Boolean((doc.cloud_cache_key || doc.filebase_object_key) && s3Prov && dedicatedS3.has(s3Prov));
-  const inDriveImportant = Boolean(doc.drive_file_id && doc.drive_account_id && dedicatedDriveIds.has(doc.drive_account_id));
+  const inS3Important = Boolean(
+    (doc.cloud_cache_key || doc.filebase_object_key) &&
+      s3Prov &&
+      dedicatedS3.has(s3Prov) &&
+      getCloudCacheRole(doc) === 'important_only'
+  );
+  const inDriveImportant = Boolean(
+    doc.drive_file_id &&
+      doc.drive_account_id &&
+      dedicatedDriveIds.has(doc.drive_account_id) &&
+      (doc.cloud_cache_role === 'important_only' || (!doc.cloud_cache_role && doc.pinned_important))
+  );
   return {
     hasDedicatedImportant,
     inDedicatedImportant: inS3Important || inDriveImportant,
@@ -1201,15 +1213,25 @@ export async function isDocInCloudLruStorage(userId, doc) {
       .map((a) => a.id)
   );
   const s3Prov = doc.cloud_cache_provider || (doc.filebase_object_key ? 'filebase' : '');
-  const inS3Lru = Boolean((doc.cloud_cache_key || doc.filebase_object_key) && s3Prov && lruS3.has(s3Prov));
-  const inDriveLru = Boolean(doc.drive_file_id && doc.drive_account_id && lruDriveIds.has(doc.drive_account_id));
+  const inS3Lru = Boolean(
+    (doc.cloud_cache_key || doc.filebase_object_key) &&
+      s3Prov &&
+      lruS3.has(s3Prov) &&
+      getCloudCacheRole(doc) === 'lru_cache'
+  );
+  const inDriveLru = Boolean(
+    doc.drive_file_id &&
+      doc.drive_account_id &&
+      lruDriveIds.has(doc.drive_account_id) &&
+      (doc.cloud_cache_role === 'lru_cache' || (!doc.cloud_cache_role && !doc.pinned_important))
+  );
   return inS3Lru || inDriveLru;
 }
 
 /**
  * Selects the target cloud ONLY from services the user explicitly permitted for:
  *  - 'cache' (Save to Cloud LRU): strictly uses 'lru_cache' role
- *  - 'important' (Pin Important): uses ONLY dedicated 'important_only' role if any is enabled; falls back to 'lru_cache' only when no 'important_only' service exists.
+ *  - 'important' (Pin Important): uses only the 'important_only' role.
  */
 export async function selectCloudTargetForPurpose({ userId, encryptedSize = 0, purpose = 'cache' }) {
   const summary = await getStagingUsageSummary(userId);
@@ -1217,38 +1239,19 @@ export async function selectCloudTargetForPurpose({ userId, encryptedSize = 0, p
   const rawPrimary = summary.routing?.primaryProvider || 'tigris';
   const size = Math.max(0, Number(encryptedSize) || 0);
 
+  const roleByPurpose = {
+    important: 'important_only',
+    agent_retrieve: 'agent_retrieve',
+    cache: 'lru_cache',
+  };
+  const requiredMode = roleByPurpose[purpose];
+  if (!requiredMode) {
+    return { ok: false, reason: `Unsupported storage task purpose: ${purpose}` };
+  }
   const s3NamesAll = ['tigris', 'dbbyte', 'filebase', 'b2_emergency'];
-  const dedicatedImportantS3 = s3NamesAll.filter((name) => {
-    const c = controls[name];
-    return c && c.enabled && c.configured && !c.disconnected && c.mode === 'important_only';
-  });
-  const dedicatedImportantDrive = (summary.gdrive?.accounts || []).filter(
-    (a) => a.enabled && a.status !== 'reauth_required' && a.mode === 'important_only'
-  );
-  const hasDedicatedImportant = dedicatedImportantS3.length > 0 || dedicatedImportantDrive.length > 0;
-
-  const dedicatedRetrieveS3 = s3NamesAll.filter((name) => {
-    const c = controls[name];
-    return c && c.enabled && c.configured && !c.disconnected && c.mode === 'agent_retrieve';
-  });
-  const dedicatedRetrieveDrive = (summary.gdrive?.accounts || []).filter(
-    (a) => a.enabled && a.status !== 'reauth_required' && a.mode === 'agent_retrieve'
-  );
-  const hasDedicatedRetrieve = dedicatedRetrieveS3.length > 0 || dedicatedRetrieveDrive.length > 0;
-
-  const allowModes =
-    purpose === 'important'
-      ? hasDedicatedImportant
-        ? ['important_only']
-        : ['lru_cache']
-      : purpose === 'agent_retrieve'
-      ? hasDedicatedRetrieve
-        ? ['agent_retrieve']
-        : ['lru_cache']
-      : ['lru_cache'];
   const eligibleS3 = s3NamesAll.filter((name) => {
     const c = controls[name];
-    return c && c.enabled && c.configured && !c.disconnected && allowModes.includes(c.mode);
+    return c && c.enabled && c.configured && !c.disconnected && c.mode === requiredMode;
   });
   eligibleS3.sort((a, b) => {
     if (a === rawPrimary) return -1;
@@ -1257,7 +1260,7 @@ export async function selectCloudTargetForPurpose({ userId, encryptedSize = 0, p
   });
 
   const gdriveEligibleAccounts = (summary.gdrive?.accounts || []).filter(
-    (a) => a.enabled && a.status !== 'reauth_required' && allowModes.includes(a.mode)
+    (a) => a.enabled && a.status !== 'reauth_required' && a.mode === requiredMode
   );
 
   // Order S3 providers and Google Drive pool by explicit user priority (lowest number first),
@@ -1285,7 +1288,7 @@ export async function selectCloudTargetForPurpose({ userId, encryptedSize = 0, p
   for (const cand of candidates) {
     if (cand.kind === 'gdrive') {
       const pick = await pickDriveAccountForWrite(userId, size, {
-        purpose: purpose === 'important' ? 'important' : purpose === 'agent_retrieve' ? 'agent_retrieve' : 'cache',
+        purpose,
         allowScratchZone: true,
       });
       if (pick.ok) {
@@ -1293,7 +1296,7 @@ export async function selectCloudTargetForPurpose({ userId, encryptedSize = 0, p
       }
       continue;
     }
-    const inst = await getEnabledProviderForUser(userId, cand.name);
+    const inst = await getEnabledProviderForUser(userId, cand.name, [requiredMode]);
     if (!inst) continue;
     const fits = await canFitS3WithLruEviction(userId, cand.name, size, controls);
     if (!fits) continue;
@@ -1304,10 +1307,10 @@ export async function selectCloudTargetForPurpose({ userId, encryptedSize = 0, p
     ok: false,
     reason:
       purpose === 'important'
-        ? hasDedicatedImportant
-          ? 'Dedicated "Save Important / Pinned Only" cloud storage is full or unavailable.'
-          : 'No Cloud Service has "Save Important / Pinned Only" or "Keep in Cloud + Auto LRU" enabled.'
-        : 'No Cloud Service has "Keep in Cloud + Auto LRU" enabled.',
+        ? 'No available Cloud Service is assigned the "Save Important / Pinned Only" role.'
+        : purpose === 'agent_retrieve'
+        ? 'No available Cloud Service is assigned the "Agent Retrieve" role.'
+        : 'No available Cloud Service is assigned the "Keep in Cloud + Auto LRU" role.',
   };
 }
 
@@ -1315,7 +1318,6 @@ async function resolveAgentRetrievePlan({
   userId,
   encryptedSize = 0,
   isImportant = false,
-  allowStagingFallback = true,
   dryRun = true,
 }) {
   const summary = await getStagingUsageSummary(userId);
@@ -1325,25 +1327,8 @@ async function resolveAgentRetrievePlan({
   const s3NamesAll = ['tigris', 'dbbyte', 'filebase', 'b2_emergency'];
   const labels = { tigris: 'Tigris', dbbyte: 'DBByte', filebase: 'Filebase', b2_emergency: 'Backblaze B2' };
 
-  const hasDedicatedImportant =
-    isImportant &&
-    (s3NamesAll.some((n) => controls[n]?.enabled && controls[n]?.configured && !controls[n]?.disconnected && controls[n]?.mode === 'important_only') ||
-      (summary.gdrive?.accounts || []).some((a) => a.enabled && a.status !== 'reauth_required' && a.mode === 'important_only'));
-
-  const hasDedicatedRetrieve =
-    !isImportant &&
-    (s3NamesAll.some((n) => controls[n]?.enabled && controls[n]?.configured && !controls[n]?.disconnected && controls[n]?.mode === 'agent_retrieve') ||
-      (summary.gdrive?.accounts || []).some((a) => a.enabled && a.status !== 'reauth_required' && a.mode === 'agent_retrieve'));
-
-  const s3Modes = isImportant
-    ? hasDedicatedImportant
-      ? ['important_only']
-      : ['lru_cache']
-    : hasDedicatedRetrieve
-    ? ['agent_retrieve']
-    : allowStagingFallback
-    ? ['lru_cache', 'staging']
-    : ['lru_cache'];
+  const requiredMode = isImportant ? 'important_only' : 'agent_retrieve';
+  const s3Modes = [requiredMode];
 
   const s3Candidates = s3NamesAll
     .filter((n) => {
@@ -1358,10 +1343,7 @@ async function resolveAgentRetrievePlan({
 
   const drivePurpose = isImportant ? 'important' : 'agent_retrieve';
   const driveEligibleAccounts = (summary.gdrive?.accounts || []).filter((a) => {
-    if (!a.enabled || a.status === 'reauth_required') return false;
-    if (isImportant) return hasDedicatedImportant ? a.mode === 'important_only' : a.mode === 'lru_cache';
-    if (hasDedicatedRetrieve) return a.mode === 'agent_retrieve';
-    return allowStagingFallback ? ['lru_cache', 'staging'].includes(a.mode) : a.mode === 'lru_cache';
+    return a.enabled && a.status !== 'reauth_required' && a.mode === requiredMode;
   });
 
   const tryDrive = async () => {
@@ -1370,7 +1352,6 @@ async function resolveAgentRetrievePlan({
       const ok = await canPickDriveAccountForWrite(userId, size, {
         purpose: drivePurpose,
         allowScratchZone: true,
-        allowStagingFallback: !isImportant,
       });
       if (!ok) return null;
       const topAcc = driveEligibleAccounts[0];
@@ -1385,7 +1366,6 @@ async function resolveAgentRetrievePlan({
     const pick = await pickDriveAccountForWrite(userId, size, {
       purpose: drivePurpose,
       allowScratchZone: true,
-      allowStagingFallback: !isImportant,
     });
     if (!pick.ok) return null;
     return {
@@ -1401,12 +1381,12 @@ async function resolveAgentRetrievePlan({
     const ctrl = controls[name];
     const stats = summary[name] || { budgetBytes: ctrl.budgetBytes, remainingBytes: ctrl.budgetBytes };
     if (size > stats.budgetBytes) return null;
-    const isLru = ['lru_cache', 'agent_retrieve'].includes(ctrl.mode) || name === 'filebase';
+    const isLru = ['lru_cache', 'agent_retrieve', 'video_cache'].includes(ctrl.mode);
     const fits = isLru
       ? await canFitS3WithLruEviction(userId, name, size, controls)
       : size <= stats.remainingBytes;
     if (!fits) return null;
-    const inst = await getEnabledProviderForUser(userId, name);
+    const inst = await getEnabledProviderForUser(userId, name, [requiredMode]);
     if (!inst || !inst.isConfigured()) return null;
     return {
       ok: true,
@@ -1445,9 +1425,7 @@ async function resolveAgentRetrievePlan({
 
   return {
     ok: false,
-    reason: hasDedicatedRetrieve
-      ? 'Dedicated Agent Retrieve cloud storage is full of protected files or unavailable'
-      : 'No enabled Google Drive or Cloud provider available with enough space',
+    reason: `No enabled Google Drive or Cloud provider assigned the ${requiredMode} role has enough space`,
   };
 }
 
@@ -1456,6 +1434,6 @@ export async function canStageAgentRetrieve(userId, encryptedSize = 0, options =
   return res;
 }
 
-export async function selectAgentRetrieveTarget({ userId, encryptedSize = 0, isImportant = false, allowStagingFallback = true }) {
-  return resolveAgentRetrievePlan({ userId, encryptedSize, isImportant, allowStagingFallback, dryRun: false });
+export async function selectAgentRetrieveTarget({ userId, encryptedSize = 0, isImportant = false }) {
+  return resolveAgentRetrievePlan({ userId, encryptedSize, isImportant, dryRun: false });
 }

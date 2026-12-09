@@ -1953,6 +1953,7 @@ internal fun ClientStreamingVideoPlayer(
                         onPlaybackError = {
                             if (!proxy.isUpstreamDone()) {
                                 waitingForComplete = true
+                                proxy.prefetchRemaining()
                             } else {
                                 streamError = it
                             }

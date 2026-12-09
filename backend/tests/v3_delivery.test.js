@@ -158,6 +158,46 @@ async function runTests() {
     assert.ok(fbJson.job.object_key.startsWith('emergency-staging/'));
     config.staging.enableB2OfflineSharingFallback = false;
 
+    // A retry must not reuse a staging URL after the provider leaves its emergency role.
+    await fetch(`${baseUrl}/api/cloud/providers/tigris`, {
+      method: 'PATCH',
+      headers: { 'Content-Type': 'application/json', Cookie: cookie },
+      body: JSON.stringify({ enabled: false }),
+    });
+    await fetch(`${baseUrl}/api/cloud/providers/b2_emergency`, {
+      method: 'PATCH',
+      headers: { 'Content-Type': 'application/json', Cookie: cookie },
+      body: JSON.stringify({ enabled: false, mode: 'disabled' }),
+    });
+    const blockedRetryRes = await fetch(`${baseUrl}/api/delivery/jobs`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', Cookie: cookie },
+      body: JSON.stringify({
+        destDeviceId: paired.deviceId,
+        volumeKey: 'internal',
+        fileId: 'file_fb_003',
+        idempotencyKey: 'idem_003',
+        wrappedFek: 'wfek_3',
+        encryptedMeta: 'emeta_3',
+        encryptedSize: 3 * 1024 * 1024,
+        allowEmergencyFallback: true,
+      }),
+    });
+    assert.equal(blockedRetryRes.status, 202);
+    const blockedRetry = await blockedRetryRes.json();
+    assert.equal(blockedRetry.waiting, true);
+    assert.equal(blockedRetry.job.provider, null);
+    await fetch(`${baseUrl}/api/cloud/providers/tigris`, {
+      method: 'PATCH',
+      headers: { 'Content-Type': 'application/json', Cookie: cookie },
+      body: JSON.stringify({ enabled: true, mode: 'staging' }),
+    });
+    await fetch(`${baseUrl}/api/cloud/providers/b2_emergency`, {
+      method: 'PATCH',
+      headers: { 'Content-Type': 'application/json', Cookie: cookie },
+      body: JSON.stringify({ enabled: true, mode: 'emergency' }),
+    });
+
     // 7. Reconnect Agent -> receives DELIVERY_AVAILABLE -> checksum mismatch rejected -> valid ACK cleans & frees capacity
     const ws = new WebSocket(`ws://127.0.0.1:${port}/ws/agent`);
     await new Promise((resolve, reject) => { ws.once('open', resolve); ws.once('error', reject); });
@@ -224,7 +264,7 @@ async function runTests() {
     // 8. Expired job cleanup removes expired staging without touching active jobs
     const jobsCol = await col('delivery_jobs');
     await jobsCol.updateOne(
-      { id: fbJson.job.id },
+      { id: blockedRetry.job.id },
       { $set: { status: 'WAITING_FOR_AGENT', expires_at: new Date(Date.now() - 1000) } }
     );
     const cleanRes = await runDeliveryCleanup();

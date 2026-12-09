@@ -659,16 +659,10 @@ export async function evictOldestDriveObjects(userId, accountStat, bytesNeeded, 
 async function analyzeDrivePoolForWrite(
   userId,
   bytesNeeded,
-  { purpose = 'staging', allowScratchZone = false, preferAccountId = '', allowStagingFallback = false } = {}
+  { purpose = 'staging', allowScratchZone = false, preferAccountId = '' } = {}
 ) {
   const pool = await getUserDrivePoolStats(userId);
   const size = Math.max(0, Number(bytesNeeded) || 0);
-  const hasDedicatedImportant = pool.accounts.some(
-    (acc) => acc.enabled && acc.mode === 'important_only' && acc.status !== 'reauth_required'
-  );
-  const hasDedicatedAgentRetrieve = pool.accounts.some(
-    (acc) => acc.enabled && acc.mode === 'agent_retrieve'
-  );
 
   const filterForModeList = (modes) =>
     pool.accounts.filter((acc) => {
@@ -677,31 +671,17 @@ async function analyzeDrivePoolForWrite(
       return modes.includes(acc.mode);
     });
 
-  let eligible;
-  if (purpose === 'important') {
-    eligible = filterForModeList(hasDedicatedImportant ? ['important_only'] : ['lru_cache']);
-  } else if (purpose === 'agent_retrieve') {
-    if (hasDedicatedAgentRetrieve) {
-      eligible = filterForModeList(['agent_retrieve']);
-    } else {
-      const lruList = filterForModeList(['lru_cache']);
-      eligible = allowStagingFallback ? [...lruList, ...filterForModeList(['staging'])] : lruList;
-    }
-  } else if (purpose === 'cache') {
-    const lruList = filterForModeList(['lru_cache']);
-    eligible = allowStagingFallback ? [...lruList, ...filterForModeList(['staging'])] : lruList;
-  } else if (purpose === 'video_cache') {
-    eligible = filterForModeList(['video_cache']);
-  } else if (purpose === 'staging') {
-    eligible = filterForModeList(['staging', 'lru_cache']);
-  } else if (purpose === 'thumbnails') {
-    const primary = filterForModeList(['lru_cache', 'staging']);
-    eligible = primary.length > 0 ? primary : filterForModeList(['agent_retrieve', 'important_only', 'video_cache']);
-  } else if (purpose === 'scratch') {
-    eligible = filterForModeList(['lru_cache', 'staging']);
-  } else {
-    eligible = filterForModeList(['staging', 'lru_cache']);
-  }
+  const roleByPurpose = {
+    important: 'important_only',
+    agent_retrieve: 'agent_retrieve',
+    cache: 'lru_cache',
+    video_cache: 'video_cache',
+    staging: 'staging',
+    thumbnails: 'lru_cache',
+    scratch: 'staging',
+  };
+  const requiredMode = roleByPurpose[purpose];
+  const eligible = requiredMode ? filterForModeList([requiredMode]) : [];
 
   if (eligible.length === 0) {
     return {
@@ -709,26 +689,13 @@ async function analyzeDrivePoolForWrite(
       ordered: [],
       lruOrdered: [],
       size,
-      reason:
-        purpose === 'important' && hasDedicatedImportant
-          ? 'No enabled Google Drive account in the Important role is available'
-          : purpose === 'agent_retrieve' && hasDedicatedAgentRetrieve
-          ? 'No enabled Google Drive account in the Agent Retrieve role is available'
-          : 'No enabled Google Drive accounts available for this role',
+      reason: `No enabled Google Drive account is assigned the ${requiredMode || 'required'} role`,
     };
   }
 
-  const roleOrder = (mode) => {
-    if (purpose === 'thumbnails') return mode === 'lru_cache' ? 0 : mode === 'staging' ? 1 : 2;
-    if (purpose === 'agent_retrieve') return mode === 'agent_retrieve' ? 0 : mode === 'lru_cache' ? 1 : 2;
-    if (purpose === 'cache' && allowStagingFallback) return mode === 'lru_cache' ? 0 : 1;
-    return 0;
-  };
   const ordered = [...eligible].sort((a, b) => {
     if (preferAccountId && a.id === preferAccountId) return -1;
     if (preferAccountId && b.id === preferAccountId) return 1;
-    const rDiff = roleOrder(a.mode) - roleOrder(b.mode);
-    if (rDiff !== 0) return rDiff;
     const pDiff = a.priority - b.priority;
     if (pDiff !== 0) return pDiff;
     return b.freeUsableBytes - a.freeUsableBytes;
@@ -819,13 +786,12 @@ export async function canPickDriveAccountForWrite(userId, bytesNeeded, options =
 export async function pickDriveAccountForWrite(
   userId,
   bytesNeeded,
-  { purpose = 'staging', allowScratchZone = false, preferAccountId = '', allowStagingFallback = false } = {}
+  { purpose = 'staging', allowScratchZone = false, preferAccountId = '' } = {}
 ) {
   const analysis = await analyzeDrivePoolForWrite(userId, bytesNeeded, {
     purpose,
     allowScratchZone,
     preferAccountId,
-    allowStagingFallback,
   });
   if (analysis.immediateAccount) {
     return { ok: true, account: analysis.immediateAccount, evictedCount: 0, freedBytes: 0 };

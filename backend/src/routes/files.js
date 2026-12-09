@@ -344,6 +344,16 @@ router.post("/thumbnail", requireAuthOrAgentDevice, async (req, res) => {
 
     // 1. Packed Google Drive thumbnail sprite commit (100k-file scale; 0 blob bytes in MongoDB)
     if (Array.isArray(packItems) && driveAccountId && thumbPackDriveId) {
+      const drivesCol = await col("google_drive_accounts");
+      const account = await drivesCol.findOne({ id: String(driveAccountId), user_id: req.authUserId });
+      if (
+        !account ||
+        account.enabled === false ||
+        account.status === "reauth_required" ||
+        account.mode !== "lru_cache"
+      ) {
+        return res.status(503).json({ error: "Google Drive is disabled or not assigned the LRU cache role" });
+      }
       const cacheCol = await col("file_metadata_cache");
       const now = new Date();
       const ops = [];
@@ -554,7 +564,7 @@ router.get("/thumbnail", requireAuth, async (req, res) => {
       try {
         const drivesCol = await col("google_drive_accounts");
         const acc = await drivesCol.findOne({ id: driveAccId, user_id: req.session.userId });
-        if (acc && acc.enabled !== false) {
+        if (acc && acc.enabled !== false && acc.mode === "lru_cache" && acc.status !== "reauth_required") {
           const ticket = await mintDriveDownloadTicket(acc, driveThumbFileId);
           return res.json({
             provider: "gdrive",
@@ -635,8 +645,12 @@ async function resolvePackDownloadContext(userId, packIds = []) {
   for (const [pId, d] of docsByPack.entries()) {
     const preferred = [d.drive_thumb_account_id, d.drive_account_id].filter(Boolean);
     const ordered = [
-      ...preferred.map((aid) => allAccounts.find((a) => a.id === aid)).filter((a) => a && a.enabled !== false),
-      ...allAccounts.filter((a) => a.enabled !== false && !preferred.includes(a.id)),
+      ...preferred
+        .map((aid) => allAccounts.find((a) => a.id === aid))
+        .filter((a) => a && a.enabled !== false && a.mode === "lru_cache" && a.status !== "reauth_required"),
+      ...allAccounts.filter(
+        (a) => a.enabled !== false && a.mode === "lru_cache" && a.status !== "reauth_required" && !preferred.includes(a.id)
+      ),
     ];
     orderedAccountsByPack.set(pId, ordered);
   }
@@ -645,6 +659,14 @@ async function resolvePackDownloadContext(userId, packIds = []) {
 
 async function fetchCipherThumbPackBuffer(userId, packId) {
   const cacheKey = `${userId}:${packId}`;
+  const { docsByPack, orderedAccountsByPack } = await resolvePackDownloadContext(userId, [packId]);
+  if (!docsByPack.has(packId)) {
+    throw Object.assign(new Error("Thumbnail pack not found"), { status: 404 });
+  }
+  const accounts = orderedAccountsByPack.get(packId) || [];
+  if (accounts.length === 0) {
+    throw Object.assign(new Error("No Google Drive account is assigned the LRU cache role"), { status: 404 });
+  }
   const cached = thumbPackCache.get(cacheKey);
   if (Buffer.isBuffer(cached)) {
     // Refresh LRU order
@@ -657,14 +679,6 @@ async function fetchCipherThumbPackBuffer(userId, packId) {
   }
 
   const job = (async () => {
-    const { docsByPack, orderedAccountsByPack } = await resolvePackDownloadContext(userId, [packId]);
-    if (!docsByPack.has(packId)) {
-      throw Object.assign(new Error("Thumbnail pack not found"), { status: 404 });
-    }
-    const accounts = orderedAccountsByPack.get(packId) || [];
-    if (accounts.length === 0) {
-      throw Object.assign(new Error("No Google Drive account available"), { status: 404 });
-    }
     let lastStatus = 502;
     for (const acc of accounts) {
       const ticket = await mintDriveDownloadTicket(acc, packId).catch(() => null);
@@ -908,6 +922,25 @@ router.post("/e2ee/batch", requireAuthOrAgentDevice, async (req, res) => {
 
     const now = new Date();
     const cacheCol = await col("file_metadata_cache");
+    const referencedDriveIds = Array.from(
+      new Set(
+        items
+          .slice(0, 1000)
+          .flatMap((item) => [
+            item?.driveAccountId,
+            item?.driveThumbAccountId,
+            item?.videoCacheAccountId,
+          ])
+          .filter(Boolean)
+          .map(String)
+      )
+    );
+    if (thumbPack?.driveAccountId) referencedDriveIds.push(String(thumbPack.driveAccountId));
+    const drivesCol = await col("google_drive_accounts");
+    const driveAccounts = referencedDriveIds.length
+      ? await drivesCol.find({ user_id: req.authUserId, id: { $in: referencedDriveIds } }).toArray()
+      : [];
+    const driveAccountsById = new Map(driveAccounts.map((account) => [account.id, account]));
     const ops = [];
 
     for (const item of items.slice(0, 1000)) {
@@ -916,6 +949,51 @@ router.post("/e2ee/batch", requireAuthOrAgentDevice, async (req, res) => {
       const encryptedMeta = String(item?.encryptedMeta || "").trim();
       const isDir = Boolean(item?.isDir);
       if (!entryId || !encryptedMeta) continue;
+
+      const driveAccountId = String(item?.driveAccountId || "");
+      const requestedCloudRole = String(
+        item?.cloudCacheRole || (item?.pinnedImportant ? "important_only" : "")
+      );
+      if (item?.driveFileId) {
+        const account = driveAccountsById.get(driveAccountId);
+        const requiredRole = requestedCloudRole || account?.mode;
+        const allowedRole = item?.pinnedImportant
+          ? requiredRole === "important_only"
+          : ["lru_cache", "agent_retrieve"].includes(requiredRole);
+        if (
+          !account ||
+          account.enabled === false ||
+          account.status === "reauth_required" ||
+          account.mode !== requiredRole ||
+          !allowedRole
+        ) {
+          return res.status(409).json({ error: "Drive file role does not match the assigned provider role" });
+        }
+      }
+      const driveHeadAccountId = String(item?.videoCacheAccountId || driveAccountId);
+      if (item?.driveHeadId) {
+        const account = driveAccountsById.get(driveHeadAccountId);
+        if (
+          !account ||
+          account.enabled === false ||
+          account.status === "reauth_required" ||
+          account.mode !== "video_cache"
+        ) {
+          return res.status(409).json({ error: "Drive video cache role is unavailable" });
+        }
+      }
+      const thumbAccountId = String(item?.driveThumbAccountId || driveAccountId);
+      if (item?.thumbPackDriveId) {
+        const account = driveAccountsById.get(thumbAccountId);
+        if (
+          !account ||
+          account.enabled === false ||
+          account.status === "reauth_required" ||
+          account.mode !== "lru_cache"
+        ) {
+          return res.status(409).json({ error: "Drive thumbnail cache requires an lru_cache account" });
+        }
+      }
 
       const id = `${deviceId}:${volumeKey}:${entryId}`;
       const modDate = item?.modifiedAt ? new Date(item.modifiedAt) : now;
@@ -983,7 +1061,10 @@ router.post("/e2ee/batch", requireAuthOrAgentDevice, async (req, res) => {
               ...(item?.frameSize ? { frame_size: Number(item.frameSize) } : {}),
               ...(item?.integrityHash ? { integrity_hash: String(item.integrityHash) } : {}),
               ...(item?.pinnedImportant ? { pinned_important: true } : {}),
-              ...(item?.driveAccountId ? { drive_account_id: String(item.driveAccountId) } : {}),
+              ...(item?.driveAccountId ? { drive_account_id: driveAccountId } : {}),
+              ...(item?.driveFileId
+                ? { cloud_cache_role: requestedCloudRole || driveAccountsById.get(driveAccountId)?.mode }
+                : {}),
               ...(item?.driveFileId
                 ? {
                     drive_file_id: String(item.driveFileId),
@@ -991,7 +1072,14 @@ router.post("/e2ee/batch", requireAuthOrAgentDevice, async (req, res) => {
                     drive_last_accessed_at: now,
                   }
                 : {}),
-              ...(item?.driveHeadId ? { drive_head_id: String(item.driveHeadId) } : {}),
+              ...(item?.driveHeadId
+                ? {
+                    drive_head_id: String(item.driveHeadId),
+                    video_cache_provider: "gdrive",
+                    video_cache_account_id: driveHeadAccountId,
+                    video_cache_file_id: String(item.driveHeadId),
+                  }
+                : {}),
               ...(item?.thumbPackDriveId
                 ? {
                     drive_thumb_account_id: String(item?.driveThumbAccountId || item?.driveAccountId || ""),
@@ -1038,6 +1126,15 @@ router.post("/e2ee/batch", requireAuthOrAgentDevice, async (req, res) => {
     }
 
     if (thumbPack?.driveAccountId && thumbPack?.thumbPackDriveId && Number(thumbPack?.packSize || 0) > 0) {
+      const account = driveAccountsById.get(String(thumbPack.driveAccountId));
+      if (
+        !account ||
+        account.enabled === false ||
+        account.status === "reauth_required" ||
+        account.mode !== "lru_cache"
+      ) {
+        return res.status(409).json({ error: "Drive thumbnail packs require an lru_cache account" });
+      }
       ops.push({
         updateOne: {
           filter: { id: `${deviceId}:${volumeKey}:__thumbpack:${thumbPack.thumbPackDriveId}` },

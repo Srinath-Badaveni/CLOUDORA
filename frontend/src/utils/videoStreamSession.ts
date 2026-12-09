@@ -29,6 +29,24 @@ interface ResolvePlan {
   encryptionVersion?: string;
 }
 
+interface VideoCachePlan {
+  headTailUrl: string;
+  headAccessToken?: string;
+  headChunkCount: number;
+  isPartialPreview: boolean;
+  wrappedFek?: string;
+  keyVersion?: number;
+  vaultId?: string;
+  keyWrapNonce?: string;
+  vaultKeyVersion?: number;
+  encryptionVersion?: string;
+}
+
+interface VideoCachePlanProbe {
+  headTailUrl?: string;
+  isPartialPreview?: boolean;
+}
+
 interface E2eeMetaResp {
   agentBoxPub?: string;
   keyVersion?: number;
@@ -176,10 +194,10 @@ export async function canStreamVideoProgressive(
   const plainSize = Number(entry.plainSize || entry.size || 0);
   if (plainSize <= 2 * 1024 * 1024) return false;
   if (quality !== 'original') {
-    if (entry.hasVideoCache) return false;
     // Check live stream-plan so freshly uploaded/cached videos without refreshed DTO still serve only video_cache
     const deviceIdProbe = entry.deviceId || '';
     const volumeKeyProbe = entry.volumeKey || 'internal';
+    let standardPlan: VideoCachePlanProbe | null = null;
     if (deviceIdProbe) {
       const qs = new URLSearchParams({
         deviceId: deviceIdProbe,
@@ -187,13 +205,14 @@ export async function canStreamVideoProgressive(
         fileId: entry.entryId,
         quality: 'standard',
       });
-      const probe = await fetch(`/api/transfers/video-cache/stream-plan?${qs.toString()}`, {
+      standardPlan = await fetch(`/api/transfers/video-cache/stream-plan?${qs.toString()}`, {
         credentials: 'include',
       })
-        .then((r) => (r.ok ? r.json() : null))
+        .then((r) => (r.ok ? r.json() as Promise<VideoCachePlanProbe> : null))
         .catch(() => null);
-      if (probe?.headTailUrl) return false;
     }
+    if (standardPlan?.headTailUrl) return !standardPlan.isPartialPreview;
+    if (entry.hasVideoCache) return false;
   }
 
   const deviceId = entry.deviceId || '';
@@ -207,7 +226,8 @@ export async function canStreamVideoProgressive(
 export async function createProgressiveVideoStream(
   entry: FileEntry,
   vrk: Uint8Array,
-  vaultCtx: VaultKeyAccess
+  vaultCtx: VaultKeyAccess,
+  quality: 'standard' | 'original' = 'original'
 ): Promise<{ streamUrl: string; destroy: () => void }> {
   ensureSwListener();
 
@@ -222,6 +242,7 @@ export async function createProgressiveVideoStream(
   let fek: Uint8Array | null = null;
   let keyVersion = entry.keyVersion || 1;
   let cloudPlan: ResolvePlan | null = null;
+  let videoCachePlan: VideoCachePlan | null = null;
   let initPromise: Promise<void> | null = null;
   let backgroundStageStarted = false;
 
@@ -253,6 +274,27 @@ export async function createProgressiveVideoStream(
   const ensureInitialized = () => {
     if (initPromise) return initPromise;
     initPromise = (async () => {
+      if (quality === 'standard') {
+        const qs = new URLSearchParams({ deviceId, volumeKey, fileId, quality: 'standard' });
+        const cachePlan = await fetch(`/api/transfers/video-cache/stream-plan?${qs.toString()}`, {
+          credentials: 'include',
+        })
+          .then((r) => (r.ok ? r.json() as Promise<VideoCachePlan> : null))
+          .catch(() => null);
+        if (destroyed) throw new Error('Stream destroyed');
+        if (cachePlan?.headTailUrl && !cachePlan.isPartialPreview && Number(cachePlan.headChunkCount) > 0) {
+          videoCachePlan = cachePlan;
+          keyVersion = cachePlan.keyVersion || entry.keyVersion || 1;
+          const resolvedFek = await resolveFekForEntry(entry, vrk, vaultCtx, cachePlan);
+          if (destroyed) {
+            zeroizeBytes(resolvedFek);
+            throw new Error('Stream destroyed');
+          }
+          fek = resolvedFek;
+          return;
+        }
+      }
+
       const plan = await apiFetch<ResolvePlan>('/api/transfers/resolve-source', {
         method: 'POST',
         body: JSON.stringify({ deviceId, volumeKey, fileId }),
@@ -260,7 +302,12 @@ export async function createProgressiveVideoStream(
       if (destroyed) throw new Error('Stream destroyed');
       cloudPlan = plan;
       keyVersion = plan.keyVersion || entry.keyVersion || 1;
-      fek = await resolveFekForEntry(entry, vrk, vaultCtx, plan);
+      const resolvedFek = await resolveFekForEntry(entry, vrk, vaultCtx, plan);
+      if (destroyed) {
+        zeroizeBytes(resolvedFek);
+        throw new Error('Stream destroyed');
+      }
+      fek = resolvedFek;
 
       if (plan.mode === 'agent_online' && plan.canStageToDrive && !backgroundStageStarted) {
         backgroundStageStarted = true;
@@ -323,16 +370,58 @@ export async function createProgressiveVideoStream(
       const resp = await fetch(plan.downloadUrl, {
         headers: { Range: `bytes=${cOffset}-${cOffset + cLen - 1}` },
       });
-      if (!resp.ok && resp.status !== 206) {
+      if (resp.status !== 206) {
+        await resp.body?.cancel();
         const err: any = new Error(`Cloud S3 range returned HTTP ${resp.status}`);
         err.status = resp.status;
         throw err;
       }
       cipherSlice = new Uint8Array(await resp.arrayBuffer());
+      if (cipherSlice.byteLength !== cLen) {
+        throw new Error(`Cloud S3 range returned ${cipherSlice.byteLength} bytes; expected ${cLen}`);
+      }
     } else {
       throw new Error('No direct cloud source');
     }
     return decryptV2Chunk(fek, fileId, keyVersion, chunkIdx, cipherSlice);
+  };
+
+  const fetchVideoCacheRangeChunk = async (
+    plan: VideoCachePlan,
+    chunkIdx: number,
+    plainLen: number
+  ): Promise<Uint8Array> => {
+    if (!fek) throw new Error('FEK not loaded');
+    if (chunkIdx >= plan.headChunkCount) throw new Error(`Video cache chunk ${chunkIdx} is unavailable`);
+    const cipherLen = plainLen + V2_OVERHEAD_BYTES;
+    const chunkStride = V2_PLAIN_CHUNK_SIZE + V2_OVERHEAD_BYTES;
+    const bundleOffset = 4 + chunkIdx * (8 + chunkStride);
+    const bundleLength = 8 + cipherLen;
+    let record: Uint8Array;
+    if (plan.headAccessToken) {
+      record = await downloadFromDriveDirect(plan.headTailUrl, plan.headAccessToken, bundleOffset, bundleLength);
+    } else {
+      const resp = await fetch(plan.headTailUrl, {
+        headers: { Range: `bytes=${bundleOffset}-${bundleOffset + bundleLength - 1}` },
+      });
+      if (resp.status !== 206) {
+        await resp.body?.cancel();
+        throw new Error(`Video cache range returned HTTP ${resp.status}`);
+      }
+      record = new Uint8Array(await resp.arrayBuffer());
+      if (record.byteLength !== bundleLength) {
+        throw new Error(`Video cache range returned ${record.byteLength} bytes; expected ${bundleLength}`);
+      }
+    }
+
+    if (record.byteLength < 8) throw new Error('Video cache returned a truncated chunk record');
+    const view = new DataView(record.buffer, record.byteOffset, record.byteLength);
+    const recordIndex = view.getInt32(0, false);
+    const recordLength = view.getInt32(4, false);
+    if (recordIndex !== chunkIdx || recordLength !== cipherLen || record.byteLength !== 8 + recordLength) {
+      throw new Error(`Video cache chunk record mismatch at index ${chunkIdx}`);
+    }
+    return decryptV2Chunk(fek, fileId, keyVersion, chunkIdx, record.subarray(8));
   };
 
   const fetchAgentRangeChunk = async (chunkIdx: number, plainLen: number): Promise<Uint8Array> => {
@@ -380,7 +469,9 @@ export async function createProgressiveVideoStream(
         const curPlan = cloudPlan;
 
         let plain: Uint8Array | null = null;
-        if (curPlan && (curPlan.mode === 'gdrive_direct' || curPlan.mode === 's3_direct') && curPlan.downloadUrl) {
+        if (videoCachePlan) {
+          plain = await fetchVideoCacheRangeChunk(videoCachePlan, chunkIdx, plainLen);
+        } else if (curPlan && (curPlan.mode === 'gdrive_direct' || curPlan.mode === 's3_direct') && curPlan.downloadUrl) {
           try {
             plain = await fetchCloudRangeChunk(curPlan, chunkIdx, plainLen);
           } catch (err: any) {

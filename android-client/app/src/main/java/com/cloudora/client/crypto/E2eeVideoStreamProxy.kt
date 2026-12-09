@@ -25,9 +25,9 @@ import kotlin.concurrent.thread
 
 /**
  * Localhost loopback HTTP proxy supporting:
- * 1) Range-based Transit E2EE (Agent decrypts .clde locally -> ECDH X25519 + XChaCha20-Poly1305
- *    per 512 KiB chunk over /api/transfers/range), enabling instant MP4 moov probes and seeking.
- * 2) Automatic fallback to sequential /api/transfers/download when talking to an older Agent.
+ * 1) Range-based reads from seekable encrypted cloud/video-cache objects and Transit E2EE Agent reads,
+ *    enabling fast MP4 probes and on-demand seeking without downloading the whole video first.
+ * 2) Automatic sequential fallback for older or non-seekable encrypted sources.
  * Calling stop() immediately cancels active OkHttp calls, closes the local socket, and deletes temp files.
  */
 class E2eeVideoStreamProxy(
@@ -62,9 +62,19 @@ class E2eeVideoStreamProxy(
     // Range-mode state
     private val rangeMode = AtomicBoolean(false)
     private val b2Mode = AtomicBoolean(false)
+    private val directCloudRangeMode = AtomicBoolean(false)
+    private val videoCacheBundleRangeMode = AtomicBoolean(false)
     private var blockSize = 512 * 1024
     private val blocksPresent = ConcurrentHashMap<Int, Boolean>()
     private val rangeFetchLock = Any()
+    private var cloudDownloadUrl: String = ""
+    private var cloudAccessToken: String = ""
+    private var cloudFek: ByteArray? = null
+    private var cloudKeyVersion: Int = 1
+    private var cloudCipherSize: Long = 0L
+    private var videoCacheBundleUrl: String = ""
+    private var videoCacheBundleAccessToken: String = ""
+    private var videoCacheBundleChunkCount: Int = 0
     private var b2DownloadUrl: String = ""
     private var b2StageAccessToken: String = ""
     private var b2StageStartChunk: Int = 0
@@ -85,6 +95,31 @@ class E2eeVideoStreamProxy(
     fun isUpstreamDone(): Boolean = upstreamDone.get()
     fun isPartialPreview(): Boolean = partialPreview.get()
     fun getError(): String? = upstreamError.get()
+
+    fun prefetchRemaining() {
+        if (stopped.get() || !rangeMode.get() || upstreamDone.get()) return
+        val file = streamFile ?: return
+        thread(isDaemon = true, name = "cloudora-video-complete-fallback") {
+            try {
+                val total = totalPlainSize.get()
+                if (total <= 0L || blockSize <= 0) return@thread
+                val totalBlocks = ((total + blockSize - 1) / blockSize).toInt()
+                for (idx in 0 until totalBlocks) {
+                    if (stopped.get() || upstreamError.get() != null) return@thread
+                    if (!blocksPresent.containsKey(idx)) {
+                        fetchRangeWindow(file, idx.toLong() * blockSize, blockSize.toLong())
+                    }
+                }
+                maybeMarkRangeComplete(file)
+            } catch (e: Throwable) {
+                if (!stopped.get()) {
+                    upstreamError.compareAndSet(null, e.message ?: "Video prefetch failed")
+                    upstreamDone.set(true)
+                    synchronized(dataLock) { dataLock.notifyAll() }
+                }
+            }
+        }
+    }
 
     fun start(cacheDir: File, onCompleted: ((File) -> Unit)? = null): String {
         onCompletedCallback = onCompleted
@@ -151,55 +186,78 @@ class E2eeVideoStreamProxy(
                         val cFrameSize = rawFrame.takeIf { it > 0 } ?: if (useV2) E2eeCrypto.V2_PLAIN_CHUNK_SIZE else E2eeCrypto.PLAIN_CHUNK_SIZE
                         val fek = E2eeCrypto.resolveEntryFek(cWrappedFek, entryId, cKeyVer, cEncVer, cVaultId, cWrapNonce, cVkVer)
                         try {
-                            val dReq = Request.Builder()
-                                .url(cUrl)
-                                .apply { if (cToken.isNotBlank()) header("Authorization", "Bearer $cToken") }
-                                .build()
-                            val dCall = CloudApiClient.streamHttp.newCall(dReq)
-                            activeCall = dCall
-                            dCall.execute().use { resp ->
-                                if (!resp.isSuccessful) throw IllegalStateException("Cloud video download failed (${resp.code})")
-                                val body = resp.body ?: throw IllegalStateException("Empty cloud video response")
-                                FileOutputStream(file).use { fos ->
-                                    if (useV2) {
-                                        val buf = ByteArray(cFrameSize + E2eeCrypto.V2_OVERHEAD_BYTES)
-                                        var chunkIdx = 0
-                                        body.byteStream().use { input ->
-                                            while (!stopped.get()) {
-                                                var readTotal = 0
-                                                while (readTotal < buf.size && !stopped.get()) {
-                                                    val n = input.read(buf, readTotal, buf.size - readTotal)
-                                                    if (n < 0) break
-                                                    readTotal += n
+                            val supportsDirectRanges =
+                                cEncVer in setOf(E2eeCrypto.E2EE_VERSION_V2, E2eeCrypto.E2EE_VERSION_V3) &&
+                                    cStreamHdr.isBlank() &&
+                                    cFrameSize == E2eeCrypto.V2_PLAIN_CHUNK_SIZE
+                            val cloudPlainSize = cloudPlan.optLong("plainSize", plainSize)
+                            if (supportsDirectRanges && cloudPlainSize > 0L) {
+                                cloudDownloadUrl = cUrl
+                                cloudAccessToken = cToken
+                                cloudFek = fek.copyOf()
+                                cloudKeyVersion = cKeyVer
+                                cloudCipherSize = cloudPlan.optLong("size", 0L)
+                                blockSize = cFrameSize
+                                totalPlainSize.set(cloudPlainSize)
+                                synchronized(fileWriteLock) {
+                                    RandomAccessFile(file, "rw").use { raf ->
+                                        if (raf.length() < cloudPlainSize) raf.setLength(cloudPlainSize)
+                                    }
+                                }
+                                directCloudRangeMode.set(true)
+                                rangeMode.set(true)
+                                fetchCloudChunk(file, 0)
+                            } else {
+                                val dReq = Request.Builder()
+                                    .url(cUrl)
+                                    .apply { if (cToken.isNotBlank()) header("Authorization", "Bearer $cToken") }
+                                    .build()
+                                val dCall = CloudApiClient.streamHttp.newCall(dReq)
+                                activeCall = dCall
+                                dCall.execute().use { resp ->
+                                    if (!resp.isSuccessful) throw IllegalStateException("Cloud video download failed (${resp.code})")
+                                    val body = resp.body ?: throw IllegalStateException("Empty cloud video response")
+                                    FileOutputStream(file).use { fos ->
+                                        if (useV2) {
+                                            val buf = ByteArray(cFrameSize + E2eeCrypto.V2_OVERHEAD_BYTES)
+                                            var chunkIdx = 0
+                                            body.byteStream().use { input ->
+                                                while (!stopped.get()) {
+                                                    var readTotal = 0
+                                                    while (readTotal < buf.size && !stopped.get()) {
+                                                        val n = input.read(buf, readTotal, buf.size - readTotal)
+                                                        if (n < 0) break
+                                                        readTotal += n
+                                                    }
+                                                    if (readTotal <= 0 || stopped.get()) break
+                                                    val plain = E2eeCrypto.decryptV2Chunk(fek, entryId, cKeyVer, chunkIdx, buf.copyOf(readTotal))
+                                                    fos.write(plain)
+                                                    fos.flush()
+                                                    writtenBytes.addAndGet(plain.size.toLong())
+                                                    synchronized(dataLock) { dataLock.notifyAll() }
+                                                    chunkIdx++
                                                 }
-                                                if (readTotal <= 0 || stopped.get()) break
-                                                val plain = E2eeCrypto.decryptV2Chunk(fek, entryId, cKeyVer, chunkIdx, buf.copyOf(readTotal))
-                                                fos.write(plain)
-                                                fos.flush()
-                                                writtenBytes.addAndGet(plain.size.toLong())
-                                                synchronized(dataLock) { dataLock.notifyAll() }
-                                                chunkIdx++
                                             }
-                                        }
-                                    } else {
-                                        val decStream = E2eeCrypto.DecryptStream.fromFek(fek, cStreamHdr, entryId, cKeyVer)
-                                        val buf = ByteArray(cFrameSize + com.goterl.lazysodium.interfaces.SecretStream.ABYTES)
-                                        var chunkIdx = 0
-                                        body.byteStream().use { input ->
-                                            while (!stopped.get()) {
-                                                var readTotal = 0
-                                                while (readTotal < buf.size && !stopped.get()) {
-                                                    val n = input.read(buf, readTotal, buf.size - readTotal)
-                                                    if (n < 0) break
-                                                    readTotal += n
+                                        } else {
+                                            val decStream = E2eeCrypto.DecryptStream.fromFek(fek, cStreamHdr, entryId, cKeyVer)
+                                            val buf = ByteArray(cFrameSize + com.goterl.lazysodium.interfaces.SecretStream.ABYTES)
+                                            var chunkIdx = 0
+                                            body.byteStream().use { input ->
+                                                while (!stopped.get()) {
+                                                    var readTotal = 0
+                                                    while (readTotal < buf.size && !stopped.get()) {
+                                                        val n = input.read(buf, readTotal, buf.size - readTotal)
+                                                        if (n < 0) break
+                                                        readTotal += n
+                                                    }
+                                                    if (readTotal <= 0 || stopped.get()) break
+                                                    val plain = decStream.decryptChunk(buf, readTotal, chunkIdx)
+                                                    fos.write(plain)
+                                                    fos.flush()
+                                                    writtenBytes.addAndGet(plain.size.toLong())
+                                                    synchronized(dataLock) { dataLock.notifyAll() }
+                                                    chunkIdx++
                                                 }
-                                                if (readTotal <= 0 || stopped.get()) break
-                                                val plain = decStream.decryptChunk(buf, readTotal, chunkIdx)
-                                                fos.write(plain)
-                                                fos.flush()
-                                                writtenBytes.addAndGet(plain.size.toLong())
-                                                synchronized(dataLock) { dataLock.notifyAll() }
-                                                chunkIdx++
                                             }
                                         }
                                     }
@@ -227,6 +285,7 @@ class E2eeVideoStreamProxy(
                         if (firstAttempt.isSuccess) {
                             true
                         } else if (!stopped.get() && writtenBytes.get() == 0L) {
+                            clearDirectCloudRangeState()
                             runCatching { file.delete() }
                             val firstMsg = firstAttempt.exceptionOrNull()?.message ?: ""
                             val missingOnCloud = firstMsg.contains("(404)") || firstMsg.contains("(410)") || firstMsg.contains("Truncated")
@@ -249,7 +308,9 @@ class E2eeVideoStreamProxy(
                         }
                     } else false
 
+                    if (!cloudOk && directCloudRangeMode.get()) clearDirectCloudRangeState()
                     if (cloudOk) {
+                        if (directCloudRangeMode.get()) return@thread
                         if (!stopped.get() && upstreamError.get() == null && writtenBytes.get() > 0L) {
                             totalPlainSize.set(writtenBytes.get())
                             onCompletedCallback?.invoke(file)
@@ -279,6 +340,11 @@ class E2eeVideoStreamProxy(
                     val cacheOnly = plan.optString("mode", "") == "preview_only" || plan.optBoolean("cacheOnly", false)
                     partialPreview.set(plan.optBoolean("isPartialPreview", false))
                     val htFileId = if (isPreview) "prev_$entryId" else entryId
+                    val headChunkCount = plan.optInt("headChunkCount", 0)
+                    val headTailUrl = plan.optString("headTailUrl", "")
+                    val headAccessToken = plan.optString("headAccessToken", "")
+                    val fullVideoCacheBundle =
+                        cacheOnly && !isPreview && !partialPreview.get() && headTailUrl.isNotBlank() && headChunkCount > 0
                     b2Fek = E2eeCrypto.resolveEntryFek(
                         wrappedFekB64 = plan.getString("wrappedFek"),
                         fileId = entryId,
@@ -289,7 +355,11 @@ class E2eeVideoStreamProxy(
                         vaultKeyVersion = b2VaultKeyVer,
                     )
                     b2CipherSize = plan.optLong("cipherSize", 0L)
-                    val pSize = if (isPreview || cacheOnly) -1L else plan.optLong("plainSize", plainSize)
+                    val pSize = if (isPreview || (cacheOnly && !fullVideoCacheBundle)) {
+                        -1L
+                    } else {
+                        plan.optLong("plainSize", plainSize)
+                    }
                     if (pSize > 0L) {
                         totalPlainSize.set(pSize)
                         synchronized(fileWriteLock) {
@@ -301,8 +371,6 @@ class E2eeVideoStreamProxy(
                         totalPlainSize.set(-1L)
                     }
                     blockSize = plan.optInt("chunkPlainSize", E2eeCrypto.V2_PLAIN_CHUNK_SIZE)
-                    val headTailUrl = plan.optString("headTailUrl", "")
-                    val headAccessToken = plan.optString("headAccessToken", "")
                     b2DownloadUrl = plan.optString("stageUrl", "")
                     b2StageAccessToken = plan.optString("stageAccessToken", "")
                     val stageStatus = plan.optString("stageStatus", "not_needed")
@@ -319,43 +387,51 @@ class E2eeVideoStreamProxy(
                     // 1. Fetch 360p preview or Head+Tail directly from Video Cache (Drive or S3/B2) -> instant <1s startup
                     var headTailFailed = false
                     if (headTailUrl.isNotBlank()) {
-                        val htReq = Request.Builder()
-                            .url(headTailUrl)
-                            .apply { if (headAccessToken.isNotBlank()) header("Authorization", "Bearer $headAccessToken") }
-                            .build()
-                        val htCall = CloudApiClient.streamHttp.newCall(htReq)
-                        activeCall = htCall
-                        val htRes = runCatching {
-                            htCall.execute().use { resp ->
-                                if (!resp.isSuccessful) throw IllegalStateException("B2 Head+Tail fetch failed (${resp.code})")
-                                val htBody = resp.body ?: throw IllegalStateException("Empty Head+Tail response")
-                                val dis = DataInputStream(htBody.byteStream())
-                                val count = dis.readInt()
-                                for (i in 0 until count) {
-                                    if (stopped.get()) break
-                                    val cIdx = dis.readInt()
-                                    val cLen = dis.readInt()
-                                    val cBytes = ByteArray(cLen)
-                                    dis.readFully(cBytes)
-                                    val plain = E2eeCrypto.decryptV2Chunk(b2Fek!!, htFileId, b2KeyVersion, cIdx, cBytes)
-                                    val writePos = cIdx.toLong() * blockSize
-                                    synchronized(fileWriteLock) {
-                                        RandomAccessFile(file, "rw").use { raf ->
-                                            raf.seek(writePos)
-                                            raf.write(plain)
+                        if (fullVideoCacheBundle) {
+                            videoCacheBundleUrl = headTailUrl
+                            videoCacheBundleAccessToken = headAccessToken
+                            videoCacheBundleChunkCount = headChunkCount
+                            videoCacheBundleRangeMode.set(true)
+                            fetchVideoCacheBundleChunk(file, 0, reportError = false)
+                        } else {
+                            val htReq = Request.Builder()
+                                .url(headTailUrl)
+                                .apply { if (headAccessToken.isNotBlank()) header("Authorization", "Bearer $headAccessToken") }
+                                .build()
+                            val htCall = CloudApiClient.streamHttp.newCall(htReq)
+                            activeCall = htCall
+                            val htRes = runCatching {
+                                htCall.execute().use { resp ->
+                                    if (!resp.isSuccessful) throw IllegalStateException("B2 Head+Tail fetch failed (${resp.code})")
+                                    val htBody = resp.body ?: throw IllegalStateException("Empty Head+Tail response")
+                                    val dis = DataInputStream(htBody.byteStream())
+                                    val count = dis.readInt()
+                                    for (i in 0 until count) {
+                                        if (stopped.get()) break
+                                        val cIdx = dis.readInt()
+                                        val cLen = dis.readInt()
+                                        val cBytes = ByteArray(cLen)
+                                        dis.readFully(cBytes)
+                                        val plain = E2eeCrypto.decryptV2Chunk(b2Fek!!, htFileId, b2KeyVersion, cIdx, cBytes)
+                                        val writePos = cIdx.toLong() * blockSize
+                                        synchronized(fileWriteLock) {
+                                            RandomAccessFile(file, "rw").use { raf ->
+                                                raf.seek(writePos)
+                                                raf.write(plain)
+                                            }
                                         }
+                                        blocksPresent[cIdx] = true
+                                        writtenBytes.addAndGet(plain.size.toLong())
+                                        synchronized(dataLock) { dataLock.notifyAll() }
                                     }
-                                    blocksPresent[cIdx] = true
-                                    writtenBytes.addAndGet(plain.size.toLong())
-                                    synchronized(dataLock) { dataLock.notifyAll() }
+                                }
+                                if ((isPreview || cacheOnly) && !stopped.get()) {
+                                    totalPlainSize.set(writtenBytes.get())
                                 }
                             }
-                            if ((isPreview || cacheOnly) && !stopped.get()) {
-                                totalPlainSize.set(writtenBytes.get())
+                            if (htRes.isFailure) {
+                                headTailFailed = true
                             }
-                        }
-                        if (htRes.isFailure) {
-                            headTailFailed = true
                         }
                     } else if (stageStatus == "agent_offline") {
                         throw IllegalStateException("Redmi Agent is offline (503)")
@@ -364,6 +440,11 @@ class E2eeVideoStreamProxy(
                         b2Mode.set(false)
                         rangeMode.set(false)
                         runSequentialDownload(file, base, encDevice, encVol, encPath, encEntryId)
+                        return@thread
+                    }
+
+                    if (cacheOnly && fullVideoCacheBundle && writtenBytes.get() > 0L) {
+                        maybeMarkRangeComplete(file)
                         return@thread
                     }
 
@@ -378,8 +459,7 @@ class E2eeVideoStreamProxy(
                         return@thread
                     }
 
-                    // 2. Prefetch middle chunks from B2 stageUrl (or full file if headTail was evicted)
-                    // If Agent is offline after B2 Head+Tail/preview chunks loaded, play the B2 chunks we have!
+                    // If Agent is offline after Head+Tail/preview chunks load, play the available partial preview.
                     if (stageStatus == "agent_offline" && writtenBytes.get() > 0L) {
                         totalPlainSize.set(writtenBytes.get())
                         partialPreview.set(true)
@@ -387,29 +467,7 @@ class E2eeVideoStreamProxy(
                         synchronized(dataLock) { dataLock.notifyAll() }
                         return@thread
                     }
-                    val total = totalPlainSize.get()
-                    val numChunks = if (total <= 0L) 1 else ((total + blockSize - 1) / blockSize).toInt()
-                    for (idx in 0 until numChunks) {
-                        if (stopped.get() || upstreamError.get() != null) break
-                        if (!blocksPresent.containsKey(idx)) {
-                            if (b2DownloadUrl.isBlank()) {
-                                if (writtenBytes.get() > 0L) {
-                                    totalPlainSize.set(writtenBytes.get())
-                                    partialPreview.set(true)
-                                    break
-                                }
-                                if (stageStatus == "agent_offline") {
-                                    throw IllegalStateException("Redmi Agent is offline for remaining chunks (503)")
-                                }
-                                break
-                            }
-                            fetchB2Chunk(file, idx)
-                        }
-                    }
-                    checkAndPromoteFullFile(file)
-                    if (b2UsedStaging) {
-                        CloudApiClient.notifyB2StageDone(serverUrl, cookie, deviceId, volumeKey.ifBlank { "internal" }, entryId)
-                    }
+                    maybeMarkRangeComplete(file)
                     return@thread
                 }
 
@@ -483,18 +541,7 @@ class E2eeVideoStreamProxy(
                     rangeMode.set(true)
                     // Fetch initial 1 MiB window so VideoView starts immediately
                     fetchRangeWindow(file, 0L, 1024L * 1024L)
-                    // Continue sequential background prefetch so full-view 7-day cache populates smoothly
-                    val total = totalPlainSize.get()
-                    var nextPos = 1024L * 1024L
-                    while (!stopped.get() && upstreamError.get() == null && (total <= 0L || nextPos < total)) {
-                        val blk = (nextPos / blockSize).toInt()
-                        if (!blocksPresent.containsKey(blk)) {
-                            fetchRangeWindow(file, nextPos, 1024L * 1024L)
-                        }
-                        nextPos += 1024L * 1024L
-                        if (totalPlainSize.get() > 0L && nextPos >= totalPlainSize.get()) break
-                    }
-                    checkAndPromoteFullFile(file)
+                    maybeMarkRangeComplete(file)
                     return@thread
                 }
 
@@ -513,7 +560,14 @@ class E2eeVideoStreamProxy(
                     upstreamError.set(formatted)
                 }
             } finally {
-                upstreamDone.set(true)
+                if (
+                    stopped.get() ||
+                    upstreamError.get() != null ||
+                    partialPreview.get() ||
+                    (!directCloudRangeMode.get() && !videoCacheBundleRangeMode.get() && !rangeMode.get())
+                ) {
+                    upstreamDone.set(true)
+                }
                 synchronized(dataLock) { dataLock.notifyAll() }
                 if (stopped.get() || upstreamError.get() != null) {
                     runCatching { file.delete() }
@@ -531,7 +585,11 @@ class E2eeVideoStreamProxy(
 
             val relIndex = (chunkIndex - b2StageStartChunk).coerceAtLeast(0)
             val cStart = relIndex.toLong() * E2eeCrypto.V2_CIPHER_CHUNK_SIZE
-            val cEnd = cStart + E2eeCrypto.V2_CIPHER_CHUNK_SIZE - 1L
+            val plainOffset = chunkIndex.toLong() * blockSize
+            val total = totalPlainSize.get()
+            val plainLength = if (total > plainOffset) minOf(blockSize.toLong(), total - plainOffset).toInt() else blockSize
+            val cipherLength = plainLength + E2eeCrypto.V2_OVERHEAD_BYTES
+            val cEnd = cStart + cipherLength - 1L
 
             // Poll briefly on 404 while Redmi Agent finishes uploading the staged middle chunks to B2
             var attempts = 0
@@ -550,15 +608,14 @@ class E2eeVideoStreamProxy(
                         shouldWait = true
                         return@use
                     }
-                    if (!resp.isSuccessful && resp.code != 206) {
+                    if (resp.code != 206) {
                         throw IllegalStateException("B2 range fetch failed (${resp.code})")
                     }
-                    val cipherBytes = resp.body?.bytes() ?: throw IllegalStateException("Empty B2 chunk")
+                    val cipherBytes = readExactRangeBody(resp, cipherLength, "B2")
                     val plain = E2eeCrypto.decryptV2Chunk(fek, entryId, b2KeyVersion, chunkIndex, cipherBytes)
-                    val writePos = chunkIndex.toLong() * blockSize
                     synchronized(fileWriteLock) {
                         RandomAccessFile(file, "rw").use { raf ->
-                            raf.seek(writePos)
+                            raf.seek(plainOffset)
                             raf.write(plain)
                         }
                     }
@@ -572,11 +629,19 @@ class E2eeVideoStreamProxy(
                 }
                 break
             }
-            checkAndPromoteFullFile(file)
+            maybeMarkRangeComplete(file)
         }
     }
 
     private fun fetchRangeWindow(file: File, offset: Long, length: Long) {
+        if (videoCacheBundleRangeMode.get()) {
+            fetchVideoCacheBundleChunk(file, (offset / blockSize).toInt())
+            return
+        }
+        if (directCloudRangeMode.get()) {
+            fetchCloudChunk(file, (offset / blockSize).toInt())
+            return
+        }
         if (b2Mode.get()) {
             fetchB2Chunk(file, (offset / blockSize).toInt())
             return
@@ -675,7 +740,7 @@ class E2eeVideoStreamProxy(
                     }
                 }
             }
-            checkAndPromoteFullFile(file)
+            maybeMarkRangeComplete(file)
         }
     }
 
@@ -687,6 +752,179 @@ class E2eeVideoStreamProxy(
         if (blocksPresent.size >= totalBlocks && (0 until totalBlocks).all { blocksPresent.containsKey(it) }) {
             if (promoted.compareAndSet(false, true)) {
                 onCompletedCallback?.invoke(file)
+            }
+        }
+    }
+
+    private fun clearDirectCloudRangeState() {
+        directCloudRangeMode.set(false)
+        rangeMode.set(false)
+        cloudFek?.fill(0)
+        cloudFek = null
+        cloudDownloadUrl = ""
+        cloudAccessToken = ""
+        cloudKeyVersion = 1
+        cloudCipherSize = 0L
+        blocksPresent.clear()
+        writtenBytes.set(0L)
+        totalPlainSize.set(if (plainSize > 0L) plainSize else -1L)
+        upstreamError.set(null)
+        upstreamDone.set(false)
+    }
+
+    private fun maybeMarkRangeComplete(file: File) {
+        val total = totalPlainSize.get()
+        if (total <= 0L || blockSize <= 0) return
+        val totalBlocks = ((total + blockSize - 1) / blockSize).toInt()
+        if (blocksPresent.size < totalBlocks || !(0 until totalBlocks).all { blocksPresent.containsKey(it) }) return
+
+        checkAndPromoteFullFile(file)
+        upstreamDone.set(true)
+        synchronized(dataLock) { dataLock.notifyAll() }
+        if (b2UsedStaging) {
+            b2UsedStaging = false
+            thread(isDaemon = true, name = "cloudora-video-stage-cleanup") {
+                CloudApiClient.notifyB2StageDone(serverUrl, cookie, deviceId, volumeKey.ifBlank { "internal" }, entryId)
+            }
+        }
+    }
+
+    private fun readExactRangeBody(response: okhttp3.Response, expectedLength: Int, source: String): ByteArray {
+        val body = response.body ?: throw IllegalStateException("Empty $source range")
+        val contentLength = body.contentLength()
+        if (contentLength >= 0L && contentLength != expectedLength.toLong()) {
+            throw IllegalStateException("$source range returned $contentLength bytes; expected $expectedLength")
+        }
+        val bytes = ByteArray(expectedLength)
+        body.byteStream().use { input ->
+            var offset = 0
+            while (offset < bytes.size) {
+                val count = input.read(bytes, offset, bytes.size - offset)
+                if (count < 0) break
+                offset += count
+            }
+            if (offset != expectedLength || input.read() != -1) {
+                throw IllegalStateException("$source range did not contain exactly $expectedLength bytes")
+            }
+        }
+        return bytes
+    }
+
+    private fun fetchCloudChunk(file: File, chunkIndex: Int, reportError: Boolean = true) {
+        if (stopped.get()) return
+        synchronized(rangeFetchLock) {
+            if (stopped.get() || blocksPresent.containsKey(chunkIndex)) return
+            val fek = cloudFek ?: throw IllegalStateException("Missing cloud video key")
+            val total = totalPlainSize.get()
+            val plainOffset = chunkIndex.toLong() * blockSize
+            if (total <= plainOffset || cloudDownloadUrl.isBlank()) {
+                throw IllegalStateException("Cloud video range is outside the file")
+            }
+            val plainLength = minOf(blockSize.toLong(), total - plainOffset).toInt()
+            val cipherLength = plainLength + E2eeCrypto.V2_OVERHEAD_BYTES
+            val cipherStart = chunkIndex.toLong() * E2eeCrypto.V2_CIPHER_CHUNK_SIZE
+            val cipherEnd = cipherStart + cipherLength - 1L
+            if (cloudCipherSize > 0L && cipherEnd >= cloudCipherSize) {
+                throw IllegalStateException("Cloud video range exceeds encrypted file size")
+            }
+
+            try {
+                val req = Request.Builder()
+                    .url(cloudDownloadUrl)
+                    .apply { if (cloudAccessToken.isNotBlank()) header("Authorization", "Bearer $cloudAccessToken") }
+                    .header("Range", "bytes=$cipherStart-$cipherEnd")
+                    .build()
+                val call = CloudApiClient.streamHttp.newCall(req)
+                activeCall = call
+                call.execute().use { resp ->
+                    if (resp.code != 206) {
+                        throw IllegalStateException("Cloud video range was not honored (${resp.code})")
+                    }
+                    val cipherBytes = readExactRangeBody(resp, cipherLength, "Cloud video")
+                    val plain = E2eeCrypto.decryptV2Chunk(fek, entryId, cloudKeyVersion, chunkIndex, cipherBytes)
+                    synchronized(fileWriteLock) {
+                        RandomAccessFile(file, "rw").use { raf ->
+                            raf.seek(plainOffset)
+                            raf.write(plain)
+                        }
+                    }
+                    blocksPresent[chunkIndex] = true
+                    writtenBytes.addAndGet(plain.size.toLong())
+                    synchronized(dataLock) { dataLock.notifyAll() }
+                    maybeMarkRangeComplete(file)
+                }
+            } catch (e: Throwable) {
+                if (reportError && !stopped.get()) {
+                    upstreamError.compareAndSet(null, e.message ?: "Cloud video range failed")
+                    upstreamDone.set(true)
+                    synchronized(dataLock) { dataLock.notifyAll() }
+                }
+                throw e
+            }
+        }
+    }
+
+    private fun fetchVideoCacheBundleChunk(file: File, chunkIndex: Int, reportError: Boolean = true) {
+        if (stopped.get()) return
+        synchronized(rangeFetchLock) {
+            if (stopped.get() || blocksPresent.containsKey(chunkIndex)) return
+            val fek = b2Fek ?: throw IllegalStateException("Missing video cache key")
+            if (chunkIndex < 0 || chunkIndex >= videoCacheBundleChunkCount || videoCacheBundleUrl.isBlank()) {
+                throw IllegalStateException("Video cache chunk $chunkIndex is unavailable")
+            }
+            val total = totalPlainSize.get()
+            val plainOffset = chunkIndex.toLong() * blockSize
+            if (total <= plainOffset) throw IllegalStateException("Video cache chunk is outside the file")
+            val plainLength = minOf(blockSize.toLong(), total - plainOffset).toInt()
+            val cipherLength = plainLength + E2eeCrypto.V2_OVERHEAD_BYTES
+            val recordLength = 8 + cipherLength
+            val bundleOffset = 4L + chunkIndex.toLong() * (8L + E2eeCrypto.V2_CIPHER_CHUNK_SIZE)
+            val bundleEnd = bundleOffset + recordLength - 1L
+
+            try {
+                val req = Request.Builder()
+                    .url(videoCacheBundleUrl)
+                    .apply {
+                        if (videoCacheBundleAccessToken.isNotBlank()) {
+                            header("Authorization", "Bearer $videoCacheBundleAccessToken")
+                        }
+                    }
+                    .header("Range", "bytes=$bundleOffset-$bundleEnd")
+                    .build()
+                val call = CloudApiClient.streamHttp.newCall(req)
+                activeCall = call
+                call.execute().use { resp ->
+                    if (resp.code != 206) {
+                        throw IllegalStateException("Video cache range was not honored (${resp.code})")
+                    }
+                    val record = readExactRangeBody(resp, recordLength, "Video cache")
+                    val input = ByteBuffer.wrap(record).order(ByteOrder.BIG_ENDIAN)
+                    val recordIndex = input.int
+                    val cipherSize = input.int
+                    if (recordIndex != chunkIndex || cipherSize != cipherLength) {
+                        throw IllegalStateException("Video cache record mismatch at chunk $chunkIndex")
+                    }
+                    val cipherBytes = ByteArray(cipherSize)
+                    input.get(cipherBytes)
+                    val plain = E2eeCrypto.decryptV2Chunk(fek, entryId, b2KeyVersion, chunkIndex, cipherBytes)
+                    synchronized(fileWriteLock) {
+                        RandomAccessFile(file, "rw").use { raf ->
+                            raf.seek(plainOffset)
+                            raf.write(plain)
+                        }
+                    }
+                    blocksPresent[chunkIndex] = true
+                    writtenBytes.addAndGet(plain.size.toLong())
+                    synchronized(dataLock) { dataLock.notifyAll() }
+                    maybeMarkRangeComplete(file)
+                }
+            } catch (e: Throwable) {
+                if (reportError && !stopped.get()) {
+                    upstreamError.compareAndSet(null, e.message ?: "Video cache range failed")
+                    upstreamDone.set(true)
+                    synchronized(dataLock) { dataLock.notifyAll() }
+                }
+                throw e
             }
         }
     }
@@ -901,6 +1139,12 @@ class E2eeVideoStreamProxy(
                                     }
                                 }
                             }
+                            if (isPartial && knownTotal > 0L && rangeEnd >= rangeStart) {
+                                val maxRangeBytes = 2L * 1024L * 1024L
+                                if (rangeEnd - rangeStart + 1L > maxRangeBytes) {
+                                    rangeEnd = rangeStart + maxRangeBytes - 1L
+                                }
+                            }
 
                             if (knownTotal > 0L && rangeStart >= knownTotal) {
                                 val headers = buildString {
@@ -942,7 +1186,16 @@ class E2eeVideoStreamProxy(
                                         val blk = (pos / blockSize).toInt()
                                         if (!blocksPresent.containsKey(blk)) {
                                             val alignedOffset = blk.toLong() * blockSize
-                                            fetchRangeWindow(file, alignedOffset, 1024L * 1024L)
+                                            try {
+                                                fetchRangeWindow(file, alignedOffset, 1024L * 1024L)
+                                            } catch (e: Throwable) {
+                                                if (!stopped.get()) {
+                                                    upstreamError.compareAndSet(null, e.message ?: "Video range fetch failed")
+                                                    upstreamDone.set(true)
+                                                    synchronized(dataLock) { dataLock.notifyAll() }
+                                                }
+                                                throw e
+                                            }
                                         }
                                         val curTotal = totalPlainSize.get()
                                         if (curTotal > 0L && pos >= curTotal) break
@@ -1012,6 +1265,14 @@ class E2eeVideoStreamProxy(
             transitKey = null
             b2Fek?.fill(0)
             b2Fek = null
+            cloudFek?.fill(0)
+            cloudFek = null
+            cloudDownloadUrl = ""
+            cloudAccessToken = ""
+            videoCacheBundleUrl = ""
+            videoCacheBundleAccessToken = ""
+            directCloudRangeMode.set(false)
+            videoCacheBundleRangeMode.set(false)
             synchronized(dataLock) { dataLock.notifyAll() }
             runCatching { streamFile?.delete() }
             streamFile = null

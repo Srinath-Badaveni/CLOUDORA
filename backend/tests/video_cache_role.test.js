@@ -244,7 +244,7 @@ async function runTests() {
     const badProxyRes = await fetch(`${baseUrl}/api/transfers/drive-proxy`, { headers: { Cookie: cookie } });
     assert.equal(badProxyRes.status, 400);
 
-    // 7. Request explicit quality=original -> allowed to fetch full version (cloud_cache_key or Agent stage)
+    // 7. Explicit original quality must not reuse a cache object from a staging-role provider
     const origPlanRes = await fetch(
       `${baseUrl}/api/transfers/video-cache/stream-plan?deviceId=${paired.deviceId}&volumeKey=microsd&fileId=${fileId}&quality=original`,
       { headers: { Cookie: cookie } }
@@ -253,8 +253,8 @@ async function runTests() {
     const origPlan = await origPlanRes.json();
     assert.equal(origPlan.mode, 'full');
     assert.equal(origPlan.cacheOnly, false);
-    assert.equal(origPlan.stageStatus, 'ready');
-    assert.ok(origPlan.stageUrl.includes('stale-or-full-lru-copy'));
+    assert.equal(origPlan.stageStatus, 'not_needed');
+    assert.equal(origPlan.stageUrl, '');
 
     ws.off('message', onStageCheck);
 

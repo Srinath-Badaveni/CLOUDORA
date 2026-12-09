@@ -25,7 +25,9 @@ import fileRoutes from './routes/files.js';
 import healthRoutes from './routes/health.js';
 import keyRoutes from './routes/keys.js';
 import photosRoutes from './routes/photos.js';
+import intelligenceRoutes from './routes/intelligence.js';
 import transferRoutes, { streamFileFromDevice, streamFromAnyCloudCache } from './routes/transfers.js';
+import { runGlobalIntelligenceSweep } from './services/intelligence/scheduler.js';
 import { logAudit } from './utils/audit.js';
 import { closeAllAgents, createAgentWss, getDevicePresence, isDeviceConnected } from './ws/agentHub.js';
 import { closeAllClients, createClientWss } from './ws/clientHub.js';
@@ -129,6 +131,7 @@ export async function createAppServer() {
   app.use('/api/keys', keyRoutes);
   app.use('/api/files', fileRoutes);
   app.use('/api/photos', photosRoutes);
+  app.use('/api/intelligence', intelligenceRoutes);
   app.use('/api/transfers', transferRoutes);
 
   // Zero-knowledge E2EE share endpoints: server NEVER decrypts filenames or file contents
@@ -299,10 +302,16 @@ export async function createAppServer() {
   }, 6 * 60 * 60 * 1000);
   if (typeof retrievePruneTimer.unref === 'function') retrievePruneTimer.unref();
 
+  const intelligenceTimer = setInterval(() => {
+    runGlobalIntelligenceSweep().catch(() => {});
+  }, 15 * 60 * 1000);
+  if (typeof intelligenceTimer.unref === 'function') intelligenceTimer.unref();
+
   const shutdown = async () => {
     console.log('[Server] Graceful shutdown initiated...');
     clearInterval(cleanupTimer);
     clearInterval(retrievePruneTimer);
+    clearInterval(intelligenceTimer);
     closeAllAgents();
     closeAllClients();
     agentWss.close();

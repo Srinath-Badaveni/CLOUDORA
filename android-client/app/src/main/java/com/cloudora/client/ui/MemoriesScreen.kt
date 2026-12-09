@@ -286,12 +286,40 @@ fun MemoriesScreen(
                 }
             }
 
-            if (travelGroups.isNotEmpty()) {
+            if (travelGroups.isNotEmpty() || data!!.trips.isNotEmpty()) {
                 item {
-                    Text("Places & Travel", style = MaterialTheme.typography.titleMedium, fontWeight = FontWeight.Bold, color = palette.text)
+                    Text("Trips & Travel", style = MaterialTheme.typography.titleMedium, fontWeight = FontWeight.Bold, color = palette.text)
                 }
                 item {
                     LazyRow(horizontalArrangement = Arrangement.spacedBy(CloudoraSpacing.sm)) {
+                        items(data!!.trips, key = { "trip_${it.id}" }) { t ->
+                            CloudoraCard(
+                                modifier = Modifier.width(200.dp).clickable {
+                                    scope.launch {
+                                        val detail = withContext(Dispatchers.IO) {
+                                            com.cloudora.client.intelligence.IntelligenceApi.getTripItems(serverUrl, cookie, t.id)
+                                        }.getOrNull()
+                                        if (detail != null) {
+                                            activeGroup = MemoryGroupDto(
+                                                id = "trip:${t.id}",
+                                                kind = "travel",
+                                                title = detail.first.title,
+                                                subtitle = "${t.startDate.take(10)} -> ${t.endDate.take(10)} · ${t.totalCount} items",
+                                                count = t.totalCount,
+                                                coverItem = detail.second.firstOrNull(),
+                                                items = detail.second,
+                                            )
+                                        }
+                                    }
+                                },
+                                contentPadding = PaddingValues(10.dp),
+                            ) {
+                                Icon(Icons.Rounded.Luggage, contentDescription = null, tint = palette.accent)
+                                Spacer(Modifier.height(6.dp))
+                                Text(t.title, style = MaterialTheme.typography.labelLarge, color = palette.text)
+                                Text("${t.photoCount} photos · ${t.videoCount} videos", style = MaterialTheme.typography.labelSmall, color = palette.muted)
+                            }
+                        }
                         items(travelGroups, key = { it.id }) { m ->
                             CloudoraCard(
                                 modifier = Modifier.width(180.dp).clickable { activeGroup = m },

@@ -3,6 +3,7 @@ package com.pocketcloud.agent.security
 import android.content.Context
 import android.graphics.Bitmap
 import android.graphics.BitmapFactory
+import android.media.ExifInterface
 import android.util.Base64
 import android.util.Log
 import androidx.documentfile.provider.DocumentFile
@@ -15,6 +16,7 @@ import okhttp3.Request
 import okhttp3.RequestBody.Companion.toRequestBody
 import org.json.JSONArray
 import org.json.JSONObject
+import java.io.ByteArrayInputStream
 import java.io.ByteArrayOutputStream
 import java.security.MessageDigest
 import java.time.Instant
@@ -461,6 +463,34 @@ object UsbVaultEncryptor {
             }
 
             var blurDataUrl = ""
+            var exifTakenAt = ""
+            var exifWidth = 0
+            var exifHeight = 0
+            var exifLat: Double? = null
+            var exifLon: Double? = null
+            if (mimeCat == "image" && preloadedImageBytes != null) {
+                runCatching {
+                    ByteArrayInputStream(preloadedImageBytes).use { bis ->
+                        val exif = ExifInterface(bis)
+                        exifWidth = exif.getAttributeInt(ExifInterface.TAG_IMAGE_WIDTH, 0)
+                        exifHeight = exif.getAttributeInt(ExifInterface.TAG_IMAGE_LENGTH, 0)
+                        val dtRaw = exif.getAttribute(ExifInterface.TAG_DATETIME_ORIGINAL)
+                            ?: exif.getAttribute(ExifInterface.TAG_DATETIME)
+                            ?: ""
+                        if (dtRaw.length >= 19) {
+                            // Convert "YYYY:MM:DD HH:MM:SS" -> ISO-8601 UTC string
+                            val datePart = dtRaw.substring(0, 10).replace(':', '-')
+                            val timePart = dtRaw.substring(11, 19)
+                            exifTakenAt = "${datePart}T${timePart}Z"
+                        }
+                        val latLon = FloatArray(2)
+                        if (exif.getLatLong(latLon)) {
+                            exifLat = latLon[0].toDouble()
+                            exifLon = latLon[1].toDouble()
+                        }
+                    }
+                }
+            }
             val encryptedThumb: String? = if (mimeCat == "image" || mimeCat == "video") {
                 runCatching {
                     val thumbBytes = adapter.generateThumbnailBytes(
@@ -494,11 +524,17 @@ object UsbVaultEncryptor {
             } else {
                 folderBlindCache.getOrPut(pending.parentPath) { batchCrypto.computeBlindIndex(pending.parentPath) }
             }
-            val extraMeta = if (blurDataUrl.isNotBlank()) {
-                JSONObject().apply { put("blurDataUrl", blurDataUrl) }
-            } else {
-                null
+            val extraMetaObj = JSONObject().apply {
+                if (blurDataUrl.isNotBlank()) put("blurDataUrl", blurDataUrl)
+                if (exifTakenAt.isNotBlank()) put("takenAt", exifTakenAt)
+                if (exifWidth > 0) put("width", exifWidth)
+                if (exifHeight > 0) put("height", exifHeight)
+                if (exifLat != null && exifLon != null) {
+                    put("gpsLat", exifLat)
+                    put("gpsLon", exifLon)
+                }
             }
+            val extraMeta = if (extraMetaObj.length() > 0) extraMetaObj else null
             val encryptedMeta = batchCrypto.encryptMetadata(
                 name = pending.name,
                 relativePath = pending.relPath,

@@ -348,6 +348,22 @@ export async function initSchema() {
   await db.collection('flow_logs').createIndex({ id: 1 }, { unique: true });
   await db.collection('flow_logs').createIndex({ user_id: 1, created_at: -1 });
 
+  // Personal Intelligence indexes
+  await db.collection('file_metadata_cache').createIndex({ user_id: 1, is_deleted: 1, uploaded_at: -1 });
+  await db.collection('file_metadata_cache').createIndex({ user_id: 1, is_deleted: 1, size: -1 });
+  await db.collection('intelligence_prefs').createIndex({ user_id: 1 }, { unique: true });
+  await db.collection('activity_events').createIndex({ id: 1 }, { unique: true });
+  await db.collection('activity_events').createIndex({ user_id: 1, occurred_at: -1 });
+  await db.collection('activity_events').createIndex({ user_id: 1, category: 1, occurred_at: -1 });
+  await db.collection('detected_trips').createIndex({ id: 1 }, { unique: true });
+  await db.collection('detected_trips').createIndex({ user_id: 1, start_date: -1 });
+  await db.collection('intelligence_notifications').createIndex({ id: 1 }, { unique: true });
+  await db.collection('intelligence_notifications').createIndex({ user_id: 1, created_at: -1 });
+  await db.collection('intelligence_notifications').createIndex({ user_id: 1, dedup_key: 1, created_at: -1 });
+  await db.collection('daily_briefings').createIndex({ id: 1 }, { unique: true });
+  await db.collection('daily_briefings').createIndex({ user_id: 1, date_key: 1 }, { unique: true });
+  await db.collection('preference_scores').createIndex({ user_id: 1 }, { unique: true });
+
   // Reset any stale online devices to offline on server boot
   await db.collection('devices').updateMany({ status: 'online' }, { $set: { status: 'offline' } });
 }

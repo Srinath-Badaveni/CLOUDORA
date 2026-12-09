@@ -19,6 +19,7 @@ import {
 } from "../services/storage/StorageProviderRouter.js";
 import { logAudit } from "../utils/audit.js";
 import { recordFlowLog } from "../services/flowLogger.js";
+import { recordActivityEvent } from "../services/intelligence/activityService.js";
 import {
   extractDateBuckets,
   inferMediaKind,
@@ -1073,6 +1074,15 @@ router.post("/e2ee/batch", requireAuthOrAgentDevice, async (req, res) => {
         deviceId: String(deviceId),
         volumeKey: String(volumeKey),
       });
+      recordActivityEvent({
+        userId: req.authUserId,
+        category: "upload",
+        action: "batch_registered",
+        deviceId: String(deviceId),
+        itemCount: items.length,
+        status: "ok",
+        backupStatus: "backed_up",
+      }).catch(() => {});
     }
 
     return res.status(201).json({ ok: true, registered });
@@ -1701,6 +1711,15 @@ export async function permanentlyDeleteCacheDocs({
     ipAddress,
     details: { deletedCount: docsToDelete.length, ...auditDetails },
   });
+
+  recordActivityEvent({
+    userId,
+    category: "deletion",
+    action: "permanent_delete",
+    deviceId: defaultDeviceId || Array.from(touchedDeviceIds)[0] || "",
+    itemCount: docsToDelete.length,
+    status: "ok",
+  }).catch(() => {});
 
   // PHASE B (Fast Parallel Cloud & Batched Agent Purge):
   const executePurge = async () => {

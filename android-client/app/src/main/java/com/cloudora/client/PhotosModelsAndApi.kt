@@ -101,6 +101,7 @@ data class MemoriesResponseDto(
     val favoriteMemoryIds: List<String> = emptyList(),
     val excludedDates: List<String> = emptyList(),
     val excludedCollectionIds: List<String> = emptyList(),
+    val trips: List<com.cloudora.client.intelligence.DetectedTripDto> = emptyList(),
 )
 
 data class YearlyMonthSummaryDto(
@@ -341,7 +342,7 @@ object PhotosApi {
     private val jsonMedia = "application/json".toMediaType()
     private fun enc(s: String): String = URLEncoder.encode(s, "UTF-8")
 
-    private fun parseEntry(o: JSONObject?): RemoteEntryDto? {
+    internal fun parseEntry(o: JSONObject?): RemoteEntryDto? {
         if (o == null) return null
         val entryId = o.optString("entryId", "")
         val encVer = o.optString("encryptionVersion", "legacy")
@@ -864,6 +865,12 @@ object PhotosApi {
                     val a = p.optJSONArray(k) ?: JSONArray()
                     buildList { for (i in 0 until a.length()) add(a.optString(i)) }
                 }
+                val tripsArr = j.optJSONArray("trips") ?: JSONArray()
+                val parsedTrips = buildList {
+                    for (i in 0 until tripsArr.length()) {
+                        tripsArr.optJSONObject(i)?.let { add(com.cloudora.client.intelligence.IntelligenceApi.decryptTrip(it)) }
+                    }
+                }
                 MemoriesResponseDto(
                     disabled = j.optBoolean("disabled", false),
                     monthDay = j.optString("monthDay", ""),
@@ -874,6 +881,7 @@ object PhotosApi {
                     favoriteMemoryIds = toStrList("favoriteMemoryIds"),
                     excludedDates = toStrList("excludedDates"),
                     excludedCollectionIds = toStrList("excludedCollectionIds"),
+                    trips = parsedTrips,
                 )
             }
         }

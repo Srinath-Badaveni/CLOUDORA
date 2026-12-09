@@ -23,6 +23,7 @@ import {
   setPrimaryStagingProvider,
   VALID_PROVIDER_MODES,
 } from '../services/storage/StorageProviderRouter.js';
+import { recordActivityEvent } from '../services/intelligence/activityService.js';
 import { logAudit } from '../utils/audit.js';
 import { clearFlowLogs, listFlowLogs } from '../services/flowLogger.js';
 import { sealSecret, unsealSecret } from '../utils/secretSeal.js';
@@ -192,6 +193,14 @@ router.post('/providers/:provider/connect', requireAuth, async (req, res) => {
       details: { provider, useSystemCredentials: Boolean(useSystemCredentials), mode: updateSet.mode },
     });
 
+    recordActivityEvent({
+      userId: req.session.userId,
+      category: 'provider',
+      action: 'provider_connected',
+      provider,
+      status: 'ok',
+    }).catch(() => {});
+
     const summary = await getStagingUsageSummary(req.session.userId);
     return res.json({ ok: true, providerControls: sanitizeProviderControls(summary.providerControls) });
   } catch (err) {
@@ -293,6 +302,13 @@ router.delete('/providers/:provider', requireAuthOrAgentDevice, async (req, res)
       ipAddress: req.ip,
       details: { provider },
     });
+    recordActivityEvent({
+      userId,
+      category: 'provider',
+      action: 'provider_disconnected',
+      provider,
+      status: 'ok',
+    }).catch(() => {});
     const summary = await getStagingUsageSummary(userId);
     return res.json({ ok: true, providerControls: sanitizeProviderControls(summary.providerControls) });
   } catch (err) {

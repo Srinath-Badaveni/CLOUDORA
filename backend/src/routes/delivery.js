@@ -25,6 +25,7 @@ import {
   initiateDriveResumableUpload,
   mintDriveDownloadTicket,
 } from '../services/storage/GoogleDrivePoolProvider.js';
+import { recordActivityEvent } from '../services/intelligence/activityService.js';
 import { TigrisStorageProvider } from '../services/storage/TigrisStorageProvider.js';
 import {
   extractDateBuckets,
@@ -982,6 +983,18 @@ router.post('/jobs/:id/ack', requireAuthOrAgentDevice, async (req, res) => {
       details: { jobId: job.id, provider: job.provider, stagingCleaned },
     });
 
+    recordActivityEvent({
+      userId: req.authUserId,
+      category: 'backup',
+      action: 'delivery_completed',
+      deviceId: job.dest_device_id,
+      provider: job.provider,
+      sizeBytes: Number(job.plain_size || job.encrypted_size || 0),
+      itemCount: 1,
+      status: 'ok',
+      backupStatus: 'backed_up',
+    }).catch(() => {});
+
     return res.json({ ok: true, status: 'DELIVERED', stagingCleaned });
   } catch (err) {
     return res.status(500).json({ error: err.message || 'Failed to acknowledge delivery' });
@@ -1026,6 +1039,17 @@ router.post('/jobs/:id/fail', requireAuthOrAgentDevice, async (req, res) => {
       sizeBytes: Number(job.encrypted_size || job.plain_size || 0),
       status: 'failed',
       detail: errStr,
+    }).catch(() => {});
+    recordActivityEvent({
+      userId: req.authUserId,
+      category: 'backup',
+      action: nextStatus === 'FAILED_PERMANENT' ? 'delivery_failed_permanent' : 'delivery_retry',
+      deviceId: job.dest_device_id || '',
+      provider: job.provider || 'staging',
+      sizeBytes: Number(job.plain_size || job.encrypted_size || 0),
+      itemCount: 1,
+      status: 'failed',
+      backupStatus: 'failed',
     }).catch(() => {});
     return res.json({ ok: true, status: nextStatus, retryCount: retries });
   } catch (err) {

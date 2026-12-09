@@ -34,6 +34,8 @@ import kotlinx.coroutines.withContext
 
 enum class LibraryRoute {
     Hub,
+    Intelligence,
+    IntelligenceSettings,
     Files,
     Backup,
     CloudServices,
@@ -82,6 +84,7 @@ fun LibraryHubScreen(
     }
 
     val itemsList = listOf(
+        LibraryDest(LibraryRoute.Intelligence, "Personal Intelligence", "Daily briefing, Storage Guardian, detected trips & activity", Icons.Rounded.Insights),
         LibraryDest(LibraryRoute.Files, "My Files & Folders", "Browse Internal & SD trees, create folders", Icons.Rounded.FolderOpen),
         LibraryDest(LibraryRoute.CloudServices, "Cloud Services & Capacity", "Google Drive, Tigris, DBByte, Filebase LRU, B2", Icons.Rounded.Cloud),
         LibraryDest(LibraryRoute.Backup, "Auto Backup & Sync", if (backupEnabled) backupSummary else "Paused", Icons.Rounded.CloudUpload),
@@ -89,6 +92,7 @@ fun LibraryHubScreen(
         LibraryDest(LibraryRoute.Progress, "Upload Progress", uploadStatus ?: "View active & recent uploads", Icons.Rounded.Sync),
         LibraryDest(LibraryRoute.Overview, "Storage Overview", "Agent volume status and recent activity", Icons.Rounded.Dashboard),
         LibraryDest(LibraryRoute.Profile, "Account, Theme & Updates", "Server URL, E2EE status, APK updates, sign out", Icons.Rounded.Settings),
+        LibraryDest(LibraryRoute.IntelligenceSettings, "Intelligence & Privacy", "Briefing time, location opt-in, learned preferences & wipe", Icons.Rounded.Tune),
     )
 
     val bottomInset = rememberCloudoraBottomBarInset()

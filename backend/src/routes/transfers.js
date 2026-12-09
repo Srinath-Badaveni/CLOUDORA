@@ -35,6 +35,7 @@ import {
 } from '../services/photosService.js';
 import { recordFlowLog } from '../services/flowLogger.js';
 import { logAudit } from '../utils/audit.js';
+import { recordActivityEvent } from '../services/intelligence/activityService.js';
 import {
   buildStageFlightKey,
   completeStageFlightByRequestId,
@@ -1341,6 +1342,18 @@ router.post('/upload/finish', requireAuth, async (req, res) => {
       details: { volumeKey: tr.volume_key, fileId: tr.file_id, keyVersion: tr.key_version, size: completeAck.size },
     });
 
+    recordActivityEvent({
+      userId: req.session.userId,
+      category: 'upload',
+      action: 'upload_completed',
+      deviceId: tr.device_id,
+      mediaKind: inferMediaKind({ vault_id: tr.vault_id, relative_path: completeAck.relativePath }),
+      sizeBytes: Number(completeAck.size || tr.total_size || 0),
+      itemCount: 1,
+      status: 'ok',
+      backupStatus: 'backed_up',
+    }).catch(() => {});
+
     return res.status(201).json({
       ok: true,
       transferId,
@@ -1785,6 +1798,18 @@ async function handleHeadTailComplete(req, res) {
       sizeBytes: Number(headSize || 0),
       status: 'ok',
       detail: `Stored ${isPreview ? '360p preview' : 'video cache'} (${headChunkCount} chunks)`,
+    }).catch(() => {});
+    recordActivityEvent({
+      userId,
+      category: 'backup',
+      action: 'video_cache_stored',
+      deviceId: String(deviceId),
+      provider: resolvedProvider,
+      mediaKind: 'video',
+      sizeBytes: Number(headSize || 0),
+      itemCount: 1,
+      status: 'ok',
+      backupStatus: 'backed_up',
     }).catch(() => {});
     return res.json({ ok: true, provider: resolvedProvider });
   } catch (err) {

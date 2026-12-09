@@ -1,0 +1,168 @@
+package com.cloudora.client.ui
+
+import androidx.compose.foundation.layout.*
+import androidx.compose.foundation.lazy.LazyColumn
+import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.rounded.Delete
+import androidx.compose.material.icons.rounded.Refresh
+import androidx.compose.material3.*
+import androidx.compose.runtime.*
+import androidx.compose.ui.Alignment
+import androidx.compose.ui.Modifier
+import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.unit.dp
+import com.cloudora.client.intelligence.*
+import com.cloudora.client.ui.components.*
+import com.cloudora.client.ui.theme.CloudoraSpacing
+import com.cloudora.client.ui.theme.CloudoraTheme
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
+import org.json.JSONObject
+
+@Composable
+fun IntelligenceSettingsScreen(
+    serverUrl: String,
+    cookie: String,
+    onBack: () -> Unit,
+    modifier: Modifier = Modifier,
+) {
+    val palette = CloudoraTheme.palette
+    val scope = rememberCoroutineScope()
+    val bottomInset = rememberCloudoraBottomBarInset()
+
+    var settings by remember { mutableStateOf<IntelligencePrefsDto?>(null) }
+    var prefsProfile by remember { mutableStateOf<PreferenceProfileDto?>(null) }
+    var loading by remember { mutableStateOf(true) }
+    var showWipeConfirm by remember { mutableStateOf(false) }
+    var statusMsg by remember { mutableStateOf<String?>(null) }
+
+    fun load() {
+        scope.launch {
+            loading = true
+            withContext(Dispatchers.IO) { IntelligenceApi.getSettings(serverUrl, cookie) }.onSuccess { settings = it }
+            withContext(Dispatchers.IO) { IntelligenceApi.getPreferences(serverUrl, cookie) }.onSuccess { prefsProfile = it }
+            loading = false
+        }
+    }
+
+    LaunchedEffect(serverUrl, cookie) { if (cookie.isNotBlank()) load() }
+
+    fun patch(key: String, value: Any) {
+        scope.launch {
+            val res = withContext(Dispatchers.IO) {
+                IntelligenceApi.updateSettings(serverUrl, cookie, JSONObject().put(key, value))
+            }
+            res.onSuccess {
+                settings = it
+                statusMsg = "Saved"
+            }
+        }
+    }
+
+    LazyColumn(
+        modifier = modifier.fillMaxSize().padding(horizontal = CloudoraSpacing.md),
+        contentPadding = PaddingValues(top = CloudoraSpacing.sm, bottom = bottomInset),
+        verticalArrangement = Arrangement.spacedBy(CloudoraSpacing.sm),
+    ) {
+        item {
+            Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween, verticalAlignment = Alignment.CenterVertically) {
+                Text("Intelligence & Privacy", style = MaterialTheme.typography.titleLarge, fontWeight = FontWeight.Bold, color = palette.text)
+                TextButton(onClick = onBack) { Text("Done") }
+            }
+            if (statusMsg != null) {
+                Text(statusMsg!!, style = MaterialTheme.typography.labelSmall, color = palette.ok)
+            }
+        }
+
+        if (loading && settings == null) {
+            item {
+                Box(modifier = Modifier.fillMaxWidth().padding(32.dp), contentAlignment = Alignment.Center) {
+                    CircularProgressIndicator(color = palette.accent)
+                }
+            }
+            return@LazyColumn
+        }
+
+        val s = settings ?: return@LazyColumn
+
+        @Composable
+        fun toggle(title: String, hint: String, checked: Boolean, key: String) {
+            CloudoraCard(contentPadding = PaddingValues(12.dp)) {
+                Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween, verticalAlignment = Alignment.CenterVertically) {
+                    Column(modifier = Modifier.weight(1f).padding(end = 8.dp)) {
+                        Text(title, style = MaterialTheme.typography.bodyMedium, fontWeight = FontWeight.SemiBold, color = palette.text)
+                        Text(hint, style = MaterialTheme.typography.labelSmall, color = palette.muted)
+                    }
+                    Switch(checked = checked, onCheckedChange = { patch(key, it) })
+                }
+            }
+        }
+
+        item { toggle("Personal Intelligence", "Master toggle. Core Cloudora storage works regardless.", s.enabled, "enabled") }
+        item { toggle("Daily Briefing", "Generate one daily morning summary at ${s.briefingTime} (${s.timezone}).", s.dailyBriefingEnabled, "briefingEnabled") }
+        item { toggle("Important Storage Alerts", "Warn at ${s.storageWarnPct}%, critical at ${s.storageCriticalPct}% or on auth/backup failure.", s.importantAlertsEnabled, "importantAlertsEnabled") }
+        item { toggle("Quiet Hours (${s.quietStart}–${s.quietEnd})", "Silence non-critical alerts during quiet hours.", s.quietHoursEnabled, "quietHoursEnabled") }
+        item { toggle("Automatic Memories", "On This Day and monthly/yearly highlights.", s.memoriesEnabled, "memoriesEnabled") }
+        item { toggle("Automatic Trip Detection", "Cluster travel periods from timestamps without fabricating destinations.", s.tripsEnabled, "tripsEnabled") }
+        item { toggle("Location-Based Grouping (Opt-In)", "Uses on-device EXIF GPS only; GPS coordinates never sent unencrypted.", s.locationGroupingEnabled, "locationGroupingEnabled") }
+        item { toggle("Personalization", "Bounded recency-weighted Cloudora ranking adjustments.", s.personalizationEnabled, "personalizationEnabled") }
+
+        item {
+            CloudoraCard {
+                Text("Learned Preferences", style = MaterialTheme.typography.titleSmall, fontWeight = FontWeight.Bold, color = palette.text)
+                Text(
+                    "${prefsProfile?.learned?.size ?: 0} signal(s), ${prefsProfile?.explicitInterests?.size ?: 0} interest(s)",
+                    style = MaterialTheme.typography.labelSmall,
+                    color = palette.muted,
+                )
+                Spacer(Modifier.height(8.dp))
+                CloudoraButton(
+                    text = "Reset Personalization",
+                    variant = ButtonVariant.Secondary,
+                    leadingIcon = Icons.Rounded.Refresh,
+                    onClick = {
+                        scope.launch {
+                            withContext(Dispatchers.IO) { IntelligenceApi.resetPreferences(serverUrl, cookie) }
+                            load()
+                            statusMsg = "Personalization reset"
+                        }
+                    },
+                )
+            }
+        }
+
+        item {
+            CloudoraCard {
+                Text("Delete All Intelligence Data", style = MaterialTheme.typography.titleSmall, fontWeight = FontWeight.Bold, color = palette.danger)
+                Text("Clears briefings, detected trips, notifications, activity history, and learned weights. Core photos and encrypted files stay safe.", style = MaterialTheme.typography.labelSmall, color = palette.muted)
+                Spacer(Modifier.height(8.dp))
+                CloudoraButton(
+                    text = "Delete All Intelligence Data",
+                    variant = ButtonVariant.Danger,
+                    leadingIcon = Icons.Rounded.Delete,
+                    onClick = { showWipeConfirm = true },
+                )
+            }
+        }
+    }
+
+    if (showWipeConfirm) {
+        AlertDialog(
+            onDismissRequest = { showWipeConfirm = false },
+            title = { Text("Delete All Intelligence Data?") },
+            text = { Text("This clears all generated intelligence records while leaving your encrypted files, vault, and albums intact.") },
+            confirmButton = {
+                TextButton(onClick = {
+                    showWipeConfirm = false
+                    scope.launch {
+                        withContext(Dispatchers.IO) { IntelligenceApi.wipeAllData(serverUrl, cookie) }
+                        load()
+                        statusMsg = "Intelligence data wiped"
+                    }
+                }) { Text("Delete", color = palette.danger) }
+            },
+            dismissButton = { TextButton(onClick = { showWipeConfirm = false }) { Text("Cancel") } },
+        )
+    }
+}

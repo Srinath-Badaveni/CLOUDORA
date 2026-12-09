@@ -107,6 +107,7 @@ export interface FileEntry {
   gpsLon?: number;
   locationLabel?: string;
   blurDataUrl?: string;
+  aiTags?: string[];
 }
 
 export interface TimelineMonthBucket {
@@ -175,6 +176,7 @@ export interface MemoriesResponse {
   onThisDay: MemoryGroup[];
   monthly: MemoryGroup[];
   recentHighlights: FileEntry[];
+  trips?: DetectedTripDto[];
   prefs: MemoryPrefs;
 }
 
@@ -328,4 +330,181 @@ export interface ShareLink {
   expires_at: string | null;
   revoked_at: string | null;
   created_at: string;
+}
+
+export type IntelligencePriority = 'CRITICAL' | 'IMPORTANT' | 'INFORMATIONAL';
+
+export type VisualCategory =
+  | 'beaches'
+  | 'mountains'
+  | 'sunsets'
+  | 'buildings'
+  | 'nature'
+  | 'food'
+  | 'vehicles'
+  | 'documents'
+  | 'screenshots'
+  | 'events';
+
+export interface IntelligencePrefs {
+  userId: string;
+  enabled: boolean;
+  dailyBriefingEnabled: boolean;
+  briefingTime: string;
+  timezone: string;
+  quietHoursEnabled: boolean;
+  quietStart: string;
+  quietEnd: string;
+  importantAlertsEnabled: boolean;
+  storageWarnPct: number;
+  storageCriticalPct: number;
+  memoriesEnabled: boolean;
+  tripsEnabled: boolean;
+  locationGroupingEnabled: boolean;
+  personalizationEnabled: boolean;
+  activityRetentionDays: number;
+  updatedAt?: string;
+}
+
+export interface GuardianProviderStatus {
+  provider: string;
+  label: string;
+  mode: string;
+  configured: boolean;
+  enabled: boolean;
+  disconnected: boolean;
+  needsReauth: boolean;
+  usedBytes: number;
+  budgetBytes: number;
+  freeBytes?: number;
+  utilizationPct: number;
+  health: 'healthy' | 'warning' | 'critical' | 'reauth_required' | 'disconnected' | 'unconfigured';
+  accountCount?: number;
+  activeAccountCount?: number;
+}
+
+export interface GuardianRecommendation {
+  id: string;
+  severity: 'critical' | 'warning' | 'info';
+  title: string;
+  detail: string;
+  actionRoute: string;
+}
+
+export interface GuardianResponse {
+  checkedAt: string;
+  overallHealth: 'healthy' | 'warning' | 'critical';
+  thresholds: { warnPct: number; criticalPct: number };
+  providers: GuardianProviderStatus[];
+  queue: {
+    pendingCount: number;
+    retryableFailedCount: number;
+    permanentFailedCount: number;
+    stalledCount: number;
+    videoFailures24h: number;
+    onlineDeviceCount: number;
+    totalDeviceCount: number;
+    lastSuccessfulBackupAt: string | null;
+  };
+  recommendations: GuardianRecommendation[];
+}
+
+export interface ActivityEventDto {
+  id: string;
+  category: string;
+  action: string;
+  deviceId: string | null;
+  provider: string | null;
+  mediaKind: string | null;
+  backupStatus: string | null;
+  sizeBytes: number;
+  itemCount: number;
+  status: string;
+  summary: Record<string, unknown>;
+  occurredAt: string;
+}
+
+export interface IntelligenceNotificationDto {
+  id: string;
+  type: string;
+  priority: IntelligencePriority;
+  title: string;
+  body: string;
+  actionLabel: string;
+  actionRoute: string;
+  status: 'unread' | 'acknowledged' | 'dismissed' | 'snoozed';
+  groupCount: number;
+  createdAt: string;
+  expiresAt?: string | null;
+}
+
+export interface DailyBriefingDto {
+  id: string;
+  dateKey: string;
+  timezone: string;
+  headline: string;
+  bullets: string[];
+  suggestion: { text: string; actionRoute: string };
+  metrics: {
+    photosAdded24h: number;
+    videosAdded24h: number;
+    backupsCompleted24h: number;
+    pendingBackups: number;
+    failedTransfers: number;
+    overallHealth: string;
+    onThisDayCount: number;
+    pendingTripsCount: number;
+  };
+  generatedAt: string;
+}
+
+export interface DetectedTripDto {
+  id: string;
+  startDate: string;
+  endDate: string;
+  photoCount: number;
+  videoCount: number;
+  totalCount: number;
+  entryIds: string[];
+  encryptedTripMeta?: string | null;
+  confidence: number;
+  status: 'detected' | 'confirmed' | 'dismissed';
+  coverEntryId?: string | null;
+  coverDeviceId?: string | null;
+  isUserEdited?: boolean;
+  title?: string;
+  destination?: string;
+}
+
+export interface LearnedPreferenceEntry {
+  key: string;
+  score: number;
+  count: number;
+  updatedAt?: string;
+}
+
+export interface PreferenceProfileDto {
+  disabled: boolean;
+  albums: LearnedPreferenceEntry[];
+  memories: LearnedPreferenceEntry[];
+  searchCategories: LearnedPreferenceEntry[];
+  mediaKinds: LearnedPreferenceEntry[];
+  notifications: LearnedPreferenceEntry[];
+  explicitInterests: string[];
+  updatedAt?: string | null;
+}
+
+export interface IntelligenceDashboardResponse {
+  disabled?: boolean;
+  briefing: DailyBriefingDto | null;
+  notifications: IntelligenceNotificationDto[];
+  unreadImportantCount: number;
+  guardian: GuardianResponse | null;
+  recentActivity: ActivityEventDto[];
+  activitySummary: { total7d: number; byCategory: Record<string, number>; failedCount: number };
+  recentMedia: FileEntry[];
+  trips: DetectedTripDto[];
+  onThisDayCount: number;
+  memoriesDisabled?: boolean;
+  prefs: IntelligencePrefs;
 }

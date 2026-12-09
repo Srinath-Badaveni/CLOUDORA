@@ -1,10 +1,12 @@
 import { FileEntry } from '../types';
 
 const DB_NAME = 'cloudora-media-cache';
-const DB_VERSION = 2;
+const DB_VERSION = 3;
 const STORE_THUMBS = 'thumbs';
 const STORE_BLOBS = 'blobs';
 const STORE_CATALOG = 'catalog_snapshots';
+const STORE_INT_TAGS = 'intelligence_tags';
+const STORE_BRIEFING = 'briefing_cache';
 const MAX_THUMB_ENTRIES = 1500;
 const MAX_BLOB_ENTRIES = 120;
 
@@ -28,6 +30,12 @@ function openDb(): Promise<IDBDatabase> {
       }
       if (!db.objectStoreNames.contains(STORE_CATALOG)) {
         db.createObjectStore(STORE_CATALOG);
+      }
+      if (!db.objectStoreNames.contains(STORE_INT_TAGS)) {
+        db.createObjectStore(STORE_INT_TAGS);
+      }
+      if (!db.objectStoreNames.contains(STORE_BRIEFING)) {
+        db.createObjectStore(STORE_BRIEFING);
       }
     };
     req.onsuccess = () => resolve(req.result);
@@ -251,5 +259,79 @@ export async function putCachedCatalogSnapshot(
     });
   } catch {
     // non-fatal snapshot failure
+  }
+}
+
+export async function getCachedVisualTags(entryId: string): Promise<string[] | null> {
+  try {
+    const db = await openDb();
+    return await new Promise((resolve) => {
+      const tx = db.transaction(STORE_INT_TAGS, 'readonly');
+      const req = tx.objectStore(STORE_INT_TAGS).get(entryId);
+      req.onsuccess = () => resolve(Array.isArray(req.result?.tags) ? (req.result.tags as string[]) : null);
+      req.onerror = () => resolve(null);
+    });
+  } catch {
+    return null;
+  }
+}
+
+export async function putCachedVisualTags(entryId: string, tags: string[]): Promise<void> {
+  try {
+    const db = await openDb();
+    await new Promise<void>((resolve) => {
+      const tx = db.transaction(STORE_INT_TAGS, 'readwrite');
+      tx.objectStore(STORE_INT_TAGS).put({ tags, updatedAt: Date.now() }, entryId);
+      tx.oncomplete = () => resolve();
+      tx.onerror = () => resolve();
+    });
+  } catch {
+    // ignore
+  }
+}
+
+export async function getCachedBriefing<T = unknown>(): Promise<{ briefing: T; savedAt: number } | null> {
+  try {
+    const db = await openDb();
+    return await new Promise((resolve) => {
+      const tx = db.transaction(STORE_BRIEFING, 'readonly');
+      const req = tx.objectStore(STORE_BRIEFING).get('latest');
+      req.onsuccess = () => {
+        const res = req.result;
+        resolve(res?.briefing ? { briefing: res.briefing as T, savedAt: Number(res.savedAt || 0) } : null);
+      };
+      req.onerror = () => resolve(null);
+    });
+  } catch {
+    return null;
+  }
+}
+
+export async function putCachedBriefing(briefing: unknown): Promise<void> {
+  try {
+    const db = await openDb();
+    await new Promise<void>((resolve) => {
+      const tx = db.transaction(STORE_BRIEFING, 'readwrite');
+      tx.objectStore(STORE_BRIEFING).put({ briefing, savedAt: Date.now() }, 'latest');
+      tx.oncomplete = () => resolve();
+      tx.onerror = () => resolve();
+    });
+  } catch {
+    // ignore
+  }
+}
+
+export async function clearIntelligenceIdbCache(): Promise<void> {
+  try {
+    const db = await openDb();
+    await new Promise<void>((resolve) => {
+      const tx = db.transaction([STORE_INT_TAGS, STORE_BRIEFING], 'readwrite');
+      tx.objectStore(STORE_INT_TAGS).clear();
+      tx.objectStore(STORE_BRIEFING).clear();
+      tx.oncomplete = () => resolve();
+      tx.onerror = () => resolve();
+    });
+  } catch {
+    // ignore
   }
 }

@@ -56,10 +56,13 @@ import androidx.work.OneTimeWorkRequestBuilder
 import androidx.work.PeriodicWorkRequestBuilder
 import androidx.work.WorkInfo
 import androidx.work.WorkManager
+import com.cloudora.client.intelligence.IntelligenceNotificationWorker
 import com.cloudora.client.ui.CloudViewModel
 import com.cloudora.client.ui.CollectionsScreen
 import com.cloudora.client.ui.FullScreenMediaViewer
 import com.cloudora.client.ui.GalleryPlaceholderSection
+import com.cloudora.client.ui.IntelligenceDashboardScreen
+import com.cloudora.client.ui.IntelligenceSettingsScreen
 import com.cloudora.client.ui.LibraryHubScreen
 import com.cloudora.client.ui.LibraryRoute
 import com.cloudora.client.ui.LibrarySubPageHeader
@@ -559,6 +562,17 @@ class MainActivity : ComponentActivity() {
             notificationPermissionLauncher.launch(Manifest.permission.POST_NOTIFICATIONS)
         }
 
+        runCatching {
+            val wm = WorkManager.getInstance(this)
+            val constraints = Constraints.Builder().setRequiredNetworkType(NetworkType.CONNECTED).build()
+            val intReq = PeriodicWorkRequestBuilder<IntelligenceNotificationWorker>(1, java.util.concurrent.TimeUnit.HOURS)
+                .setConstraints(constraints)
+                .build()
+            wm.enqueueUniquePeriodicWork("cloudora_intelligence_periodic", ExistingPeriodicWorkPolicy.KEEP, intReq)
+        }
+
+        val initialDeepLinkRoute = intent?.getStringExtra("cloudora_route") ?: ""
+
         setContent {
             var themePref by remember {
                 mutableStateOf(
@@ -593,8 +607,19 @@ class MainActivity : ComponentActivity() {
 
                 var serverUrl by remember { mutableStateOf(prefs.getServerUrl()) }
                 var cookie by remember { mutableStateOf(prefs.getCookie()?.takeIf { it.isNotBlank() }) }
-                var selectedTab by remember { mutableIntStateOf(0) }
-                var libraryRoute by remember { mutableStateOf(LibraryRoute.Hub) }
+                var selectedTab by remember { mutableIntStateOf(if (initialDeepLinkRoute.isNotBlank()) 4 else 0) }
+                var libraryRoute by remember {
+                    mutableStateOf(
+                        when (initialDeepLinkRoute) {
+                            "cloud" -> LibraryRoute.CloudServices
+                            "transfers", "backup" -> LibraryRoute.Backup
+                            "devices" -> LibraryRoute.Profile
+                            "intelligence_settings" -> LibraryRoute.IntelligenceSettings
+                            "intelligence" -> LibraryRoute.Intelligence
+                            else -> if (initialDeepLinkRoute.isNotBlank()) LibraryRoute.Intelligence else LibraryRoute.Hub
+                        }
+                    )
+                }
 
                 if (cookie == null || !serverUrl.startsWith("http")) {
                     AuroraBackground(modifier = Modifier.fillMaxSize()) {
@@ -892,10 +917,16 @@ class MainActivity : ComponentActivity() {
                                             LibraryRoute.Overview -> "Storage Overview"
                                             LibraryRoute.Profile -> "Account & Updates"
                                             LibraryRoute.Highlights -> "Yearly Highlights"
+                                            LibraryRoute.Intelligence -> "Personal Intelligence"
+                                            LibraryRoute.IntelligenceSettings -> "Intelligence & Privacy"
                                             LibraryRoute.Hub -> "Library"
                                         },
                                         onBack = {
-                                            libraryRoute = if (libraryRoute == LibraryRoute.Progress) LibraryRoute.Backup else LibraryRoute.Hub
+                                            libraryRoute = when (libraryRoute) {
+                                                LibraryRoute.Progress -> LibraryRoute.Backup
+                                                LibraryRoute.IntelligenceSettings -> LibraryRoute.Intelligence
+                                                else -> LibraryRoute.Hub
+                                            }
                                         },
                                     )
                                 }
@@ -1088,6 +1119,35 @@ class MainActivity : ComponentActivity() {
                                         cookie = cookie ?: "",
                                         deviceId = cloudState.activeDeviceId,
                                         onOpenViewer = { entry, list -> mediaViewerState = entry to list },
+                                    )
+                                    LibraryRoute.Intelligence -> IntelligenceDashboardScreen(
+                                        serverUrl = serverUrl,
+                                        cookie = cookie ?: "",
+                                        deviceId = cloudState.activeDeviceId,
+                                        onNavigateRoute = { route ->
+                                            when (route) {
+                                                "memories" -> {
+                                                    selectedTab = 2
+                                                    libraryRoute = LibraryRoute.Hub
+                                                }
+                                                "cloud" -> libraryRoute = LibraryRoute.CloudServices
+                                                "transfers", "backup" -> libraryRoute = LibraryRoute.Backup
+                                                "devices" -> libraryRoute = LibraryRoute.Profile
+                                                "intelligence_settings" -> libraryRoute = LibraryRoute.IntelligenceSettings
+                                                else -> libraryRoute = LibraryRoute.Intelligence
+                                            }
+                                        },
+                                        onSearchQuery = { q ->
+                                            islandSearchQuery = q
+                                            selectedTab = 3
+                                        },
+                                        onOpenSettings = { libraryRoute = LibraryRoute.IntelligenceSettings },
+                                        onOpenViewer = { entry, list -> mediaViewerState = entry to list },
+                                    )
+                                    LibraryRoute.IntelligenceSettings -> IntelligenceSettingsScreen(
+                                        serverUrl = serverUrl,
+                                        cookie = cookie ?: "",
+                                        onBack = { libraryRoute = LibraryRoute.Intelligence },
                                     )
                                     LibraryRoute.Profile -> ServerSetupTab(
                                         currentUrl = serverUrl,

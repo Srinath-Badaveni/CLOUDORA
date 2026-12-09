@@ -1,5 +1,5 @@
 import React, { useEffect, useState } from 'react';
-import { LogOut, Palette, Shield, ShieldCheck } from 'lucide-react';
+import { LogOut, Palette, Shield, ShieldCheck, Sparkles } from 'lucide-react';
 import { apiFetch, formatTime } from '../api/client';
 import { BottomSheet } from '../components/BottomSheet';
 import { Button } from '../components/Button';
@@ -15,6 +15,7 @@ interface Props {
   onLogout: () => void;
   themeMode?: ThemeMode;
   onChangeTheme?: (mode: ThemeMode) => void;
+  onOpenIntelligenceSettings?: () => void;
 }
 
 interface AuditEntry {
@@ -24,7 +25,7 @@ interface AuditEntry {
   created_at: string;
 }
 
-export const SettingsPage: React.FC<Props> = ({ user, onLogout, themeMode, onChangeTheme }) => {
+export const SettingsPage: React.FC<Props> = ({ user, onLogout, themeMode, onChangeTheme, onOpenIntelligenceSettings }) => {
   const [totpEnabled, setTotpEnabled] = useState(Boolean(user.totpEnabled));
   const [setupSecret, setSetupSecret] = useState<string | null>(null);
   const [setupUri, setSetupUri] = useState<string | null>(null);
@@ -231,6 +232,23 @@ export const SettingsPage: React.FC<Props> = ({ user, onLogout, themeMode, onCha
       </Card>
 
       <SecurityDashboard />
+
+      {onOpenIntelligenceSettings && (
+        <Card variant="compact" style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', gap: 12, flexWrap: 'wrap' }}>
+          <div style={{ display: 'flex', alignItems: 'center', gap: 10 }}>
+            <Sparkles size={18} />
+            <div>
+              <strong style={{ fontSize: 'var(--text-sm)' }}>Personal Intelligence &amp; Privacy</strong>
+              <div style={{ fontSize: 'var(--text-xs)', color: 'var(--muted)' }}>
+                Manage Daily Briefing, Trip Detection, Location Opt-In, Learned Preferences &amp; Data Wipe.
+              </div>
+            </div>
+          </div>
+          <Button variant="secondary" size="sm" onClick={onOpenIntelligenceSettings}>
+            Configure
+          </Button>
+        </Card>
+      )}
 
       <Card style={{ padding: logs.length === 0 ? 20 : 0, overflowX: 'auto' }}>
         <div style={{ padding: logs.length === 0 ? 0 : '18px 20px 12px' }}>

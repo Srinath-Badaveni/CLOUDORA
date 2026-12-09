@@ -25,6 +25,10 @@ import com.cloudora.client.AlbumCollectionDto
 import com.cloudora.client.PhotosApi
 import com.cloudora.client.RemoteEntryDto
 import com.cloudora.client.TimelineMonthBucketDto
+import com.cloudora.client.intelligence.DetectedTripDto
+import com.cloudora.client.intelligence.IntelligenceApi
+import com.cloudora.client.intelligence.LocalVisualClassifier
+import com.cloudora.client.intelligence.NlQueryParser
 import com.cloudora.client.ui.components.ButtonVariant
 import com.cloudora.client.ui.components.CloudoraButton
 import com.cloudora.client.ui.components.CloudoraChip
@@ -105,9 +109,72 @@ fun SearchScreen(
         }
     }
 
-    val filtered = remember(allItems, query, kindFilter, favOnly, screenshotOnly, albumItemsSet) {
-        val q = query.trim().lowercase(Locale.US)
-        allItems.filter { item ->
+    var trips by remember { mutableStateOf<List<DetectedTripDto>>(emptyList()) }
+    var serverFacetItems by remember { mutableStateOf<List<RemoteEntryDto>?>(null) }
+    var unbackedOnly by remember { mutableStateOf(false) }
+
+    LaunchedEffect(serverUrl, cookie) {
+        if (cookie.isNotBlank()) {
+            withContext(Dispatchers.IO) { IntelligenceApi.getTrips(serverUrl, cookie) }.onSuccess { trips = it }
+        }
+    }
+
+    val parsedNl = remember(query) { NlQueryParser.parse(query) }
+
+    LaunchedEffect(parsedNl, kindFilter, unbackedOnly, screenshotOnly) {
+        val needServer = unbackedOnly ||
+            parsedNl.backupState == "unbacked_only" ||
+            parsedNl.sortBy == "size_desc" ||
+            parsedNl.sortBy == "uploaded_desc" ||
+            parsedNl.monthDay != null
+        if (!needServer || cookie.isBlank()) {
+            serverFacetItems = null
+        } else {
+            val res = withContext(Dispatchers.IO) {
+                IntelligenceApi.searchFacets(
+                    serverUrl = serverUrl,
+                    cookie = cookie,
+                    kind = if (kindFilter != "all") kindFilter else parsedNl.kind,
+                    backupState = if (unbackedOnly) "unbacked_only" else parsedNl.backupState,
+                    fromDate = parsedNl.fromDate,
+                    toDate = parsedNl.toDate,
+                    year = parsedNl.year,
+                    monthDay = parsedNl.monthDay,
+                    isScreenshot = screenshotOnly || parsedNl.isScreenshot,
+                    sortBy = parsedNl.sortBy,
+                )
+            }
+            serverFacetItems = res.getOrNull()
+        }
+    }
+
+    val matchingTrips = remember(trips, parsedNl) {
+        val visible = trips.filter { it.status != "dismissed" }
+        if (parsedNl.intent == "trip") {
+            if (parsedNl.isLastTrip) visible.take(1)
+            else if (parsedNl.locationTerms.isNotEmpty()) {
+                visible.filter { t ->
+                    parsedNl.locationTerms.any { term -> "${t.title} ${t.destination}".lowercase(Locale.US).contains(term) }
+                }.ifEmpty { visible }
+            } else visible
+        } else if (parsedNl.locationTerms.isNotEmpty()) {
+            visible.filter { t ->
+                parsedNl.locationTerms.any { term -> "${t.title} ${t.destination}".lowercase(Locale.US).contains(term) }
+            }
+        } else emptyList()
+    }
+
+    val filtered = remember(allItems, serverFacetItems, parsedNl, matchingTrips, kindFilter, favOnly, screenshotOnly, albumItemsSet) {
+        serverFacetItems?.let { return@remember it }
+
+        val effKind = if (kindFilter != "all") kindFilter else (parsedNl.kind ?: "all")
+        val wantFav = favOnly || parsedNl.isFavorite
+        val wantShot = screenshotOnly || parsedNl.isScreenshot
+        val tripEntrySet = if (parsedNl.intent == "trip" && matchingTrips.isNotEmpty()) {
+            matchingTrips.flatMap { it.entryIds }.toSet()
+        } else null
+
+        val list = allItems.filter { item ->
             val ext = item.name.substringAfterLast('.', "").lowercase(Locale.US)
             val mc = item.mimeCategory.lowercase(Locale.US)
             val effectiveKind = when {
@@ -118,29 +185,53 @@ fun SearchScreen(
                 ) -> "document"
                 else -> item.mediaKind.ifBlank { "other" }
             }
-            if (kindFilter != "all" && effectiveKind != kindFilter) return@filter false
-            if (favOnly && !item.isFavorite) return@filter false
-            if (screenshotOnly && !item.isScreenshot) return@filter false
+            if (effKind != "all" && effectiveKind != effKind) return@filter false
+            if (wantFav && !item.isFavorite) return@filter false
+            if (wantShot && !item.isScreenshot) return@filter false
             val aSet = albumItemsSet
             if (aSet != null && item.entryId !in aSet) return@filter false
-            if (q.isBlank()) return@filter true
+            if (tripEntrySet != null && item.entryId !in tripEntrySet) return@filter false
+
+            val takenDay = item.takenAt.take(10)
+            if (parsedNl.fromDate != null && takenDay.isNotBlank() && takenDay < parsedNl.fromDate) return@filter false
+            if (parsedNl.toDate != null && takenDay.isNotBlank() && takenDay > parsedNl.toDate) return@filter false
+            if (parsedNl.monthDay != null && takenDay.length >= 10 && !takenDay.endsWith("-${parsedNl.monthDay}")) return@filter false
+
+            val localTags = LocalVisualClassifier.classifyEntry(item, null)
             val hay = listOf(
                 item.name,
                 ext,
                 effectiveKind,
                 item.mimeCategory,
                 if (effectiveKind == "document") "doc docs pdf document" else "",
-                item.takenAt.take(10),
+                takenDay,
                 if (item.isFavorite) "favorite favorites" else "",
                 if (item.isScreenshot) "screenshot screenshots" else "",
                 item.cameraModel,
                 item.locationLabel,
+                localTags.joinToString(" "),
             ).joinToString(" ").lowercase(Locale.US)
-            hay.contains(q)
+
+            if (parsedNl.visualCategories.isNotEmpty()) {
+                val catHit = parsedNl.visualCategories.any { cat ->
+                    cat in localTags || (NlQueryParser.visualSynonyms[cat]?.any { hay.contains(it) } == true)
+                }
+                if (!catHit) return@filter false
+            }
+            if (parsedNl.locationTerms.isNotEmpty()) {
+                val locHit = parsedNl.locationTerms.any { hay.contains(it) } || (tripEntrySet != null && item.entryId in tripEntrySet)
+                if (!locHit) return@filter false
+            }
+            parsedNl.keywords.all { hay.contains(it) }
+        }
+        when (parsedNl.sortBy) {
+            "size_desc" -> list.sortedByDescending { it.size }
+            "taken_asc" -> list.sortedBy { it.takenAt.ifBlank { it.modifiedAt } }
+            else -> list
         }
     }
 
-    val hasFilters = query.isNotBlank() || kindFilter != "all" || favOnly || screenshotOnly || selectedAlbumId.isNotBlank()
+    val hasFilters = query.isNotBlank() || kindFilter != "all" || favOnly || screenshotOnly || unbackedOnly || selectedAlbumId.isNotBlank()
     val bottomInset = rememberCloudoraBottomBarInset()
     val resultsGridState = rememberLazyGridState()
     val chromeVisible = rememberChromeVisibleOnScroll(
@@ -171,6 +262,7 @@ fun SearchScreen(
                                     kindFilter = "all"
                                     favOnly = false
                                     screenshotOnly = false
+                                    unbackedOnly = false
                                     selectedAlbumId = ""
                                 },
                             )
@@ -213,6 +305,7 @@ fun SearchScreen(
                         kindFilter = "all"
                         favOnly = false
                         screenshotOnly = false
+                        unbackedOnly = false
                         selectedAlbumId = ""
                     }) {
                         Text("Reset")
@@ -241,6 +334,7 @@ fun SearchScreen(
                 item { CloudoraChip("Other", selected = kindFilter == "other", onClick = { kindFilter = "other" }) }
                 item { CloudoraChip("Favorites", selected = favOnly, onClick = { favOnly = !favOnly }) }
                 item { CloudoraChip("Screenshots", selected = screenshotOnly, onClick = { screenshotOnly = !screenshotOnly }) }
+                item { CloudoraChip("Not Backed Up", selected = unbackedOnly, onClick = { unbackedOnly = !unbackedOnly }) }
                 items(albums.take(6), key = { it.id }) { a ->
                     CloudoraChip(
                         label = a.title,
@@ -252,7 +346,20 @@ fun SearchScreen(
                     items(months.take(4), key = { it.month }) { m ->
                         CloudoraChip(label = m.month, selected = query == m.month, onClick = { setQuery(if (query == m.month) "" else m.month) })
                     }
+                } else if (parsedNl.clarificationSuggestions.isNotEmpty()) {
+                    items(parsedNl.clarificationSuggestions) { sug ->
+                        CloudoraChip(label = sug, selected = false, onClick = { setQuery(sug) })
+                    }
                 }
+            }
+
+            if (matchingTrips.isNotEmpty()) {
+                Text(
+                    text = "Matching Trips: ${matchingTrips.joinToString(", ") { "${it.title} (${it.totalCount})" }}",
+                    style = MaterialTheme.typography.labelSmall,
+                    color = palette.accent,
+                    modifier = Modifier.padding(horizontal = CloudoraSpacing.md, vertical = 2.dp),
+                )
             }
 
             Text(

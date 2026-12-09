@@ -19,7 +19,9 @@ import { PhotoTile } from '../components/PhotoTile';
 import { Skeleton } from '../components/Skeleton';
 import { decryptMetadata } from '../crypto/e2ee';
 import { useVault } from '../crypto/vaultContext';
-import { AlbumCollection, FileEntry, MemoriesResponse, MemoryGroup } from '../types';
+import { decryptTripMetaList } from '../intelligence/localTripDetector';
+import { trackIntelligenceActivity } from '../intelligence/clientPreferences';
+import { AlbumCollection, DetectedTripDto, FileEntry, MemoriesResponse, MemoryGroup } from '../types';
 
 interface MemoriesPageProps {
   onOpenViewer: (entry: FileEntry, allItems: FileEntry[]) => void;
@@ -104,8 +106,9 @@ export const MemoriesPage: React.FC<MemoriesPageProps> = ({
           })
         );
         const recentHighlights = await decryptEntries(memResp.recentHighlights || []);
+        const decTrips: DetectedTripDto[] = await decryptTripMetaList(memResp.trips || [], vrk);
 
-        setData({ ...memResp, onThisDay, monthly, recentHighlights });
+        setData({ ...memResp, onThisDay, monthly, recentHighlights, trips: decTrips });
         setAlbums(colResp.albums || []);
       } catch (err) {
         setError(err instanceof Error ? err.message : 'Unable to load Memories');
@@ -172,6 +175,11 @@ export const MemoriesPage: React.FC<MemoriesPageProps> = ({
   };
 
   const openMonthlyFull = async (monthKey: string, group: MemoryGroup) => {
+    void trackIntelligenceActivity({
+      category: 'memory',
+      action: 'memory_opened',
+      preferenceSignal: { group: 'memories', key: group.id, delta: 0.2 },
+    });
     const resp = await apiFetch<{ items: FileEntry[] }>(
       `/api/photos/timeline?month=${encodeURIComponent(monthKey)}&limit=150&kind=media`
     );
@@ -400,13 +408,44 @@ export const MemoriesPage: React.FC<MemoriesPageProps> = ({
             )}
           </section>
 
-          {/* C. Travel Memories (only if real EXIF GPS metadata exists) */}
-          {travelMemories.length > 0 && (
+          {/* C. Trip & Travel Memories (detected trips + optional EXIF GPS clusters) */}
+          {(travelMemories.length > 0 || (data?.trips && data.trips.length > 0)) && (
             <section style={{ display: 'flex', flexDirection: 'column', gap: 10 }}>
               <h3 style={{ margin: 0, fontSize: 'var(--text-base)', display: 'flex', alignItems: 'center', gap: 6 }}>
-                <MapPin size={16} /> Places & Travel
+                <MapPin size={16} /> Trips &amp; Travel
               </h3>
               <div className="c-media-grid">
+                {(data?.trips || []).map((t) => (
+                  <Card
+                    key={`trip-mem:${t.id}`}
+                    variant="compact"
+                    interactive
+                    onClick={async () => {
+                      const entrySet = new Set(t.entryIds || []);
+                      const allPool = [
+                        ...(data?.recentHighlights || []),
+                        ...(data?.monthly || []).flatMap((m) => m.sampleItems || []),
+                      ].filter((x) => x.entryId && entrySet.has(x.entryId));
+                      setActiveGroup({
+                        id: `trip:${t.id}`,
+                        kind: 'travel',
+                        title: t.title || `Trip (${t.startDate.slice(0, 10)})`,
+                        subtitle: `${t.startDate.slice(0, 10)} → ${t.endDate.slice(0, 10)} · ${t.totalCount} items`,
+                        count: t.totalCount,
+                        coverItem: allPool[0] || null,
+                        items: allPool,
+                      });
+                    }}
+                    style={{ padding: 12, cursor: 'pointer' }}
+                  >
+                    <div style={{ fontWeight: 600, fontSize: 'var(--text-sm)' }}>
+                      {t.title || `Trip · ${t.startDate.slice(0, 10)}`}
+                    </div>
+                    <div style={{ fontSize: 'var(--text-xs)', color: 'var(--muted)', marginTop: 4 }}>
+                      {t.startDate.slice(0, 10)} → {t.endDate.slice(0, 10)} · {t.photoCount} photos, {t.videoCount} videos
+                    </div>
+                  </Card>
+                ))}
                 {travelMemories.map((m) => (
                   <Card
                     key={m.id}

@@ -1,5 +1,7 @@
 import crypto from 'crypto';
 import { col } from '../db/mongo.js';
+import { getIntelligencePrefs } from './intelligence/prefsService.js';
+import { listTripsForUser } from './intelligence/tripsService.js';
 
 const PHOTO_VAULT_IDS = new Set(['vault_photos', 'photos', 'image', 'photo']);
 const VIDEO_VAULT_IDS = new Set(['vault_videos', 'videos', 'video']);
@@ -336,6 +338,34 @@ export async function buildMemoriesForUser(userId, { monthDayOverride = null, fo
     .sort((a, b) => new Date(b.uploaded_at).getTime() - new Date(a.uploaded_at).getTime())
     .slice(0, 18);
 
+  let tripMemories = [];
+  try {
+    const intPrefs = await getIntelligencePrefs(userId);
+    if (intPrefs.enabled && intPrefs.memoriesEnabled && intPrefs.tripsEnabled) {
+      const trips = await listTripsForUser(userId);
+      tripMemories = trips
+        .filter((t) => !t.isDismissed && !hiddenMemoryIds.has(`trip:${t.id}`))
+        .slice(0, 8)
+        .map((t) => ({
+          id: `trip:${t.id}`,
+          tripId: t.id,
+          kind: 'trip',
+          startDate: t.startDate,
+          endDate: t.endDate,
+          photoCount: t.photoCount,
+          videoCount: t.videoCount,
+          totalCount: t.totalCount,
+          encryptedTripMeta: t.encryptedTripMeta || null,
+          confidence: t.confidence,
+          status: t.status,
+          coverEntryId: t.coverEntryId,
+          coverDeviceId: t.coverDeviceId,
+        }));
+    }
+  } catch {
+    tripMemories = [];
+  }
+
   const payload = {
     disabled: false,
     monthDay,
@@ -343,6 +373,7 @@ export async function buildMemoriesForUser(userId, { monthDayOverride = null, fo
     onThisDay,
     monthly,
     recentHighlights,
+    trips: tripMemories,
     prefs: {
       disabled: false,
       hiddenMemoryIds: Array.from(hiddenMemoryIds),

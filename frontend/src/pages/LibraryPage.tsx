@@ -25,7 +25,9 @@ export type LibrarySubRoute =
   | 'devices'
   | 'settings'
   | 'highlights'
-  | 'dashboard';
+  | 'dashboard'
+  | 'intelligence'
+  | 'intelligence_settings';
 
 interface CloudOverviewCompact {
   gdrive?: { activeAccountCount?: number; accountCount?: number; totalFreeBytes?: number; totalLimitBytes?: number; totalLruBytes?: number; totalPinnedBytes?: number };
@@ -71,6 +73,12 @@ export const LibraryPage: React.FC<LibraryPageProps> = ({
     icon: React.ReactNode;
     badge?: string;
   }[] = [
+    {
+      tab: 'intelligence',
+      title: 'Personal Intelligence & Briefing',
+      subtitle: 'Daily briefing, Storage Guardian health, detected trips & activity timeline',
+      icon: <Sparkles size={18} strokeWidth={1.75} />,
+    },
     {
       tab: 'files',
       title: 'My Files & Vault Folders',
@@ -119,6 +127,12 @@ export const LibraryPage: React.FC<LibraryPageProps> = ({
       title: 'Settings & E2EE Keys',
       subtitle: 'Master password, recovery keys, device approval, theme',
       icon: <Settings size={18} strokeWidth={1.75} />,
+    },
+    {
+      tab: 'intelligence_settings',
+      title: 'Intelligence & Privacy Controls',
+      subtitle: 'Daily briefing schedule, location opt-in, learned preferences & wipe',
+      icon: <Sparkles size={18} strokeWidth={1.75} />,
     },
   ];
 

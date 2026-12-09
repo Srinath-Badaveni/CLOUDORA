@@ -1,7 +1,7 @@
 import React, { Suspense, lazy, useCallback, useEffect, useState } from 'react';
 import {
-  ArrowLeft, Clock, Download, Image, Layers, Library, Lock, LogOut, Moon, RefreshCw, Search, Settings, ShieldCheck,
-  Sun, Upload, Wifi, WifiOff, X,
+  ArrowLeft, Bell, Clock, Download, Image, Layers, Library, Lock, LogOut, Moon, RefreshCw, Search, Settings, ShieldCheck,
+  Sparkles, Sun, Upload, Wifi, WifiOff, X,
 } from 'lucide-react';
 import { apiFetch } from './api/client';
 import { Button, IconButton } from './components/Button';
@@ -32,6 +32,8 @@ const PhotosTimelinePage = lazy(() => import('./pages/PhotosTimelinePage').then(
 const CollectionsPage = lazy(() => import('./pages/CollectionsPage').then((m) => ({ default: m.CollectionsPage })));
 const MemoriesPage = lazy(() => import('./pages/MemoriesPage').then((m) => ({ default: m.MemoriesPage })));
 const YearlyHighlightsPage = lazy(() => import('./pages/YearlyHighlightsPage').then((m) => ({ default: m.YearlyHighlightsPage })));
+const IntelligencePage = lazy(() => import('./pages/IntelligencePage').then((m) => ({ default: m.IntelligencePage })));
+const IntelligenceSettingsPage = lazy(() => import('./pages/IntelligenceSettingsPage').then((m) => ({ default: m.IntelligenceSettingsPage })));
 const SearchPage = lazy(() => import('./pages/SearchPage').then((m) => ({ default: m.SearchPage })));
 const LibraryPage = lazy(() => import('./pages/LibraryPage').then((m) => ({ default: m.LibraryPage })));
 const TransfersPage = lazy(() => import('./pages/TransfersPage').then((m) => ({ default: m.TransfersPage })));
@@ -59,7 +61,9 @@ type Tab =
   | 'shares'
   | 'devices'
   | 'settings'
-  | 'profile';
+  | 'profile'
+  | 'intelligence'
+  | 'intelligence_settings';
 
 const TAB_TITLES: Record<Tab, string> = {
   photos: 'Photos',
@@ -81,6 +85,8 @@ const TAB_TITLES: Record<Tab, string> = {
   devices: 'Device Management',
   settings: 'Settings',
   profile: 'Account & Device',
+  intelligence: 'Personal Intelligence',
+  intelligence_settings: 'Intelligence & Privacy',
 };
 
 const VALID_TABS = new Set<string>(Object.keys(TAB_TITLES));
@@ -284,7 +290,8 @@ export const App: React.FC = () => {
           msg.type === 'DEVICE_OFFLINE' ||
           msg.type === 'STORAGE_STATUS_UPDATE' ||
           msg.type === 'UPLOAD_PROGRESS' ||
-          msg.type === 'CATALOG_UPDATED'
+          msg.type === 'CATALOG_UPDATED' ||
+          msg.type === 'INTELLIGENCE_NOTIFICATION'
         ) {
           loadData();
         }
@@ -519,7 +526,7 @@ const AppAuthed: React.FC<AppAuthedProps> = ({
   ];
 
   const isLibrarySubRoute = (
-    ['files', 'internal', 'microsd', 'videos', 'documents', 'recent', 'transfers', 'cloud', 'shares', 'devices', 'settings', 'dashboard', 'highlights', 'profile'] as Tab[]
+    ['files', 'internal', 'microsd', 'videos', 'documents', 'recent', 'transfers', 'cloud', 'shares', 'devices', 'settings', 'dashboard', 'highlights', 'profile', 'intelligence', 'intelligence_settings'] as Tab[]
   ).includes(tab);
 
   const primaryDevice = devices.find((d) => d.status !== 'revoked') || devices[0];
@@ -596,6 +603,17 @@ const AppAuthed: React.FC<AppAuthedProps> = ({
             >
               {themeMode === 'light' ? <Sun size={16} strokeWidth={1.75} /> : <Moon size={16} strokeWidth={1.75} />}
             </IconButton>
+
+            <Button
+              variant="ghost"
+              size="sm"
+              onClick={() => setTab('intelligence')}
+              title="Personal Intelligence, Daily Briefing & Storage Guardian"
+              style={{ minHeight: 34, paddingInline: 10 }}
+            >
+              <Sparkles size={15} strokeWidth={1.75} />
+              <span>Intelligence</span>
+            </Button>
 
             {!online && (
               <StatusPill tone="warn" dot>
@@ -703,6 +721,17 @@ const AppAuthed: React.FC<AppAuthedProps> = ({
             <span style={{ fontSize: 'var(--text-base)' }}>{TAB_TITLES[tab]}</span>
           </div>
           <div style={{ display: 'flex', alignItems: 'center', gap: 8 }}>
+            <Button
+              variant="ghost"
+              size="sm"
+              onClick={() => setTab('intelligence')}
+              title="Personal Intelligence, Daily Briefing & Storage Guardian"
+              style={{ minHeight: 34, paddingInline: 10 }}
+            >
+              <Sparkles size={15} strokeWidth={1.75} />
+              <span>Intelligence</span>
+            </Button>
+
             {!online && (
               <StatusPill tone="warn" dot>
                 Offline
@@ -836,6 +865,20 @@ const AppAuthed: React.FC<AppAuthedProps> = ({
                 onBack={() => setTab('memories')}
               />
             )}
+            {tab === 'intelligence' && (
+              <IntelligencePage
+                online={online}
+                onNavigateTab={(sub) => setTab((VALID_TABS.has(sub) ? sub : 'intelligence') as Tab)}
+                onSearchQuery={(q) => {
+                  setDockSearchQuery(q);
+                  setTab('search');
+                }}
+                onOpenViewer={(entry, list) => setViewerState({ entry, items: list })}
+              />
+            )}
+            {tab === 'intelligence_settings' && (
+              <IntelligenceSettingsPage onBack={() => setTab('intelligence')} />
+            )}
             {tab === 'videos' && <FilesPage devices={devices} categoryFilter="video" title="Videos" pendingCommandAction={pendingCmdAction} />}
             {tab === 'documents' && <FilesPage devices={devices} categoryFilter="document" title="Documents" pendingCommandAction={pendingCmdAction} />}
 
@@ -868,7 +911,13 @@ const AppAuthed: React.FC<AppAuthedProps> = ({
             {tab === 'shares' && <SharesPage />}
             {tab === 'devices' && <DevicesPage devices={devices} onReload={loadData} />}
             {tab === 'settings' && (
-              <SettingsPage user={user} onLogout={handleLogout} themeMode={themeMode} onChangeTheme={handleSetTheme} />
+              <SettingsPage
+                user={user}
+                onLogout={handleLogout}
+                themeMode={themeMode}
+                onChangeTheme={handleSetTheme}
+                onOpenIntelligenceSettings={() => setTab('intelligence_settings')}
+              />
             )}
 
             {tab === 'profile' && (

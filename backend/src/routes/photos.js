@@ -16,6 +16,8 @@ import {
   sanitizeCaptureDate,
   setCachedTimelineMonths,
 } from '../services/photosService.js';
+import { recordActivityEvent } from '../services/intelligence/activityService.js';
+import { recordPreferenceSignal } from '../services/intelligence/preferenceService.js';
 
 const router = Router();
 
@@ -379,6 +381,17 @@ router.post('/batch-flags', requireAuth, async (req, res) => {
       { $set: updateSet }
     );
     await invalidateUserPhotoCaches(userId);
+    if (isDeleted !== undefined) {
+      recordActivityEvent({
+        userId,
+        category: isDeleted ? 'deletion' : 'restoration',
+        action: isDeleted ? 'trash_moved' : 'restored',
+        itemCount: cleanIds.length,
+        status: 'ok',
+      }).catch(() => {});
+    } else if (isFavorite) {
+      recordPreferenceSignal(userId, { group: 'media_kinds', key: 'favorite_marked', delta: 0.1 }).catch(() => {});
+    }
     return res.json({ ok: true, updated: result.modifiedCount });
   } catch (err) {
     return res.status(500).json({ error: err.message || 'Failed to update batch flags' });
@@ -400,6 +413,13 @@ router.post('/restore', requireAuth, async (req, res) => {
       { $set: { is_deleted: false, deleted_at: null, updated_at: new Date() } }
     );
     await invalidateUserPhotoCaches(userId);
+    recordActivityEvent({
+      userId,
+      category: 'restoration',
+      action: 'items_restored',
+      itemCount: cleanIds.length,
+      status: 'ok',
+    }).catch(() => {});
     return res.json({ ok: true, restored: result.modifiedCount });
   } catch (err) {
     return res.status(500).json({ error: err.message || 'Failed to restore items' });
@@ -532,6 +552,14 @@ router.post('/collections', requireAuth, async (req, res) => {
     };
     const colsCol = await col('collections');
     await colsCol.insertOne(colDoc);
+    recordActivityEvent({
+      userId,
+      category: 'album',
+      action: 'album_created',
+      itemCount: 1,
+      status: 'ok',
+      summary: { albumId: colDoc.id },
+    }).catch(() => {});
     return res.status(201).json({
       ok: true,
       album: {
@@ -823,6 +851,14 @@ router.patch('/memories/prefs', requireAuth, async (req, res) => {
 
     await prefsCol.updateOne({ user_id: userId }, { $set: updateSet }, { upsert: true });
     await invalidateUserPhotoCaches(userId);
+    if (favoriteMemoryId) {
+      recordActivityEvent({ userId, category: 'memory', action: 'memory_favorited', status: 'ok' }).catch(() => {});
+      recordPreferenceSignal(userId, { group: 'memories', key: String(favoriteMemoryId), delta: 0.25 }).catch(() => {});
+    }
+    if (hideMemoryId) {
+      recordActivityEvent({ userId, category: 'memory', action: 'memory_hidden', status: 'ok' }).catch(() => {});
+      recordPreferenceSignal(userId, { group: 'memories', key: String(hideMemoryId), delta: -0.25 }).catch(() => {});
+    }
     return res.json({
       ok: true,
       prefs: {

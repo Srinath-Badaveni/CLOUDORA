@@ -1,6 +1,5 @@
 package com.cloudora.client.ui
 
-import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.lazy.LazyColumn
@@ -28,7 +27,6 @@ import com.cloudora.client.ui.components.StatusTone
 import com.cloudora.client.ui.components.rememberCloudoraBottomBarInset
 import com.cloudora.client.ui.theme.CloudoraSpacing
 import com.cloudora.client.ui.theme.CloudoraTheme
-import com.cloudora.client.ui.theme.ControlShape
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
 
@@ -52,12 +50,10 @@ private data class LibraryDest(
     val icon: ImageVector,
 )
 
-private fun fmtCompactMb(bytes: Long): String {
-    if (bytes <= 0L) return "0 B"
-    val mb = bytes / (1024.0 * 1024.0)
-    if (mb < 1024.0) return String.format("%.1f MB", mb)
-    return String.format("%.2f GB", mb / 1024.0)
-}
+private data class LibraryGroup(
+    val title: String,
+    val destinations: List<LibraryDest>,
+)
 
 @Composable
 fun LibraryHubScreen(
@@ -83,16 +79,36 @@ fun LibraryHubScreen(
         }
     }
 
-    val itemsList = listOf(
-        LibraryDest(LibraryRoute.Intelligence, "Personal Intelligence", "Daily briefing, Storage Guardian, detected trips & activity", Icons.Rounded.Insights),
-        LibraryDest(LibraryRoute.Files, "My Files & Folders", "Browse Internal & SD trees, create folders", Icons.Rounded.FolderOpen),
-        LibraryDest(LibraryRoute.CloudServices, "Cloud Services & Capacity", "Google Drive, Tigris, DBByte, Filebase LRU, B2", Icons.Rounded.Cloud),
-        LibraryDest(LibraryRoute.Backup, "Auto Backup & Sync", if (backupEnabled) backupSummary else "Paused", Icons.Rounded.CloudUpload),
-        LibraryDest(LibraryRoute.Highlights, "Yearly Highlights", "Annual recap across photos and videos", Icons.Rounded.AutoAwesome),
-        LibraryDest(LibraryRoute.Progress, "Upload Progress", uploadStatus ?: "View active & recent uploads", Icons.Rounded.Sync),
-        LibraryDest(LibraryRoute.Overview, "Storage Overview", "Agent volume status and recent activity", Icons.Rounded.Dashboard),
-        LibraryDest(LibraryRoute.Profile, "Account, Theme & Updates", "Server URL, E2EE status, APK updates, sign out", Icons.Rounded.Settings),
-        LibraryDest(LibraryRoute.IntelligenceSettings, "Intelligence & Privacy", "Briefing time, location opt-in, learned preferences & wipe", Icons.Rounded.Tune),
+    val groups = listOf(
+        LibraryGroup(
+            "Explore",
+            listOf(
+                LibraryDest(LibraryRoute.Intelligence, "Personal Intelligence", "Briefings and activity", Icons.Rounded.Insights),
+                LibraryDest(LibraryRoute.Highlights, "Yearly Highlights", "Your annual photo and video recap", Icons.Rounded.AutoAwesome),
+            ),
+        ),
+        LibraryGroup(
+            "Files & storage",
+            listOf(
+                LibraryDest(LibraryRoute.Files, "My Files & Folders", "Browse device folders", Icons.Rounded.FolderOpen),
+                LibraryDest(LibraryRoute.Overview, "Storage Overview", "Device volumes and activity", Icons.Rounded.Dashboard),
+                LibraryDest(LibraryRoute.CloudServices, "Cloud Services", "Providers and capacity", Icons.Rounded.Cloud),
+            ),
+        ),
+        LibraryGroup(
+            "Backup & transfers",
+            listOf(
+                LibraryDest(LibraryRoute.Backup, "Auto Backup & Sync", if (backupEnabled) backupSummary else "Paused", Icons.Rounded.CloudUpload),
+                LibraryDest(LibraryRoute.Progress, "Upload Progress", uploadStatus ?: "Active and recent uploads", Icons.Rounded.Sync),
+            ),
+        ),
+        LibraryGroup(
+            "Account & privacy",
+            listOf(
+                LibraryDest(LibraryRoute.Profile, "Account, Theme & Updates", "Server, security and app settings", Icons.Rounded.Settings),
+                LibraryDest(LibraryRoute.IntelligenceSettings, "Intelligence & Privacy", "Briefing and privacy controls", Icons.Rounded.Tune),
+            ),
+        ),
     )
 
     val bottomInset = rememberCloudoraBottomBarInset()
@@ -135,78 +151,69 @@ fun LibraryHubScreen(
         cloudSnap?.let { snap ->
             item {
                 CloudoraCard(contentPadding = PaddingValues(CloudoraSpacing.md)) {
-                    Row(
-                        modifier = Modifier.fillMaxWidth(),
-                        horizontalArrangement = Arrangement.SpaceBetween,
-                        verticalAlignment = Alignment.CenterVertically,
-                    ) {
-                        Text("Storage & Backup Status", style = MaterialTheme.typography.titleSmall, fontWeight = FontWeight.Bold, color = palette.text)
-                        Text("${snap.totalIndexedFiles} indexed · Primary: ${snap.primaryProvider}", style = MaterialTheme.typography.labelSmall, color = palette.muted)
-                    }
-                    Spacer(Modifier.height(8.dp))
-                    Text(
-                        text = "Google Drive: ${snap.gdrive.activeAccountCount}/${snap.gdrive.accountCount} active · Free ${fmtCompactMb(snap.gdrive.totalFreeBytes)}",
-                        style = MaterialTheme.typography.bodySmall,
-                        color = palette.text,
-                    )
-                    snap.providers.forEach { p ->
-                        Spacer(Modifier.height(4.dp))
-                        Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween) {
-                            Text("${p.label} (${p.mode})", style = MaterialTheme.typography.bodySmall, color = palette.muted)
-                            Text(
-                                "${fmtCompactMb(p.activeBytes)} / ${fmtCompactMb(p.budgetBytes)}",
-                                style = MaterialTheme.typography.bodySmall,
-                                color = if (p.enabled && p.configured) palette.text else palette.muted,
-                            )
-                        }
-                    }
+                    Text("Storage & Backup Status", style = MaterialTheme.typography.titleSmall, fontWeight = FontWeight.Bold, color = palette.text)
                     val failedJobs = snap.jobs.count { it.status.contains("FAILED", ignoreCase = true) }
-                    if (snap.jobs.isNotEmpty() || failedJobs > 0) {
-                        Spacer(Modifier.height(6.dp))
-                        Text("Queue: ${snap.jobs.size} job(s) · Failed: $failedJobs", style = MaterialTheme.typography.labelSmall, color = if (failedJobs > 0) palette.danger else palette.muted)
-                    }
+                    Spacer(Modifier.height(4.dp))
+                    Text(
+                        "${snap.totalIndexedFiles} files · ${snap.providers.count { it.enabled && it.configured }} active cloud(s) · ${snap.jobs.size} queued · $failedJobs failed",
+                        style = MaterialTheme.typography.bodySmall,
+                        color = if (failedJobs > 0) palette.danger else palette.muted,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis,
+                    )
                 }
             }
         }
 
-        items(itemsList, key = { it.route.name }) { dest ->
+        items(groups, key = { it.title }) { group ->
             CloudoraCard(
                 modifier = Modifier.fillMaxWidth(),
-                contentPadding = PaddingValues(CloudoraSpacing.md),
-                onClick = { onNavigate(dest.route) },
+                contentPadding = PaddingValues(horizontal = CloudoraSpacing.md, vertical = CloudoraSpacing.sm),
             ) {
-                Row(
-                    modifier = Modifier.fillMaxWidth(),
-                    verticalAlignment = Alignment.CenterVertically,
-                    horizontalArrangement = Arrangement.spacedBy(CloudoraSpacing.md),
-                ) {
-                    Surface(
-                        shape = CircleShape,
-                        color = palette.accentSoft,
-                        modifier = Modifier.size(42.dp),
+                Text(
+                    text = group.title,
+                    style = MaterialTheme.typography.titleSmall,
+                    fontWeight = FontWeight.Bold,
+                    color = palette.text,
+                    modifier = Modifier.padding(bottom = CloudoraSpacing.xs),
+                )
+                group.destinations.forEach { dest ->
+                    Row(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .clickable { onNavigate(dest.route) }
+                            .padding(vertical = CloudoraSpacing.xs),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(CloudoraSpacing.sm),
                     ) {
-                        Box(contentAlignment = Alignment.Center) {
-                            Icon(dest.icon, contentDescription = null, tint = palette.accent, modifier = Modifier.size(21.dp))
+                        Surface(
+                            shape = CircleShape,
+                            color = palette.accentSoft,
+                            modifier = Modifier.size(34.dp),
+                        ) {
+                            Box(contentAlignment = Alignment.Center) {
+                                Icon(dest.icon, contentDescription = null, tint = palette.accent, modifier = Modifier.size(18.dp))
+                            }
                         }
+                        Column(modifier = Modifier.weight(1f)) {
+                            Text(
+                                text = dest.title,
+                                style = MaterialTheme.typography.bodyMedium,
+                                fontWeight = FontWeight.SemiBold,
+                                color = palette.text,
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis,
+                            )
+                            Text(
+                                text = dest.subtitle,
+                                style = MaterialTheme.typography.labelSmall,
+                                color = palette.muted,
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis,
+                            )
+                        }
+                        Icon(Icons.Rounded.ChevronRight, contentDescription = null, tint = palette.muted)
                     }
-                    Column(modifier = Modifier.weight(1f)) {
-                        Text(
-                            text = dest.title,
-                            style = MaterialTheme.typography.titleSmall,
-                            fontWeight = FontWeight.SemiBold,
-                            color = palette.text,
-                            maxLines = 1,
-                            overflow = TextOverflow.Ellipsis,
-                        )
-                        Text(
-                            text = dest.subtitle,
-                            style = MaterialTheme.typography.bodySmall,
-                            color = palette.muted,
-                            maxLines = 1,
-                            overflow = TextOverflow.Ellipsis,
-                        )
-                    }
-                    Icon(Icons.Rounded.ChevronRight, contentDescription = null, tint = palette.muted)
                 }
             }
         }

@@ -19,6 +19,7 @@ import java.nio.ByteBuffer
 import java.nio.ByteOrder
 import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.atomic.AtomicBoolean
+import java.util.concurrent.atomic.AtomicInteger
 import java.util.concurrent.atomic.AtomicLong
 import java.util.concurrent.atomic.AtomicReference
 import kotlin.concurrent.thread
@@ -67,6 +68,8 @@ class E2eeVideoStreamProxy(
     private var blockSize = 512 * 1024
     private val blocksPresent = ConcurrentHashMap<Int, Boolean>()
     private val rangeFetchLock = Any()
+    private val rangePrefetchActive = AtomicBoolean(false)
+    private val latestRequestedBlock = AtomicInteger(0)
     private var cloudDownloadUrl: String = ""
     private var cloudAccessToken: String = ""
     private var cloudFek: ByteArray? = null
@@ -89,6 +92,10 @@ class E2eeVideoStreamProxy(
     private var resolvedFileId: String = entryId
     private val promoted = AtomicBoolean(false)
     private val partialPreview = AtomicBoolean(false)
+
+    companion object {
+        private const val RANGE_PREFETCH_AHEAD_CHUNKS = 8
+    }
 
     fun getWrittenBytes(): Long = writtenBytes.get()
     fun getTotalBytes(): Long = totalPlainSize.get()
@@ -117,6 +124,36 @@ class E2eeVideoStreamProxy(
                     upstreamDone.set(true)
                     synchronized(dataLock) { dataLock.notifyAll() }
                 }
+            }
+        }
+    }
+
+    private fun prefetchRangeAhead(file: File, firstChunk: Int) {
+        if (stopped.get() || upstreamDone.get() || !rangeMode.get() || blockSize <= 0) return
+        val total = totalPlainSize.get()
+        if (total <= 0L) return
+        val totalBlocks = ((total + blockSize - 1) / blockSize).toInt()
+        val start = firstChunk.coerceAtLeast(0)
+        if (start >= totalBlocks || !rangePrefetchActive.compareAndSet(false, true)) return
+
+        thread(isDaemon = true, name = "cloudora-video-range-prefetch") {
+            try {
+                val end = minOf(totalBlocks, start + RANGE_PREFETCH_AHEAD_CHUNKS)
+                for (idx in start until end) {
+                    if (stopped.get() || upstreamError.get() != null) return@thread
+                    if (latestRequestedBlock.get() - idx > 1) return@thread
+                    if (!blocksPresent.containsKey(idx)) {
+                        fetchRangeWindow(file, idx.toLong() * blockSize, blockSize.toLong())
+                    }
+                }
+            } catch (e: Throwable) {
+                if (!stopped.get()) {
+                    upstreamError.compareAndSet(null, e.message ?: "Video range prefetch failed")
+                    upstreamDone.set(true)
+                    synchronized(dataLock) { dataLock.notifyAll() }
+                }
+            } finally {
+                rangePrefetchActive.set(false)
             }
         }
     }
@@ -207,6 +244,7 @@ class E2eeVideoStreamProxy(
                                 directCloudRangeMode.set(true)
                                 rangeMode.set(true)
                                 fetchCloudChunk(file, 0)
+                                prefetchRangeAhead(file, 1)
                             } else {
                                 val dReq = Request.Builder()
                                     .url(cUrl)
@@ -393,6 +431,7 @@ class E2eeVideoStreamProxy(
                             videoCacheBundleChunkCount = headChunkCount
                             videoCacheBundleRangeMode.set(true)
                             fetchVideoCacheBundleChunk(file, 0, reportError = false)
+                            prefetchRangeAhead(file, 1)
                         } else {
                             val htReq = Request.Builder()
                                 .url(headTailUrl)
@@ -444,6 +483,7 @@ class E2eeVideoStreamProxy(
                     }
 
                     if (cacheOnly && fullVideoCacheBundle && writtenBytes.get() > 0L) {
+                        prefetchRangeAhead(file, 1)
                         maybeMarkRangeComplete(file)
                         return@thread
                     }
@@ -468,6 +508,7 @@ class E2eeVideoStreamProxy(
                         return@thread
                     }
                     maybeMarkRangeComplete(file)
+                    prefetchRangeAhead(file, 0)
                     return@thread
                 }
 
@@ -539,9 +580,10 @@ class E2eeVideoStreamProxy(
                         }
                     }
                     rangeMode.set(true)
-                    // Fetch initial 1 MiB window so VideoView starts immediately
+                    // Fetch the initial window so the native player can prepare immediately.
                     fetchRangeWindow(file, 0L, 1024L * 1024L)
                     maybeMarkRangeComplete(file)
+                    prefetchRangeAhead(file, 1)
                     return@thread
                 }
 
@@ -1184,6 +1226,8 @@ class E2eeVideoStreamProxy(
 
                                     if (rangeMode.get()) {
                                         val blk = (pos / blockSize).toInt()
+                                        latestRequestedBlock.set(blk)
+                                        prefetchRangeAhead(file, blk + 1)
                                         if (!blocksPresent.containsKey(blk)) {
                                             val alignedOffset = blk.toLong() * blockSize
                                             try {

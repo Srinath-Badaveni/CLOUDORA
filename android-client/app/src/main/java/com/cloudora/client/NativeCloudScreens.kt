@@ -4,13 +4,15 @@ import android.content.Intent
 import android.graphics.Bitmap
 import android.graphics.BitmapFactory
 import android.graphics.pdf.PdfRenderer
-import android.media.MediaPlayer
 import android.net.Uri
 import android.os.ParcelFileDescriptor
-import android.view.ViewGroup
-import android.widget.FrameLayout
-import android.widget.VideoView
 import java.io.File
+import androidx.media3.common.MediaItem
+import androidx.media3.common.PlaybackException
+import androidx.media3.common.Player
+import androidx.media3.exoplayer.DefaultLoadControl
+import androidx.media3.exoplayer.ExoPlayer
+import androidx.media3.ui.PlayerView
 import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.Image
@@ -2015,9 +2017,18 @@ private fun ClientVideoPlayer(
     onCompleted: (() -> Unit)? = null,
     onPlaybackError: ((String) -> Unit)? = null,
 ) {
-    var videoViewRef by remember(filePath) { mutableStateOf<VideoView?>(null) }
-    var mediaPlayerRef by remember(filePath) { mutableStateOf<MediaPlayer?>(null) }
+    val context = LocalContext.current
+    val player = remember(filePath) {
+        val loadControl = DefaultLoadControl.Builder()
+            .setBufferDurationsMs(15_000, 60_000, 1_500, 3_000)
+            .setTargetBufferBytes(24 * 1024 * 1024)
+            .build()
+        ExoPlayer.Builder(context)
+            .setLoadControl(loadControl)
+            .build()
+    }
     var isPrepared by remember(filePath) { mutableStateOf(false) }
+    var isBuffering by remember(filePath) { mutableStateOf(true) }
     var isPlaying by remember(filePath) { mutableStateOf(false) }
     var isMuted by remember(filePath) { mutableStateOf(false) }
     var durationMs by remember(filePath) { mutableIntStateOf(0) }
@@ -2025,9 +2036,49 @@ private fun ClientVideoPlayer(
     var isSeeking by remember(filePath) { mutableStateOf(false) }
     var showControls by remember(filePath) { mutableStateOf(true) }
 
-    LaunchedEffect(isPlaying, isSeeking, videoViewRef) {
+    val latestOnCompleted by rememberUpdatedState(onCompleted)
+    val latestOnPlaybackError by rememberUpdatedState(onPlaybackError)
+    val latestOnControlsToggle by rememberUpdatedState(onControlsToggle)
+
+    DisposableEffect(player) {
+        var completionNotified = false
+        val listener = object : Player.Listener {
+            override fun onPlaybackStateChanged(playbackState: Int) {
+                isBuffering = playbackState == Player.STATE_BUFFERING
+                if (playbackState == Player.STATE_READY) {
+                    isPrepared = true
+                    durationMs = player.duration.coerceIn(0L, Int.MAX_VALUE.toLong()).toInt()
+                } else if (playbackState == Player.STATE_ENDED && !completionNotified) {
+                    completionNotified = true
+                    isPlaying = false
+                    currentMs = durationMs
+                    showControls = true
+                    latestOnControlsToggle?.invoke(true)
+                    latestOnCompleted?.invoke()
+                }
+            }
+
+            override fun onIsPlayingChanged(playing: Boolean) {
+                isPlaying = playing
+            }
+
+            override fun onPlayerError(error: PlaybackException) {
+                latestOnPlaybackError?.invoke(error.message ?: "Video playback failed")
+            }
+        }
+        player.addListener(listener)
+        player.setMediaItem(MediaItem.fromUri(filePath), initialSeekMs.toLong())
+        player.playWhenReady = true
+        player.prepare()
+        onDispose {
+            player.removeListener(listener)
+            player.release()
+        }
+    }
+
+    LaunchedEffect(isPlaying, isSeeking, player) {
         while (isPlaying && !isSeeking) {
-            videoViewRef?.let { currentMs = it.currentPosition.coerceAtLeast(0) }
+            currentMs = player.currentPosition.coerceIn(0L, Int.MAX_VALUE.toLong()).toInt()
             kotlinx.coroutines.delay(300L)
         }
     }
@@ -2048,49 +2099,18 @@ private fun ClientVideoPlayer(
     ) {
         AndroidView(
             factory = { ctx ->
-                FrameLayout(ctx).apply {
-                    layoutParams = ViewGroup.LayoutParams(
-                        ViewGroup.LayoutParams.MATCH_PARENT,
-                        ViewGroup.LayoutParams.MATCH_PARENT,
-                    )
-                    val vv = VideoView(ctx).apply {
-                        layoutParams = FrameLayout.LayoutParams(
-                            ViewGroup.LayoutParams.MATCH_PARENT,
-                            ViewGroup.LayoutParams.MATCH_PARENT,
-                            android.view.Gravity.CENTER,
-                        )
-                        setVideoPath(filePath)
-                        setOnPreparedListener { mp ->
-                            mediaPlayerRef = mp
-                            mp.isLooping = false
-                            durationMs = mp.duration.coerceAtLeast(0)
-                            isPrepared = true
-                            if (initialSeekMs > 0 && initialSeekMs < durationMs) {
-                                seekTo(initialSeekMs)
-                            }
-                            start()
-                            isPlaying = true
-                        }
-                        setOnCompletionListener {
-                            isPlaying = false
-                            currentMs = durationMs
-                            showControls = true
-                            onControlsToggle?.invoke(true)
-                            onCompleted?.invoke()
-                        }
-                        setOnErrorListener { _, what, extra ->
-                            onPlaybackError?.invoke("MediaPlayer error ($what/$extra)")
-                            true
-                        }
-                    }
-                    videoViewRef = vv
-                    addView(vv)
+                PlayerView(ctx).apply {
+                    useController = false
+                    setShowBuffering(PlayerView.SHOW_BUFFERING_NEVER)
+                    keepScreenOn = true
+                    this.player = player
                 }
             },
+            update = { it.player = player },
             modifier = Modifier.fillMaxSize(),
         )
 
-        if (!isPrepared) {
+        if (!isPrepared || isBuffering) {
             CircularProgressIndicator(color = Color.White)
         }
 
@@ -2125,7 +2145,7 @@ private fun ClientVideoPlayer(
                             currentMs = it.toInt()
                         },
                         onValueChangeFinished = {
-                            videoViewRef?.seekTo(currentMs)
+                            player.seekTo(currentMs.toLong())
                             isSeeking = false
                         },
                         valueRange = 0f..durationMs.coerceAtLeast(1).toFloat(),
@@ -2140,43 +2160,37 @@ private fun ClientVideoPlayer(
                     verticalAlignment = Alignment.CenterVertically,
                 ) {
                     IconButton(onClick = {
-                        val vv = videoViewRef ?: return@IconButton
-                        val target = (vv.currentPosition - 10_000).coerceAtLeast(0)
-                        vv.seekTo(target)
-                        currentMs = target
+                        val target = (player.currentPosition - 10_000).coerceAtLeast(0L)
+                        player.seekTo(target)
+                        currentMs = target.toInt()
                     }) {
                         Icon(Icons.Rounded.Replay10, contentDescription = "Rewind 10s", tint = Color.White)
                     }
                     IconButton(onClick = {
-                        val vv = videoViewRef ?: return@IconButton
-                        if (vv.isPlaying) {
-                            vv.pause()
+                        if (player.playWhenReady) {
+                            player.pause()
                             isPlaying = false
                         } else {
-                            vv.start()
-                            isPlaying = true
+                            player.play()
                         }
                     }) {
                         Icon(
-                            imageVector = if (isPlaying) Icons.Rounded.Pause else Icons.Rounded.PlayArrow,
-                            contentDescription = if (isPlaying) "Pause" else "Play",
+                            imageVector = if (player.playWhenReady) Icons.Rounded.Pause else Icons.Rounded.PlayArrow,
+                            contentDescription = if (player.playWhenReady) "Pause" else "Play",
                             tint = Color.White,
                             modifier = Modifier.size(34.dp),
                         )
                     }
                     IconButton(onClick = {
-                        val vv = videoViewRef ?: return@IconButton
-                        val target = (vv.currentPosition + 10_000).coerceAtMost(durationMs.coerceAtLeast(0))
-                        vv.seekTo(target)
-                        currentMs = target
+                        val target = (player.currentPosition + 10_000).coerceAtMost(durationMs.coerceAtLeast(0).toLong())
+                        player.seekTo(target)
+                        currentMs = target.toInt()
                     }) {
                         Icon(Icons.Rounded.Forward10, contentDescription = "Forward 10s", tint = Color.White)
                     }
                     IconButton(onClick = {
-                        val mp = mediaPlayerRef ?: return@IconButton
                         isMuted = !isMuted
-                        val vol = if (isMuted) 0f else 1f
-                        mp.setVolume(vol, vol)
+                        player.volume = if (isMuted) 0f else 1f
                     }) {
                         Icon(
                             imageVector = if (isMuted) Icons.Rounded.VolumeOff else Icons.Rounded.VolumeUp,

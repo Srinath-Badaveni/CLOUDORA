@@ -258,7 +258,8 @@ async function decryptCipherPayloadResilient(params: {
   const v2Frames = Array.from(new Set([V2_PLAIN_CHUNK_SIZE, frameSize, PLAIN_CHUNK_SIZE].filter((n) => n > 0)));
   const streamFrames = Array.from(new Set([frameSize, PLAIN_CHUNK_SIZE, V2_PLAIN_CHUNK_SIZE].filter((n) => n > 0)));
 
-  if (effEncVer === E2EE_VERSION_V2) {
+  const isSeekableV2OrV3 = effEncVer === E2EE_VERSION_V2 || (effEncVer === E2EE_VERSION_V3 && !streamHeader);
+  if (isSeekableV2OrV3) {
     const v2 = await tryDecryptV2Bytes(cipherBytes, fek, fileId, keyVersions, v2Frames);
     if (v2) return v2;
     const ss = await tryDecryptSecretStreamBytes(cipherBytes, fek, streamHeader, fileId, keyVersions, streamFrames);
@@ -300,7 +301,10 @@ export async function decryptEntryForViewer(
   }
 
   // Video cache fast stream-plan when standard quality is requested and cached video head+tail exists
-  if (isVideo && entry.encryptionVersion === E2EE_VERSION_V2 && opts.quality !== 'original') {
+  const isSeekableVideo =
+    entry.encryptionVersion === E2EE_VERSION_V2 ||
+    (entry.encryptionVersion === E2EE_VERSION_V3 && !entry.streamHeader);
+  if (isVideo && isSeekableVideo && opts.quality !== 'original') {
     try {
       const planQs = new URLSearchParams({
         deviceId,

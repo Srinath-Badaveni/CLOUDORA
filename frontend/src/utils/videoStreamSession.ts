@@ -4,6 +4,7 @@ import {
   decryptV2Chunk,
   deriveTransitKey,
   E2EE_VERSION_V2,
+  E2EE_VERSION_V3,
   generateTransitBoxKeyPair,
   sealKeyPayloadForAgent,
   V2_OVERHEAD_BYTES,
@@ -168,7 +169,10 @@ export async function canStreamVideoProgressive(
   if (typeof navigator === 'undefined' || !('serviceWorker' in navigator) || !navigator.serviceWorker.controller) {
     return false;
   }
-  if (!entry.entryId || entry.encryptionVersion !== E2EE_VERSION_V2) return false;
+  const isSeekableEntry =
+    entry.encryptionVersion === E2EE_VERSION_V2 ||
+    (entry.encryptionVersion === E2EE_VERSION_V3 && !entry.streamHeader);
+  if (!entry.entryId || !isSeekableEntry) return false;
   const plainSize = Number(entry.plainSize || entry.size || 0);
   if (plainSize <= 2 * 1024 * 1024) return false;
   if (quality !== 'original') {

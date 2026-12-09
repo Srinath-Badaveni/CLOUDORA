@@ -288,8 +288,129 @@ async function runTests() {
     const postAckDoc = await cacheCol.findOne({ entry_id: fileId });
     assert.equal(postAckDoc.storage_backend, 'hybrid');
 
+    // 9. Seekable e2ee-v3 upload/init -> upload/finish preserves e2ee-v3 + vaultId + empty streamHeader
+    const v3VidId = 'vid_v3_seek_001';
+    let uploadFinishSeen = false;
+    ws.on('message', function onUp(raw, isBin) {
+      if (isBin) return;
+      const m = JSON.parse(raw.toString('utf8'));
+      if (m.type === MSG.UPLOAD_START && m.fileId === v3VidId) {
+        ws.send(JSON.stringify({ type: 'UPLOAD_START_ACK', requestId: m.requestId, status: 'ok', offset: 0 }));
+      } else if (m.type === MSG.UPLOAD_COMPLETE) {
+        uploadFinishSeen = true;
+        ws.send(JSON.stringify({ type: MSG.UPLOAD_COMPLETE, requestId: m.requestId, status: 'ok', relativePath: 'clip.mp4', size: 1048616 }));
+        ws.off('message', onUp);
+      }
+    });
+    const upInitRes = await fetch(`${baseUrl}/api/transfers/upload/init`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', Cookie: cookie },
+      body: JSON.stringify({
+        deviceId: paired.deviceId,
+        volumeKey: 'internal',
+        fileId: v3VidId,
+        parentId: 'root',
+        encryptionVersion: 'e2ee-v3',
+        wrappedFek: 'wfek_v3_vid',
+        keyWrapNonce: 'nonce_v3_vid',
+        vaultId: 'vault_videos',
+        vaultKeyVersion: 2,
+        keyVersion: 2,
+        frameSize: 1048576,
+        streamHeader: '',
+        encryptedMeta: 'emeta_v3_vid',
+        totalSize: 1048616,
+        plainSize: 1048576,
+        chunkSize: 1048576,
+      }),
+    });
+    assert.equal(upInitRes.status, 201);
+    const upInitJson = await upInitRes.json();
+    const upFinRes = await fetch(`${baseUrl}/api/transfers/upload/finish`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', Cookie: cookie },
+      body: JSON.stringify({ transferId: upInitJson.transferId }),
+    });
+    assert.equal(upFinRes.status, 201);
+    assert.equal(uploadFinishSeen, true);
+    const v3Doc = await cacheCol.findOne({ entry_id: v3VidId });
+    assert.equal(v3Doc.encryption_version, 'e2ee-v3');
+    assert.equal(v3Doc.vault_id, 'vault_videos');
+    assert.equal(v3Doc.stream_header, '');
+
+    // 10. Configure Google Drive in 'agent_retrieve' role & verify stream-plan quality=original triggers background persistence + on-demand-complete keeps e2ee-v3
+    await drivesCol.insertOne({
+      id: 'gd_ret_001',
+      user_id: userId,
+      email: 'retrieve-drive@cloudora.local',
+      enabled: true,
+      mode: 'agent_retrieve',
+      priority: 1,
+      status: 'active',
+      quota_bytes: 15 * 1024 * 1024 * 1024,
+      used_bytes: 0,
+      mock_access_token: 'mock-drive-ret-token',
+    });
+    const bgStageP = new Promise((resolve) => {
+      ws.on('message', function onBg(raw, isBin) {
+        if (isBin) return;
+        const m = JSON.parse(raw.toString('utf8'));
+        if (m.type === MSG.STAGE_TO_DRIVE_ON_DEMAND && m.fileId === v3VidId) {
+          ws.off('message', onBg);
+          resolve(m);
+        }
+      });
+    });
+    const origBgRes = await fetch(
+      `${baseUrl}/api/transfers/video-cache/stream-plan?deviceId=${paired.deviceId}&volumeKey=internal&fileId=${v3VidId}&quality=original`,
+      { headers: { Cookie: cookie } }
+    );
+    assert.equal(origBgRes.status, 200);
+    const bgStageMsg = await bgStageP;
+    assert.equal(bgStageMsg.provider, 'gdrive');
+    assert.equal(bgStageMsg.driveAccountId, 'gd_ret_001');
+
+    // Simulate Agent finishing upload to agent_retrieve Drive -> must preserve e2ee-v3 (no e2ee-v2 downgrade!)
+    const odCompRes = await fetch(`${baseUrl}/api/transfers/on-demand-complete`, {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        'x-device-id': paired.deviceId,
+        'x-device-token': paired.deviceToken,
+      },
+      body: JSON.stringify({
+        deviceId: paired.deviceId,
+        volumeKey: 'internal',
+        fileId: v3VidId,
+        requestId: bgStageMsg.requestId,
+        provider: 'gdrive',
+        driveAccountId: 'gd_ret_001',
+        driveFileId: 'drive_full_ret_999',
+        size: 1048616,
+        reencryptedVersion: 'e2ee-v2',
+        chunkSize: 1048576,
+      }),
+    });
+    assert.equal(odCompRes.status, 200);
+    const postOdDoc = await cacheCol.findOne({ entry_id: v3VidId });
+    assert.equal(postOdDoc.encryption_version, 'e2ee-v3');
+    assert.equal(postOdDoc.drive_file_id, 'drive_full_ret_999');
+
+    // Now disconnect Agent and verify full video STILL resolves & streams directly from agent_retrieve Drive
     ws.terminate();
-    console.log('✅ All video_cache role routing, Agent ingest, cache-only playback & delivery ack preservation tests PASSED!');
+    await new Promise((r) => setTimeout(r, 100));
+    const offlineOrigPlanRes = await fetch(
+      `${baseUrl}/api/transfers/video-cache/stream-plan?deviceId=${paired.deviceId}&volumeKey=internal&fileId=${v3VidId}&quality=original`,
+      { headers: { Cookie: cookie } }
+    );
+    assert.equal(offlineOrigPlanRes.status, 200);
+    const offlineOrigPlan = await offlineOrigPlanRes.json();
+    assert.equal(offlineOrigPlan.stageStatus, 'ready');
+    assert.equal(offlineOrigPlan.stageProvider, 'gdrive');
+    assert.ok(offlineOrigPlan.stageUrl.includes('drive_full_ret_999'));
+    assert.equal(offlineOrigPlan.stageAccessToken, 'mock-drive-ret-token');
+
+    console.log('✅ All video_cache role routing, e2ee-v3 key hierarchy, agent_retrieve persistence & offline playback tests PASSED!');
   } finally {
     await shutdown();
   }

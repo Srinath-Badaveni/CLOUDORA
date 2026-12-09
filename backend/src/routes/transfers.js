@@ -1078,7 +1078,8 @@ router.post('/upload/init', requireAuth, async (req, res) => {
     }
     const isV2 = encryptionVersion === 'e2ee-v2';
     const isV3 = encryptionVersion === 'e2ee-v3';
-    if (!['e2ee-v1', 'e2ee-v2', 'e2ee-v3'].includes(encryptionVersion) || !fileId || !wrappedFek || (!isV2 && !streamHeader) || !encryptedMeta) {
+    const isSeekableV3 = isV3 && !streamHeader && (Boolean(vaultId) || Number(frameSize || 0) > 0 || Number(chunkSize || 0) > 0);
+    if (!['e2ee-v1', 'e2ee-v2', 'e2ee-v3'].includes(encryptionVersion) || !fileId || !wrappedFek || (!isV2 && !isSeekableV3 && !streamHeader) || !encryptedMeta) {
       return res.status(400).json({ error: 'E2EE envelope required: plaintext uploads are forbidden' });
     }
     if (!/^[a-zA-Z0-9_-]{8,128}$/.test(String(fileId))) {
@@ -1892,20 +1893,39 @@ async function handleStreamPlan(req, res) {
     const endChunk = !useCacheOnly && !isPreviewCached && headTailUrl && hasTail ? totalChunks - 2 : totalChunks - 1;
 
     let stageUrl = '';
+    let stageAccessToken = '';
+    let stageProvider = '';
     let stageStartChunk = -1;
     let stageEndChunk = -1;
     let stageStatus = 'not_needed';
 
-    if (!useCacheOnly && cached.storage_backend === 'b2' && cached.b2_object_key) {
+    if (!useCacheOnly && cached.drive_account_id && cached.drive_file_id) {
+      const drivesCol = await col('google_drive_accounts');
+      const dAcc = await drivesCol.findOne({ id: cached.drive_account_id, user_id: req.session.userId });
+      if (dAcc && dAcc.enabled !== false && dAcc.mode !== 'disabled' && dAcc.status !== 'reauth_required') {
+        const ticket = await mintDriveDownloadTicket(dAcc, cached.drive_file_id).catch(() => null);
+        if (ticket?.downloadUrl) {
+          stageUrl = ticket.downloadUrl;
+          stageAccessToken = ticket.accessToken || '';
+          stageProvider = 'gdrive';
+          stageStartChunk = 0;
+          stageEndChunk = totalChunks - 1;
+          stageStatus = 'ready';
+        }
+      }
+    }
+    if (!useCacheOnly && stageStatus === 'not_needed' && cached.storage_backend === 'b2' && cached.b2_object_key) {
       const b2Cfg = vcCfg.b2Fallback;
       stageUrl = presignB2Url({ method: 'GET', objectKey: cached.b2_object_key, expiresSec: 3600, overrideConfig: b2Cfg.overrideConfig });
+      stageProvider = 'b2_emergency';
       stageStatus = 'ready';
-    } else if (!useCacheOnly && (cached.cloud_cache_provider || cached.filebase_object_key) && (cached.cloud_cache_key || cached.filebase_object_key)) {
+    } else if (!useCacheOnly && stageStatus === 'not_needed' && (cached.cloud_cache_provider || cached.filebase_object_key) && (cached.cloud_cache_key || cached.filebase_object_key)) {
       const lruProvName = cached.cloud_cache_provider || 'filebase';
       const lruKey = cached.cloud_cache_key || cached.filebase_object_key;
       const lruProv = await getEnabledProviderForUser(req.session.userId, lruProvName);
       if (lruProv && lruProv.isConfigured()) {
         stageUrl = await lruProv.presignDownload({ objectKey: lruKey, expiresSec: 3600 });
+        stageProvider = lruProvName;
         stageStartChunk = 0;
         stageEndChunk = totalChunks - 1;
         stageStatus = 'ready';
@@ -2011,6 +2031,107 @@ async function handleStreamPlan(req, res) {
       }
     }
 
+    // When full original video playback is requested while Agent is connected and no persistent cloud copy exists yet,
+    // also persist the full file in the background into user's configured 'agent_retrieve' cloud (Drive or S3) so it remains playable offline.
+    if (forceAgentOriginal && !useCacheOnly && stageStatus !== 'ready' && isDeviceConnected(deviceId) && !cached.drive_file_id && !cached.cloud_cache_key) {
+      void (async () => {
+        const effVol = cached.volume_key || volumeKey;
+        const flightKey = buildStageFlightKey({
+          deviceId: String(deviceId),
+          volumeKey: effVol,
+          fileId: cached.entry_id,
+          offset: 0,
+          length: 0,
+          purpose: Boolean(cached.pinned_important) ? 'important' : 'retrieve',
+        });
+        await runSingleFlightStage(flightKey, async ({ registerRequestId }) => {
+          const totalSz = Number(cached.size || 0);
+          const isImp = Boolean(cached.pinned_important);
+          const pick = await selectAgentRetrieveTarget({
+            userId: req.session.userId,
+            encryptedSize: totalSz,
+            isImportant: isImp,
+            allowStagingFallback: !isImp,
+          });
+          if (!pick.ok) return null;
+          const reqId = crypto.randomUUID();
+          const targetName = `${cached.entry_id}.clde3`;
+          registerRequestId(reqId, String(deviceId), String(req.session.userId));
+          setOnDemandStageOutcome(reqId, {
+            status: 'pending',
+            provider: pick.providerName,
+            accountLabel: pick.accountLabel || pick.providerName,
+            role: pick.role || 'agent_retrieve',
+            fileId: cached.entry_id,
+            fileName: cached.entry_id,
+          });
+          if (pick.providerName === 'gdrive' && pick.driveAccount) {
+            const session = await initiateDriveResumableUpload({
+              accountDoc: pick.driveAccount._doc,
+              fileName: targetName,
+              sizeBytes: totalSz,
+              origin: String(req.headers.origin || ''),
+            });
+            sendDeviceNotification(String(deviceId), {
+              type: MSG.STAGE_TO_DRIVE_ON_DEMAND,
+              requestId: reqId,
+              uploadKind: 'gdrive',
+              provider: 'gdrive',
+              volumeKey: effVol,
+              fileId: cached.entry_id,
+              relativePath: cached.relative_path || `.cloudora-vault/${cached.entry_id}.clde3`,
+              driveAccountId: session.accountId,
+              sessionUri: session.sessionUri,
+              accessToken: session.accessToken,
+              offset: 0,
+              length: 0,
+              isSegmentedWindow: false,
+              forceRestage: false,
+              encryptionVersion: cached.encryption_version || '',
+              wrappedFek: cached.wrapped_fek || '',
+              keyVersion: cached.key_version || 1,
+              vaultId: cached.vault_id || '',
+              vaultKeyVersion: cached.vault_key_version || cached.key_version || 1,
+              keyWrapNonce: cached.key_wrap_nonce || '',
+              userId: String(req.session.userId),
+            });
+          } else {
+            await evictOldestS3CacheObjects(req.session.userId, pick.providerName, totalSz);
+            const keyFolder = isImp ? 'important' : pick.role === 'agent_retrieve' ? 'retrieve' : 'cache';
+            const objectKey = `${keyFolder}/${req.session.userId}/${deviceId}/${targetName}`;
+            const putUrl = await pick.provider.presignUpload({
+              objectKey,
+              expiresSec: 900,
+              contentLength: totalSz,
+            });
+            sendDeviceNotification(String(deviceId), {
+              type: MSG.STAGE_TO_DRIVE_ON_DEMAND,
+              requestId: reqId,
+              uploadKind: 's3',
+              provider: pick.providerName,
+              objectKey,
+              uploadUrl: putUrl,
+              volumeKey: effVol,
+              fileId: cached.entry_id,
+              relativePath: cached.relative_path || `.cloudora-vault/${cached.entry_id}.clde3`,
+              offset: 0,
+              length: 0,
+              isSegmentedWindow: false,
+              forceRestage: false,
+              encryptionVersion: cached.encryption_version || '',
+              wrappedFek: cached.wrapped_fek || '',
+              keyVersion: cached.key_version || 1,
+              vaultId: cached.vault_id || '',
+              vaultKeyVersion: cached.vault_key_version || cached.key_version || 1,
+              keyWrapNonce: cached.key_wrap_nonce || '',
+              userId: String(req.session.userId),
+            });
+          }
+          return { ok: true, requestId: reqId };
+        }).catch(() => null);
+      })();
+    }
+
     return res.json({
       fileId: cached.entry_id,
       encryptionVersion: cached.encryption_version || 'e2ee-v2',
@@ -2033,6 +2154,8 @@ async function handleStreamPlan(req, res) {
       headChunkCount,
       tailChunkIndex,
       stageUrl,
+      ...(stageAccessToken ? { stageAccessToken } : {}),
+      ...(stageProvider ? { stageProvider } : {}),
       stageStartChunk,
       stageEndChunk,
       stageStatus,
@@ -2791,6 +2914,15 @@ router.post('/on-demand-complete', requireAuthOrAgentDevice, async (req, res) =>
     const cacheCol = await col('file_metadata_cache');
     const prevOutcome = getOnDemandStageOutcome(requestId);
     const cacheQuery = { id: `${deviceId}:${volumeKey}:${fileId}` };
+    const existingDoc =
+      (await cacheCol.findOne(cacheQuery)) ||
+      (await cacheCol.findOne({ device_id: String(deviceId), entry_id: String(fileId) }));
+    const keepV3 = existingDoc?.encryption_version === 'e2ee-v3' || Boolean(existingDoc?.vault_id && existingDoc?.key_wrap_nonce);
+    const resolvedReencVer = reencryptedVersion
+      ? keepV3
+        ? 'e2ee-v3'
+        : String(reencryptedVersion)
+      : '';
 
     if (provider !== 'gdrive' && objectKey) {
       const s3Prov = await getEnabledProviderForUser(req.authUserId, String(provider));
@@ -2815,7 +2947,7 @@ router.post('/on-demand-complete', requireAuthOrAgentDevice, async (req, res) =>
               pin_pending_stage: false,
               fetch_when_online: false,
               storage_backend: ctrl?.mode === 'staging' ? 'staged' : 'hybrid',
-              ...(reencryptedVersion ? { encryption_version: String(reencryptedVersion), stream_header: '', ...(Number(chunkSize) > 0 ? { chunk_size: Number(chunkSize), frame_size: Number(chunkSize) } : {}) } : {}),
+              ...(resolvedReencVer ? { encryption_version: resolvedReencVer, stream_header: '', ...(Number(chunkSize) > 0 ? { chunk_size: Number(chunkSize), frame_size: Number(chunkSize) } : {}) } : {}),
             },
           }
         );
@@ -2885,7 +3017,7 @@ router.post('/on-demand-complete', requireAuthOrAgentDevice, async (req, res) =>
             pin_pending_stage: false,
             fetch_when_online: false,
             storage_backend: acc.mode === 'staging' ? 'staged' : 'hybrid',
-            ...(reencryptedVersion ? { encryption_version: String(reencryptedVersion), stream_header: '', ...(Number(chunkSize) > 0 ? { chunk_size: Number(chunkSize), frame_size: Number(chunkSize) } : {}) } : {}),
+            ...(resolvedReencVer ? { encryption_version: resolvedReencVer, stream_header: '', ...(Number(chunkSize) > 0 ? { chunk_size: Number(chunkSize), frame_size: Number(chunkSize) } : {}) } : {}),
           },
         }
       );

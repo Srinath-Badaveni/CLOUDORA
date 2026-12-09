@@ -491,9 +491,13 @@ export const FilesPage: React.FC<Props> = ({
       const fek = await generateFileKey();
       const mimeCat = inferCategory(job.file.name);
       const activeVault = hierarchyInitialized ? getActiveVaultForCategory(mimeCat) : null;
+      if (hierarchyInitialized && userId && !activeVault) {
+        throw new Error('Category vault key is locked: unlock your E2EE vault before uploading');
+      }
+      const hasV3Vault = Boolean(activeVault && userId);
       const effectiveKeyVersion = activeVault ? activeVault.keyVersion : keyVersion;
-      const useV3Stream = Boolean(activeVault && userId && mimeCat !== 'video');
-      const targetUploadFormat = useV3Stream ? E2EE_VERSION_V3 : E2EE_VERSION_V2;
+      const useV3Stream = Boolean(hasV3Vault && mimeCat !== 'video');
+      const targetUploadFormat = hasV3Vault ? E2EE_VERSION_V3 : E2EE_VERSION_V2;
       const stream = await createEncryptStream(fek, fileId, effectiveKeyVersion);
       const wkRel =
         (job.file as File & { relativePath?: string; webkitRelativePath?: string }).webkitRelativePath ||
@@ -892,7 +896,7 @@ export const FilesPage: React.FC<Props> = ({
                 volumeKey,
                 fileId,
                 parentId,
-                encryptionVersion: E2EE_VERSION_V2,
+                encryptionVersion: targetUploadFormat,
                 wrappedFek,
                 ...(keyWrapNonce ? { keyWrapNonce } : {}),
                 ...(vaultId ? { vaultId } : {}),
@@ -989,7 +993,7 @@ export const FilesPage: React.FC<Props> = ({
         await uploadVideoB2PreviewAndThumb(job.file, fileId, fek, headChunks, tailChunk);
 
         updateJob(job.id, { status: 'completed', offset: job.file.size, speedBps: 0 });
-        showToast(`Encrypted & uploaded ${job.file.name} (e2ee-v2)`, 'ok');
+        showToast(`Encrypted & uploaded ${job.file.name} (${targetUploadFormat})`, 'ok');
         loadFiles();
         return;
       }
@@ -1726,10 +1730,13 @@ export const FilesPage: React.FC<Props> = ({
         }
         return { blob: await resp.blob(), isPartialPreview: false };
       }
-      if (entry.encryptionVersion === 'e2ee-v2' && isVideoPreview(entry)) {
+      const isSeekableVideo =
+        entry.encryptionVersion === 'e2ee-v2' ||
+        (entry.encryptionVersion === 'e2ee-v3' && !entry.streamHeader);
+      if (isSeekableVideo && isVideoPreview(entry)) {
         return fetchAndDecryptV2Entry(entry, quality, mode);
       }
-      if (!entry.entryId || !entry.wrappedFek || ((entry.encryptionVersion === 'e2ee-v1' || entry.encryptionVersion === 'e2ee-v3') && !entry.streamHeader)) {
+      if (!entry.entryId || !entry.wrappedFek || ((entry.encryptionVersion === 'e2ee-v1' || (entry.encryptionVersion === 'e2ee-v3' && !entry.vaultId)) && !entry.streamHeader)) {
         throw new Error('Vault locked or missing E2EE key envelope');
       }
       const blobCacheKey = `${deviceId}:${volumeKey}:${entry.entryId}:${entry.integrityHash || entry.modifiedAt || ''}`;
@@ -1818,7 +1825,11 @@ export const FilesPage: React.FC<Props> = ({
       const plainParts: BlobPart[] = [];
 
       try {
-        if (serverE2ee === 'e2ee-v2' || (entry.encryptionVersion === 'e2ee-v2' && serverE2ee !== 'e2ee-v3')) {
+        const useV2Decrypt =
+          serverE2ee === 'e2ee-v2' ||
+          ((serverE2ee === 'e2ee-v3' || (!serverE2ee && entry.encryptionVersion === 'e2ee-v3')) && !(entry.streamHeader || resolvedStreamHeader)) ||
+          (entry.encryptionVersion === 'e2ee-v2' && serverE2ee !== 'e2ee-v3');
+        if (useV2Decrypt) {
           const v2ChunkMax = V2_PLAIN_CHUNK_SIZE + V2_OVERHEAD_BYTES;
           let offset = 0;
           let chunkIndex = 0;
@@ -1876,9 +1887,10 @@ export const FilesPage: React.FC<Props> = ({
 
   const performDownloadEntry = useCallback(
     async (entry: FileEntry, quality: 'standard' | 'original' = 'original') => {
+      const isSeekableV = entry.encryptionVersion === 'e2ee-v2' || (entry.encryptionVersion === 'e2ee-v3' && !entry.streamHeader);
       try {
         showToast(
-          quality === 'standard' && entry.encryptionVersion === 'e2ee-v2'
+          quality === 'standard' && isSeekableV
             ? `Downloading Standard 360p ${entry.name}...`
             : `Decrypting ${entry.name}...`,
           'info'
@@ -1901,7 +1913,8 @@ export const FilesPage: React.FC<Props> = ({
 
   const handleDownloadEntry = useCallback(
     async (entry: FileEntry) => {
-      if (isVideoPreview(entry) && entry.encryptionVersion === 'e2ee-v2') {
+      const isSeekableV = entry.encryptionVersion === 'e2ee-v2' || (entry.encryptionVersion === 'e2ee-v3' && !entry.streamHeader);
+      if (isVideoPreview(entry) && isSeekableV) {
         setDownloadQualityTarget(entry);
         return;
       }

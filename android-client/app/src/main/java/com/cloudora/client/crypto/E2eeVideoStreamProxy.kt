@@ -66,6 +66,7 @@ class E2eeVideoStreamProxy(
     private val blocksPresent = ConcurrentHashMap<Int, Boolean>()
     private val rangeFetchLock = Any()
     private var b2DownloadUrl: String = ""
+    private var b2StageAccessToken: String = ""
     private var b2StageStartChunk: Int = 0
     private var b2Fek: ByteArray? = null
     private var b2KeyVersion: Int = 1
@@ -262,7 +263,7 @@ class E2eeVideoStreamProxy(
                 // Hybrid e2ee-v2 mode (videos only): Head+Tail from Video Cache + middle chunks staged dynamically
                 val extLower = path.substringAfterLast('.', "").lowercase()
                 val isVideoEntry = extLower in setOf("mp4", "mkv", "mov", "avi", "webm", "3gp", "m4v")
-                val planOrNull = if (isVideoEntry && encryptionVersion == E2eeCrypto.E2EE_VERSION_V2 && entryId.isNotBlank()) {
+                val planOrNull = if (isVideoEntry && (encryptionVersion == E2eeCrypto.E2EE_VERSION_V2 || encryptionVersion == E2eeCrypto.E2EE_VERSION_V3) && entryId.isNotBlank()) {
                     runCatching {
                         CloudApiClient.fetchB2StreamPlan(serverUrl, cookie, deviceId, volumeKey.ifBlank { "internal" }, entryId, quality = quality)
                     }.getOrNull()
@@ -303,6 +304,7 @@ class E2eeVideoStreamProxy(
                     val headTailUrl = plan.optString("headTailUrl", "")
                     val headAccessToken = plan.optString("headAccessToken", "")
                     b2DownloadUrl = plan.optString("stageUrl", "")
+                    b2StageAccessToken = plan.optString("stageAccessToken", "")
                     val stageStatus = plan.optString("stageStatus", "not_needed")
                     b2StageStartChunk = plan.optInt("stageStartChunk", 0).coerceAtLeast(0)
                     b2UsedStaging = stageStatus == "staging" && b2DownloadUrl.isNotBlank()
@@ -409,6 +411,13 @@ class E2eeVideoStreamProxy(
                         CloudApiClient.notifyB2StageDone(serverUrl, cookie, deviceId, volumeKey.ifBlank { "internal" }, entryId)
                     }
                     return@thread
+                }
+
+                // Ensure full original video is also persisted in background into 'agent_retrieve' cloud while Agent streams via Range
+                if (isE2eeEntry && (quality == "original" || encryptionVersion == E2eeCrypto.E2EE_VERSION_V2 || encryptionVersion == E2eeCrypto.E2EE_VERSION_V3)) {
+                    thread(isDaemon = true, name = "cloudora-agent-retrieve-bg-$port") {
+                        CloudApiClient.triggerBackgroundAgentRetrieveStage(base, cookie, deviceId, volumeKey.ifBlank { "internal" }, entryId)
+                    }
                 }
 
                 // Probe /api/transfers/e2ee-meta to see if Agent supports Range + Transit ECDH
@@ -530,6 +539,7 @@ class E2eeVideoStreamProxy(
                 attempts++
                 val req = Request.Builder()
                     .url(b2DownloadUrl)
+                    .apply { if (b2StageAccessToken.isNotBlank()) header("Authorization", "Bearer $b2StageAccessToken") }
                     .header("Range", "bytes=$cStart-$cEnd")
                     .build()
                 val call = CloudApiClient.streamHttp.newCall(req)

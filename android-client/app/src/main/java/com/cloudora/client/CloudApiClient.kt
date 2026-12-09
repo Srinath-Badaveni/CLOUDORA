@@ -1065,7 +1065,7 @@ object CloudApiClient {
         val v2FrameCandidates = listOf(1024 * 1024, frameSize, com.cloudora.client.crypto.E2eeCrypto.PLAIN_CHUNK_SIZE).filter { it > 0 }.distinct()
         val streamFrameCandidates = listOf(frameSize, com.cloudora.client.crypto.E2eeCrypto.PLAIN_CHUNK_SIZE, 1024 * 1024).filter { it > 0 }.distinct()
         try {
-            if (e2eeVer == "e2ee-v2") {
+            if (e2eeVer == "e2ee-v2" || (e2eeVer == "e2ee-v3" && sHdr.isBlank())) {
                 tryDecryptV2Bytes(rawBytes, fek, fId, kvCandidates, v2FrameCandidates)?.let { return it }
             }
             if (sHdr.isNotBlank()) {
@@ -1085,7 +1085,7 @@ object CloudApiClient {
                     }
                 }
             }
-            if (e2eeVer != "e2ee-v2") {
+            if (e2eeVer != "e2ee-v2" && sHdr.isNotBlank()) {
                 tryDecryptV2Bytes(rawBytes, fek, fId, kvCandidates, v2FrameCandidates)?.let { return it }
             }
             throw IllegalStateException("Ciphertext cannot be decrypted using active vault keys")
@@ -1127,6 +1127,31 @@ object CloudApiClient {
     }
 
     private val inFlightStageTickets = java.util.concurrent.ConcurrentHashMap<String, java.util.concurrent.CompletableFuture<DirectCloudTicket?>>()
+
+    internal fun triggerBackgroundAgentRetrieveStage(
+        base: String,
+        cookie: String,
+        deviceId: String,
+        volumeKey: String,
+        entryId: String,
+    ) {
+        if (base.isBlank() || deviceId.isBlank() || entryId.isBlank()) return
+        runCatching {
+            val req = Request.Builder()
+                .url("$base/api/transfers/on-demand-stage")
+                .header("Cookie", cookie)
+                .post(
+                    JSONObject().apply {
+                        put("deviceId", deviceId)
+                        put("volumeKey", volumeKey.ifBlank { "internal" })
+                        put("fileId", entryId)
+                        put("purpose", "agent_retrieve")
+                    }.toString().toRequestBody("application/json".toMediaType())
+                )
+                .build()
+            http.newCall(req).execute().close()
+        }
+    }
 
     internal fun resolveOrStageDirectDownload(
         base: String,
@@ -1544,7 +1569,7 @@ object CloudApiClient {
             }
             if (cloudDownloadRes.isSuccess) return cloudDownloadRes
         }
-        if (encryptionVersion == "e2ee-v2" && entryId.isNotBlank() && inferCategory(path) == "video") {
+        if ((encryptionVersion == "e2ee-v2" || encryptionVersion == "e2ee-v3") && entryId.isNotBlank() && inferCategory(path) == "video") {
             val b2Plan = runCatching {
                 fetchB2StreamPlan(serverUrl, cookie, deviceId, volumeKey, entryId, quality)
             }.getOrNull()
@@ -1670,7 +1695,8 @@ object CloudApiClient {
                 if (!resp.isSuccessful) throw IllegalStateException("Download failed (${resp.code})")
                 val body = resp.body ?: throw IllegalStateException("Empty body")
                 val e2eeHdr = resp.header("X-Cloudora-E2EE").orEmpty()
-                if (e2eeHdr == "e2ee-v2") {
+                val sHdrHdr = resp.header("X-Cloudora-Stream-Header").orEmpty()
+                if (e2eeHdr == "e2ee-v2" || (e2eeHdr == "e2ee-v3" && sHdrHdr.isBlank())) {
                     val fId = resp.header("X-Cloudora-File-Id").orEmpty().ifBlank { entryId }
                     val wFek = resp.header("X-Cloudora-Wrapped-Fek").orEmpty()
                     val kVer = resp.header("X-Cloudora-Key-Version")?.toIntOrNull() ?: 1
@@ -1868,8 +1894,8 @@ object CloudApiClient {
 
         val useV3 = hasV3Vault && mimeCat != "video"
         val vaultKeyVerForFile = if (hasV3Vault) vKeyEntry!!.second else keyVersion
-        val effectiveEncVer = if (useV3) com.cloudora.client.crypto.E2eeCrypto.E2EE_VERSION_V3 else com.cloudora.client.crypto.E2eeCrypto.E2EE_VERSION_V2
-        val effectiveKeyVersion = if (useV3) vaultKeyVerForFile else keyVersion
+        val effectiveEncVer = if (hasV3Vault) com.cloudora.client.crypto.E2eeCrypto.E2EE_VERSION_V3 else com.cloudora.client.crypto.E2eeCrypto.E2EE_VERSION_V2
+        val effectiveKeyVersion = if (hasV3Vault) vaultKeyVerForFile else keyVersion
         val encStream = com.cloudora.client.crypto.E2eeCrypto.EncryptStream(fek, fileId, effectiveKeyVersion)
 
         val (wrappedFek, keyWrapNonce) = if (hasV3Vault) {
@@ -1912,7 +1938,7 @@ object CloudApiClient {
                         com.cloudora.client.crypto.E2eeCrypto.encryptV2Chunk(
                             fek = fek,
                             fileId = fileId,
-                            keyVersion = keyVersion,
+                            keyVersion = effectiveKeyVersion,
                             chunkIndex = cIdx,
                             plain = plainBuf,
                             plainLen = readTotal,
@@ -1973,7 +1999,7 @@ object CloudApiClient {
                     fileId = fileId,
                     sourceUri = sourceUri,
                     fek = fek,
-                    keyVersion = keyVersion,
+                    keyVersion = effectiveKeyVersion,
                     plainChunkSize = com.cloudora.client.crypto.E2eeCrypto.V2_PLAIN_CHUNK_SIZE,
                     keepFullOriginalChunks = resolvedTotalSize <= 40L * 1024L * 1024L,
                     headChunks = headChunks,
@@ -2021,11 +2047,11 @@ object CloudApiClient {
                 put("volumeKey", cleanVolume)
                 put("fileId", fileId)
                 put("parentId", parentId)
-                put("encryptionVersion", com.cloudora.client.crypto.E2eeCrypto.E2EE_VERSION_V2)
+                put("encryptionVersion", effectiveEncVer)
                 put("wrappedFek", wrappedFek)
                 put("streamHeader", "")
                 put("encryptedMeta", encryptedMeta)
-                put("keyVersion", keyVersion)
+                put("keyVersion", effectiveKeyVersion)
                 if (effectiveVaultId.isNotBlank()) {
                     put("vaultId", effectiveVaultId)
                     put("vaultKeyVersion", vaultKeyVerForFile)
@@ -2114,7 +2140,7 @@ object CloudApiClient {
                     val ct = com.cloudora.client.crypto.E2eeCrypto.encryptV2Chunk(
                         fek = fek,
                         fileId = fileId,
-                        keyVersion = keyVersion,
+                        keyVersion = effectiveKeyVersion,
                         chunkIndex = v2ChunkIdx,
                         plain = buf,
                         plainLen = readTotal,
@@ -2157,7 +2183,7 @@ object CloudApiClient {
                     fileId = fileId,
                     sourceUri = sourceUri,
                     fek = fek,
-                    keyVersion = keyVersion,
+                    keyVersion = effectiveKeyVersion,
                     plainChunkSize = v2ChunkPlain,
                     keepFullOriginalChunks = keepFullInB2,
                     headChunks = headChunks,

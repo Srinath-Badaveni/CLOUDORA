@@ -805,7 +805,8 @@ try {
     const pinnedDbDoc = await cacheCol.findOne({ id: `${wsDevId}:internal:${wsPinFileId}` });
     assert.equal(pinnedDbDoc.drive_account_id, d2Id);
     assert.equal(pinnedDbDoc.drive_file_id, 'gd_pinned_verified_1');
-    assert.equal(pinnedDbDoc.encryption_version, 'e2ee-v2');
+    assert.equal(pinnedDbDoc.encryption_version, 'e2ee-v3');
+    assert.equal(pinnedDbDoc.stream_header, '');
     assert.equal(pinnedDbDoc.chunk_size, 1048576);
     assert.equal(pinnedDbDoc.pin_pending_stage, false);
   } finally {

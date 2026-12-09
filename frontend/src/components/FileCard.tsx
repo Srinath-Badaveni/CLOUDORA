@@ -243,7 +243,11 @@ export const FileCard: React.FC<FileCardProps> = React.memo(
               fek = await unwrapFileKey(vrk, entry.wrappedFek, entry.entryId!, keyVer);
             }
             const parts: BlobPart[] = [];
-            if (serverE2ee === 'e2ee-v2' || (entry.encryptionVersion === 'e2ee-v2' && serverE2ee !== 'e2ee-v3')) {
+            const useV2Decrypt =
+              serverE2ee === 'e2ee-v2' ||
+              ((serverE2ee === 'e2ee-v3' || (!serverE2ee && entry.encryptionVersion === 'e2ee-v3')) && !(entry.streamHeader || resolvedStreamHdr)) ||
+              (entry.encryptionVersion === 'e2ee-v2' && serverE2ee !== 'e2ee-v3');
+            if (useV2Decrypt) {
               const maxV2 = V2_PLAIN_CHUNK_SIZE + V2_OVERHEAD_BYTES;
               for (let off = 0, idx = 0; off < cipherBytes.length; off += maxV2, idx++) {
                 const pt = await decryptV2Chunk(fek, entry.entryId!, keyVer, idx, cipherBytes.subarray(off, Math.min(cipherBytes.length, off + maxV2)));

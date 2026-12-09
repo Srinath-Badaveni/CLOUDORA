@@ -194,7 +194,9 @@ fun buildCloudoraImageLoader(context: Context, cookieProvider: () -> String?): I
                                 .build()
                         }
                     }
-                } else if (resp.header("X-Cloudora-E2EE") == "e2ee-v2") {
+                } else if (resp.header("X-Cloudora-E2EE") == "e2ee-v2" ||
+                    (resp.header("X-Cloudora-E2EE") == "e2ee-v3" && resp.header("X-Cloudora-Stream-Header").isNullOrBlank())
+                ) {
                     val fId = resp.header("X-Cloudora-File-Id").orEmpty()
                     val wFek = resp.header("X-Cloudora-Wrapped-Fek").orEmpty()
                     val kVer = resp.header("X-Cloudora-Key-Version")?.toIntOrNull() ?: 1

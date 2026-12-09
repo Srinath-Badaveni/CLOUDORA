@@ -1332,8 +1332,8 @@ async function resolveAgentRetrievePlan({
 
   const hasDedicatedRetrieve =
     !isImportant &&
-    (s3NamesAll.some((n) => controls[n]?.enabled && !controls[n]?.disconnected && controls[n]?.mode === 'agent_retrieve') ||
-      (summary.gdrive?.accounts || []).some((a) => a.enabled && a.mode === 'agent_retrieve'));
+    (s3NamesAll.some((n) => controls[n]?.enabled && controls[n]?.configured && !controls[n]?.disconnected && controls[n]?.mode === 'agent_retrieve') ||
+      (summary.gdrive?.accounts || []).some((a) => a.enabled && a.status !== 'reauth_required' && a.mode === 'agent_retrieve'));
 
   const s3Modes = isImportant
     ? hasDedicatedImportant

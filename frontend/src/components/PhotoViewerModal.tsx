@@ -836,7 +836,12 @@ export const PhotoViewerModal: React.FC<PhotoViewerModalProps> = ({
             label="Encryption"
             value={
               <span style={{ display: 'inline-flex', alignItems: 'center', gap: 6 }}>
-                <ShieldCheck size={14} /> {entry.encryptionVersion || 'e2ee'} (keys remain on your devices)
+                <ShieldCheck size={14} />{' '}
+                {entry.encryptionVersion || 'e2ee'}
+                {entry.vaultId
+                  ? ` · ${entry.vaultId.replace(/^vault_/, '')} vault · per-file FEK`
+                  : ' · single-VRK fallback'}{' '}
+                (keys remain on your devices)
               </span>
             }
           />

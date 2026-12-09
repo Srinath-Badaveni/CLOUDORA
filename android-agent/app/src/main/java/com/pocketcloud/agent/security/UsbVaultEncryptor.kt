@@ -370,8 +370,8 @@ object UsbVaultEncryptor {
             val vUid = LocalVaultCrypto.activeUserId
             val hasV3Vault = vUid.isNotBlank() && vKeyEntry != null
 
-            // Register as seekable e2ee-v2 matching TransferEngine's on-demand plain re-encryption
-            val effectiveEncVer = LocalVaultCrypto.E2EE_VERSION_V2
+            // Follow full Vault Key Hierarchy (e2ee-v3 when V3 hierarchy is active) while preserving seekable 1 MiB chunk framing (streamHeader="")
+            val effectiveEncVer = if (hasV3Vault) LocalVaultCrypto.E2EE_VERSION_V3 else LocalVaultCrypto.E2EE_VERSION_V2
             val vaultKeyVerForFile = if (hasV3Vault) vKeyEntry!!.second else vrkVersion
             val effectiveKeyVersion = if (hasV3Vault) vaultKeyVerForFile else vrkVersion
 

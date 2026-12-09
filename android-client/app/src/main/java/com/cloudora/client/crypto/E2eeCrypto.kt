@@ -40,6 +40,7 @@ object E2eeCrypto {
 
     // Maps vaultId -> Pair(vaultKeyBytes, vaultVersion)
     val activeVaultKeys = ConcurrentHashMap<String, Pair<ByteArray, Int>>()
+    private val subkeyCache = ConcurrentHashMap<String, ByteArray>()
 
     const val E2EE_VERSION = "e2ee-v1"
     const val E2EE_VERSION_V2 = "e2ee-v2"
@@ -65,10 +66,21 @@ object E2eeCrypto {
     }
 
     fun deriveSubkey(vrk: ByteArray, subkeyId: Long, context8: String): ByteArray {
+        val keySig = if (vrk.size >= 8) {
+            Base64.encodeToString(vrk, 0, minOf(vrk.size, 32), Base64.NO_WRAP or Base64.NO_PADDING)
+        } else ""
+        val cacheKey = if (keySig.isNotEmpty()) "$keySig:$subkeyId:$context8" else ""
+        if (cacheKey.isNotEmpty()) {
+            subkeyCache[cacheKey]?.let { return it }
+        }
         val out = ByteArray(32)
         val ctx = context8.toByteArray(Charsets.UTF_8)
         require(ctx.size == 8) { "KDF context must be 8 bytes" }
         sodium.cryptoKdfDeriveFromKey(out, out.size, subkeyId, ctx, vrk)
+        if (cacheKey.isNotEmpty()) {
+            if (subkeyCache.size > 96) subkeyCache.clear()
+            subkeyCache[cacheKey] = out
+        }
         return out
     }
 

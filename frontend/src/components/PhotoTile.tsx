@@ -17,7 +17,7 @@ import {
 import { formatBytes } from '../api/client';
 import { useVault } from '../crypto/vaultContext';
 import { FileEntry } from '../types';
-import { getPeekedMemoryThumb, loadDecryptedThumbnail, thumbCacheKey } from '../utils/thumbLoader';
+import { getPeekedMemoryThumb, loadDecryptedThumbnail, subscribeThumbReady, thumbCacheKey } from '../utils/thumbLoader';
 
 export function formatDurationBadge(ms?: number): string {
   if (!ms || ms <= 0) return '';
@@ -119,6 +119,14 @@ export const PhotoTile: React.FC<PhotoTileProps> = React.memo(
       io.observe(el);
       return () => io.disconnect();
     }, [visible]);
+
+    useEffect(() => {
+      if (thumbUrl) return;
+      return subscribeThumbReady(key, (url) => {
+        setThumbUrl(url);
+        setFailed(false);
+      });
+    }, [key, thumbUrl]);
 
     useEffect(() => {
       if (!visible || thumbUrl || !vrk || !entry.entryId || !entry.deviceId) return;

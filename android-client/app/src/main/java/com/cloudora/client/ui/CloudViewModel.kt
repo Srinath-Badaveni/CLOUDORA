@@ -19,8 +19,13 @@ import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import okhttp3.MediaType.Companion.toMediaType
+import okhttp3.Protocol
+import okhttp3.Request
+import okhttp3.Response
 import okhttp3.ResponseBody.Companion.toResponseBody
 import java.io.File
+import java.util.concurrent.CompletableFuture
+import java.util.concurrent.ConcurrentHashMap
 
 @Immutable
 data class CloudBrowserUiState(
@@ -142,14 +147,111 @@ class CloudViewModel : ViewModel() {
     }
 }
 
+private const val MAX_PACK_RAM_BYTES = 24L * 1024L * 1024L
+private val packRamLock = Any()
+private val packRamLru = object : LinkedHashMap<String, ByteArray>(16, 0.75f, true) {}
+private var packRamBytes: Long = 0L
+private val packInflightMap = ConcurrentHashMap<String, CompletableFuture<ByteArray?>>()
+
+private fun getCachedPackBytes(packId: String): ByteArray? = synchronized(packRamLock) {
+    packRamLru[packId]
+}
+
+private fun putCachedPackBytes(packId: String, bytes: ByteArray) {
+    if (bytes.isEmpty() || bytes.size > 16 * 1024 * 1024) return
+    synchronized(packRamLock) {
+        packRamLru.remove(packId)?.let { packRamBytes -= it.size }
+        packRamLru[packId] = bytes
+        packRamBytes += bytes.size
+        val it = packRamLru.entries.iterator()
+        while (packRamBytes > MAX_PACK_RAM_BYTES && it.hasNext()) {
+            val eldest = it.next()
+            packRamBytes -= eldest.value.size
+            it.remove()
+        }
+    }
+}
+
+private fun fetchPackBytesSingleFlight(packId: String, packUrl: String, cookie: String?): ByteArray? {
+    getCachedPackBytes(packId)?.let { return it }
+    var isOwner = false
+    val future = packInflightMap.computeIfAbsent(packId) {
+        isOwner = true
+        CompletableFuture()
+    }
+    if (isOwner) {
+        try {
+            val req = Request.Builder()
+                .url(packUrl)
+                .apply { if (!cookie.isNullOrBlank()) header("Cookie", cookie) }
+                .build()
+            val downloaded = CloudApiClient.http.newCall(req).execute().use { r ->
+                if (r.isSuccessful) r.body?.bytes() else null
+            }
+            if (downloaded != null && downloaded.isNotEmpty()) {
+                putCachedPackBytes(packId, downloaded)
+            }
+            future.complete(downloaded)
+            return downloaded
+        } catch (t: Throwable) {
+            future.complete(null)
+            return null
+        } finally {
+            packInflightMap.remove(packId, future)
+        }
+    }
+    return runCatching { future.get() }.getOrNull()
+}
+
 fun buildCloudoraImageLoader(context: Context, cookieProvider: () -> String?): ImageLoader {
     val authedClient = CloudApiClient.http.newBuilder()
         .addInterceptor { chain ->
             val ck = cookieProvider()
+            val origReq = chain.request()
+            // Fast path: packed Google Drive thumbnail sprite — coalesces all tiles in a pack into 1 download
+            val segments = origReq.url.pathSegments
+            val packIdx = segments.indexOf("thumb-pack")
+            if (packIdx >= 0 && packIdx + 1 < segments.size) {
+                val packId = segments[packIdx + 1]
+                val entryId = origReq.url.queryParameter("entryId").orEmpty()
+                val off = origReq.url.queryParameter("off")?.toIntOrNull() ?: 0
+                val len = origReq.url.queryParameter("len")?.toIntOrNull() ?: 0
+                val vId = origReq.url.queryParameter("vId").orEmpty()
+                val kv = origReq.url.queryParameter("kv")?.toIntOrNull() ?: 1
+                val vkv = origReq.url.queryParameter("vkv")?.toIntOrNull() ?: kv
+                val vrk = com.cloudora.client.crypto.E2eeCrypto.activeVrk
+                if (packId.isNotBlank() && entryId.isNotBlank() && len > 0 && vrk != null) {
+                    val cleanPackUrl = origReq.url.newBuilder().query(null).build().toString()
+                    val packBytes = fetchPackBytesSingleFlight(packId, cleanPackUrl, ck)
+                    if (packBytes != null && off >= 0 && off + len <= packBytes.size) {
+                        val cipherStr = String(packBytes, off, len, Charsets.UTF_8).trim()
+                        val plainBytes = runCatching {
+                            com.cloudora.client.crypto.E2eeCrypto.decryptThumbnail(vrk, cipherStr, entryId)
+                        }.getOrElse {
+                            val vk = com.cloudora.client.crypto.E2eeCrypto.activeVaultKeys[vId]?.first
+                            if (vk != null) {
+                                runCatching {
+                                    com.cloudora.client.crypto.E2eeCrypto.decryptThumbnail(vk, cipherStr, entryId)
+                                }.getOrNull()
+                            } else null
+                        }
+                        if (plainBytes != null) {
+                            return@addInterceptor Response.Builder()
+                                .request(origReq)
+                                .protocol(Protocol.HTTP_1_1)
+                                .code(200)
+                                .message("OK")
+                                .header("Content-Type", "image/jpeg")
+                                .body(plainBytes.toResponseBody("image/jpeg".toMediaType()))
+                                .build()
+                        }
+                    }
+                }
+            }
             val req = if (!ck.isNullOrBlank()) {
-                chain.request().newBuilder().header("Cookie", ck).build()
+                origReq.newBuilder().header("Cookie", ck).build()
             } else {
-                chain.request()
+                origReq
             }
             val resp = chain.proceed(req)
             val vrk = com.cloudora.client.crypto.E2eeCrypto.activeVrk

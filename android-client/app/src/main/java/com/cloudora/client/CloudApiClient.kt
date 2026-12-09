@@ -71,6 +71,12 @@ data class RemoteEntryDto(
     val hasVideoCache: Boolean = false,
     val videoCacheProvider: String = "",
     val onAgent: Boolean = true,
+    val thumbPackDriveId: String = "",
+    val thumbOffset: Long = 0L,
+    val thumbLength: Long = 0L,
+    val vaultId: String = "",
+    val keyVersion: Int = 1,
+    val vaultKeyVersion: Int = 1,
 )
 
 object CloudApiClient {
@@ -456,6 +462,12 @@ object CloudApiClient {
                                         inDrive = e.optBoolean("inDrive", false),
                                         inCloudCache = e.optBoolean("inCloudCache", false),
                                         cloudCacheProvider = if (e.isNull("cloudCacheProvider")) "" else e.optString("cloudCacheProvider", ""),
+                                        thumbPackDriveId = if (e.isNull("thumbPackDriveId")) "" else e.optString("thumbPackDriveId", ""),
+                                        thumbOffset = e.optLong("thumbOffset", 0L),
+                                        thumbLength = e.optLong("thumbLength", 0L),
+                                        vaultId = if (e.isNull("vaultId")) "" else e.optString("vaultId", ""),
+                                        keyVersion = e.optInt("keyVersion", 1),
+                                        vaultKeyVersion = e.optInt("vaultKeyVersion", e.optInt("keyVersion", 1)),
                                     )
                                 )
                             } else if (e.has("name")) {
@@ -2461,63 +2473,136 @@ object CloudApiClient {
         scaled.compress(android.graphics.Bitmap.CompressFormat.JPEG, 70, baos)
         scaled.recycle()
         val encThumb = com.cloudora.client.crypto.E2eeCrypto.encryptThumbnail(vrk, baos.toByteArray(), fileId)
-        val encBytes = encThumb.toByteArray(Charsets.UTF_8)
+        enqueueThumbForBatch(base, cookie, deviceId, volumeKey, fileId, encThumb)
+    }
 
+    private val thumbBatchDepth = java.util.concurrent.atomic.AtomicInteger(0)
+    private val pendingThumbQueues = ConcurrentHashMap<String, MutableList<Pair<String, String>>>()
+
+    fun beginThumbBatch() {
+        thumbBatchDepth.incrementAndGet()
+    }
+
+    fun endThumbBatch(serverUrl: String, cookie: String, deviceId: String, volumeKey: String) {
+        val rem = thumbBatchDepth.updateAndGet { cur -> if (cur > 0) cur - 1 else 0 }
+        if (rem == 0) {
+            runCatching { flushThumbPackBatch(serverUrl, cookie, deviceId, volumeKey) }
+        }
+    }
+
+    fun flushThumbPackBatch(serverUrl: String, cookie: String, deviceId: String, volumeKey: String) {
+        val base = serverUrl.trim().trimEnd('/')
+        val cleanVol = volumeKey.ifBlank { "internal" }
+        val key = "$deviceId:$cleanVol"
+        val queue = pendingThumbQueues[key] ?: return
+        val items: List<Pair<String, String>> = synchronized(queue) {
+            if (queue.isEmpty()) emptyList()
+            else queue.toList().also { queue.clear() }
+        }
+        if (items.isEmpty()) return
+
+        val baos = java.io.ByteArrayOutputStream()
+        val packItemsArr = JSONArray()
+        val thumbItemsArr = JSONArray()
+        for ((eid, encT) in items) {
+            val b = encT.toByteArray(Charsets.UTF_8)
+            val start = baos.size()
+            baos.write(b)
+            packItemsArr.put(JSONObject().apply {
+                put("entryId", eid)
+                put("offset", start)
+                put("length", b.size)
+            })
+            thumbItemsArr.put(JSONObject().apply {
+                put("entryId", eid)
+                put("encryptedThumb", encT)
+            })
+        }
+        val packBytes = baos.toByteArray()
         var driveAccountId = ""
-        var driveThumbId = ""
-        runCatching {
+        var thumbPackDriveId = ""
+        if (packBytes.isNotEmpty()) {
             val ticketBody = JSONObject().apply {
                 put("deviceId", deviceId)
-                put("volumeKey", volumeKey)
-                put("fileName", "$fileId.cldt")
-                put("encryptedSize", encBytes.size)
-            }
+                put("volumeKey", cleanVol)
+                put("fileName", "thumb_pack_client_${System.currentTimeMillis()}.cldt")
+                put("encryptedSize", packBytes.size)
+            }.toString().toRequestBody("application/json".toMediaType())
             val ticketReq = Request.Builder()
                 .url("$base/api/files/thumbnail/ticket")
                 .header("Cookie", cookie)
-                .post(ticketBody.toString().toRequestBody("application/json".toMediaType()))
+                .post(ticketBody)
                 .build()
-            val ticketJson = http.newCall(ticketReq).execute().use { tResp ->
-                if (!tResp.isSuccessful) return@use null
-                JSONObject(tResp.body?.string().orEmpty().ifBlank { "{}" })
-            }
+            val ticketJson = runCatching {
+                http.newCall(ticketReq).execute().use { tResp ->
+                    if (!tResp.isSuccessful) null
+                    else JSONObject(tResp.body?.string().orEmpty().ifBlank { "{}" })
+                }
+            }.getOrNull()
             if (ticketJson != null && ticketJson.optString("provider") == "gdrive") {
                 val sessionUri = ticketJson.optString("sessionUri", "")
                 val accountId = ticketJson.optString("accountId", "")
-                if (sessionUri.isNotBlank() && accountId.isNotBlank() && encBytes.isNotEmpty()) {
+                if (sessionUri.isNotBlank() && accountId.isNotBlank()) {
                     val putReq = Request.Builder()
                         .url(sessionUri)
-                        .put(encBytes.toRequestBody("application/octet-stream".toMediaType()))
-                        .header("Content-Range", "bytes 0-${encBytes.size - 1}/${encBytes.size}")
+                        .put(packBytes.toRequestBody("application/octet-stream".toMediaType()))
+                        .header("Content-Range", "bytes 0-${packBytes.size - 1}/${packBytes.size}")
                         .build()
-                    val uploadedId = http.newCall(putReq).execute().use { upResp ->
-                        if (!upResp.isSuccessful) return@use ""
-                        JSONObject(upResp.body?.string().orEmpty().ifBlank { "{}" }).optString("id", "")
-                    }
+                    val uploadedId = runCatching {
+                        http.newCall(putReq).execute().use { upResp ->
+                            if (!upResp.isSuccessful) ""
+                            else JSONObject(upResp.body?.string().orEmpty().ifBlank { "{}" }).optString("id", "")
+                        }
+                    }.getOrDefault("")
                     if (uploadedId.isNotBlank()) {
                         driveAccountId = accountId
-                        driveThumbId = uploadedId
+                        thumbPackDriveId = uploadedId
                     }
                 }
             }
         }
 
-        val body = JSONObject().apply {
+        val commitBody = JSONObject().apply {
             put("deviceId", deviceId)
-            put("volumeKey", volumeKey)
-            put("entryId", fileId)
-            put("encryptedThumb", encThumb)
-            if (driveAccountId.isNotBlank() && driveThumbId.isNotBlank()) {
+            put("volumeKey", cleanVol)
+            if (driveAccountId.isNotBlank() && thumbPackDriveId.isNotBlank()) {
                 put("driveAccountId", driveAccountId)
-                put("driveThumbId", driveThumbId)
+                put("thumbPackDriveId", thumbPackDriveId)
+                put("packSize", packBytes.size)
+                put("packItems", packItemsArr)
+            } else {
+                put("thumbItems", thumbItemsArr)
             }
         }
-        val req = Request.Builder()
+        val commitReq = Request.Builder()
             .url("$base/api/files/thumbnail")
             .header("Cookie", cookie)
-            .post(body.toString().toRequestBody("application/json".toMediaType()))
+            .post(commitBody.toString().toRequestBody("application/json".toMediaType()))
             .build()
-        http.newCall(req).execute().close()
+        http.newCall(commitReq).execute().close()
+    }
+
+    private fun enqueueThumbForBatch(
+        base: String,
+        cookie: String,
+        deviceId: String,
+        volumeKey: String,
+        fileId: String,
+        encThumb: String,
+    ) {
+        val cleanVol = volumeKey.ifBlank { "internal" }
+        val key = "$deviceId:$cleanVol"
+        val list = pendingThumbQueues.computeIfAbsent(key) { mutableListOf() }
+        var shouldFlush = false
+        synchronized(list) {
+            list.add(fileId to encThumb)
+            if (thumbBatchDepth.get() == 0 || list.size >= 25) {
+                shouldFlush = true
+            }
+        }
+        if (shouldFlush) {
+            flushThumbPackBatch(base, cookie, deviceId, cleanVol)
+        }
     }
 
     /**
@@ -3906,53 +3991,58 @@ object CloudApiClient {
         var failed = 0
         var completedBytes = 0L
 
-        for ((idx, entry) in collected.withIndex()) {
-            val (doc, remoteDir, name) = entry
-            val docId = doc.uri.toString()
-            val size = doc.length().coerceAtLeast(0L)
-            val bytesBefore = completedBytes
-            val existing = dirExistingCache[remoteDir] ?: (
-                listAllEntriesInDir(serverUrl, cookie, deviceId, volumeKey, remoteDir)
-                    .getOrNull()
-                    ?.filter { !it.isDir }
-                    ?.associate { it.name to it.size }
-                    ?: emptyMap()
-                ).also { dirExistingCache[remoteDir] = it }
+        beginThumbBatch()
+        try {
+            for ((idx, entry) in collected.withIndex()) {
+                val (doc, remoteDir, name) = entry
+                val docId = doc.uri.toString()
+                val size = doc.length().coerceAtLeast(0L)
+                val bytesBefore = completedBytes
+                val existing = dirExistingCache[remoteDir] ?: (
+                    listAllEntriesInDir(serverUrl, cookie, deviceId, volumeKey, remoteDir)
+                        .getOrNull()
+                        ?.filter { !it.isDir }
+                        ?.associate { it.name to it.size }
+                        ?: emptyMap()
+                    ).also { dirExistingCache[remoteDir] = it }
 
-            if (existing[name] == size) {
-                skipped++
+                if (existing[name] == size) {
+                    skipped++
+                    completedBytes += size
+                    UploadProgressTracker.updateFileProgress(docId, name, idx + 1, size, size, bytesBefore)
+                    UploadProgressTracker.recordFileOutcome(fileId = docId, fileName = name, skipped = true)
+                    onProgress(idx + 1, totalFiles, name, size, size)
+                    continue
+                }
+                onProgress(idx, totalFiles, name, 0L, size)
+                val res = uploadUriInChunks(
+                    context = context,
+                    serverUrl = serverUrl,
+                    cookie = cookie,
+                    deviceId = deviceId,
+                    volumeKey = volumeKey,
+                    targetDir = remoteDir,
+                    fileName = name,
+                    totalSize = size,
+                    sourceUri = doc.uri,
+                    prefs = prefs,
+                    onProgress = { done, tot ->
+                        UploadProgressTracker.updateFileProgress(docId, name, idx + 1, done, tot, bytesBefore)
+                        onProgress(idx, totalFiles, name, done, tot)
+                    },
+                )
                 completedBytes += size
-                UploadProgressTracker.updateFileProgress(docId, name, idx + 1, size, size, bytesBefore)
-                UploadProgressTracker.recordFileOutcome(fileId = docId, fileName = name, skipped = true)
-                onProgress(idx + 1, totalFiles, name, size, size)
-                continue
+                if (res.isSuccess) {
+                    uploaded++
+                    val resumed = res.getOrNull()?.resumedFromBytes ?: 0L
+                    UploadProgressTracker.recordFileOutcome(fileId = docId, fileName = name, uploaded = true, resumedFromBytes = resumed)
+                } else {
+                    failed++
+                    UploadProgressTracker.recordFileOutcome(fileId = docId, fileName = name, failed = true, error = res.exceptionOrNull()?.message)
+                }
             }
-            onProgress(idx, totalFiles, name, 0L, size)
-            val res = uploadUriInChunks(
-                context = context,
-                serverUrl = serverUrl,
-                cookie = cookie,
-                deviceId = deviceId,
-                volumeKey = volumeKey,
-                targetDir = remoteDir,
-                fileName = name,
-                totalSize = size,
-                sourceUri = doc.uri,
-                prefs = prefs,
-                onProgress = { done, tot ->
-                    UploadProgressTracker.updateFileProgress(docId, name, idx + 1, done, tot, bytesBefore)
-                    onProgress(idx, totalFiles, name, done, tot)
-                },
-            )
-            completedBytes += size
-            if (res.isSuccess) {
-                uploaded++
-                val resumed = res.getOrNull()?.resumedFromBytes ?: 0L
-                UploadProgressTracker.recordFileOutcome(fileId = docId, fileName = name, uploaded = true, resumedFromBytes = resumed)
-            } else {
-                failed++
-                UploadProgressTracker.recordFileOutcome(fileId = docId, fileName = name, failed = true, error = res.exceptionOrNull()?.message)
-            }
+        } finally {
+            endThumbBatch(serverUrl, cookie, deviceId, volumeKey)
         }
         listEtagCache.clear()
         return Triple(uploaded, skipped, failed)

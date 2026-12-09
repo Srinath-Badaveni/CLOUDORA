@@ -102,44 +102,49 @@ class FolderBackupWorker(
             totalBytes = totalScanBytes,
         )
 
-        for (uri in sources) {
-            val rootDoc = DocumentFile.fromTreeUri(applicationContext, uri) ?: continue
-            if (!rootDoc.exists() || !rootDoc.isDirectory) continue
+        CloudApiClient.beginThumbBatch()
+        try {
+            for (uri in sources) {
+                val rootDoc = DocumentFile.fromTreeUri(applicationContext, uri) ?: continue
+                if (!rootDoc.exists() || !rootDoc.isDirectory) continue
 
-            val folderName = rootDoc.name?.takeIf { it.isNotBlank() } ?: "Backup"
-            val mkRoot = CloudApiClient.ensureFolderExists(base, cookie, activeDeviceId, activeVolumeKey, baseParent, folderName)
-            if (mkRoot.isFailure) {
-                failed++
-                lastError = mkRoot.exceptionOrNull()?.message
-                UploadProgressTracker.recordFileOutcome(fileName = folderName, failed = true, error = lastError)
-                continue
-            }
-            val remoteFolder = if (baseParent.isNotEmpty()) "$baseParent/$folderName" else folderName
+                val folderName = rootDoc.name?.takeIf { it.isNotBlank() } ?: "Backup"
+                val mkRoot = CloudApiClient.ensureFolderExists(base, cookie, activeDeviceId, activeVolumeKey, baseParent, folderName)
+                if (mkRoot.isFailure) {
+                    failed++
+                    lastError = mkRoot.exceptionOrNull()?.message
+                    UploadProgressTracker.recordFileOutcome(fileName = folderName, failed = true, error = lastError)
+                    continue
+                }
+                val remoteFolder = if (baseParent.isNotEmpty()) "$baseParent/$folderName" else folderName
 
-            val stats = syncDirectoryRecursive(
-                base = base,
-                cookie = cookie,
-                deviceId = activeDeviceId,
-                volumeKey = activeVolumeKey,
-                localDir = rootDoc,
-                remoteDirPath = remoteFolder,
-                dirCache = dirCache,
-                progressState = progressState,
-                prefs = prefs,
-            )
-            uploaded += stats.first
-            skipped += stats.second
-            failed += stats.third
-            if (progressState.lastError != null) {
-                lastError = progressState.lastError
+                val stats = syncDirectoryRecursive(
+                    base = base,
+                    cookie = cookie,
+                    deviceId = activeDeviceId,
+                    volumeKey = activeVolumeKey,
+                    localDir = rootDoc,
+                    remoteDirPath = remoteFolder,
+                    dirCache = dirCache,
+                    progressState = progressState,
+                    prefs = prefs,
+                )
+                uploaded += stats.first
+                skipped += stats.second
+                failed += stats.third
+                if (progressState.lastError != null) {
+                    lastError = progressState.lastError
+                }
+                if (progressState.networkPaused) {
+                    val msg = "Paused: Network/DNS unavailable (auto-resume queued)"
+                    prefs.setSummary(msg)
+                    UploadProgressTracker.finishSession(summaryMessage = msg, lastError = lastError)
+                    UploadNotificationHelper.postCompleted(applicationContext, UploadProgressTracker.state.value)
+                    return Result.retry()
+                }
             }
-            if (progressState.networkPaused) {
-                val msg = "Paused: Network/DNS unavailable (auto-resume queued)"
-                prefs.setSummary(msg)
-                UploadProgressTracker.finishSession(summaryMessage = msg, lastError = lastError)
-                UploadNotificationHelper.postCompleted(applicationContext, UploadProgressTracker.state.value)
-                return Result.retry()
-            }
+        } finally {
+            CloudApiClient.endThumbBatch(base, cookie, activeDeviceId, activeVolumeKey)
         }
 
         val volLabel = if (activeVolumeKey == "microsd") "SD Card" else "Internal"

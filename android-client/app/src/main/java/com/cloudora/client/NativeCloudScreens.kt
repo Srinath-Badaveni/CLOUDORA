@@ -887,7 +887,11 @@ fun NativeCloudBrowserScreen(
                                 val encDev = remember(activeDevice?.id) { Uri.encode(activeDevice?.id ?: "") }
                                 val encVol = remember(volumeKey) { Uri.encode(volumeKey) }
                                 val thumbUrl = if (item.encryptionVersion in setOf("e2ee-v1", "e2ee-v2", "e2ee-v3") && item.entryId.isNotBlank()) {
-                                    "$baseUrl/api/files/thumbnail?deviceId=$encDev&volumeKey=$encVol&entryId=${Uri.encode(item.entryId)}"
+                                    if (item.thumbPackDriveId.isNotBlank() && item.thumbLength > 0L) {
+                                        "$baseUrl/api/files/thumb-pack/${Uri.encode(item.thumbPackDriveId)}?entryId=${Uri.encode(item.entryId)}&off=${item.thumbOffset}&len=${item.thumbLength}&vId=${Uri.encode(item.vaultId)}&kv=${item.keyVersion}&vkv=${item.vaultKeyVersion}"
+                                    } else {
+                                        "$baseUrl/api/files/thumbnail?deviceId=$encDev&volumeKey=$encVol&entryId=${Uri.encode(item.entryId)}"
+                                    }
                                 } else {
                                     "$baseUrl/api/files/thumbnail?deviceId=$encDev&volumeKey=$encVol&path=$encPath"
                                 }
@@ -919,7 +923,11 @@ fun NativeCloudBrowserScreen(
                             val encDev = remember(activeDevice?.id) { Uri.encode(activeDevice?.id ?: "") }
                             val encVol = remember(volumeKey) { Uri.encode(volumeKey) }
                             val thumbUrl = if (item.encryptionVersion in setOf("e2ee-v1", "e2ee-v2", "e2ee-v3") && item.entryId.isNotBlank()) {
-                                "$baseUrl/api/files/thumbnail?deviceId=$encDev&volumeKey=$encVol&entryId=${Uri.encode(item.entryId)}"
+                                if (item.thumbPackDriveId.isNotBlank() && item.thumbLength > 0L) {
+                                    "$baseUrl/api/files/thumb-pack/${Uri.encode(item.thumbPackDriveId)}?entryId=${Uri.encode(item.entryId)}&off=${item.thumbOffset}&len=${item.thumbLength}&vId=${Uri.encode(item.vaultId)}&kv=${item.keyVersion}&vkv=${item.vaultKeyVersion}"
+                                } else {
+                                    "$baseUrl/api/files/thumbnail?deviceId=$encDev&volumeKey=$encVol&entryId=${Uri.encode(item.entryId)}"
+                                }
                             } else {
                                 "$baseUrl/api/files/thumbnail?deviceId=$encDev&volumeKey=$encVol&path=$encPath"
                             }

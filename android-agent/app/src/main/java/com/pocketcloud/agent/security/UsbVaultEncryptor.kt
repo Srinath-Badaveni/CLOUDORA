@@ -1,6 +1,9 @@
 package com.pocketcloud.agent.security
 
 import android.content.Context
+import android.graphics.Bitmap
+import android.graphics.BitmapFactory
+import android.util.Base64
 import android.util.Log
 import androidx.documentfile.provider.DocumentFile
 import com.pocketcloud.agent.network.GoogleDriveTransferHelper
@@ -40,6 +43,23 @@ object UsbVaultEncryptor {
     private const val FULL_VIDEO_CACHE_LIMIT = 40L * 1024L * 1024L // Cache full playable video up to 40 MiB
 
     private val running = AtomicBoolean(false)
+    // Lane-2 background executor for slow video_cache extraction/upload so Lane-1 USB metadata & thumb packs finish fast
+    private val videoCacheExecutor = Executors.newFixedThreadPool(2)
+
+    private fun buildTinyBlurDataUrl(thumbBytes: ByteArray): String {
+        if (thumbBytes.isEmpty()) return ""
+        return runCatching {
+            val bmp = BitmapFactory.decodeByteArray(thumbBytes, 0, thumbBytes.size) ?: return ""
+            val targetW = 20
+            val targetH = ((bmp.height * targetW.toFloat()) / bmp.width.coerceAtLeast(1)).toInt().coerceIn(8, 28)
+            val scaled = Bitmap.createScaledBitmap(bmp, targetW, targetH, true)
+            if (scaled !== bmp) bmp.recycle()
+            val out = ByteArrayOutputStream()
+            scaled.compress(Bitmap.CompressFormat.JPEG, 42, out)
+            scaled.recycle()
+            "data:image/jpeg;base64," + Base64.encodeToString(out.toByteArray(), Base64.NO_WRAP)
+        }.getOrDefault("")
+    }
 
     private val SKIP_DIR_NAMES = setOf(
         ".cloudora-vault",
@@ -424,6 +444,7 @@ object UsbVaultEncryptor {
                 } ?: throw IllegalStateException("Cannot read plaintext file ${pending.relPath}")
             }
 
+            var blurDataUrl = ""
             val encryptedThumb: String? = if (mimeCat == "image" || mimeCat == "video") {
                 runCatching {
                     val thumbBytes = adapter.generateThumbnailBytes(
@@ -432,6 +453,7 @@ object UsbVaultEncryptor {
                         maxSize = 240,
                         preloadedImageBytes = preloadedImageBytes,
                     )
+                    blurDataUrl = buildTinyBlurDataUrl(thumbBytes)
                     batchCrypto.encryptThumbnail(thumbBytes, fileId)
                 }.getOrNull()
             } else {
@@ -444,11 +466,22 @@ object UsbVaultEncryptor {
             val v2Chunks = if (finalPlainSize <= 0L) 1L else (finalPlainSize + 1_048_575L) / 1_048_576L
             val expectedCipherSize = finalPlainSize + v2Chunks * 40L
 
+            val mediaKindStr = when (mimeCat) {
+                "image" -> "photo"
+                "video" -> "video"
+                "document", "pdf", "text", "spreadsheet" -> "document"
+                else -> "other"
+            }
             val vaultFileName = "$fileId.clde2"
             val parentId = if (pending.parentPath.isEmpty()) {
                 "root"
             } else {
                 folderBlindCache.getOrPut(pending.parentPath) { batchCrypto.computeBlindIndex(pending.parentPath) }
+            }
+            val extraMeta = if (blurDataUrl.isNotBlank()) {
+                JSONObject().apply { put("blurDataUrl", blurDataUrl) }
+            } else {
+                null
             }
             val encryptedMeta = batchCrypto.encryptMetadata(
                 name = pending.name,
@@ -458,6 +491,7 @@ object UsbVaultEncryptor {
                 size = finalPlainSize,
                 modifiedAtIso = modIso,
                 entryId = fileId,
+                extraMeta = extraMeta,
             )
 
             val chunkSz = LocalVaultCrypto.V2_PLAIN_CHUNK_SIZE
@@ -472,6 +506,7 @@ object UsbVaultEncryptor {
                 put("wrappedFek", wrappedFek)
                 if (keyWrapNonce.isNotBlank()) put("keyWrapNonce", keyWrapNonce)
                 if (effectiveVaultId.isNotBlank()) put("vaultId", effectiveVaultId)
+                put("mediaKind", mediaKindStr)
                 put("frameSize", chunkSz)
                 put("chunkSize", chunkSz)
                 if (plainSha256Hex.isNotBlank()) {
@@ -571,14 +606,18 @@ object UsbVaultEncryptor {
             // without being re-indexed on later scans and can be encrypted on-the-fly on outbound requests.
             PlainIndexStore.saveBatch(context, batch.map { it.indexEntry })
 
-            // Upload encrypted playable video caches one-by-one into user's configured 'video_cache' storage service
+            // Lane 2: offload heavy video_cache chunk encryption/uploads to background workers so Lane-1 batches finish fast
+            val appCtx = context.applicationContext
             for (item in batch) {
                 val task = item.videoCacheTask ?: continue
-                runCatching {
-                    uploadVideoCacheForAgentFile(context, httpClient, baseUrl, creds, volumeKey, task)
-                }.onFailure { err ->
-                    Log.w(TAG, "Video cache upload skipped/failed for ${task.entryId}: ${err.message}")
-                    runCatching { task.fekCopy.fill(0) }
+                videoCacheExecutor.execute {
+                    try {
+                        uploadVideoCacheForAgentFile(appCtx, httpClient, baseUrl, creds, volumeKey, task)
+                    } catch (err: Throwable) {
+                        Log.w(TAG, "Video cache upload skipped/failed for ${task.entryId}: ${err.message}")
+                    } finally {
+                        runCatching { task.fekCopy.fill(0) }
+                    }
                 }
             }
 

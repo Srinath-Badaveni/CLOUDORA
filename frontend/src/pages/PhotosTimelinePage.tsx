@@ -24,7 +24,7 @@ import { Skeleton } from '../components/Skeleton';
 import { decryptMetadata } from '../crypto/e2ee';
 import { useVault } from '../crypto/vaultContext';
 import { FileEntry, TimelineMonthBucket } from '../types';
-import { getCachedCatalogSnapshot, putCachedCatalogSnapshot } from '../utils/localMediaCache';
+import { getCachedCatalogSnapshot, getCachedCatalogSnapshotRecord, putCachedCatalogSnapshot } from '../utils/localMediaCache';
 import { prefetchNearbyThumbnails } from '../utils/thumbLoader';
 
 type SortOrder = 'taken_desc' | 'taken_asc' | 'added_desc';
@@ -69,7 +69,8 @@ export const PhotosTimelinePage: React.FC<PhotosTimelinePageProps> = ({
   onShareEntry,
   refreshNonce = 0,
 }) => {
-  const { vrk } = useVault();
+  const vaultCtx = useVault();
+  const { vrk } = vaultCtx;
   const [items, setItems] = useState<FileEntry[]>([]);
   const [months, setMonths] = useState<TimelineMonthBucket[]>([]);
   const [nextCursor, setNextCursor] = useState<string | null>(null);
@@ -179,15 +180,29 @@ export const PhotosTimelinePage: React.FC<PhotosTimelinePageProps> = ({
   const fetchTimeline = useCallback(
     async (opts: { reset?: boolean; cursor?: string | null; month?: string } = {}) => {
       const isReset = Boolean(opts.reset);
+      const snapshotKey = `photos:${mediaFilter}:${sortOrder}`;
+      let paintedFromCache = false;
       if (isReset) {
-        setLoading(true);
+        if (!opts.month) {
+          const cachedRec = await getCachedCatalogSnapshotRecord(snapshotKey);
+          if (cachedRec && cachedRec.items.length > 0) {
+            setItems(cachedRec.items);
+            setIsOfflineCache(false);
+            setLoading(false);
+            paintedFromCache = true;
+            prefetchNearbyThumbnails(cachedRec.items, vrk, 120, vaultCtx);
+          }
+        }
+        if (!paintedFromCache) {
+          setLoading(true);
+        }
         setError(null);
       } else {
         setLoadingMore(true);
       }
       try {
         const qs = new URLSearchParams({
-          limit: '60',
+          limit: '120',
           kind: mediaFilter,
           sort: sortOrder,
           includeUnclassified: '1',
@@ -213,17 +228,17 @@ export const PhotosTimelinePage: React.FC<PhotosTimelinePageProps> = ({
         setItems((prev) => {
           const merged = isReset ? decrypted : [...prev, ...decrypted];
           if (isReset && !opts.month) {
-            void putCachedCatalogSnapshot(`photos:${mediaFilter}:${sortOrder}`, merged);
+            void putCachedCatalogSnapshot(snapshotKey, merged, Date.now());
           }
-          prefetchNearbyThumbnails(decrypted.slice(0, 12), vrk, 12);
+          prefetchNearbyThumbnails(decrypted, vrk, 120, vaultCtx);
           return merged;
         });
         if (backfilled) {
           void loadMonths();
         }
       } catch (err) {
-        if (isReset) {
-          const cached = await getCachedCatalogSnapshot(`photos:${mediaFilter}:${sortOrder}`);
+        if (isReset && !paintedFromCache) {
+          const cached = await getCachedCatalogSnapshot(snapshotKey);
           if (cached && cached.length > 0) {
             setItems(cached);
             setIsOfflineCache(true);
@@ -231,13 +246,16 @@ export const PhotosTimelinePage: React.FC<PhotosTimelinePageProps> = ({
           } else {
             setError(err instanceof Error ? err.message : 'Failed to load photo timeline');
           }
+        } else if (isReset && paintedFromCache) {
+          setIsOfflineCache(true);
+          setHasMore(false);
         }
       } finally {
         setLoading(false);
         setLoadingMore(false);
       }
     },
-    [mediaFilter, sortOrder, decryptItems, vrk, loadMonths]
+    [mediaFilter, sortOrder, decryptItems, vrk, vaultCtx, loadMonths]
   );
 
   useEffect(() => {

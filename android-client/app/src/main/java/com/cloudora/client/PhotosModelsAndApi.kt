@@ -243,6 +243,12 @@ object PhotosCatalogDiskCache {
                     put("cloudCacheProvider", it.cloudCacheProvider)
                     put("videoCacheProvider", it.videoCacheProvider)
                     put("encryptionVersion", it.encryptionVersion)
+                    put("thumbPackDriveId", it.thumbPackDriveId)
+                    put("thumbOffset", it.thumbOffset)
+                    put("thumbLength", it.thumbLength)
+                    put("vaultId", it.vaultId)
+                    put("keyVersion", it.keyVersion)
+                    put("vaultKeyVersion", it.vaultKeyVersion)
                 })
             }
             val safeKey = key.replace(Regex("[^a-zA-Z0-9_-]"), "_")
@@ -285,6 +291,12 @@ object PhotosCatalogDiskCache {
                             cloudCacheProvider = o.optString("cloudCacheProvider", ""),
                             videoCacheProvider = o.optString("videoCacheProvider", ""),
                             encryptionVersion = o.optString("encryptionVersion", "e2ee-v3"),
+                            thumbPackDriveId = o.optString("thumbPackDriveId", ""),
+                            thumbOffset = o.optLong("thumbOffset", 0L),
+                            thumbLength = o.optLong("thumbLength", 0L),
+                            vaultId = o.optString("vaultId", ""),
+                            keyVersion = o.optInt("keyVersion", 1),
+                            vaultKeyVersion = o.optInt("vaultKeyVersion", 1),
                         )
                     )
                 }
@@ -425,6 +437,12 @@ object PhotosApi {
             hasVideoCache = o.optBoolean("hasVideoCache", false),
             videoCacheProvider = o.optString("videoCacheProvider", ""),
             onAgent = o.optBoolean("onAgent", true),
+            thumbPackDriveId = if (o.isNull("thumbPackDriveId")) "" else o.optString("thumbPackDriveId", ""),
+            thumbOffset = o.optLong("thumbOffset", 0L),
+            thumbLength = o.optLong("thumbLength", 0L),
+            vaultId = if (o.isNull("vaultId")) "" else o.optString("vaultId", ""),
+            keyVersion = o.optInt("keyVersion", 1),
+            vaultKeyVersion = o.optInt("vaultKeyVersion", o.optInt("keyVersion", 1)),
         )
     }
 

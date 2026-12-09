@@ -85,6 +85,43 @@ export async function putCachedThumbnail(key: string, blob: Blob): Promise<void>
   }
 }
 
+export async function putCachedThumbnailsBatch(
+  entries: Array<{ key: string; blob: Blob }>
+): Promise<void> {
+  if (!entries || entries.length === 0) return;
+  try {
+    const db = await openDb();
+    await new Promise<void>((resolve) => {
+      const tx = db.transaction(STORE_THUMBS, 'readwrite');
+      const store = tx.objectStore(STORE_THUMBS);
+      const now = Date.now();
+      for (const item of entries) {
+        if (!item?.key || !item?.blob) continue;
+        store.put({ blob: item.blob, at: now }, item.key);
+      }
+      const countReq = store.count();
+      countReq.onsuccess = () => {
+        if (countReq.result > MAX_THUMB_ENTRIES) {
+          const curReq = store.openCursor();
+          let toDelete = countReq.result - MAX_THUMB_ENTRIES;
+          curReq.onsuccess = () => {
+            const cur = curReq.result;
+            if (cur && toDelete > 0) {
+              cur.delete();
+              toDelete--;
+              cur.continue();
+            }
+          };
+        }
+      };
+      tx.oncomplete = () => resolve();
+      tx.onerror = () => resolve();
+    });
+  } catch {
+    // non-fatal batch cache failure
+  }
+}
+
 export async function deleteCachedThumbnail(key: string): Promise<void> {
   try {
     const db = await openDb();
@@ -157,7 +194,13 @@ export async function putCachedEncryptedFile(key: string, bytes: Uint8Array): Pr
   }
 }
 
-export async function getCachedCatalogSnapshot(snapshotKey: string): Promise<FileEntry[] | null> {
+export interface CatalogSnapshotRecord {
+  items: FileEntry[];
+  at: number;
+  syncTsMs: number;
+}
+
+export async function getCachedCatalogSnapshotRecord(snapshotKey: string): Promise<CatalogSnapshotRecord | null> {
   try {
     const db = await openDb();
     return await new Promise((resolve) => {
@@ -165,7 +208,12 @@ export async function getCachedCatalogSnapshot(snapshotKey: string): Promise<Fil
       const req = tx.objectStore(STORE_CATALOG).get(snapshotKey);
       req.onsuccess = () => {
         const val = req.result;
-        resolve(Array.isArray(val?.items) ? (val.items as FileEntry[]) : null);
+        if (!Array.isArray(val?.items)) return resolve(null);
+        resolve({
+          items: val.items as FileEntry[],
+          at: Number(val.at || 0),
+          syncTsMs: Number(val.syncTsMs || val.at || 0),
+        });
       };
       req.onerror = () => resolve(null);
     });
@@ -174,7 +222,16 @@ export async function getCachedCatalogSnapshot(snapshotKey: string): Promise<Fil
   }
 }
 
-export async function putCachedCatalogSnapshot(snapshotKey: string, items: FileEntry[]): Promise<void> {
+export async function getCachedCatalogSnapshot(snapshotKey: string): Promise<FileEntry[] | null> {
+  const rec = await getCachedCatalogSnapshotRecord(snapshotKey);
+  return rec ? rec.items : null;
+}
+
+export async function putCachedCatalogSnapshot(
+  snapshotKey: string,
+  items: FileEntry[],
+  syncTsMs?: number
+): Promise<void> {
   try {
     const db = await openDb();
     // Strip heavy temporary fields before persisting snapshot
@@ -183,8 +240,12 @@ export async function putCachedCatalogSnapshot(snapshotKey: string, items: FileE
       blurDataUrl: it.blurDataUrl && it.blurDataUrl.length <= 1024 ? it.blurDataUrl : undefined,
     }));
     await new Promise<void>((resolve) => {
+      const now = Date.now();
       const tx = db.transaction(STORE_CATALOG, 'readwrite');
-      tx.objectStore(STORE_CATALOG).put({ items: slim, at: Date.now() }, snapshotKey);
+      tx.objectStore(STORE_CATALOG).put(
+        { items: slim, at: now, syncTsMs: Number.isFinite(Number(syncTsMs)) && Number(syncTsMs) > 0 ? Number(syncTsMs) : now },
+        snapshotKey
+      );
       tx.oncomplete = () => resolve();
       tx.onerror = () => resolve();
     });

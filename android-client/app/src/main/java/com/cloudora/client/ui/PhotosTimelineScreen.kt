@@ -148,8 +148,22 @@ fun PhotosTimelineScreen(
 
     fun loadTimeline(reset: Boolean, cursor: String? = null) {
         scope.launch {
+            var paintedFromCache = false
             if (reset) {
-                loading = true
+                if (selectedMonth == null) {
+                    val snap = withContext(Dispatchers.IO) {
+                        PhotosCatalogDiskCache.loadTimelineSnapshot(context, "${mediaKind}_$sortOrder")
+                    }
+                    if (snap.isNotEmpty()) {
+                        items = snap
+                        isOfflineCache = false
+                        loading = false
+                        paintedFromCache = true
+                    }
+                }
+                if (!paintedFromCache) {
+                    loading = true
+                }
                 error = null
             } else {
                 loadingMore = true
@@ -160,7 +174,7 @@ fun PhotosTimelineScreen(
                     serverUrl = serverUrl,
                     cookie = cookie,
                     cursor = cursor,
-                    limit = 60,
+                    limit = 120,
                     sort = sortOrder,
                     kind = mediaKind,
                     month = selectedMonth,
@@ -179,15 +193,20 @@ fun PhotosTimelineScreen(
                 }
             }.onFailure { err ->
                 if (reset) {
-                    val cached = withContext(Dispatchers.IO) {
-                        PhotosCatalogDiskCache.loadTimelineSnapshot(context, "${mediaKind}_$sortOrder")
-                    }
-                    if (cached.isNotEmpty()) {
-                        items = cached
+                    if (paintedFromCache) {
                         isOfflineCache = true
                         hasMore = false
                     } else {
-                        error = err.message ?: "Unable to load photos"
+                        val cached = withContext(Dispatchers.IO) {
+                            PhotosCatalogDiskCache.loadTimelineSnapshot(context, "${mediaKind}_$sortOrder")
+                        }
+                        if (cached.isNotEmpty()) {
+                            items = cached
+                            isOfflineCache = true
+                            hasMore = false
+                        } else {
+                            error = err.message ?: "Unable to load photos"
+                        }
                     }
                 }
             }

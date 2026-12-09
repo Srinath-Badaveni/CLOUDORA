@@ -309,7 +309,9 @@ class MainActivity : ComponentActivity() {
             var lastError: String? = null
             var lastNotifyMs = 0L
 
-            for ((idx, uri) in uris.withIndex()) {
+            CloudApiClient.beginThumbBatch()
+            try {
+                for ((idx, uri) in uris.withIndex()) {
                 val fileId = uri.toString()
                 val (name, size) = metas[idx]
                 val safeSize = size.coerceAtLeast(0L)
@@ -385,6 +387,9 @@ class MainActivity : ComponentActivity() {
                     lastError = res.exceptionOrNull()?.message ?: "Upload failed"
                     UploadProgressTracker.recordFileOutcome(fileId = fileId, fileName = name, failed = true, error = lastError)
                 }
+            }
+            } finally {
+                CloudApiClient.endThumbBatch(serverUrl, cookie, resolvedDeviceId, resolvedVolumeKey)
             }
 
             val summary = if (failedCount == 0) {

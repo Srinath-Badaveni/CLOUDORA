@@ -283,6 +283,9 @@ export async function initSchema() {
   await db.collection('file_metadata_cache').createIndex({ user_id: 1, on_agent: 1 });
   await db.collection('file_metadata_cache').createIndex({ user_id: 1, is_deleted: 1, is_archived: 1, taken_at: -1 });
   await db.collection('file_metadata_cache').createIndex({ user_id: 1, media_kind: 1, is_deleted: 1, is_archived: 1, taken_at: -1 });
+  await db.collection('file_metadata_cache').createIndex({ user_id: 1, is_deleted: 1, is_archived: 1, media_kind: 1, taken_at: -1, id: -1 });
+  await db.collection('file_metadata_cache').createIndex({ user_id: 1, thumb_pack_drive_id: 1 });
+  await db.collection('file_metadata_cache').createIndex({ user_id: 1, updated_at: 1, cached_at: 1 });
   await db.collection('file_metadata_cache').createIndex({ user_id: 1, capture_year: 1, capture_month: 1 });
   await db.collection('file_metadata_cache').createIndex({ user_id: 1, capture_day: 1 });
   await db.collection('file_metadata_cache').createIndex({ user_id: 1, is_favorite: 1, is_deleted: 1 });

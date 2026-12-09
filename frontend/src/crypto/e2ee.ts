@@ -112,9 +112,27 @@ export async function generateFileKey(): Promise<Uint8Array> {
   return s.crypto_secretstream_xchacha20poly1305_keygen();
 }
 
+const derivedSubkeyCache = new WeakMap<Uint8Array, Map<string, Promise<Uint8Array>>>();
+
 export async function deriveSubkey(vrk: Uint8Array, subkeyId: number, context8: string): Promise<Uint8Array> {
-  const s = await getSodium();
-  return s.crypto_kdf_derive_from_key(32, subkeyId, context8, vrk);
+  let keyMap = derivedSubkeyCache.get(vrk);
+  if (!keyMap) {
+    keyMap = new Map();
+    derivedSubkeyCache.set(vrk, keyMap);
+  }
+  const cacheId = `${subkeyId}:${context8}`;
+  const existing = keyMap.get(cacheId);
+  if (existing) return existing;
+
+  const promise = (async () => {
+    const s = await getSodium();
+    return s.crypto_kdf_derive_from_key(32, subkeyId, context8, vrk);
+  })().catch((err) => {
+    keyMap?.delete(cacheId);
+    throw err;
+  });
+  keyMap.set(cacheId, promise);
+  return promise;
 }
 
 export async function computeBlindIndex(vrk: Uint8Array, normalizedPath: string): Promise<string> {

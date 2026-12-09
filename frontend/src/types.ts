@@ -82,6 +82,11 @@ export interface FileEntry {
   driveAccountId?: string | null;
   driveHeadId?: string | null;
   thumbInDrive?: boolean;
+  thumbPackDriveId?: string | null;
+  driveThumbAccountId?: string | null;
+  thumbOffset?: number | null;
+  thumbLength?: number | null;
+  updatedAt?: string | null;
   // Photo gallery extensions
   mediaKind?: 'photo' | 'video' | 'document' | 'other';
   takenAt?: string;

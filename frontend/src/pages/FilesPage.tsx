@@ -393,10 +393,34 @@ export const FilesPage: React.FC<Props> = ({
     setUploadJobs((prev) => prev.map((j) => (j.id === jobId ? { ...j, ...patch } : j)));
   };
 
-  const uploadEncryptedThumbBytes = async (thumbPlainBytes: Uint8Array, fileId: string) => {
-    if (!vrk) return;
-    const encryptedThumb = await encryptThumbnail(vrk, thumbPlainBytes, fileId);
-    const encBytes = new TextEncoder().encode(encryptedThumb);
+  const pendingThumbPackRef = useRef<Array<{ entryId: string; encryptedThumb: string }>>([]);
+  const thumbFlushTimerRef = useRef<number | null>(null);
+
+  const flushThumbPackBatch = async (targetDeviceId = deviceId, targetVolumeKey = volumeKey) => {
+    if (thumbFlushTimerRef.current !== null) {
+      window.clearTimeout(thumbFlushTimerRef.current);
+      thumbFlushTimerRef.current = null;
+    }
+    const batch = pendingThumbPackRef.current.splice(0, pendingThumbPackRef.current.length);
+    if (batch.length === 0 || !targetDeviceId) return;
+
+    const enc = new TextEncoder();
+    const parts: Uint8Array[] = [];
+    const packItems: Array<{ entryId: string; offset: number; length: number }> = [];
+    let offset = 0;
+    for (const item of batch) {
+      const bytes = enc.encode(item.encryptedThumb);
+      parts.push(bytes);
+      packItems.push({ entryId: item.entryId, offset, length: bytes.length });
+      offset += bytes.length;
+    }
+    const packBytes = new Uint8Array(offset);
+    let cursor = 0;
+    for (const p of parts) {
+      packBytes.set(p, cursor);
+      cursor += p.length;
+    }
+
     try {
       const ticketRes = await apiFetch<{
         provider: string;
@@ -405,36 +429,55 @@ export const FilesPage: React.FC<Props> = ({
       }>('/api/files/thumbnail/ticket', {
         method: 'POST',
         body: JSON.stringify({
-          deviceId,
-          volumeKey,
-          fileName: `${fileId}.cldt`,
-          encryptedSize: encBytes.length,
+          deviceId: targetDeviceId,
+          volumeKey: targetVolumeKey,
+          fileName: `thumb_pack_web_${Date.now()}.cldt`,
+          encryptedSize: packBytes.length,
         }),
       }).catch(() => null);
 
       if (ticketRes?.provider === 'gdrive' && ticketRes.sessionUri && ticketRes.accountId) {
-        const up = await uploadToDriveResumable(ticketRes.sessionUri, encBytes);
+        const up = await uploadToDriveResumable(ticketRes.sessionUri, packBytes);
         await apiFetch('/api/files/thumbnail', {
           method: 'POST',
           body: JSON.stringify({
-            deviceId,
-            volumeKey,
-            entryId: fileId,
+            deviceId: targetDeviceId,
+            volumeKey: targetVolumeKey,
             driveAccountId: ticketRes.accountId,
-            driveThumbId: up.id,
-            encryptedThumb,
+            thumbPackDriveId: up.id,
+            packSize: packBytes.length,
+            packItems,
           }),
         });
         return;
       }
     } catch {
-      // Fall back to Mongo thumbnail cache if Drive upload fails
+      // Fall back to Mongo thumbnail batch if Drive upload fails
     }
 
     await apiFetch('/api/files/thumbnail', {
       method: 'POST',
-      body: JSON.stringify({ deviceId, volumeKey, entryId: fileId, encryptedThumb }),
+      body: JSON.stringify({
+        deviceId: targetDeviceId,
+        volumeKey: targetVolumeKey,
+        thumbItems: batch,
+      }),
     });
+  };
+
+  const uploadEncryptedThumbBytes = async (thumbPlainBytes: Uint8Array, fileId: string) => {
+    if (!vrk) return;
+    const encryptedThumb = await encryptThumbnail(vrk, thumbPlainBytes, fileId);
+    pendingThumbPackRef.current.push({ entryId: fileId, encryptedThumb });
+    if (pendingThumbPackRef.current.length >= 25) {
+      await flushThumbPackBatch(deviceId, volumeKey);
+      return;
+    }
+    if (thumbFlushTimerRef.current === null) {
+      thumbFlushTimerRef.current = window.setTimeout(() => {
+        void flushThumbPackBatch(deviceId, volumeKey);
+      }, 1500);
+    }
   };
 
   const createEncryptedThumbIfImage = async (file: File, fileId: string) => {
@@ -1270,8 +1313,12 @@ export const FilesPage: React.FC<Props> = ({
       }
     }
 
-    for (const job of newJobs) {
-      await runChunkedUpload(job);
+    try {
+      for (const job of newJobs) {
+        await runChunkedUpload(job);
+      }
+    } finally {
+      await flushThumbPackBatch(deviceId, volumeKey);
     }
   };
 

@@ -39,6 +39,30 @@ const router = Router();
 const thumbCache = new Map();
 const MAX_THUMB_CACHE = 400;
 
+// Bounded LRU + single-flight cache of E2EE ciphertext thumb-pack blobs (never plaintext!)
+const thumbPackCache = new Map();
+const thumbPackInflight = new Map();
+let thumbPackCacheBytes = 0;
+const MAX_THUMB_PACK_CACHE_BYTES = 64 * 1024 * 1024; // 64 MiB
+
+function putThumbPackCache(key, buf) {
+  if (!Buffer.isBuffer(buf) || buf.length === 0 || buf.length > 16 * 1024 * 1024) return;
+  const existing = thumbPackCache.get(key);
+  if (existing) {
+    thumbPackCacheBytes -= existing.length;
+    thumbPackCache.delete(key);
+  }
+  thumbPackCache.set(key, buf);
+  thumbPackCacheBytes += buf.length;
+  while (thumbPackCacheBytes > MAX_THUMB_PACK_CACHE_BYTES && thumbPackCache.size > 0) {
+    const oldestKey = thumbPackCache.keys().next().value;
+    if (!oldestKey) break;
+    const oldBuf = thumbPackCache.get(oldestKey);
+    thumbPackCache.delete(oldestKey);
+    if (oldBuf) thumbPackCacheBytes -= oldBuf.length;
+  }
+}
+
 function putThumbCache(key, data) {
   if (thumbCache.has(key)) thumbCache.delete(key);
   thumbCache.set(key, data);
@@ -97,6 +121,11 @@ export function mapCacheRowToDto(r, online) {
     driveAccountId: r.drive_account_id || null,
     driveHeadId: r.drive_head_id || r.video_cache_file_id || null,
     thumbInDrive: Boolean(r.drive_thumb_id || r.thumb_pack_drive_id),
+    thumbPackDriveId: r.thumb_pack_drive_id || null,
+    driveThumbAccountId: r.drive_thumb_account_id || r.drive_account_id || null,
+    thumbOffset: r.thumb_offset !== undefined && r.thumb_offset !== null ? Number(r.thumb_offset) : null,
+    thumbLength: r.thumb_length !== undefined && r.thumb_length !== null ? Number(r.thumb_length) : null,
+    updatedAt: r.updated_at || r.cached_at || r.modified_at || null,
     mediaKind: inferMediaKind(r),
     takenAt: r.taken_at || r.modified_at || r.cached_at || null,
     uploadedAt: r.uploaded_at || r.cached_at || r.modified_at || null,
@@ -330,6 +359,7 @@ router.post("/thumbnail", requireAuthOrAgentDevice, async (req, res) => {
                 thumb_offset: Number(item.offset || 0),
                 thumb_length: Number(item.length || 0),
                 thumb_updated_at: now,
+                updated_at: now,
               },
             },
           },
@@ -361,12 +391,16 @@ router.post("/thumbnail", requireAuthOrAgentDevice, async (req, res) => {
           { upsert: true }
         );
       }
+      await invalidateUserPhotoCaches(req.authUserId).catch(() => {});
+      const devicesCol = await col("devices");
+      await devicesCol.updateOne({ id: String(deviceId) }, { $inc: { catalog_version: 1 } }).catch(() => {});
       return res.status(201).json({ ok: true, provider: "gdrive", count: ops.length });
     }
 
     // 2. Single Drive thumbnail pointer
     if (entryId && driveAccountId && (driveThumbId || thumbPackDriveId)) {
       const cacheCol = await col("file_metadata_cache");
+      const now = new Date();
       const upd = await cacheCol.updateOne(
         { id: `${deviceId}:${volumeKey}:${entryId}` },
         {
@@ -376,7 +410,8 @@ router.post("/thumbnail", requireAuthOrAgentDevice, async (req, res) => {
             ...(thumbPackDriveId ? { thumb_pack_drive_id: String(thumbPackDriveId) } : {}),
             thumb_offset: Number(thumbOffset || 0),
             thumb_length: Number(thumbLength || 0),
-            thumb_updated_at: new Date(),
+            thumb_updated_at: now,
+            updated_at: now,
           },
         }
       );
@@ -551,6 +586,237 @@ router.get("/thumbnail", requireAuth, async (req, res) => {
     return res.json({ encryptedThumb: dbThumb.encrypted_thumb, encryptionVersion: "e2ee-v1" });
   } catch (err) {
     return res.status(err.status || 500).json({ error: err.message || "Thumbnail failed" });
+  }
+});
+
+async function resolvePackDownloadContext(userId, packIds = []) {
+  const cleanIds = Array.from(new Set(packIds.map((id) => String(id || "").trim()).filter(Boolean))).slice(0, 40);
+  if (cleanIds.length === 0) return { docsByPack: new Map(), orderedAccountsByPack: new Map() };
+
+  const devsCol = await col("devices");
+  const userDevs = await devsCol.find({ user_id: userId }).toArray();
+  const userDeviceIds = userDevs.map((d) => String(d.id)).filter(Boolean);
+  const ownerFilter =
+    userDeviceIds.length > 0
+      ? { $or: [{ user_id: userId }, { device_id: { $in: userDeviceIds } }] }
+      : { user_id: userId };
+
+  const cacheCol = await col("file_metadata_cache");
+  const matched = await cacheCol
+    .find({
+      ...ownerFilter,
+      $or: [
+        { thumb_pack_drive_id: { $in: cleanIds } },
+        { drive_thumb_id: { $in: cleanIds } },
+        { drive_file_id: { $in: cleanIds }, is_thumb_pack: true },
+      ],
+    })
+    .project({
+      thumb_pack_drive_id: 1,
+      drive_thumb_id: 1,
+      drive_file_id: 1,
+      drive_thumb_account_id: 1,
+      drive_account_id: 1,
+    })
+    .limit(cleanIds.length * 4)
+    .toArray();
+
+  const docsByPack = new Map();
+  for (const d of matched) {
+    const pId = d.thumb_pack_drive_id || d.drive_thumb_id || d.drive_file_id;
+    if (!pId || docsByPack.has(pId)) continue;
+    docsByPack.set(pId, d);
+  }
+
+  const drivesCol = await col("google_drive_accounts");
+  const allAccounts = await drivesCol.find({ user_id: userId }).toArray();
+  const orderedAccountsByPack = new Map();
+  for (const [pId, d] of docsByPack.entries()) {
+    const preferred = [d.drive_thumb_account_id, d.drive_account_id].filter(Boolean);
+    const ordered = [
+      ...preferred.map((aid) => allAccounts.find((a) => a.id === aid)).filter((a) => a && a.enabled !== false),
+      ...allAccounts.filter((a) => a.enabled !== false && !preferred.includes(a.id)),
+    ];
+    orderedAccountsByPack.set(pId, ordered);
+  }
+  return { docsByPack, orderedAccountsByPack };
+}
+
+async function fetchCipherThumbPackBuffer(userId, packId) {
+  const cacheKey = `${userId}:${packId}`;
+  const cached = thumbPackCache.get(cacheKey);
+  if (Buffer.isBuffer(cached)) {
+    // Refresh LRU order
+    thumbPackCache.delete(cacheKey);
+    thumbPackCache.set(cacheKey, cached);
+    return cached;
+  }
+  if (thumbPackInflight.has(cacheKey)) {
+    return thumbPackInflight.get(cacheKey);
+  }
+
+  const job = (async () => {
+    const { docsByPack, orderedAccountsByPack } = await resolvePackDownloadContext(userId, [packId]);
+    if (!docsByPack.has(packId)) {
+      throw Object.assign(new Error("Thumbnail pack not found"), { status: 404 });
+    }
+    const accounts = orderedAccountsByPack.get(packId) || [];
+    if (accounts.length === 0) {
+      throw Object.assign(new Error("No Google Drive account available"), { status: 404 });
+    }
+    let lastStatus = 502;
+    for (const acc of accounts) {
+      const ticket = await mintDriveDownloadTicket(acc, packId).catch(() => null);
+      if (!ticket?.downloadUrl || !ticket?.accessToken) continue;
+      const upstream = await fetch(ticket.downloadUrl, {
+        headers: { Authorization: `Bearer ${ticket.accessToken}` },
+      }).catch(() => null);
+      if (!upstream) continue;
+      if (upstream.ok) {
+        const arrBuf = await upstream.arrayBuffer();
+        const buf = Buffer.from(arrBuf);
+        putThumbPackCache(cacheKey, buf);
+        return buf;
+      }
+      lastStatus = upstream.status;
+      if (upstream.status !== 401 && upstream.status !== 403 && upstream.status !== 404) break;
+    }
+    throw Object.assign(new Error(`Thumbnail pack upstream failed (${lastStatus})`), { status: lastStatus });
+  })().finally(() => {
+    thumbPackInflight.delete(cacheKey);
+  });
+
+  thumbPackInflight.set(cacheKey, job);
+  return job;
+}
+
+// Fetch an entire E2EE encrypted thumb-pack blob (cached in Render RAM + single-flight)
+router.get("/thumb-pack/:packId", requireAuth, async (req, res) => {
+  try {
+    const packId = String(req.params.packId || "").trim();
+    if (!packId) return res.status(400).json({ error: "packId is required" });
+    const fullBuf = await fetchCipherThumbPackBuffer(req.session.userId, packId);
+
+    const offsetRaw = req.query.offset;
+    const lengthRaw = req.query.length;
+    res.set("Cache-Control", "private, max-age=31536000, immutable");
+    res.set("X-Thumb-Pack-Size", String(fullBuf.length));
+
+    if (offsetRaw !== undefined && lengthRaw !== undefined) {
+      const off = Math.max(0, Number(offsetRaw) || 0);
+      const len = Math.max(0, Number(lengthRaw) || 0);
+      if (len > 0 && off + len <= fullBuf.length) {
+        return res.type("application/octet-stream").send(fullBuf.subarray(off, off + len));
+      }
+    }
+    return res.type("application/octet-stream").send(fullBuf);
+  } catch (err) {
+    return res.status(err.status || 500).json({ error: err.message || "Thumbnail pack fetch failed" });
+  }
+});
+
+// Mint direct Google Drive tickets for a batch of thumbPackDriveIds (1 RPC for up to 40 packs)
+router.post("/thumb-packs/tickets", requireAuth, async (req, res) => {
+  try {
+    const packIds = Array.isArray(req.body?.packIds) ? req.body.packIds : [];
+    const { docsByPack, orderedAccountsByPack } = await resolvePackDownloadContext(req.session.userId, packIds);
+    const packs = {};
+    for (const pId of docsByPack.keys()) {
+      const accs = orderedAccountsByPack.get(pId) || [];
+      for (const acc of accs) {
+        const ticket = await mintDriveDownloadTicket(acc, pId).catch(() => null);
+        if (ticket?.downloadUrl && ticket?.accessToken) {
+          packs[pId] = {
+            provider: "gdrive",
+            driveFileId: ticket.driveFileId,
+            downloadUrl: ticket.downloadUrl,
+            accessToken: ticket.accessToken,
+            accountId: acc.id,
+          };
+          break;
+        }
+      }
+    }
+    return res.json({ packs });
+  } catch (err) {
+    return res.status(err.status || 500).json({ error: err.message || "Failed to mint pack tickets" });
+  }
+});
+
+// Delta-sync feed: only changed/added/deleted entries since a timestamp (epoch ms or ISO)
+router.get("/changes", requireAuth, async (req, res) => {
+  try {
+    const userId = req.session.userId;
+    const sinceRaw = String(req.query.since || "0").trim();
+    const limitNum = Math.min(2000, Math.max(1, Number(req.query.limit || 1000) || 1000));
+    const deviceId = String(req.query.deviceId || "").trim();
+
+    let sinceMs = Number(sinceRaw);
+    if (!Number.isFinite(sinceMs) || sinceMs < 0) {
+      const d = new Date(sinceRaw);
+      sinceMs = Number.isFinite(d.getTime()) ? d.getTime() : 0;
+    }
+    const sinceDate = new Date(sinceMs);
+
+    const devsCol = await col("devices");
+    const devs = await devsCol.find({ user_id: userId }).toArray();
+    const deviceOnlineMap = new Map(devs.map((d) => [d.id, isDeviceConnected(d.id) || d.status === "online"]));
+    const userDeviceIds = Array.from(deviceOnlineMap.keys());
+    const catalogVersion = devs.reduce((sum, d) => sum + Number(d.catalog_version || 1), 0);
+
+    const ownerFilter =
+      userDeviceIds.length > 0
+        ? { $or: [{ user_id: userId }, { device_id: { $in: userDeviceIds } }] }
+        : { user_id: userId };
+
+    const cacheCol = await col("file_metadata_cache");
+    const filter = {
+      ...ownerFilter,
+      is_dir: false,
+      is_thumb_pack: { $ne: true },
+      parent_id: { $ne: "__system" },
+      ...(deviceId ? { device_id: deviceId } : {}),
+      ...(sinceMs > 0
+        ? {
+            $or: [
+              { updated_at: { $gt: sinceDate } },
+              { cached_at: { $gt: sinceDate } },
+              { thumb_updated_at: { $gt: sinceDate } },
+            ],
+          }
+        : {}),
+    };
+
+    const rows = await cacheCol.find(filter).sort({ updated_at: 1, cached_at: 1 }).limit(limitNum + 1).toArray();
+    const hasMore = rows.length > limitNum;
+    const slice = hasMore ? rows.slice(0, limitNum) : rows;
+
+    const items = [];
+    const removedIds = [];
+    let maxTsMs = sinceMs;
+
+    for (const r of slice) {
+      const online = Boolean(deviceOnlineMap.get(r.device_id));
+      const tsCandidate = r.updated_at || r.thumb_updated_at || r.cached_at || r.modified_at;
+      const ms = tsCandidate ? new Date(tsCandidate).getTime() : 0;
+      if (Number.isFinite(ms) && ms > maxTsMs) maxTsMs = ms;
+
+      if (r.is_deleted) {
+        removedIds.push(r.entry_id || r.id);
+      } else {
+        items.push(mapCacheRowToDto(r, online));
+      }
+    }
+
+    return res.json({
+      items,
+      removedIds,
+      serverTimeMs: maxTsMs || Date.now(),
+      catalogVersion,
+      hasMore,
+    });
+  } catch (err) {
+    return res.status(err.status || 500).json({ error: err.message || "Failed to fetch changes" });
   }
 });
 
@@ -738,6 +1004,7 @@ router.post("/e2ee/batch", requireAuthOrAgentDevice, async (req, res) => {
               stream_header: String(item?.streamHeader || ""),
               encrypted_meta: encryptedMeta,
               cached_at: now,
+              updated_at: now,
               uploaded_at: item?.uploadedAt ? sanitizeCaptureDate(item.uploadedAt, now) : now,
               ...(() => {
                 const taken = sanitizeCaptureDate(item?.takenAt || safeMod, safeMod);

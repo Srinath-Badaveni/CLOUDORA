@@ -10,9 +10,11 @@ import {
   createAlbumId,
   deduplicateAssetRows,
   extractDateBuckets,
+  getCachedTimelineMonths,
   invalidateUserPhotoCaches,
   normalizeAssetForTimeline,
   sanitizeCaptureDate,
+  setCachedTimelineMonths,
 } from '../services/photosService.js';
 
 const router = Router();
@@ -95,6 +97,8 @@ router.get('/timeline', requireAuth, async (req, res) => {
     const filter = {
       ...ownerFilter,
       is_dir: false,
+      is_thumb_pack: { $ne: true },
+      parent_id: { $ne: '__system' },
       ...(deviceId ? { device_id: String(deviceId) } : {}),
       ...(String(deleted) === 'only' ? { is_deleted: true } : { is_deleted: { $ne: true } }),
       ...(String(archived) === 'only'
@@ -108,7 +112,17 @@ router.get('/timeline', requireAuth, async (req, res) => {
       ...(month && /^\d{4}-\d{2}$/.test(String(month)) ? { capture_month: String(month) } : {}),
     };
 
-    const rawRows = await cacheCol.find(filter).sort({ modified_at: -1 }).limit(4000).toArray();
+    const sortKey = String(sort);
+    const dbSort =
+      sortKey === 'taken_asc'
+        ? { taken_at: 1, modified_at: 1, id: 1 }
+        : sortKey === 'added_desc'
+        ? { uploaded_at: -1, cached_at: -1, modified_at: -1, id: -1 }
+        : { taken_at: -1, modified_at: -1, id: -1 };
+
+    const cursorOffset = parsedCursor && typeof parsedCursor.offset === 'number' ? Math.max(0, parsedCursor.offset) : 0;
+    const rawLimit = Math.min(4000, Math.max(limitNum * 4, cursorOffset + limitNum * 3 + 120));
+    const rawRows = await cacheCol.find(filter).sort(dbSort).limit(rawLimit).toArray();
 
     let items = rawRows.map(normalizeAssetForTimeline);
 
@@ -143,7 +157,6 @@ router.get('/timeline', requireAuth, async (req, res) => {
       items = deduplicateAssetRows(items);
     }
 
-    const sortKey = String(sort);
     items.sort((a, b) => {
       if (sortKey === 'taken_asc') {
         const diff = new Date(a.taken_at).getTime() - new Date(b.taken_at).getTime();
@@ -181,6 +194,10 @@ router.get('/timeline', requireAuth, async (req, res) => {
 router.get('/timeline/months', requireAuth, async (req, res) => {
   try {
     const userId = req.session.userId;
+    const cached = getCachedTimelineMonths(userId);
+    if (cached) {
+      return res.json(cached);
+    }
     const deviceOnlineMap = await getUserDeviceOnlineMap(userId);
     const ownerFilter = buildUserCacheOwnerFilter(userId, Array.from(deviceOnlineMap.keys()));
     const cacheCol = await col('file_metadata_cache');
@@ -188,8 +205,40 @@ router.get('/timeline/months', requireAuth, async (req, res) => {
       .find({
         ...ownerFilter,
         is_dir: false,
+        is_thumb_pack: { $ne: true },
+        parent_id: { $ne: '__system' },
         is_deleted: { $ne: true },
         is_archived: { $ne: true },
+      })
+      .project({
+        id: 1,
+        entry_id: 1,
+        integrity_hash: 1,
+        relative_path: 1,
+        name: 1,
+        vault_id: 1,
+        mime_category: 1,
+        media_kind: 1,
+        taken_at: 1,
+        modified_at: 1,
+        cached_at: 1,
+        uploaded_at: 1,
+        capture_year: 1,
+        capture_month: 1,
+        capture_day: 1,
+        tz_offset_minutes: 1,
+        drive_head_id: 1,
+        video_cache_file_id: 1,
+        video_cache_key: 1,
+        b2_head_key: 1,
+        duration_ms: 1,
+        drive_thumb_id: 1,
+        thumb_pack_drive_id: 1,
+        has_thumbnail: 1,
+        plain_size: 1,
+        size: 1,
+        drive_file_id: 1,
+        device_id: 1,
       })
       .toArray();
     const items = deduplicateAssetRows(rawRows)
@@ -207,7 +256,9 @@ router.get('/timeline/months', requireAuth, async (req, res) => {
       else entry.photoCount++;
     }
     const months = Array.from(map.values()).sort((a, b) => (b.month > a.month ? 1 : -1));
-    return res.json({ months, total: items.length });
+    const payload = { months, total: items.length };
+    setCachedTimelineMonths(userId, payload);
+    return res.json(payload);
   } catch (err) {
     return res.status(500).json({ error: err.message || 'Failed to load timeline months' });
   }

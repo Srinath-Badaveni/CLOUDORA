@@ -1077,15 +1077,24 @@ object LocalVaultCrypto {
             size: Long,
             modifiedAtIso: String,
             entryId: String,
+            extraMeta: JSONObject? = null,
         ): String {
-            val json = JSONObject().apply {
+            val obj = JSONObject().apply {
                 put("name", name)
                 put("relativePath", relativePath)
                 put("parentPath", parentPath)
                 put("mimeCategory", mimeCategory)
                 put("size", size)
                 put("modifiedAt", modifiedAtIso)
-            }.toString().toByteArray(Charsets.UTF_8)
+                if (extraMeta != null) {
+                    val keys = extraMeta.keys()
+                    while (keys.hasNext()) {
+                        val k = keys.next()
+                        if (!has(k)) put(k, extraMeta.get(k))
+                    }
+                }
+            }
+            val json = obj.toString().toByteArray(Charsets.UTF_8)
             return aeadEncrypt(metaKey, json, "meta:$entryId")
         }
 

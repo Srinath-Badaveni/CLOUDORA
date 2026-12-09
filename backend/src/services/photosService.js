@@ -113,8 +113,35 @@ export function deduplicateAssetRows(rows = []) {
   return out;
 }
 
+const timelineMonthsCache = new Map();
+const MONTHS_CACHE_TTL_MS = 60_000;
+
+export function getCachedTimelineMonths(userId) {
+  if (!userId) return null;
+  const hit = timelineMonthsCache.get(String(userId));
+  if (!hit) return null;
+  if (Date.now() > hit.expiresAt) {
+    timelineMonthsCache.delete(String(userId));
+    return null;
+  }
+  return hit.data;
+}
+
+export function setCachedTimelineMonths(userId, data) {
+  if (!userId || !data) return;
+  if (timelineMonthsCache.size > 500) {
+    const oldest = timelineMonthsCache.keys().next().value;
+    if (oldest) timelineMonthsCache.delete(oldest);
+  }
+  timelineMonthsCache.set(String(userId), {
+    data,
+    expiresAt: Date.now() + MONTHS_CACHE_TTL_MS,
+  });
+}
+
 export async function invalidateUserPhotoCaches(userId) {
   if (!userId) return;
+  timelineMonthsCache.delete(String(userId));
   try {
     const memCol = await col('memory_cache');
     await memCol.deleteMany({ user_id: userId });

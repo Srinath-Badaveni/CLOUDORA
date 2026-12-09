@@ -388,9 +388,13 @@ fun CloudoraMediaThumbnail(
     val shouldFetchThumb = isImage || isVideo || isPdf
     val canFallback = isImage && (item.size <= 0L || item.size <= 14L * 1024L * 1024L)
 
-    val thumbUrl = remember(base, dev, item.volumeKey, item.entryId) {
+    val thumbUrl = remember(base, dev, item.volumeKey, item.entryId, item.thumbPackDriveId, item.thumbOffset, item.thumbLength) {
         if (base.isBlank() || dev.isBlank() || item.entryId.isBlank()) null
-        else "$base/api/files/thumbnail?deviceId=${URLEncoder.encode(dev, "UTF-8")}&volumeKey=${URLEncoder.encode(item.volumeKey.ifBlank { "internal" }, "UTF-8")}&entryId=${URLEncoder.encode(item.entryId, "UTF-8")}"
+        else if (item.thumbPackDriveId.isNotBlank() && item.thumbLength > 0L) {
+            "$base/api/files/thumb-pack/${URLEncoder.encode(item.thumbPackDriveId, "UTF-8")}?entryId=${URLEncoder.encode(item.entryId, "UTF-8")}&off=${item.thumbOffset}&len=${item.thumbLength}&vId=${URLEncoder.encode(item.vaultId, "UTF-8")}&kv=${item.keyVersion}&vkv=${item.vaultKeyVersion}"
+        } else {
+            "$base/api/files/thumbnail?deviceId=${URLEncoder.encode(dev, "UTF-8")}&volumeKey=${URLEncoder.encode(item.volumeKey.ifBlank { "internal" }, "UTF-8")}&entryId=${URLEncoder.encode(item.entryId, "UTF-8")}"
+        }
     }
     val previewUrl = remember(base, dev, item.volumeKey, item.entryId, item.relativePath, item.encryptionVersion) {
         if (base.isBlank() || dev.isBlank() || item.entryId.isBlank()) null

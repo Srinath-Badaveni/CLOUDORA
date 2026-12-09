@@ -28,6 +28,7 @@ fun IntelligenceSettingsScreen(
     modifier: Modifier = Modifier,
 ) {
     val palette = CloudoraTheme.palette
+    val context = androidx.compose.ui.platform.LocalContext.current
     val scope = rememberCoroutineScope()
     val bottomInset = rememberCloudoraBottomBarInset()
 
@@ -94,6 +95,42 @@ fun IntelligenceSettingsScreen(
         item { IntelligenceToggleRow("Automatic Trip Detection", "Cluster travel periods from timestamps without fabricating destinations.", s.tripsEnabled) { patch("tripsEnabled", it) } }
         item { IntelligenceToggleRow("Location-Based Grouping (Opt-In)", "Uses on-device EXIF GPS only; GPS coordinates never sent unencrypted.", s.locationGroupingEnabled) { patch("locationGroupingEnabled", it) } }
         item { IntelligenceToggleRow("Personalization", "Bounded recency-weighted Cloudora ranking adjustments.", s.personalizationEnabled) { patch("personalizationEnabled", it) } }
+        item { IntelligenceToggleRow("On-Device NLP Engine (100% Local)", "Typo correction, follow-ups & semantic ranking on-device without external AI.", s.onDeviceNlpEnabled) { patch("onDeviceNlpEnabled", it) } }
+        item { IntelligenceToggleRow("Visual Category Analysis", "On-device scene classification without uploading plaintext images.", s.localVisualTaggingEnabled) { patch("localVisualTaggingEnabled", it) } }
+        item { IntelligenceToggleRow("Local-Only Search", "Restrict queries exclusively to local device index.", s.localOnlySearch) { patch("localOnlySearch", it) } }
+        item { IntelligenceToggleRow("Save Search History", "Store recent natural-language queries locally.", s.searchHistoryEnabled) { patch("searchHistoryEnabled", it) } }
+
+        item {
+            val mStatus = LocalModelRuntime.getStatus()
+            val idxStatus = LocalIndexManager.getStatus()
+            CloudoraCard {
+                Text("On-Device Model & Index", style = MaterialTheme.typography.titleSmall, fontWeight = FontWeight.Bold, color = palette.text)
+                Text(
+                    "Model: ${mStatus.modelId} (${mStatus.backend}) · Index: ${idxStatus.state} (${idxStatus.indexedEntries}/${idxStatus.totalEntries})",
+                    style = MaterialTheme.typography.labelSmall,
+                    color = palette.muted,
+                )
+                Spacer(Modifier.height(8.dp))
+                Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                    CloudoraButton(
+                        text = "Clear Model",
+                        variant = ButtonVariant.Secondary,
+                        onClick = {
+                            LocalModelRuntime.clearModel()
+                            statusMsg = "Model cache cleared"
+                        },
+                    )
+                    CloudoraButton(
+                        text = "Rebuild Index",
+                        variant = ButtonVariant.Secondary,
+                        onClick = {
+                            LocalIndexManager.rebuild(context, emptyList())
+                            statusMsg = "Local index reset"
+                        },
+                    )
+                }
+            }
+        }
 
         item {
             CloudoraCard {

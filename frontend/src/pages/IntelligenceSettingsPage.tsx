@@ -13,8 +13,10 @@ import {
   updatePreferenceProfile,
   wipeAllIntelligenceData,
 } from '../intelligence/clientPreferences';
+import { sharedLocalIndexManager } from '../intelligence/localIndexManager';
+import { sharedLocalModelRuntime } from '../intelligence/localModelRuntime';
 import { IntelligencePrefs, PreferenceProfileDto } from '../types';
-import { clearIntelligenceIdbCache } from '../utils/localMediaCache';
+import { clearIntelligenceIdbCache, putIdbRecord } from '../utils/localMediaCache';
 
 interface Props {
   onBack: () => void;
@@ -39,13 +41,21 @@ export const IntelligenceSettingsPage: React.FC<Props> = ({ onBack }) => {
   const [saving, setSaving] = useState(false);
   const [confirmWipe, setConfirmWipe] = useState(false);
   const [interestInput, setInterestInput] = useState('');
+  const [modelStatus, setModelStatus] = useState(() => sharedLocalModelRuntime.getStatus());
+  const [indexStatus, setIndexStatus] = useState(() => sharedLocalIndexManager.getStatus());
 
   const load = useCallback(async () => {
     setLoading(true);
     try {
-      const [s, p] = await Promise.all([fetchIntelligenceSettings(), fetchPreferenceProfile()]);
+      const [s, p, m] = await Promise.all([
+        fetchIntelligenceSettings(),
+        fetchPreferenceProfile(),
+        sharedLocalModelRuntime.initStatus(),
+      ]);
       setSettings(s);
       setPrefs(p);
+      setModelStatus(m);
+      setIndexStatus(sharedLocalIndexManager.getStatus());
     } catch (err) {
       showToast(err instanceof Error ? err.message : 'Unable to load Intelligence Settings', 'danger');
     } finally {
@@ -186,6 +196,82 @@ export const IntelligenceSettingsPage: React.FC<Props> = ({ onBack }) => {
           checked={settings.personalizationEnabled}
           onChange={(v) => patchSettings({ personalizationEnabled: v })}
         />
+        <ToggleRow
+          label="On-Device NLP Engine (100% Local)"
+          hint="Run typo correction, multi-turn intent resolution, and semantic ranking strictly on this device. Zero external AI APIs."
+          checked={settings.onDeviceNlpEnabled !== false}
+          onChange={(v) => patchSettings({ onDeviceNlpEnabled: v })}
+        />
+        <ToggleRow
+          label="On-Device Visual Category Analysis"
+          hint="Detect scenes (beaches, sunsets, documents, screenshots) locally inside your browser without uploading images."
+          checked={settings.localVisualTaggingEnabled !== false}
+          onChange={(v) => patchSettings({ localVisualTaggingEnabled: v })}
+        />
+        <ToggleRow
+          label="Local-Only Search Mode"
+          hint="Restrict natural-language queries strictly to your local encrypted browser index without server facet queries."
+          checked={Boolean(settings.localOnlySearch)}
+          onChange={(v) => patchSettings({ localOnlySearch: v })}
+        />
+        <ToggleRow
+          label="Save Local Search History"
+          hint="Store recent search queries locally in IndexedDB for quick re-use."
+          checked={settings.searchHistoryEnabled !== false}
+          onChange={(v) => patchSettings({ searchHistoryEnabled: v })}
+        />
+      </Card>
+
+      <Card>
+        <h3 style={{ marginTop: 0, fontSize: 'var(--text-base)' }}>On-Device Model &amp; Local Index</h3>
+        <div style={{ display: 'flex', flexDirection: 'column', gap: 10, fontSize: 'var(--text-xs)', color: 'var(--muted)' }}>
+          <div style={{ display: 'flex', justifyContent: 'space-between', flexWrap: 'wrap', gap: 8 }}>
+            <span>
+              <strong>NLP Runtime:</strong> {modelStatus.modelId} ({modelStatus.version}) · Backend: <code>{modelStatus.backend}</code> ·{' '}
+              {modelStatus.lowMemoryDevice ? 'Low-memory mode' : 'Standard memory'}
+            </span>
+            <Button
+              variant="secondary"
+              size="sm"
+              onClick={async () => {
+                await sharedLocalModelRuntime.clearModel();
+                setModelStatus(sharedLocalModelRuntime.getStatus());
+                showToast('Model cache cleared; deterministic fallback active', 'ok');
+              }}
+            >
+              Unload / Clear Model
+            </Button>
+          </div>
+          <div style={{ display: 'flex', justifyContent: 'space-between', flexWrap: 'wrap', gap: 8 }}>
+            <span>
+              <strong>Local Index State:</strong> <code>{indexStatus.state}</code> ({indexStatus.indexedEntries}/{indexStatus.totalEntries} items)
+              {indexStatus.lastIndexedAt ? ` · Last updated ${new Date(indexStatus.lastIndexedAt).toLocaleString()}` : ''}
+            </span>
+            <div style={{ display: 'flex', gap: 6 }}>
+              <Button
+                variant="secondary"
+                size="sm"
+                onClick={async () => {
+                  await putIdbRecord('search_history', 'recent', []);
+                  showToast('Search history cleared', 'ok');
+                }}
+              >
+                Clear Search History
+              </Button>
+              <Button
+                variant="secondary"
+                size="sm"
+                onClick={async () => {
+                  const snap = await sharedLocalIndexManager.rebuild([]);
+                  setIndexStatus(snap);
+                  showToast('Local index reset; open Search to re-index incrementally', 'ok');
+                }}
+              >
+                Rebuild Local Index
+              </Button>
+            </div>
+          </div>
+        </div>
       </Card>
 
       <Card>

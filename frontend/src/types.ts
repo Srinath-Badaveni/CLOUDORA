@@ -361,6 +361,10 @@ export interface IntelligencePrefs {
   memoriesEnabled: boolean;
   tripsEnabled: boolean;
   locationGroupingEnabled: boolean;
+  localVisualTaggingEnabled?: boolean;
+  onDeviceNlpEnabled?: boolean;
+  localOnlySearch?: boolean;
+  searchHistoryEnabled?: boolean;
   personalizationEnabled: boolean;
   activityRetentionDays: number;
   updatedAt?: string;

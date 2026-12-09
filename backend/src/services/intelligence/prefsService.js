@@ -16,6 +16,9 @@ export const DEFAULT_INTELLIGENCE_PREFS = Object.freeze({
   tripsEnabled: true,
   locationGroupingEnabled: false, // Explicit privacy opt-in (or defaults cleanly when EXIF exists)
   localVisualTaggingEnabled: true,
+  onDeviceNlpEnabled: true,
+  localOnlySearch: false,
+  searchHistoryEnabled: true,
   personalizationEnabled: true,
   activityRetentionDays: 90,
 });
@@ -57,6 +60,18 @@ function sanitizeDoc(doc = {}) {
       doc.local_visual_tagging_enabled !== undefined
         ? Boolean(doc.local_visual_tagging_enabled)
         : DEFAULT_INTELLIGENCE_PREFS.localVisualTaggingEnabled,
+    onDeviceNlpEnabled:
+      doc.on_device_nlp_enabled !== undefined
+        ? Boolean(doc.on_device_nlp_enabled)
+        : DEFAULT_INTELLIGENCE_PREFS.onDeviceNlpEnabled,
+    localOnlySearch:
+      doc.local_only_search !== undefined
+        ? Boolean(doc.local_only_search)
+        : DEFAULT_INTELLIGENCE_PREFS.localOnlySearch,
+    searchHistoryEnabled:
+      doc.search_history_enabled !== undefined
+        ? Boolean(doc.search_history_enabled)
+        : DEFAULT_INTELLIGENCE_PREFS.searchHistoryEnabled,
     personalizationEnabled:
       doc.personalization_enabled !== undefined
         ? Boolean(doc.personalization_enabled)
@@ -134,6 +149,18 @@ export async function updateIntelligencePrefs(userId, patch = {}) {
       patch.localVisualTaggingEnabled !== undefined
         ? Boolean(patch.localVisualTaggingEnabled)
         : current.local_visual_tagging_enabled ?? true,
+    on_device_nlp_enabled:
+      patch.onDeviceNlpEnabled !== undefined
+        ? Boolean(patch.onDeviceNlpEnabled)
+        : current.on_device_nlp_enabled ?? true,
+    local_only_search:
+      patch.localOnlySearch !== undefined
+        ? Boolean(patch.localOnlySearch)
+        : current.local_only_search ?? false,
+    search_history_enabled:
+      patch.searchHistoryEnabled !== undefined
+        ? Boolean(patch.searchHistoryEnabled)
+        : current.search_history_enabled ?? true,
     personalization_enabled:
       patch.personalizationEnabled !== undefined
         ? Boolean(patch.personalizationEnabled)

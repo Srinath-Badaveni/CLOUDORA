@@ -1,12 +1,14 @@
 import { FileEntry } from '../types';
 
 const DB_NAME = 'cloudora-media-cache';
-const DB_VERSION = 3;
+const DB_VERSION = 4;
 const STORE_THUMBS = 'thumbs';
 const STORE_BLOBS = 'blobs';
 const STORE_CATALOG = 'catalog_snapshots';
 const STORE_INT_TAGS = 'intelligence_tags';
 const STORE_BRIEFING = 'briefing_cache';
+const STORE_INT_INDEX = 'intelligence_index';
+const STORE_SEARCH_HISTORY = 'search_history';
 const MAX_THUMB_ENTRIES = 1500;
 const MAX_BLOB_ENTRIES = 120;
 
@@ -36,6 +38,12 @@ function openDb(): Promise<IDBDatabase> {
       }
       if (!db.objectStoreNames.contains(STORE_BRIEFING)) {
         db.createObjectStore(STORE_BRIEFING);
+      }
+      if (!db.objectStoreNames.contains(STORE_INT_INDEX)) {
+        db.createObjectStore(STORE_INT_INDEX);
+      }
+      if (!db.objectStoreNames.contains(STORE_SEARCH_HISTORY)) {
+        db.createObjectStore(STORE_SEARCH_HISTORY);
       }
     };
     req.onsuccess = () => resolve(req.result);
@@ -325,9 +333,39 @@ export async function clearIntelligenceIdbCache(): Promise<void> {
   try {
     const db = await openDb();
     await new Promise<void>((resolve) => {
-      const tx = db.transaction([STORE_INT_TAGS, STORE_BRIEFING], 'readwrite');
+      const tx = db.transaction([STORE_INT_TAGS, STORE_BRIEFING, STORE_INT_INDEX, STORE_SEARCH_HISTORY], 'readwrite');
       tx.objectStore(STORE_INT_TAGS).clear();
       tx.objectStore(STORE_BRIEFING).clear();
+      tx.objectStore(STORE_INT_INDEX).clear();
+      tx.objectStore(STORE_SEARCH_HISTORY).clear();
+      tx.oncomplete = () => resolve();
+      tx.onerror = () => resolve();
+    });
+  } catch {
+    // ignore
+  }
+}
+
+export async function getIdbRecord<T = unknown>(storeName: 'intelligence_index' | 'search_history', key: string): Promise<T | null> {
+  try {
+    const db = await openDb();
+    return await new Promise((resolve) => {
+      const tx = db.transaction(storeName, 'readonly');
+      const req = tx.objectStore(storeName).get(key);
+      req.onsuccess = () => resolve((req.result as T) ?? null);
+      req.onerror = () => resolve(null);
+    });
+  } catch {
+    return null;
+  }
+}
+
+export async function putIdbRecord(storeName: 'intelligence_index' | 'search_history', key: string, value: unknown): Promise<void> {
+  try {
+    const db = await openDb();
+    await new Promise<void>((resolve) => {
+      const tx = db.transaction(storeName, 'readwrite');
+      tx.objectStore(storeName).put(value, key);
       tx.oncomplete = () => resolve();
       tx.onerror = () => resolve();
     });

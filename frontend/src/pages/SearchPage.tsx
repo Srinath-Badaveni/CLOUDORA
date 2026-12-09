@@ -8,11 +8,16 @@ import { PhotoTile } from '../components/PhotoTile';
 import { Skeleton } from '../components/Skeleton';
 import { decryptMetadata } from '../crypto/e2ee';
 import { useVault } from '../crypto/vaultContext';
-import { fetchTrips, searchIntelligenceFacets, trackIntelligenceActivity } from '../intelligence/clientPreferences';
+import { fetchIntelligenceSettings, fetchPreferenceProfile, fetchTrips, searchIntelligenceFacets, trackIntelligenceActivity } from '../intelligence/clientPreferences';
+import { createEmptyContext, pushConversationTurn, undoLastConversationTurn } from '../intelligence/conversationalContext';
+import { buildSearchPlan, executePlanLocally } from '../intelligence/intelligenceEngine';
+import { sharedLocalIndexManager } from '../intelligence/localIndexManager';
 import { decryptTripMetaList } from '../intelligence/localTripDetector';
 import { getOrComputeLocalVisualTags } from '../intelligence/localVisualTagger';
-import { itemMatchesVisualCategory, parseNaturalLanguageQuery } from '../intelligence/nlQueryParser';
-import { AlbumCollection, DetectedTripDto, FileEntry, TimelineMonthBucket, VisualCategory } from '../types';
+import { parseNaturalLanguageQuery } from '../intelligence/nlQueryParser';
+import { ConversationContextState, LocalIndexSnapshot } from '../intelligence/nlpTypes';
+import { AlbumCollection, DetectedTripDto, FileEntry, IntelligencePrefs, PreferenceProfileDto, TimelineMonthBucket, VisualCategory } from '../types';
+import { getIdbRecord, putIdbRecord } from '../utils/localMediaCache';
 
 interface SearchPageProps {
   onOpenViewer: (entry: FileEntry, allItems: FileEntry[]) => void;
@@ -110,18 +115,26 @@ export const SearchPage: React.FC<SearchPageProps> = ({
   const [viewMode, setViewMode] = useState<'grid' | 'timeline'>('grid');
   const [pageSize, setPageSize] = useState(60);
   const [serverItems, setServerItems] = useState<FileEntry[] | null>(null);
+  const [convContext, setConvContext] = useState<ConversationContextState>(() => createEmptyContext());
+  const [indexStatus, setIndexStatus] = useState<LocalIndexSnapshot>(() => sharedLocalIndexManager.getStatus());
+  const [recentQueries, setRecentQueries] = useState<string[]>([]);
+  const [prefsProfile, setPrefsProfile] = useState<PreferenceProfileDto | null>(null);
+  const [intSettings, setIntSettings] = useState<IntelligencePrefs | null>(null);
 
   const loadSearchIndex = useCallback(async () => {
     setLoading(true);
     setError(null);
     try {
-      const [tlAll, tlDocs, tlOther, colResp, monthsResp, rawTrips] = await Promise.all([
+      const [tlAll, tlDocs, tlOther, colResp, monthsResp, rawTrips, settingsRes, prefRes, savedHist] = await Promise.all([
         apiFetch<{ items: FileEntry[] }>('/api/photos/timeline?limit=500&kind=all'),
         apiFetch<{ items: FileEntry[] }>('/api/photos/timeline?limit=200&kind=document').catch(() => ({ items: [] })),
         apiFetch<{ items: FileEntry[] }>('/api/photos/timeline?limit=200&kind=other').catch(() => ({ items: [] })),
         apiFetch<{ albums: AlbumCollection[] }>('/api/photos/collections').catch(() => ({ albums: [] })),
         apiFetch<{ months: TimelineMonthBucket[] }>('/api/photos/timeline/months').catch(() => ({ months: [] })),
         fetchTrips().catch(() => []),
+        fetchIntelligenceSettings().catch(() => null),
+        fetchPreferenceProfile().catch(() => null),
+        getIdbRecord<string[]>('search_history', 'recent').catch(() => null),
       ]);
 
       const mergedMap = new Map<string, FileEntry>();
@@ -150,11 +163,18 @@ export const SearchPage: React.FC<SearchPageProps> = ({
       setAlbums(resolvedAlbums);
       setMonths(monthsResp.months || []);
       setTrips(decTrips);
+      if (settingsRes) setIntSettings(settingsRes);
+      if (prefRes) setPrefsProfile(prefRes);
+      if (Array.isArray(savedHist)) setRecentQueries(savedHist);
 
-      // Compute lightweight on-device visual category heuristics (from dims/filenames + cached thumbs)
-      getOrComputeLocalVisualTags(decItems, undefined, 150)
-        .then((tags) => setVisualTagMap(tags))
-        .catch(() => {});
+      const idxSnap = await sharedLocalIndexManager.incrementalSync(decItems, settingsRes?.enabled !== false);
+      setIndexStatus(idxSnap);
+
+      if (settingsRes?.localVisualTaggingEnabled !== false) {
+        getOrComputeLocalVisualTags(decItems, undefined, 150)
+          .then((tags) => setVisualTagMap(tags))
+          .catch(() => {});
+      }
     } catch (err) {
       setError(err instanceof Error ? err.message : 'Unable to load search index');
     } finally {
@@ -223,14 +243,53 @@ export const SearchPage: React.FC<SearchPageProps> = ({
 
   const parsedNl = useMemo(() => parseNaturalLanguageQuery(query), [query]);
 
-  // Trigger server-backed facet query for unbacked files, on-this-day, or largest-size sorts
+  const searchPlan = useMemo(
+    () =>
+      buildSearchPlan(query, {
+        context: convContext,
+        onDeviceNlpEnabled: intSettings?.onDeviceNlpEnabled !== false,
+        isOffline: typeof navigator !== 'undefined' && navigator.onLine === false,
+        isIndexStale: indexStatus.state === 'stale',
+        hasNoMedia: !loading && allItems.length === 0,
+        hasLocationPermission: Boolean(intSettings?.locationGroupingEnabled),
+        visualAnalysisEnabled: intSettings?.localVisualTaggingEnabled !== false,
+        candidateTrips: trips.filter((t) => t.status !== 'dismissed'),
+      }),
+    [query, convContext, intSettings, indexStatus.state, loading, allItems.length, trips]
+  );
+
+  // Save valid search query to recent local history and multi-turn conversation stack
   useEffect(() => {
+    const trimmed = query.trim();
+    if (!trimmed || trimmed.length < 3) return;
+    const t = setTimeout(() => {
+      setConvContext((cur) => {
+        if (cur.turns[cur.turns.length - 1]?.rawQuery === trimmed) return cur;
+        return pushConversationTurn(cur, trimmed, searchPlan.intent, searchPlan.filters);
+      });
+      if (intSettings?.searchHistoryEnabled !== false) {
+        setRecentQueries((prev) => {
+          const next = [trimmed, ...prev.filter((q) => q !== trimmed)].slice(0, 8);
+          void putIdbRecord('search_history', 'recent', next);
+          return next;
+        });
+      }
+    }, 900);
+    return () => clearTimeout(t);
+  }, [query, searchPlan.intent, searchPlan.filters, intSettings?.searchHistoryEnabled]);
+
+  // Trigger server-backed facet query unless local-only search is enabled
+  useEffect(() => {
+    if (intSettings?.localOnlySearch) {
+      setServerItems(null);
+      return;
+    }
     const needsServerFacets =
       backupFilter === 'unbacked_only' ||
-      parsedNl.backupState === 'unbacked_only' ||
-      parsedNl.sortBy === 'size_desc' ||
-      parsedNl.sortBy === 'uploaded_desc' ||
-      Boolean(parsedNl.monthDay);
+      searchPlan.filters.backupState === 'unbacked_only' ||
+      searchPlan.filters.sortBy === 'size_desc' ||
+      searchPlan.filters.sortBy === 'uploaded_desc' ||
+      Boolean(searchPlan.filters.monthDay);
 
     if (!needsServerFacets) {
       setServerItems(null);
@@ -239,15 +298,15 @@ export const SearchPage: React.FC<SearchPageProps> = ({
 
     let cancelled = false;
     searchIntelligenceFacets({
-      kind: kindFilter !== 'all' ? kindFilter : parsedNl.kind,
-      backupState: backupFilter === 'unbacked_only' ? 'unbacked_only' : parsedNl.backupState,
-      fromDate: fromDate || parsedNl.fromDate,
-      toDate: toDate || parsedNl.toDate,
-      year: parsedNl.year,
-      monthDay: parsedNl.monthDay,
-      isScreenshot: screenshotOnly || parsedNl.isScreenshot,
-      isFavorite: favOnly || parsedNl.isFavorite,
-      sortBy: sortMode !== 'default' ? sortMode : parsedNl.sortBy || 'taken_desc',
+      kind: kindFilter !== 'all' ? kindFilter : searchPlan.filters.kind,
+      backupState: backupFilter === 'unbacked_only' ? 'unbacked_only' : (searchPlan.filters.backupState === 'failed_backup' ? 'unbacked_only' : searchPlan.filters.backupState),
+      fromDate: fromDate || searchPlan.filters.fromDate,
+      toDate: toDate || searchPlan.filters.toDate,
+      year: searchPlan.filters.year,
+      monthDay: searchPlan.filters.monthDay,
+      isScreenshot: screenshotOnly || searchPlan.filters.isScreenshot,
+      isFavorite: favOnly || searchPlan.filters.isFavorite,
+      sortBy: sortMode !== 'default' ? sortMode : searchPlan.filters.sortBy === 'relevance' ? 'taken_desc' : searchPlan.filters.sortBy,
       limit: 200,
     })
       .then(async (res) => {
@@ -262,7 +321,7 @@ export const SearchPage: React.FC<SearchPageProps> = ({
     return () => {
       cancelled = true;
     };
-  }, [backupFilter, parsedNl, kindFilter, fromDate, toDate, screenshotOnly, favOnly, sortMode, decryptEntries]);
+  }, [backupFilter, searchPlan, intSettings?.localOnlySearch, kindFilter, fromDate, toDate, screenshotOnly, favOnly, sortMode, decryptEntries]);
 
   useEffect(() => {
     if (!query.trim()) return;
@@ -282,99 +341,29 @@ export const SearchPage: React.FC<SearchPageProps> = ({
     return () => clearTimeout(t);
   }, [query, parsedNl.kind, parsedNl.visualCategories]);
 
-  const matchingTrips = useMemo(() => {
-    const visibleTrips = trips.filter((t) => t.status !== 'dismissed');
-    if (visibleTrips.length === 0) return [];
-    if (parsedNl.intent === 'trip') {
-      if (parsedNl.isLastTrip) return visibleTrips.slice(0, 1);
-      if (parsedNl.locationTerms.length > 0) {
-        const hit = visibleTrips.filter((t) =>
-          parsedNl.locationTerms.some((term) => `${t.title || ''} ${t.destination || ''}`.toLowerCase().includes(term))
-        );
-        return hit.length > 0 ? hit : visibleTrips;
-      }
-      return visibleTrips;
-    }
-    if (parsedNl.locationTerms.length > 0 || parsedNl.keywords.length > 0) {
-      const terms = [...parsedNl.locationTerms, ...parsedNl.keywords];
-      return visibleTrips.filter((t) =>
-        terms.some((term) => `${t.title || ''} ${t.destination || ''}`.toLowerCase().includes(term))
-      );
-    }
-    return [];
-  }, [trips, parsedNl]);
-
-  const filtered = useMemo(() => {
-    const albumSet = selectedAlbumId ? albumEntryMap[selectedAlbumId] : null;
-    const effectiveFrom = fromDate || parsedNl.fromDate || '';
-    const effectiveTo = toDate || parsedNl.toDate || '';
-    const fromMs = effectiveFrom ? new Date(`${effectiveFrom}T00:00:00Z`).getTime() : null;
-    const toMs = effectiveTo ? new Date(`${effectiveTo}T23:59:59Z`).getTime() : null;
-    const effectiveKind = kindFilter !== 'all' ? kindFilter : parsedNl.kind || 'all';
-    const wantFav = favOnly || Boolean(parsedNl.isFavorite);
-    const wantScreenshot = screenshotOnly || Boolean(parsedNl.isScreenshot);
-    const tripEntrySet =
-      parsedNl.intent === 'trip' && matchingTrips.length > 0
-        ? new Set(matchingTrips.flatMap((t) => t.entryIds || []))
-        : null;
-
+  const { filtered, matchingTrips } = useMemo(() => {
     if (serverItems !== null) {
-      return serverItems;
+      const mTrips = executePlanLocally([], searchPlan, trips, visualTagMap, prefsProfile).matchedTrips;
+      return { filtered: serverItems, matchingTrips: mTrips };
     }
-
-    const results: FileEntry[] = [];
-    for (const row of indexedItems) {
-      if (effectiveKind !== 'all' && row.kind !== effectiveKind) continue;
-      if (wantFav && !row.item.isFavorite) continue;
-      if (wantScreenshot && !row.item.isScreenshot && !(visualTagMap[row.item.entryId || ''] || []).includes('screenshots')) continue;
-      if (albumSet && (!row.item.entryId || !albumSet.has(row.item.entryId))) continue;
-      if (tripEntrySet && (!row.item.entryId || !tripEntrySet.has(row.item.entryId))) continue;
-      if (fromMs && Number.isFinite(row.tsMs) && row.tsMs < fromMs) continue;
-      if (toMs && Number.isFinite(row.tsMs) && row.tsMs > toMs) continue;
-      if (parsedNl.monthDay && row.item.captureDay) {
-        if (!row.item.captureDay.endsWith(`-${parsedNl.monthDay}`)) continue;
-      }
-      if (parsedNl.visualCategories.length > 0) {
-        const lTags = visualTagMap[row.item.entryId || row.item.relativePath || ''];
-        if (!itemMatchesVisualCategory(row.item, parsedNl.visualCategories, lTags)) continue;
-      }
-      if (parsedNl.locationTerms.length > 0) {
-        const hay = `${row.haystack} ${(visualTagMap[row.item.entryId || ''] || []).join(' ')}`;
-        const matchesPlace = parsedNl.locationTerms.some((t) => hay.includes(t)) || (tripEntrySet && row.item.entryId && tripEntrySet.has(row.item.entryId));
-        if (!matchesPlace) continue;
-      }
-      if (parsedNl.keywords.length > 0) {
-        const lTags = (visualTagMap[row.item.entryId || ''] || []).join(' ');
-        const hay = `${row.haystack} ${lTags}`;
-        if (!parsedNl.keywords.every((tok) => hay.includes(tok))) continue;
-      }
-      results.push(row.item);
+    const albumSet = selectedAlbumId ? albumEntryMap[selectedAlbumId] : null;
+    const preFiltered = allItems.filter((entry) => {
+      if (kindFilter !== 'all' && entry.mediaKind && entry.mediaKind !== kindFilter) return false;
+      if (favOnly && !entry.isFavorite) return false;
+      if (screenshotOnly && !entry.isScreenshot) return false;
+      if (albumSet && (!entry.entryId || !albumSet.has(entry.entryId))) return false;
+      if (fromDate && (entry.takenAt || entry.modifiedAt || '').slice(0, 10) < fromDate) return false;
+      if (toDate && (entry.takenAt || entry.modifiedAt || '').slice(0, 10) > toDate) return false;
+      return true;
+    });
+    const res = executePlanLocally(preFiltered, searchPlan, trips, visualTagMap, prefsProfile);
+    if (sortMode === 'size_desc') {
+      res.items.sort((a, b) => Number(b.size || 0) - Number(a.size || 0));
+    } else if (sortMode === 'taken_asc') {
+      res.items.sort((a, b) => new Date(a.takenAt || a.modifiedAt || 0).getTime() - new Date(b.takenAt || b.modifiedAt || 0).getTime());
     }
-
-    const effSort = sortMode !== 'default' ? sortMode : parsedNl.sortBy || 'taken_desc';
-    if (effSort === 'size_desc') {
-      results.sort((a, b) => Number(b.size || 0) - Number(a.size || 0));
-    } else if (effSort === 'taken_asc') {
-      results.sort((a, b) => new Date(a.takenAt || a.modifiedAt || 0).getTime() - new Date(b.takenAt || b.modifiedAt || 0).getTime());
-    } else {
-      results.sort((a, b) => new Date(b.takenAt || b.modifiedAt || 0).getTime() - new Date(a.takenAt || a.modifiedAt || 0).getTime());
-    }
-    return results;
-  }, [
-    indexedItems,
-    serverItems,
-    parsedNl,
-    matchingTrips,
-    visualTagMap,
-    kindFilter,
-    favOnly,
-    screenshotOnly,
-    selectedAlbumId,
-    albumEntryMap,
-    fromDate,
-    toDate,
-    sortMode,
-  ]);
+    return { filtered: res.items, matchingTrips: res.matchedTrips };
+  }, [serverItems, allItems, searchPlan, trips, visualTagMap, prefsProfile, kindFilter, favOnly, screenshotOnly, selectedAlbumId, albumEntryMap, fromDate, toDate, sortMode]);
 
   const resetFilters = () => {
     setQuery('');
@@ -386,6 +375,7 @@ export const SearchPage: React.FC<SearchPageProps> = ({
     setToDate('');
     setBackupFilter('all');
     setSortMode('default');
+    setConvContext(createEmptyContext());
     setPageSize(60);
   };
 
@@ -569,27 +559,110 @@ export const SearchPage: React.FC<SearchPageProps> = ({
       )}
 
       {!query.trim() && (
-        <div className="c-scroll-row" style={{ gap: 6 }}>
-          {[
-            'Show me photos from my last trip',
-            'Show beach pictures',
-            'Find videos from last month',
-            'Show my largest videos',
-            'Show photos that have not been backed up',
-            'Find screenshots from yesterday',
-          ].map((preset) => (
-            <button key={preset} type="button" className="c-chip" onClick={() => setQuery(preset)}>
-              <Sparkles size={11} />
-              <span>{preset}</span>
-            </button>
-          ))}
+        <div style={{ display: 'flex', flexDirection: 'column', gap: 6 }}>
+          <div className="c-scroll-row" style={{ gap: 6 }}>
+            {[
+              'Show me photos from my last trip',
+              'Show beach pictures',
+              'Find videos from last month',
+              'Show my largest videos',
+              'Show photos that have not been backed up',
+              'Find screenshots from yesterday',
+            ].map((preset) => (
+              <button key={preset} type="button" className="c-chip" onClick={() => setQuery(preset)}>
+                <Sparkles size={11} />
+                <span>{preset}</span>
+              </button>
+            ))}
+          </div>
+          {recentQueries.length > 0 && (
+            <div className="c-scroll-row" style={{ gap: 6, alignItems: 'center' }}>
+              <span style={{ fontSize: 11, color: 'var(--muted)' }}>Recent:</span>
+              {recentQueries.map((rq) => (
+                <button key={rq} type="button" className="c-chip" onClick={() => setQuery(rq)}>
+                  {rq}
+                </button>
+              ))}
+              <button
+                type="button"
+                className="c-chip"
+                onClick={() => {
+                  setRecentQueries([]);
+                  void putIdbRecord('search_history', 'recent', []);
+                }}
+              >
+                Clear History
+              </button>
+            </div>
+          )}
         </div>
       )}
 
-      {parsedNl.clarification && (
+      {query.trim() && (
+        <Card variant="compact" style={{ display: 'flex', flexDirection: 'column', gap: 6 }}>
+          <div style={{ display: 'flex', flexWrap: 'wrap', gap: 6, alignItems: 'center', justifyContent: 'space-between' }}>
+            <div style={{ display: 'flex', flexWrap: 'wrap', gap: 6, alignItems: 'center' }}>
+              <StatusPill tone={searchPlan.confidenceLevel === 'high' ? 'ok' : searchPlan.confidenceLevel === 'medium' ? 'warn' : 'danger'}>
+                {searchPlan.confidenceLevel} confidence ({Math.round(searchPlan.confidenceScore * 100)}%)
+              </StatusPill>
+              <StatusPill tone="muted">
+                On-device · {searchPlan.inferenceMs}ms
+              </StatusPill>
+              {searchPlan.outcome === 'offline_local_only' && (
+                <StatusPill tone="warn">Offline local index</StatusPill>
+              )}
+              {searchPlan.outcome === 'index_stale' && (
+                <StatusPill tone="warn">Index stale</StatusPill>
+              )}
+              {searchPlan.corrections.length > 0 && (
+                <span style={{ fontSize: 'var(--text-xs)', color: 'var(--muted)' }}>
+                  Corrected: {searchPlan.corrections.map((c) => `"${c.from}"→"${c.to}"`).join(', ')}
+                </span>
+              )}
+            </div>
+            <div style={{ display: 'flex', gap: 6 }}>
+              {convContext.turns.length > 1 && (
+                <button
+                  type="button"
+                  className="c-chip"
+                  onClick={() => {
+                    const prev = undoLastConversationTurn(convContext);
+                    setConvContext(prev);
+                    setQuery(prev.turns[prev.turns.length - 1]?.rawQuery || '');
+                  }}
+                >
+                  Undo Filter
+                </button>
+              )}
+              <button type="button" className="c-chip" onClick={resetFilters}>
+                New Search
+              </button>
+            </div>
+          </div>
+          {searchPlan.explanation.length > 0 && (
+            <div style={{ fontSize: 'var(--text-xs)', color: 'var(--muted)' }}>
+              Active plan: {searchPlan.explanation.join(' · ')}
+            </div>
+          )}
+          {searchPlan.assumptions.length > 0 && (
+            <div style={{ fontSize: 'var(--text-xs)', color: 'var(--muted)' }}>
+              Assumptions: {searchPlan.assumptions.join(' · ')}
+            </div>
+          )}
+          <div className="c-scroll-row" style={{ gap: 6 }}>
+            {['Only videos', 'Oldest first', 'Exclude screenshots', 'Previous trip'].map((refinement) => (
+              <button key={refinement} type="button" className="c-chip" onClick={() => setQuery(refinement)}>
+                + {refinement}
+              </button>
+            ))}
+          </div>
+        </Card>
+      )}
+
+      {searchPlan.clarification && (
         <Card variant="compact" style={{ display: 'flex', flexWrap: 'wrap', gap: 8, alignItems: 'center' }}>
-          <span style={{ fontSize: 'var(--text-xs)', color: 'var(--muted)' }}>{parsedNl.clarification.message}</span>
-          {parsedNl.clarification.suggestions.map((s) => (
+          <span style={{ fontSize: 'var(--text-xs)', color: 'var(--muted)' }}>{searchPlan.clarification.message}</span>
+          {searchPlan.clarification.suggestions.map((s) => (
             <button key={s} type="button" className="c-chip" onClick={() => setQuery(s)}>
               {s}
             </button>

@@ -25,6 +25,10 @@ data class IntelligencePrefsDto(
     val memoriesEnabled: Boolean = true,
     val tripsEnabled: Boolean = true,
     val locationGroupingEnabled: Boolean = false,
+    val localVisualTaggingEnabled: Boolean = true,
+    val onDeviceNlpEnabled: Boolean = true,
+    val localOnlySearch: Boolean = false,
+    val searchHistoryEnabled: Boolean = true,
     val personalizationEnabled: Boolean = true,
     val activityRetentionDays: Int = 90,
 )
@@ -160,6 +164,10 @@ object IntelligenceApi {
             memoriesEnabled = o.optBoolean("memoriesEnabled", true),
             tripsEnabled = o.optBoolean("tripsEnabled", true),
             locationGroupingEnabled = o.optBoolean("locationGroupingEnabled", false),
+            localVisualTaggingEnabled = o.optBoolean("localVisualTaggingEnabled", true),
+            onDeviceNlpEnabled = o.optBoolean("onDeviceNlpEnabled", true),
+            localOnlySearch = o.optBoolean("localOnlySearch", false),
+            searchHistoryEnabled = o.optBoolean("searchHistoryEnabled", true),
             personalizationEnabled = o.optBoolean("personalizationEnabled", true),
             activityRetentionDays = o.optInt("activityRetentionDays", 90),
         )

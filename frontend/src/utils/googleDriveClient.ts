@@ -107,19 +107,26 @@ export async function downloadFromDriveDirect(
   throw new Error(`Google Drive direct fetch failed (${directStatus || 'network'})`);
 }
 
-const activeStagePulls = new Map<
-  string,
-  Promise<{
-    downloadUrl: string;
-    accessToken: string;
-    driveFileId: string;
-    isSegmentedWindow: boolean;
-  }>
->();
+export interface OnDemandPullResult {
+  downloadUrl: string;
+  accessToken: string;
+  driveFileId: string;
+  isSegmentedWindow: boolean;
+  encryptionVersion?: string;
+  wrappedFek?: string;
+  keyVersion?: number;
+  vaultId?: string;
+  keyWrapNonce?: string;
+  vaultKeyVersion?: number;
+  frameSize?: number;
+  streamHeader?: string;
+}
+
+const activeStagePulls = new Map<string, Promise<OnDemandPullResult>>();
 
 /**
  * Triggers On-Demand Agent -> Google Drive push when a file is evicted from Drive and WebRTC/direct fails,
- * resolving as soon as STAGE_TO_DRIVE_READY arrives or polling returns download credentials.
+ * resolving as soon as STAGE_TO_DRIVE_READY arrives or fast adaptive polling returns download credentials.
  * Coalesces concurrent in-tab triggers so the Agent phone uploads only once.
  */
 export async function triggerOnDemandDrivePull(
@@ -129,15 +136,25 @@ export async function triggerOnDemandDrivePull(
   offset = 0,
   length = 0,
   forceRestage = false
-): Promise<{
-  downloadUrl: string;
-  accessToken: string;
-  driveFileId: string;
-  isSegmentedWindow: boolean;
-}> {
+): Promise<OnDemandPullResult> {
   const flightKey = `${deviceId}:${volumeKey}:${fileId}:${offset}:${length}:${Boolean(forceRestage)}`;
   const existing = activeStagePulls.get(flightKey);
   if (existing) return existing;
+
+  const mapEnvelope = (src: any): OnDemandPullResult => ({
+    downloadUrl: String(src.downloadUrl),
+    accessToken: String(src.accessToken || ''),
+    driveFileId: String(src.driveFileId || ''),
+    isSegmentedWindow: Boolean(src.isSegmentedWindow),
+    ...(src.encryptionVersion ? { encryptionVersion: String(src.encryptionVersion) } : {}),
+    ...(src.wrappedFek ? { wrappedFek: String(src.wrappedFek) } : {}),
+    ...(src.keyVersion ? { keyVersion: Number(src.keyVersion) } : {}),
+    ...(src.vaultId ? { vaultId: String(src.vaultId) } : {}),
+    ...(src.keyWrapNonce ? { keyWrapNonce: String(src.keyWrapNonce) } : {}),
+    ...(src.vaultKeyVersion ? { vaultKeyVersion: Number(src.vaultKeyVersion) } : {}),
+    ...(src.frameSize ? { frameSize: Number(src.frameSize) } : {}),
+    ...(src.streamHeader !== undefined ? { streamHeader: String(src.streamHeader) } : {}),
+  });
 
   const task = (async () => {
     const initResp = await fetch('/api/transfers/on-demand-stage', {
@@ -152,25 +169,16 @@ export async function triggerOnDemandDrivePull(
     }
     const initJson = await initResp.json();
     if (initJson.alreadyReady && initJson.downloadUrl) {
-      return {
-        downloadUrl: String(initJson.downloadUrl),
-        accessToken: String(initJson.accessToken || ''),
-        driveFileId: String(initJson.driveFileId || ''),
-        isSegmentedWindow: Boolean(initJson.isSegmentedWindow),
-      };
+      return mapEnvelope(initJson);
     }
     const targetRequestId = String(initJson.requestId || '');
 
-    // Wait up to 60s for the WebSocket STAGE_TO_DRIVE_READY event, with status polling
-    return await new Promise<{
-      downloadUrl: string;
-      accessToken: string;
-      driveFileId: string;
-      isSegmentedWindow: boolean;
-    }>((resolve, reject) => {
+    // Wait up to 60s for the WebSocket STAGE_TO_DRIVE_READY event, with fast adaptive status polling
+    return await new Promise<OnDemandPullResult>((resolve, reject) => {
       let settled = false;
       const proto = window.location.protocol === 'https:' ? 'wss:' : 'ws:';
       const ws = new WebSocket(`${proto}//${window.location.host}/ws/client`);
+      const earlyTimers: number[] = [];
 
       const cleanup = () => {
         try {
@@ -180,6 +188,7 @@ export async function triggerOnDemandDrivePull(
         }
         window.clearTimeout(timer);
         window.clearInterval(pollTimer);
+        for (const t of earlyTimers) window.clearTimeout(t);
       };
 
       const timer = window.setTimeout(() => {
@@ -190,7 +199,7 @@ export async function triggerOnDemandDrivePull(
         }
       }, 60_000);
 
-      const pollTimer = window.setInterval(async () => {
+      const pollOnce = async () => {
         if (settled) return;
         try {
           if (targetRequestId) {
@@ -208,12 +217,7 @@ export async function triggerOnDemandDrivePull(
               if (st.status === 'ready' && st.downloadUrl) {
                 settled = true;
                 cleanup();
-                resolve({
-                  downloadUrl: st.downloadUrl,
-                  accessToken: st.accessToken || '',
-                  driveFileId: st.driveFileId || '',
-                  isSegmentedWindow: false,
-                });
+                resolve(mapEnvelope(st));
                 return;
               }
             }
@@ -232,19 +236,19 @@ export async function triggerOnDemandDrivePull(
               ) {
                 settled = true;
                 cleanup();
-                resolve({
-                  downloadUrl: data.downloadUrl,
-                  accessToken: data.accessToken || '',
-                  driveFileId: data.driveFileId || '',
-                  isSegmentedWindow: false,
-                });
+                resolve(mapEnvelope(data));
               }
             }
           }
         } catch {
           // ignore poll error
         }
-      }, 1200);
+      };
+
+      // Quick adaptive probes at 250ms & 600ms catch 2-5MB photos immediately before the 900ms interval
+      earlyTimers.push(window.setTimeout(() => void pollOnce(), 250));
+      earlyTimers.push(window.setTimeout(() => void pollOnce(), 600));
+      const pollTimer = window.setInterval(() => void pollOnce(), 900);
 
       ws.onmessage = (evt) => {
         if (settled) return;
@@ -266,12 +270,7 @@ export async function triggerOnDemandDrivePull(
           ) {
             settled = true;
             cleanup();
-            resolve({
-              downloadUrl: msg.downloadUrl,
-              accessToken: msg.accessToken || '',
-              driveFileId: msg.driveFileId || '',
-              isSegmentedWindow: Boolean(msg.isSegmentedWindow),
-            });
+            resolve(mapEnvelope(msg));
           }
         } catch {
           // ignore parse

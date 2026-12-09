@@ -626,6 +626,7 @@ class PocketCloudClient(
                 if (reqId.isNotBlank() && !activeStageRequests.add(reqId)) {
                     return
                 }
+                com.pocketcloud.agent.security.UsbVaultEncryptor.notifyLivePlaybackStart()
                 scope.launch(Dispatchers.IO) {
                     val reply = try {
                         runCatching {
@@ -663,6 +664,7 @@ class PocketCloudClient(
                         }.getOrElse { errorReply(Protocol.STAGE_TO_DRIVE_RESULT, reqId, it) }
                     } finally {
                         if (reqId.isNotBlank()) activeStageRequests.remove(reqId)
+                        com.pocketcloud.agent.security.UsbVaultEncryptor.notifyLivePlaybackEnd()
                     }
                     ws.send(reply.toString())
                 }

@@ -1768,11 +1768,17 @@ async function handleHeadTailComplete(req, res) {
       }
     );
     await invalidateUserPhotoCaches(userId);
+    let vcAccountLabel = resolvedProvider;
+    if (isDrive) {
+      const drivesCol = await col('google_drive_accounts');
+      const vcAcc = await drivesCol.findOne({ id: String(driveAccountId), user_id: userId }).catch(() => null);
+      vcAccountLabel = vcAcc?.email || vcAcc?.label || String(driveAccountId);
+    }
     recordFlowLog({
       userId,
       stage: 'video_cache_store',
       provider: resolvedProvider,
-      accountLabel: isDrive ? String(driveAccountId) : resolvedProvider,
+      accountLabel: vcAccountLabel,
       role: 'video_cache',
       deviceId: String(deviceId),
       fileId: String(fileId),
@@ -2594,6 +2600,17 @@ router.post('/on-demand-stage', requireAuth, async (req, res) => {
       ).catch(() => {});
     }
 
+    const readyEnvelope = {
+      encryptionVersion: cached.encryption_version || '',
+      wrappedFek: cached.wrapped_fek || '',
+      keyVersion: Number(cached.key_version || 1),
+      vaultId: cached.vault_id || '',
+      keyWrapNonce: cached.key_wrap_nonce || '',
+      vaultKeyVersion: Number(cached.vault_key_version || cached.key_version || 1),
+      frameSize: Number(cached.frame_size || cached.chunk_size || 0),
+      streamHeader: String(cached.stream_header || ''),
+    };
+
     // Fast path: if file is already staged/cached in Cloud and caller did not ask to force-restage,
     // return a fresh direct download ticket immediately without uploading from Agent again.
     if (!forceRestage && segmentSize === 0 && Number(offset || 0) === 0) {
@@ -2613,6 +2630,7 @@ router.post('/on-demand-stage', requireAuth, async (req, res) => {
             downloadUrl: ticket.downloadUrl,
             accessToken: ticket.accessToken,
             driveFileId: ticket.driveFileId,
+            ...readyEnvelope,
           });
           return res.status(200).json({
             ok: true,
@@ -2630,6 +2648,7 @@ router.post('/on-demand-stage', requireAuth, async (req, res) => {
             offset: 0,
             length: 0,
             totalSize,
+            ...readyEnvelope,
           });
         }
       }
@@ -2650,6 +2669,7 @@ router.post('/on-demand-stage', requireAuth, async (req, res) => {
             role: s3Role,
             downloadUrl: dlUrl,
             accessToken: '',
+            ...readyEnvelope,
           });
           return res.status(200).json({
             ok: true,
@@ -2666,6 +2686,7 @@ router.post('/on-demand-stage', requireAuth, async (req, res) => {
             offset: 0,
             length: 0,
             totalSize,
+            ...readyEnvelope,
           });
         }
       }
@@ -2924,6 +2945,20 @@ router.post('/on-demand-complete', requireAuthOrAgentDevice, async (req, res) =>
         : String(reencryptedVersion)
       : '';
 
+    const stageEnvelope = {
+      encryptionVersion: resolvedReencVer || existingDoc?.encryption_version || '',
+      wrappedFek: existingDoc?.wrapped_fek || '',
+      keyVersion: Number(existingDoc?.key_version || 1),
+      vaultId: existingDoc?.vault_id || '',
+      keyWrapNonce: existingDoc?.key_wrap_nonce || '',
+      vaultKeyVersion: Number(existingDoc?.vault_key_version || existingDoc?.key_version || 1),
+      frameSize:
+        resolvedReencVer && Number(chunkSize) > 0
+          ? Number(chunkSize)
+          : Number(existingDoc?.frame_size || existingDoc?.chunk_size || 0),
+      streamHeader: resolvedReencVer ? '' : String(existingDoc?.stream_header || ''),
+    };
+
     if (provider !== 'gdrive' && objectKey) {
       const s3Prov = await getEnabledProviderForUser(req.authUserId, String(provider));
       if (!s3Prov) return res.status(503).json({ error: `Provider ${provider} is unavailable` });
@@ -2961,6 +2996,7 @@ router.post('/on-demand-complete', requireAuthOrAgentDevice, async (req, res) =>
         role: ctrl?.mode || prevOutcome?.role || 'agent_retrieve',
         downloadUrl: dlUrl,
         accessToken: '',
+        ...stageEnvelope,
       });
       recordFlowLog({
         userId: req.authUserId,
@@ -2989,9 +3025,10 @@ router.post('/on-demand-complete', requireAuthOrAgentDevice, async (req, res) =>
         offset: Number(offset || 0),
         downloadUrl: dlUrl,
         accessToken: '',
+        ...stageEnvelope,
       });
       completeStageFlightByRequestId(requestId);
-      return res.json({ ok: true, mode: 's3_direct', provider: String(provider), downloadUrl: dlUrl, objectKey: String(objectKey) });
+      return res.json({ ok: true, mode: 's3_direct', provider: String(provider), downloadUrl: dlUrl, objectKey: String(objectKey), ...stageEnvelope });
     }
 
     if (!driveAccountId || !driveFileId) {
@@ -3032,6 +3069,7 @@ router.post('/on-demand-complete', requireAuthOrAgentDevice, async (req, res) =>
       downloadUrl: ticket.downloadUrl,
       accessToken: ticket.accessToken,
       driveFileId: ticket.driveFileId,
+      ...stageEnvelope,
     });
     recordFlowLog({
       userId: req.authUserId,
@@ -3064,6 +3102,7 @@ router.post('/on-demand-complete', requireAuthOrAgentDevice, async (req, res) =>
       driveFileId: ticket.driveFileId,
       downloadUrl: ticket.downloadUrl,
       accessToken: ticket.accessToken,
+      ...stageEnvelope,
     });
     completeStageFlightByRequestId(requestId);
 

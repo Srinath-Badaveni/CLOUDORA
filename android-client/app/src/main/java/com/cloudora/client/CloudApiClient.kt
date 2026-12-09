@@ -1336,9 +1336,11 @@ object CloudApiClient {
                 return null
             }
             val requestId = initJson.optString("requestId", "")
+            val delaysMs = longArrayOf(150L, 200L, 300L, 450L, 700L, 900L)
             for (attempt in 0 until maxWaitAttempts) {
                 if (shouldCancel()) return null
-                Thread.sleep(1000L)
+                val waitMs = delaysMs[minOf(attempt, delaysMs.lastIndex)]
+                Thread.sleep(waitMs)
                 if (shouldCancel()) return null
                 if (requestId.isNotBlank()) {
                     val stJson = runCatching {
@@ -1356,13 +1358,22 @@ object CloudApiClient {
                         onDiagnostic?.invoke("[Agent Stage Error] ${stJson?.optString("error", "Upload to Cloud failed")}")
                         return null
                     }
-                    if (stStatus == "ready") {
-                        val sUrl = stJson?.optString("downloadUrl", "").orEmpty()
-                        val sTok = stJson?.optString("accessToken", "").orEmpty()
-                        val sMode = stJson?.optString("mode", "gdrive_direct").orEmpty()
+                    if (stStatus == "ready" && stJson != null) {
+                        val sUrl = stJson.optString("downloadUrl", "")
+                        val sTok = stJson.optString("accessToken", "")
+                        val sMode = stJson.optString("mode", "gdrive_direct")
                         if (sUrl.isNotBlank() && (sMode == "s3_direct" || sTok.isNotBlank())) {
-                            val freshPlan = runCatching { postResolveSource(base, cookie, deviceId, volumeKey, entryId) }.getOrNull() ?: plan
-                            return DirectCloudTicket(freshPlan, sMode, sUrl, sTok)
+                            val hasEnvelope = stJson.optString("wrappedFek", "").isNotBlank() || stJson.optString("encryptionVersion", "").isNotBlank()
+                            val readyPlan = if (hasEnvelope) {
+                                JSONObject(plan.toString()).apply {
+                                    for (k in listOf("encryptionVersion", "wrappedFek", "keyVersion", "vaultId", "keyWrapNonce", "vaultKeyVersion", "frameSize", "streamHeader")) {
+                                        if (stJson.has(k)) put(k, stJson.get(k))
+                                    }
+                                }
+                            } else {
+                                runCatching { postResolveSource(base, cookie, deviceId, volumeKey, entryId) }.getOrNull() ?: plan
+                            }
+                            return DirectCloudTicket(readyPlan, sMode, sUrl, sTok)
                         }
                     }
                 } else {

@@ -144,18 +144,53 @@ fun FullScreenMediaViewer(
 
     val currentEntry = items.getOrElse(pagerState.currentPage) { initialEntry }
 
-    // Prefetch adjacent thumbnails cleanly
+    // Prefetch adjacent thumbnails + full-res photo bytes cleanly for 0ms swipe transitions
+    val prefetchInFlight = remember { java.util.Collections.synchronizedSet(mutableSetOf<String>()) }
     LaunchedEffect(pagerState.currentPage) {
         currentZoom = 1f
+        val base = serverUrl.trim().trimEnd('/')
         val neighbors = listOfNotNull(
-            items.getOrNull(pagerState.currentPage - 1),
             items.getOrNull(pagerState.currentPage + 1),
+            items.getOrNull(pagerState.currentPage - 1),
+            items.getOrNull(pagerState.currentPage + 2),
         )
         for (n in neighbors) {
             val dev = n.deviceId.ifBlank { defaultDeviceId }
-            if (n.entryId.isNotBlank() && dev.isNotBlank()) {
-                val u = "${serverUrl.trim().trimEnd('/')}/api/files/thumbnail?deviceId=${URLEncoder.encode(dev, "UTF-8")}&volumeKey=${URLEncoder.encode(n.volumeKey, "UTF-8")}&entryId=${URLEncoder.encode(n.entryId, "UTF-8")}"
+            if (n.entryId.isNotBlank() && dev.isNotBlank() && base.isNotBlank()) {
+                val u = if (n.thumbPackDriveId.isNotBlank() && n.thumbLength > 0L) {
+                    "$base/api/files/thumb-pack/${URLEncoder.encode(n.thumbPackDriveId, "UTF-8")}?entryId=${URLEncoder.encode(n.entryId, "UTF-8")}&off=${n.thumbOffset}&len=${n.thumbLength}&vId=${URLEncoder.encode(n.vaultId, "UTF-8")}&kv=${n.keyVersion}&vkv=${n.vaultKeyVersion}"
+                } else {
+                    "$base/api/files/thumbnail?deviceId=${URLEncoder.encode(dev, "UTF-8")}&volumeKey=${URLEncoder.encode(n.volumeKey, "UTF-8")}&entryId=${URLEncoder.encode(n.entryId, "UTF-8")}"
+                }
                 imageLoader.enqueue(ImageRequest.Builder(context).data(u).build())
+            }
+        }
+        // Background full-res prefetch for adjacent photos into MediaCacheManager
+        withContext(Dispatchers.IO) {
+            for (n in neighbors) {
+                val dev = n.deviceId.ifBlank { defaultDeviceId }
+                val nExt = n.name.substringAfterLast('.', "").lowercase()
+                val nIsVid = n.mediaKind == "video" || n.mimeCategory == "video" || nExt in setOf("mp4", "mkv", "webm", "mov", "avi", "3gp", "m4v")
+                if (nIsVid || n.entryId.isBlank() || dev.isBlank()) continue
+                if (n.size > 24L * 1024L * 1024L) continue
+                val existing = MediaCacheManager.getCachedFile(context.cacheDir, dev, n)
+                if (existing != null) continue
+                if (!prefetchInFlight.add(n.entryId)) continue
+                try {
+                    CloudApiClient.fetchPreviewBytes(
+                        serverUrl = serverUrl,
+                        cookie = cookie,
+                        deviceId = dev,
+                        volumeKey = n.volumeKey.ifBlank { "internal" },
+                        path = n.relativePath,
+                        entryId = n.entryId,
+                        encryptionVersion = n.encryptionVersion,
+                    ).onSuccess { fetched ->
+                        MediaCacheManager.putBytes(context.cacheDir, dev, n, fetched)
+                    }
+                } finally {
+                    prefetchInFlight.remove(n.entryId)
+                }
             }
         }
     }
@@ -231,9 +266,14 @@ fun FullScreenMediaViewer(
                         res.onSuccess { fullBytes = it }.onFailure { loadErr = it.message }
                     }
 
-                    val thumbUrl = remember(item.entryId, effDeviceId, serverUrl) {
-                        if (item.entryId.isBlank() || effDeviceId.isBlank()) null
-                        else "${serverUrl.trim().trimEnd('/')}/api/files/thumbnail?deviceId=${URLEncoder.encode(effDeviceId, "UTF-8")}&volumeKey=${URLEncoder.encode(item.volumeKey, "UTF-8")}&entryId=${URLEncoder.encode(item.entryId, "UTF-8")}"
+                    val thumbUrl = remember(item.entryId, effDeviceId, serverUrl, item.thumbPackDriveId, item.thumbOffset, item.thumbLength) {
+                        val b = serverUrl.trim().trimEnd('/')
+                        if (item.entryId.isBlank() || effDeviceId.isBlank() || b.isBlank()) null
+                        else if (item.thumbPackDriveId.isNotBlank() && item.thumbLength > 0L) {
+                            "$b/api/files/thumb-pack/${URLEncoder.encode(item.thumbPackDriveId, "UTF-8")}?entryId=${URLEncoder.encode(item.entryId, "UTF-8")}&off=${item.thumbOffset}&len=${item.thumbLength}&vId=${URLEncoder.encode(item.vaultId, "UTF-8")}&kv=${item.keyVersion}&vkv=${item.vaultKeyVersion}"
+                        } else {
+                            "$b/api/files/thumbnail?deviceId=${URLEncoder.encode(effDeviceId, "UTF-8")}&volumeKey=${URLEncoder.encode(item.volumeKey, "UTF-8")}&entryId=${URLEncoder.encode(item.entryId, "UTF-8")}"
+                        }
                     }
 
                     val fullBmp = remember(fullBytes) {

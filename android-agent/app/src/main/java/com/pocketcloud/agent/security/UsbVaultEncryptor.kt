@@ -40,11 +40,27 @@ object UsbVaultEncryptor {
     private val PREP_WORKERS = Runtime.getRuntime().availableProcessors().coerceIn(3, 4)
     private const val HASH_BUFFER_BYTES = 256 * 1024
     private const val INLINE_IMAGE_READ_LIMIT = 4L * 1024L * 1024L // Single-read images <= 4 MiB in RAM
-    private const val FULL_VIDEO_CACHE_LIMIT = 40L * 1024L * 1024L // Cache full playable video up to 40 MiB
+    private const val FULL_VIDEO_CACHE_LIMIT = 12L * 1024L * 1024L // Cache full clip up to 12 MiB; larger videos upload 4+1 Head+Tail (~5 MiB)
 
     private val running = AtomicBoolean(false)
-    // Lane-2 background executor for slow video_cache extraction/upload so Lane-1 USB metadata & thumb packs finish fast
-    private val videoCacheExecutor = Executors.newFixedThreadPool(2)
+    // Serialized Lane-2 background executor so video_cache uploads never compete with each other on phone uplink
+    private val videoCacheExecutor = Executors.newSingleThreadExecutor()
+    private val livePlaybackActiveCount = java.util.concurrent.atomic.AtomicInteger(0)
+
+    fun notifyLivePlaybackStart() {
+        livePlaybackActiveCount.incrementAndGet()
+    }
+
+    fun notifyLivePlaybackEnd() {
+        livePlaybackActiveCount.updateAndGet { cur -> if (cur > 0) cur - 1 else 0 }
+    }
+
+    private fun waitForLivePlaybackYield(maxWaitMs: Long = 20_000L) {
+        val start = System.currentTimeMillis()
+        while (livePlaybackActiveCount.get() > 0 && System.currentTimeMillis() - start < maxWaitMs) {
+            runCatching { Thread.sleep(250L) }.onFailure { return }
+        }
+    }
 
     private fun buildTinyBlurDataUrl(thumbBytes: ByteArray): String {
         if (thumbBytes.isEmpty()) return ""
@@ -612,6 +628,7 @@ object UsbVaultEncryptor {
                 val task = item.videoCacheTask ?: continue
                 videoCacheExecutor.execute {
                     try {
+                        waitForLivePlaybackYield()
                         uploadVideoCacheForAgentFile(appCtx, httpClient, baseUrl, creds, volumeKey, task)
                     } catch (err: Throwable) {
                         Log.w(TAG, "Video cache upload skipped/failed for ${task.entryId}: ${err.message}")
@@ -828,6 +845,8 @@ object UsbVaultEncryptor {
             }
             dos.flush()
             val htBytes = htBaos.toByteArray()
+            // Yield phone upload bandwidth to any active photo/video retrieval before starting network PUT
+            waitForLivePlaybackYield()
 
             val initBody = JSONObject().apply {
                 put("deviceId", creds.deviceId)

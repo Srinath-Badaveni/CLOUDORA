@@ -20,7 +20,7 @@ import {
 import { apiFetch, formatBytes } from '../api/client';
 import { useVault } from '../crypto/vaultContext';
 import { FileEntry } from '../types';
-import { decryptEntryForViewer } from '../utils/mediaDecrypt';
+import { decryptEntryForViewer, prefetchViewerMedia } from '../utils/mediaDecrypt';
 import { canStreamVideoProgressive, createProgressiveVideoStream } from '../utils/videoStreamSession';
 import { getPeekedMemoryThumb, loadDecryptedThumbnail, prefetchNearbyThumbnails, thumbCacheKey } from '../utils/thumbLoader';
 
@@ -235,9 +235,10 @@ export const PhotoViewerModal: React.FC<PhotoViewerModalProps> = ({
     });
     if (!cancelled) {
       void loadFullMedia(entry, 'standard');
-      // Prefetch adjacent thumbnails smoothly
-      const neighbors = [items[index - 1], items[index + 1]].filter(Boolean);
-      prefetchNearbyThumbnails(neighbors, vault.vrk, 2);
+      // Prefetch adjacent thumbnails & full-res photo payloads smoothly
+      const neighbors = [items[index + 1], items[index - 1], items[index + 2]].filter(Boolean);
+      prefetchNearbyThumbnails(neighbors, vault.vrk, 3, vault);
+      prefetchViewerMedia(neighbors, vault.vrk, vault);
     }
     return () => {
       cancelled = true;

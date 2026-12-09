@@ -481,19 +481,30 @@ export async function decryptEntryForViewer(
             return null;
           });
           if (netCipher) {
-            const refreshed = await apiFetch<typeof plan>('/api/transfers/resolve-source', {
-              method: 'POST',
-              body: JSON.stringify({ deviceId, volumeKey, fileId: entry.entryId }),
-            }).catch(() => null);
-            if (refreshed) {
-              hdrEncVer = refreshed.encryptionVersion || hdrEncVer;
-              hdrWrappedFek = refreshed.wrappedFek || hdrWrappedFek;
-              hdrKeyVer = refreshed.keyVersion || hdrKeyVer;
-              hdrVaultId = refreshed.vaultId || hdrVaultId;
-              hdrWrapNonce = refreshed.keyWrapNonce || hdrWrapNonce;
-              hdrVaultKeyVer = refreshed.vaultKeyVersion || hdrVaultKeyVer;
-              hdrFrameSize = refreshed.frameSize || hdrFrameSize;
-              hdrStreamHeader = refreshed.streamHeader || hdrStreamHeader;
+            if (ready.encryptionVersion || ready.wrappedFek) {
+              hdrEncVer = ready.encryptionVersion || hdrEncVer;
+              hdrWrappedFek = ready.wrappedFek || hdrWrappedFek;
+              hdrKeyVer = ready.keyVersion || hdrKeyVer;
+              hdrVaultId = ready.vaultId || hdrVaultId;
+              hdrWrapNonce = ready.keyWrapNonce || hdrWrapNonce;
+              hdrVaultKeyVer = ready.vaultKeyVersion || hdrVaultKeyVer;
+              hdrFrameSize = ready.frameSize || hdrFrameSize;
+              hdrStreamHeader = ready.streamHeader !== undefined ? ready.streamHeader : hdrStreamHeader;
+            } else {
+              const refreshed = await apiFetch<typeof plan>('/api/transfers/resolve-source', {
+                method: 'POST',
+                body: JSON.stringify({ deviceId, volumeKey, fileId: entry.entryId }),
+              }).catch(() => null);
+              if (refreshed) {
+                hdrEncVer = refreshed.encryptionVersion || hdrEncVer;
+                hdrWrappedFek = refreshed.wrappedFek || hdrWrappedFek;
+                hdrKeyVer = refreshed.keyVersion || hdrKeyVer;
+                hdrVaultId = refreshed.vaultId || hdrVaultId;
+                hdrWrapNonce = refreshed.keyWrapNonce || hdrWrapNonce;
+                hdrVaultKeyVer = refreshed.vaultKeyVersion || hdrVaultKeyVer;
+                hdrFrameSize = refreshed.frameSize || hdrFrameSize;
+                hdrStreamHeader = refreshed.streamHeader || hdrStreamHeader;
+              }
             }
           }
         }
@@ -511,19 +522,30 @@ export async function decryptEntryForViewer(
           return null;
         });
         if (netCipher) {
-          const refreshed = await apiFetch<typeof plan>('/api/transfers/resolve-source', {
-            method: 'POST',
-            body: JSON.stringify({ deviceId, volumeKey, fileId: entry.entryId }),
-          }).catch(() => null);
-          if (refreshed) {
-            hdrEncVer = refreshed.encryptionVersion || hdrEncVer;
-            hdrWrappedFek = refreshed.wrappedFek || hdrWrappedFek;
-            hdrKeyVer = refreshed.keyVersion || hdrKeyVer;
-            hdrVaultId = refreshed.vaultId || hdrVaultId;
-            hdrWrapNonce = refreshed.keyWrapNonce || hdrWrapNonce;
-            hdrVaultKeyVer = refreshed.vaultKeyVersion || hdrVaultKeyVer;
-            hdrFrameSize = refreshed.frameSize || hdrFrameSize;
-            hdrStreamHeader = refreshed.streamHeader || hdrStreamHeader;
+          if (ready.encryptionVersion || ready.wrappedFek) {
+            hdrEncVer = ready.encryptionVersion || hdrEncVer;
+            hdrWrappedFek = ready.wrappedFek || hdrWrappedFek;
+            hdrKeyVer = ready.keyVersion || hdrKeyVer;
+            hdrVaultId = ready.vaultId || hdrVaultId;
+            hdrWrapNonce = ready.keyWrapNonce || hdrWrapNonce;
+            hdrVaultKeyVer = ready.vaultKeyVersion || hdrVaultKeyVer;
+            hdrFrameSize = ready.frameSize || hdrFrameSize;
+            hdrStreamHeader = ready.streamHeader !== undefined ? ready.streamHeader : hdrStreamHeader;
+          } else {
+            const refreshed = await apiFetch<typeof plan>('/api/transfers/resolve-source', {
+              method: 'POST',
+              body: JSON.stringify({ deviceId, volumeKey, fileId: entry.entryId }),
+            }).catch(() => null);
+            if (refreshed) {
+              hdrEncVer = refreshed.encryptionVersion || hdrEncVer;
+              hdrWrappedFek = refreshed.wrappedFek || hdrWrappedFek;
+              hdrKeyVer = refreshed.keyVersion || hdrKeyVer;
+              hdrVaultId = refreshed.vaultId || hdrVaultId;
+              hdrWrapNonce = refreshed.keyWrapNonce || hdrWrapNonce;
+              hdrVaultKeyVer = refreshed.vaultKeyVersion || hdrVaultKeyVer;
+              hdrFrameSize = refreshed.frameSize || hdrFrameSize;
+              hdrStreamHeader = refreshed.streamHeader || hdrStreamHeader;
+            }
           }
         }
       }
@@ -597,29 +619,111 @@ export async function decryptEntryForViewer(
     }
   };
 
-  const cachedCipher = await getCachedEncryptedFile(cacheKey);
-  if (cachedCipher && cachedCipher.byteLength > 0) {
-    try {
-      const blob = await tryDecryptFetched({
-        cipherBytes: cachedCipher,
-        hdrEncVer: '',
-        hdrWrappedFek: '',
-        hdrKeyVer: 0,
-        hdrVaultId: '',
-        hdrWrapNonce: '',
-        hdrVaultKeyVer: 0,
-        hdrFrameSize: 0,
-        hdrStreamHeader: '',
-      });
-      return { blob, isPartialPreview: false };
-    } catch {
-      // Evict stale or corrupt cached ciphertext blob and fetch fresh from network
-      await deleteCachedEncryptedFile(cacheKey);
+  const runViewerFetch = async (): Promise<{ blob: Blob; isPartialPreview: boolean }> => {
+    const cachedCipher = await getCachedEncryptedFile(cacheKey);
+    if (cachedCipher && cachedCipher.byteLength > 0) {
+      try {
+        const blob = await tryDecryptFetched({
+          cipherBytes: cachedCipher,
+          hdrEncVer: '',
+          hdrWrappedFek: '',
+          hdrKeyVer: 0,
+          hdrVaultId: '',
+          hdrWrapNonce: '',
+          hdrVaultKeyVer: 0,
+          hdrFrameSize: 0,
+          hdrStreamHeader: '',
+        });
+        return { blob, isPartialPreview: false };
+      } catch {
+        // Evict stale or corrupt cached ciphertext blob and fetch fresh from network
+        await deleteCachedEncryptedFile(cacheKey);
+      }
     }
+
+    const fresh = await fetchFromNetwork();
+    const blob = await tryDecryptFetched(fresh);
+    await putCachedEncryptedFile(cacheKey, fresh.cipherBytes);
+    return { blob, isPartialPreview: false };
+  };
+
+  if (opts.quality === 'original' || opts.mode === 'continue') {
+    return runViewerFetch();
   }
 
-  const fresh = await fetchFromNetwork();
-  const blob = await tryDecryptFetched(fresh);
-  await putCachedEncryptedFile(cacheKey, fresh.cipherBytes);
-  return { blob, isPartialPreview: false };
+  const memHit = getCachedViewerBlob(cacheKey);
+  if (memHit) {
+    return { blob: memHit, isPartialPreview: false };
+  }
+  const existingFlight = inflightViewerBlobs.get(cacheKey);
+  if (existingFlight) {
+    return existingFlight;
+  }
+  const flightPromise = runViewerFetch()
+    .then((res) => {
+      if (!res.isPartialPreview && res.blob.size <= 24 * 1024 * 1024) {
+        putCachedViewerBlob(cacheKey, res.blob);
+      }
+      return res;
+    })
+    .finally(() => {
+      inflightViewerBlobs.delete(cacheKey);
+    });
+  inflightViewerBlobs.set(cacheKey, flightPromise);
+  return flightPromise;
+}
+
+const MAX_VIEWER_BLOB_LRU = 24;
+const viewerBlobLru = new Map<string, Blob>();
+const inflightViewerBlobs = new Map<string, Promise<{ blob: Blob; isPartialPreview: boolean }>>();
+
+function getCachedViewerBlob(key: string): Blob | null {
+  const hit = viewerBlobLru.get(key);
+  if (!hit) return null;
+  viewerBlobLru.delete(key);
+  viewerBlobLru.set(key, hit);
+  return hit;
+}
+
+function putCachedViewerBlob(key: string, blob: Blob) {
+  if (viewerBlobLru.has(key)) viewerBlobLru.delete(key);
+  viewerBlobLru.set(key, blob);
+  while (viewerBlobLru.size > MAX_VIEWER_BLOB_LRU) {
+    const oldest = viewerBlobLru.keys().next().value;
+    if (!oldest) break;
+    viewerBlobLru.delete(oldest);
+  }
+}
+
+/**
+ * Prefetches full-res photo payloads for adjacent viewer slides (Next/Prev) into RAM + IDB
+ * so swiping between photos renders instantaneously without waiting on Drive/Agent round-trips.
+ */
+export function prefetchViewerMedia(
+  entries: FileEntry[],
+  vrk: Uint8Array | null,
+  vaultCtx: VaultKeyAccess
+): void {
+  if (!vrk || entries.length === 0) return;
+  const photoCandidates = entries.filter((e) => {
+    if (!e?.entryId || !e.deviceId) return false;
+    const isVid = e.mediaKind === 'video' || e.mimeCategory === 'video';
+    if (isVid) return false;
+    const isPhoto =
+      e.mediaKind === 'photo' ||
+      e.mimeCategory === 'image' ||
+      /\.(jpe?g|png|webp|gif|bmp|avif|heic|heif)$/i.test(e.name || '');
+    return isPhoto && (e.plainSize || e.size || 0) <= 24 * 1024 * 1024;
+  });
+
+  // Serialize neighbor preloads behind a max-2 worker loop so we never flood the Agent
+  const queue = photoCandidates.slice(0, 3);
+  const runNext = async () => {
+    while (queue.length > 0) {
+      const next = queue.shift();
+      if (!next) break;
+      await decryptEntryForViewer(next, vrk, vaultCtx, { quality: 'standard' }).catch(() => {});
+    }
+  };
+  void runNext();
 }

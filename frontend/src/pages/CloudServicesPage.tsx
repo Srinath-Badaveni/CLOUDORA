@@ -1279,6 +1279,8 @@ export const CloudServicesPage: React.FC<Props> = ({ devices, onReload }) => {
                           {log.detail && (
                             <div style={{ fontSize: 'var(--text-xs)', color: 'var(--muted)', marginTop: 2 }}>
                               {log.detail}
+                              {log.file_id ? ` · #${log.file_id.slice(-8)}` : ''}
+                              {log.duration_ms > 0 ? ` · ${log.duration_ms >= 1000 ? `${(log.duration_ms / 1000).toFixed(1)}s` : `${log.duration_ms}ms`}` : ''}
                             </div>
                           )}
                         </td>

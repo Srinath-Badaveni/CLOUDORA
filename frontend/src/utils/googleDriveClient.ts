@@ -9,11 +9,8 @@ export async function uploadToDriveResumable(
   payload: Blob | Uint8Array,
   onProgress?: (uploadedBytes: number, totalBytes: number) => void
 ): Promise<{ id: string; size?: string }> {
-  const bytes =
-    payload instanceof Uint8Array
-      ? payload
-      : new Uint8Array(await payload.arrayBuffer());
-  const total = bytes.byteLength;
+  const isBytes = payload instanceof Uint8Array;
+  const total = isBytes ? payload.byteLength : payload.size;
 
   if (total === 0) {
     const resp = await fetch(sessionUri, {
@@ -31,7 +28,14 @@ export async function uploadToDriveResumable(
   let offset = 0;
   while (offset < total) {
     const end = Math.min(total, offset + DRIVE_CHUNK_SIZE);
-    const slice = bytes.slice(offset, end);
+    let slice: Blob;
+    if (isBytes) {
+      const buffer = new ArrayBuffer(end - offset);
+      new Uint8Array(buffer).set(payload.subarray(offset, end));
+      slice = new Blob([buffer], { type: 'application/octet-stream' });
+    } else {
+      slice = payload.slice(offset, end);
+    }
     const resp = await fetch(sessionUri, {
       method: 'PUT',
       headers: {

@@ -5,9 +5,14 @@ import android.net.Uri
 import okhttp3.MediaType.Companion.toMediaType
 import okhttp3.OkHttpClient
 import okhttp3.Request
+import okhttp3.RequestBody.Companion.asRequestBody
 import okhttp3.RequestBody.Companion.toRequestBody
 import org.json.JSONArray
 import org.json.JSONObject
+import java.io.BufferedOutputStream
+import java.io.File
+import java.io.FileInputStream
+import java.io.FileOutputStream
 import java.io.IOException
 import java.io.InputStream
 import java.net.URLEncoder
@@ -1991,101 +1996,106 @@ object CloudApiClient {
         val effectiveVaultId = if (hasV3Vault) vIdCandidate else ""
 
         fun tryStageViaCloud(onlineFallback: Boolean): Boolean {
-            val baos = java.io.ByteArrayOutputStream()
-            val headChunks = mutableListOf<Pair<Int, ByteArray>>()
-            var tailChunk: Pair<Int, ByteArray>? = null
-            val stagePlainChunk = if (useV3) com.cloudora.client.crypto.E2eeCrypto.PLAIN_CHUNK_SIZE else com.cloudora.client.crypto.E2eeCrypto.V2_PLAIN_CHUNK_SIZE
-            val stageStream = if (useV3) com.cloudora.client.crypto.E2eeCrypto.EncryptStream(fek, fileId, effectiveKeyVersion) else null
-            val plainBuf = ByteArray(stagePlainChunk)
-            context.contentResolver.openInputStream(sourceUri)?.use { input ->
-                var plainOff = 0L
-                var cIdx = 0
-                while (true) {
-                    var readTotal = 0
-                    while (readTotal < plainBuf.size) {
-                        val n = input.read(plainBuf, readTotal, plainBuf.size - readTotal)
-                        if (n < 0) break
-                        readTotal += n
-                    }
-                    if (readTotal <= 0 && cIdx > 0) break
-                    val isFinal = resolvedTotalSize == 0L || (plainOff + readTotal >= resolvedTotalSize)
-                    val ct = if (stageStream != null) {
-                        stageStream.encryptChunk(plainBuf, readTotal, cIdx, isFinal)
-                    } else {
-                        com.cloudora.client.crypto.E2eeCrypto.encryptV2Chunk(
-                            fek = fek,
-                            fileId = fileId,
-                            keyVersion = effectiveKeyVersion,
-                            chunkIndex = cIdx,
-                            plain = plainBuf,
-                            plainLen = readTotal,
-                        )
-                    }
-                    if (mimeCat == "video") {
-                        if (resolvedTotalSize <= 40L * 1024L * 1024L || cIdx < 4) headChunks.add(cIdx to ct) else tailChunk = cIdx to ct
-                    }
-                    baos.write(ct)
-                    plainOff += readTotal
-                    cIdx++
-                    onProgress(plainOff.coerceAtMost(resolvedTotalSize), resolvedTotalSize)
-                    if (resolvedTotalSize == 0L || readTotal <= 0) break
+            val cipherFile = File.createTempFile("cloudora-upload-", ".enc", context.cacheDir)
+            try {
+                val headChunks = mutableListOf<Pair<Int, ByteArray>>()
+                var tailChunk: Pair<Int, ByteArray>? = null
+                val stagePlainChunk = if (useV3) com.cloudora.client.crypto.E2eeCrypto.PLAIN_CHUNK_SIZE else com.cloudora.client.crypto.E2eeCrypto.V2_PLAIN_CHUNK_SIZE
+                val stageStream = if (useV3) com.cloudora.client.crypto.E2eeCrypto.EncryptStream(fek, fileId, effectiveKeyVersion) else null
+                val plainBuf = ByteArray(stagePlainChunk)
+                BufferedOutputStream(FileOutputStream(cipherFile)).use { cipherOutput ->
+                    context.contentResolver.openInputStream(sourceUri)?.use { input ->
+                        var plainOff = 0L
+                        var cIdx = 0
+                        while (true) {
+                            var readTotal = 0
+                            while (readTotal < plainBuf.size) {
+                                val n = input.read(plainBuf, readTotal, plainBuf.size - readTotal)
+                                if (n < 0) break
+                                readTotal += n
+                            }
+                            if (readTotal <= 0 && cIdx > 0) break
+                            val isFinal = resolvedTotalSize == 0L || (plainOff + readTotal >= resolvedTotalSize)
+                            val ct = if (stageStream != null) {
+                                stageStream.encryptChunk(plainBuf, readTotal, cIdx, isFinal)
+                            } else {
+                                com.cloudora.client.crypto.E2eeCrypto.encryptV2Chunk(
+                                    fek = fek,
+                                    fileId = fileId,
+                                    keyVersion = effectiveKeyVersion,
+                                    chunkIndex = cIdx,
+                                    plain = plainBuf,
+                                    plainLen = readTotal,
+                                )
+                            }
+                            if (mimeCat == "video") {
+                                if (resolvedTotalSize <= 40L * 1024L * 1024L || cIdx < 4) headChunks.add(cIdx to ct) else tailChunk = cIdx to ct
+                            }
+                            cipherOutput.write(ct)
+                            plainOff += readTotal
+                            cIdx++
+                            onProgress(plainOff.coerceAtMost(resolvedTotalSize), resolvedTotalSize)
+                            if (resolvedTotalSize == 0L || readTotal <= 0) break
+                        }
+                    } ?: throw IllegalStateException("Cannot read selected file")
                 }
-            } ?: throw IllegalStateException("Cannot read selected file")
-            val cipherBytesAll = baos.toByteArray()
-            val stagedJobId = stageEncryptedBytesForOfflineDelivery(
-                serverUrl = base,
-                cookie = cookie,
-                destDeviceId = deviceId,
-                volumeKey = cleanVolume,
-                fileId = fileId,
-                parentId = parentId,
-                encryptionVersion = effectiveEncVer,
-                keyVersion = effectiveKeyVersion,
-                wrappedFek = wrappedFek,
-                streamHeader = stageStream?.headerB64 ?: "",
-                encryptedMeta = encryptedMeta,
-                plainSize = resolvedTotalSize,
-                plainSha256 = fileSha256,
-                mimeCategory = mimeCat,
-                cipherBytes = cipherBytesAll,
-                idempotencyKey = "$deviceId:$cleanVolume:$relPath:$resolvedTotalSize",
-                vaultId = effectiveVaultId,
-                vaultKeyVersion = vaultKeyVerForFile,
-                keyWrapNonce = keyWrapNonce,
-                frameSize = stagePlainChunk,
-                integrityHash = fileSha256,
-                onlineDirectProbe = onlineFallback,
-                exifMeta = exifMeta,
-            ).getOrThrow()
-            if (stagedJobId.isBlank()) {
-                return false
-            }
-
-            if (mimeCat == "image" || mimeCat == "video") {
-                runCatching {
-                    uploadEncryptedMediaThumbnail(context, base, cookie, deviceId, cleanVolume, fileId, sourceUri, vrk, isVideo = mimeCat == "video")
-                }
-            }
-            if (mimeCat == "video" && headChunks.isNotEmpty()) {
-                uploadBestVideoCacheForUri(
-                    context = context,
-                    base = base,
+                val stagedJobId = stageEncryptedFileForOfflineDelivery(
+                    serverUrl = base,
                     cookie = cookie,
-                    deviceId = deviceId,
+                    destDeviceId = deviceId,
                     volumeKey = cleanVolume,
                     fileId = fileId,
-                    sourceUri = sourceUri,
-                    fek = fek,
+                    parentId = parentId,
+                    encryptionVersion = effectiveEncVer,
                     keyVersion = effectiveKeyVersion,
-                    plainChunkSize = com.cloudora.client.crypto.E2eeCrypto.V2_PLAIN_CHUNK_SIZE,
-                    keepFullOriginalChunks = resolvedTotalSize <= 40L * 1024L * 1024L,
-                    headChunks = headChunks,
-                    tailChunk = tailChunk,
-                )
+                    wrappedFek = wrappedFek,
+                    streamHeader = stageStream?.headerB64 ?: "",
+                    encryptedMeta = encryptedMeta,
+                    plainSize = resolvedTotalSize,
+                    plainSha256 = fileSha256,
+                    mimeCategory = mimeCat,
+                    cipherFile = cipherFile,
+                    idempotencyKey = "$deviceId:$cleanVolume:$relPath:$resolvedTotalSize",
+                    vaultId = effectiveVaultId,
+                    vaultKeyVersion = vaultKeyVerForFile,
+                    keyWrapNonce = keyWrapNonce,
+                    frameSize = stagePlainChunk,
+                    integrityHash = fileSha256,
+                    onlineDirectProbe = onlineFallback,
+                    exifMeta = exifMeta,
+                ).getOrThrow()
+                if (stagedJobId.isBlank()) {
+                    return false
+                }
+
+                if (mimeCat == "image" || mimeCat == "video") {
+                    runCatching {
+                        uploadEncryptedMediaThumbnail(context, base, cookie, deviceId, cleanVolume, fileId, sourceUri, vrk, isVideo = mimeCat == "video")
+                    }
+                }
+                if (mimeCat == "video" && headChunks.isNotEmpty()) {
+                    uploadBestVideoCacheForUri(
+                        context = context,
+                        base = base,
+                        cookie = cookie,
+                        deviceId = deviceId,
+                        volumeKey = cleanVolume,
+                        fileId = fileId,
+                        sourceUri = sourceUri,
+                        fek = fek,
+                        keyVersion = effectiveKeyVersion,
+                        plainChunkSize = com.cloudora.client.crypto.E2eeCrypto.V2_PLAIN_CHUNK_SIZE,
+                        keepFullOriginalChunks = resolvedTotalSize <= 40L * 1024L * 1024L,
+                        headChunks = headChunks,
+                        tailChunk = tailChunk,
+                    )
+                }
+                onProgress(resolvedTotalSize, resolvedTotalSize)
+                listEtagCache.clear()
+                return true
+            } finally {
+                cipherFile.delete()
             }
-            onProgress(resolvedTotalSize, resolvedTotalSize)
-            listEtagCache.clear()
-            return true
         }
 
         fun stageUriOffline(): UploadOutcome {
@@ -2675,7 +2685,7 @@ object CloudApiClient {
      * with B2 emergency fallback only if enabled on the server) and uploads ciphertext directly to the
      * presigned object-storage URL without routing file bodies through Render.
      */
-    fun stageEncryptedBytesForOfflineDelivery(
+    fun stageEncryptedFileForOfflineDelivery(
         serverUrl: String,
         cookie: String,
         destDeviceId: String,
@@ -2690,7 +2700,7 @@ object CloudApiClient {
         plainSize: Long,
         plainSha256: String,
         mimeCategory: String,
-        cipherBytes: ByteArray,
+        cipherFile: File,
         idempotencyKey: String = "",
         vaultId: String = "",
         vaultKeyVersion: Int = keyVersion,
@@ -2700,6 +2710,8 @@ object CloudApiClient {
         onlineDirectProbe: Boolean = false,
         exifMeta: ExifExtractResult? = null,
     ): Result<String> = runCatching {
+        if (!cipherFile.isFile) throw IllegalArgumentException("Encrypted staging file is missing")
+        val encryptedSize = cipherFile.length()
         val base = serverUrl.trim().trimEnd('/')
         val createJson = JSONObject().apply {
             put("sourceDeviceId", "android-client")
@@ -2720,7 +2732,7 @@ object CloudApiClient {
             if (integrityHash.isNotBlank()) put("integrityHash", integrityHash)
             if (onlineDirectProbe) put("onlineDirectProbe", true)
             put("plainSize", plainSize)
-            put("encryptedSize", cipherBytes.size.toLong())
+            put("encryptedSize", encryptedSize)
             put("plainSha256", plainSha256)
             put("mimeCategory", mimeCategory)
             put("mediaKind", when (mimeCategory) {
@@ -2764,8 +2776,8 @@ object CloudApiClient {
         var uploadedDriveFileId = ""
         if (chosenProvider == "gdrive") {
             val chunkSize = 4 * 1024 * 1024 // Exact 256 KiB multiple required by Google Drive resumable upload
-            val tot = cipherBytes.size
-            if (tot == 0) {
+            val tot = encryptedSize
+            if (tot == 0L) {
                 val emptyReq = Request.Builder()
                     .url(uploadUrl)
                     .header("Content-Type", "application/octet-stream")
@@ -2778,10 +2790,19 @@ object CloudApiClient {
                     uploadedDriveFileId = JSONObject(raw).optString("id", "")
                 }
             } else {
-                var off = 0
+                var off = 0L
                 while (off < tot) {
                     val end = minOf(tot, off + chunkSize)
-                    val slice = cipherBytes.copyOfRange(off, end)
+                    val slice = ByteArray((end - off).toInt())
+                    FileInputStream(cipherFile).use { input ->
+                        skipFully(input, off)
+                        var read = 0
+                        while (read < slice.size) {
+                            val count = input.read(slice, read, slice.size - read)
+                            if (count < 0) throw IOException("Unexpected end of encrypted staging file")
+                            read += count
+                        }
+                    }
                     val rangeReq = Request.Builder()
                         .url(uploadUrl)
                         .header("Content-Type", "application/octet-stream")
@@ -2802,7 +2823,7 @@ object CloudApiClient {
                 }
             }
         } else {
-            val putBody = cipherBytes.toRequestBody(null)
+            val putBody = cipherFile.asRequestBody(null)
             val putReq = Request.Builder()
                 .url(uploadUrl)
                 .header("Connection", "close")
@@ -2823,7 +2844,7 @@ object CloudApiClient {
                     .header("Cookie", cookie)
                     .header("Connection", "close")
                     .header("Content-Type", "text/plain")
-                    .put(cipherBytes.toRequestBody(null))
+                    .put(cipherFile.asRequestBody(null))
                     .build()
                 withNetworkRetry(maxAttempts = 2) {
                     streamHttp.newCall(proxyReq).execute().use { resp ->

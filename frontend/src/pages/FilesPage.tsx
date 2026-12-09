@@ -11,6 +11,7 @@ import {
 } from '../utils/googleDriveClient';
 import { getCachedEncryptedFile, putCachedEncryptedFile } from '../utils/localMediaCache';
 import { evictCachedThumbnail } from '../utils/thumbLoader';
+import { IncrementalSha256 } from '../utils/incrementalSha256';
 import { apiFetch, formatBytes } from '../api/client';
 import {
   computeBlindIndex,
@@ -731,13 +732,8 @@ export const FilesPage: React.FC<Props> = ({
       };
 
       const stageViaCloud = async (isOnlineFallback: boolean): Promise<boolean> => {
-        const plainBufAll = new Uint8Array(await job.file.arrayBuffer());
-        const hashBuf = await crypto.subtle.digest('SHA-256', plainBufAll);
-        const plainSha256 = Array.from(new Uint8Array(hashBuf))
-          .map((b) => b.toString(16).padStart(2, '0'))
-          .join('');
-
-        const cipherParts: Uint8Array[] = [];
+        const plainHasher = new IncrementalSha256();
+        const cipherParts: Blob[] = [];
         const headChunks: Array<{ index: number; bytes: Uint8Array }> = [];
         let tailChunk: { index: number; bytes: Uint8Array } | null = null;
         let totalCipherLen = 0;
@@ -745,34 +741,43 @@ export const FilesPage: React.FC<Props> = ({
         if (stageStream) {
           let off = 0;
           let idx = 0;
-          while (off < plainBufAll.length || (plainBufAll.length === 0 && idx === 0)) {
-            const end = Math.min(plainBufAll.length, off + PLAIN_CHUNK_SIZE);
-            const isFinal = end >= plainBufAll.length;
-            const ct = stageStream.encryptChunk(plainBufAll.subarray(off, end), idx, isFinal);
-            cipherParts.push(ct);
+          while (off < job.file.size || (job.file.size === 0 && idx === 0)) {
+            const end = Math.min(job.file.size, off + PLAIN_CHUNK_SIZE);
+            const plainChunk = new Uint8Array(await job.file.slice(off, end).arrayBuffer());
+            plainHasher.update(plainChunk);
+            const isFinal = end >= job.file.size;
+            const ct = stageStream.encryptChunk(plainChunk, idx, isFinal);
+            const cipherBuffer = new ArrayBuffer(ct.byteLength);
+            new Uint8Array(cipherBuffer).set(ct);
+            cipherParts.push(new Blob([cipherBuffer]));
             totalCipherLen += ct.length;
             off = end;
             idx += 1;
-            if (plainBufAll.length === 0) break;
+            if (job.file.size === 0) break;
           }
         } else {
           let off = 0;
           let idx = 0;
-          while (off < plainBufAll.length || (plainBufAll.length === 0 && idx === 0)) {
-            const end = Math.min(plainBufAll.length, off + V2_PLAIN_CHUNK_SIZE);
-            const ct = await encryptV2Chunk(fek, fileId, effectiveKeyVersion, idx, plainBufAll.subarray(off, end));
+          while (off < job.file.size || (job.file.size === 0 && idx === 0)) {
+            const end = Math.min(job.file.size, off + V2_PLAIN_CHUNK_SIZE);
+            const plainChunk = new Uint8Array(await job.file.slice(off, end).arrayBuffer());
+            plainHasher.update(plainChunk);
+            const ct = await encryptV2Chunk(fek, fileId, effectiveKeyVersion, idx, plainChunk);
             if (mimeCat === 'video') {
               if (job.file.size <= FULL_VIDEO_CACHE_LIMIT || idx < 4) headChunks.push({ index: idx, bytes: ct });
               else tailChunk = { index: idx, bytes: ct };
             }
-            cipherParts.push(ct);
+            const cipherBuffer = new ArrayBuffer(ct.byteLength);
+            new Uint8Array(cipherBuffer).set(ct);
+            cipherParts.push(new Blob([cipherBuffer]));
             totalCipherLen += ct.length;
             off = end;
             idx += 1;
-            if (plainBufAll.length === 0) break;
+            if (job.file.size === 0) break;
           }
         }
-        const cipherBlob = new Blob(cipherParts as BlobPart[], { type: 'text/plain' });
+        const plainSha256 = plainHasher.digestHex();
+        const cipherBlob = new Blob(cipherParts, { type: 'text/plain' });
 
         const jobResp = await apiFetch<{
           job?: { id: string; status?: string };

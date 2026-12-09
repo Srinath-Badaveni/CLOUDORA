@@ -86,27 +86,14 @@ fun IntelligenceSettingsScreen(
 
         val s = settings ?: return@LazyColumn
 
-        @Composable
-        fun toggle(title: String, hint: String, checked: Boolean, key: String) {
-            CloudoraCard(contentPadding = PaddingValues(12.dp)) {
-                Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween, verticalAlignment = Alignment.CenterVertically) {
-                    Column(modifier = Modifier.weight(1f).padding(end = 8.dp)) {
-                        Text(title, style = MaterialTheme.typography.bodyMedium, fontWeight = FontWeight.SemiBold, color = palette.text)
-                        Text(hint, style = MaterialTheme.typography.labelSmall, color = palette.muted)
-                    }
-                    Switch(checked = checked, onCheckedChange = { patch(key, it) })
-                }
-            }
-        }
-
-        item { toggle("Personal Intelligence", "Master toggle. Core Cloudora storage works regardless.", s.enabled, "enabled") }
-        item { toggle("Daily Briefing", "Generate one daily morning summary at ${s.briefingTime} (${s.timezone}).", s.dailyBriefingEnabled, "briefingEnabled") }
-        item { toggle("Important Storage Alerts", "Warn at ${s.storageWarnPct}%, critical at ${s.storageCriticalPct}% or on auth/backup failure.", s.importantAlertsEnabled, "importantAlertsEnabled") }
-        item { toggle("Quiet Hours (${s.quietStart}–${s.quietEnd})", "Silence non-critical alerts during quiet hours.", s.quietHoursEnabled, "quietHoursEnabled") }
-        item { toggle("Automatic Memories", "On This Day and monthly/yearly highlights.", s.memoriesEnabled, "memoriesEnabled") }
-        item { toggle("Automatic Trip Detection", "Cluster travel periods from timestamps without fabricating destinations.", s.tripsEnabled, "tripsEnabled") }
-        item { toggle("Location-Based Grouping (Opt-In)", "Uses on-device EXIF GPS only; GPS coordinates never sent unencrypted.", s.locationGroupingEnabled, "locationGroupingEnabled") }
-        item { toggle("Personalization", "Bounded recency-weighted Cloudora ranking adjustments.", s.personalizationEnabled, "personalizationEnabled") }
+        item { IntelligenceToggleRow("Personal Intelligence", "Master toggle. Core Cloudora storage works regardless.", s.enabled) { patch("enabled", it) } }
+        item { IntelligenceToggleRow("Daily Briefing", "Generate one daily morning summary at ${s.briefingTime} (${s.timezone}).", s.dailyBriefingEnabled) { patch("briefingEnabled", it) } }
+        item { IntelligenceToggleRow("Important Storage Alerts", "Warn at ${s.storageWarnPct}%, critical at ${s.storageCriticalPct}% or on auth/backup failure.", s.importantAlertsEnabled) { patch("importantAlertsEnabled", it) } }
+        item { IntelligenceToggleRow("Quiet Hours (${s.quietStart}–${s.quietEnd})", "Silence non-critical alerts during quiet hours.", s.quietHoursEnabled) { patch("quietHoursEnabled", it) } }
+        item { IntelligenceToggleRow("Automatic Memories", "On This Day and monthly/yearly highlights.", s.memoriesEnabled) { patch("memoriesEnabled", it) } }
+        item { IntelligenceToggleRow("Automatic Trip Detection", "Cluster travel periods from timestamps without fabricating destinations.", s.tripsEnabled) { patch("tripsEnabled", it) } }
+        item { IntelligenceToggleRow("Location-Based Grouping (Opt-In)", "Uses on-device EXIF GPS only; GPS coordinates never sent unencrypted.", s.locationGroupingEnabled) { patch("locationGroupingEnabled", it) } }
+        item { IntelligenceToggleRow("Personalization", "Bounded recency-weighted Cloudora ranking adjustments.", s.personalizationEnabled) { patch("personalizationEnabled", it) } }
 
         item {
             CloudoraCard {
@@ -164,5 +151,28 @@ fun IntelligenceSettingsScreen(
             },
             dismissButton = { TextButton(onClick = { showWipeConfirm = false }) { Text("Cancel") } },
         )
+    }
+}
+
+@Composable
+private fun IntelligenceToggleRow(
+    title: String,
+    hint: String,
+    checked: Boolean,
+    onCheckedChange: (Boolean) -> Unit,
+) {
+    val palette = CloudoraTheme.palette
+    CloudoraCard(contentPadding = PaddingValues(12.dp)) {
+        Row(
+            modifier = Modifier.fillMaxWidth(),
+            horizontalArrangement = Arrangement.SpaceBetween,
+            verticalAlignment = Alignment.CenterVertically,
+        ) {
+            Column(modifier = Modifier.weight(1f).padding(end = 8.dp)) {
+                Text(title, style = MaterialTheme.typography.bodyMedium, fontWeight = FontWeight.SemiBold, color = palette.text)
+                Text(hint, style = MaterialTheme.typography.labelSmall, color = palette.muted)
+            }
+            Switch(checked = checked, onCheckedChange = onCheckedChange)
+        }
     }
 }

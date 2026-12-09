@@ -10,6 +10,22 @@ process.env.B2_KEY_ID = '0050fd9841a9e450000000001';
 process.env.B2_APPLICATION_KEY = 'K005testapplicationkeysecret123456';
 process.env.B2_MAX_QUOTA_BYTES = String(5 * 1024 * 1024); // 5 MiB cap for test
 
+const originalFetch = globalThis.fetch;
+const deletedB2Urls = [];
+let failNextB2Delete = false;
+globalThis.fetch = async (url, options) => {
+  const requestUrl = String(url);
+  if (requestUrl.includes('backblazeb2.com') && options?.method === 'DELETE') {
+    deletedB2Urls.push(requestUrl);
+    if (failNextB2Delete) {
+      failNextB2Delete = false;
+      return new Response(null, { status: 500 });
+    }
+    return new Response(null, { status: 204 });
+  }
+  return originalFetch(url, options);
+};
+
 const { createAppServer } = await import('../src/index.js');
 const { col } = await import('../src/db/mongo.js');
 const { isB2Configured, presignB2Url } = await import('../src/services/b2Storage.js');
@@ -45,6 +61,7 @@ async function runTests() {
     });
     assert.equal(regRes.status, 201);
     const cookie = regRes.headers.get('set-cookie').split(';')[0];
+    const userId = (await regRes.json()).user.id;
 
     const autoPairRes = await fetch(`${baseUrl}/api/devices/auto-pair`, {
       method: 'POST',
@@ -62,6 +79,57 @@ async function runTests() {
       body: JSON.stringify({ enabled: true, mode: 'lru_cache' }),
     });
     assert.equal(b2LruRole.status, 200);
+
+    const cacheCol = await col('file_metadata_cache');
+    const b2ObjectKey = `${userId}/${paired.deviceId}/b2_purge_legacy.clde2`;
+    await cacheCol.updateOne(
+      { id: `${paired.deviceId}:internal:b2_purge_legacy` },
+      {
+        $set: {
+          id: `${paired.deviceId}:internal:b2_purge_legacy`,
+          user_id: userId,
+          device_id: paired.deviceId,
+          volume_key: 'internal',
+          entry_id: 'b2_purge_legacy',
+          storage_backend: 'b2',
+          b2_object_key: b2ObjectKey,
+          size: 1234,
+        },
+      },
+      { upsert: true }
+    );
+    const b2PurgeRes = await fetch(`${baseUrl}/api/cloud/providers/b2_emergency/purge`, {
+      method: 'POST',
+      headers: { Cookie: cookie },
+    });
+    assert.equal(b2PurgeRes.status, 200);
+    const b2PurgeJson = await b2PurgeRes.json();
+    assert.equal(b2PurgeJson.deletedCount, 1);
+    assert.equal(b2PurgeJson.deletedBytes, 1234);
+    assert.equal(deletedB2Urls.length, 1);
+    assert.ok(deletedB2Urls[0].includes('b2_purge_legacy.clde2'));
+    const purgedB2Doc = await cacheCol.findOne({ id: `${paired.deviceId}:internal:b2_purge_legacy` });
+    assert.equal(purgedB2Doc.b2_object_key, undefined);
+    assert.equal(purgedB2Doc.storage_backend, 'agent');
+
+    await cacheCol.updateOne(
+      { id: `${paired.deviceId}:internal:b2_purge_legacy` },
+      {
+        $set: {
+          storage_backend: 'b2',
+          b2_object_key: b2ObjectKey,
+        },
+      }
+    );
+    failNextB2Delete = true;
+    const failedB2PurgeRes = await fetch(`${baseUrl}/api/cloud/providers/b2_emergency/purge`, {
+      method: 'POST',
+      headers: { Cookie: cookie },
+    });
+    assert.equal(failedB2PurgeRes.status, 502);
+    const failedPurgeDoc = await cacheCol.findOne({ id: `${paired.deviceId}:internal:b2_purge_legacy` });
+    assert.equal(failedPurgeDoc.b2_object_key, b2ObjectKey);
+    await cacheCol.deleteOne({ id: `${paired.deviceId}:internal:b2_purge_legacy` });
 
     // 3. B2 Status
     const statusRes = await fetch(`${baseUrl}/api/transfers/b2/status`, {
@@ -154,7 +222,6 @@ async function runTests() {
     assert.equal(regAck.status, 'ok');
 
     // Insert 10-chunk video metadata (e2ee-v2 on Agent)
-    const cacheCol = await col('file_metadata_cache');
     const plainChunk = 1024 * 1024;
     const totalChunks = 10;
     const plainSize = totalChunks * plainChunk;
@@ -430,7 +497,7 @@ async function runTests() {
     const queued = await pendingDelCol.findOne({ device_id: paired.deviceId, path: '.cloudora-vault/vid_small_001.clde2' });
     assert.ok(queued, 'Expected offline delete to be queued in pending_agent_deletes');
 
-    console.log('✅ All 11 Backblaze B2, Hybrid 1-min Preview/Original, Delete Cascade & Unified Auto-Pair Tests PASSED!');
+    console.log('✅ All 12 Backblaze B2, Hybrid 1-min Preview/Original, Delete Cascade & Unified Auto-Pair Tests PASSED!');
   } finally {
     await shutdown();
   }

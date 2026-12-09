@@ -18,6 +18,7 @@ import {
   saveUserGoogleOAuthApp,
 } from '../services/storage/GoogleDrivePoolProvider.js';
 import {
+  getEnabledProviderForUser,
   getProviderInstanceForUser,
   getStagingUsageSummary,
   setPrimaryStagingProvider,
@@ -548,7 +549,13 @@ router.post('/providers/:provider/purge', requireAuthOrAgentDevice, async (req, 
     if (!VALID_S3_PROVIDERS.has(provider)) {
       return res.status(400).json({ error: 'Unsupported provider' });
     }
-    const inst = await getProviderInstanceForUser(userId, provider);
+    const inst = await getEnabledProviderForUser(userId, provider);
+    if (!inst?.isConfigured()) {
+      return res.status(503).json({
+        error: `${provider} is disabled or not configured`,
+        code: 'PROVIDER_NOT_ENABLED',
+      });
+    }
     const cacheCol = await col('file_metadata_cache');
     const jobsCol = await col('delivery_jobs');
 
@@ -561,7 +568,11 @@ router.post('/providers/:provider/purge', requireAuthOrAgentDevice, async (req, 
           { video_cache_provider: provider },
           { video_cache_stage_provider: provider },
           ...(provider === 'b2_emergency'
-            ? [{ b2_head_key: { $exists: true, $ne: '' } }, { b2_stage_key: { $exists: true, $ne: '' } }]
+            ? [
+                { b2_object_key: { $exists: true, $ne: '' } },
+                { b2_head_key: { $exists: true, $ne: '' } },
+                { b2_stage_key: { $exists: true, $ne: '' } },
+              ]
             : []),
         ],
       })
@@ -569,26 +580,35 @@ router.post('/providers/:provider/purge', requireAuthOrAgentDevice, async (req, 
 
     let deletedCount = 0;
     let deletedBytes = 0;
+    const deletedObjectKeys = new Set();
+    const deleteProviderObject = async (objectKey, bytes = 0) => {
+      if (!objectKey || deletedObjectKeys.has(objectKey)) return false;
+      const deleted = await inst.deleteObject(objectKey);
+      if (!deleted) {
+        throw Object.assign(new Error(`Failed to delete object from ${provider}`), {
+          status: 502,
+        });
+      }
+      deletedObjectKeys.add(objectKey);
+      deletedCount += 1;
+      deletedBytes += Math.max(0, Number(bytes) || 0);
+      return true;
+    };
+
     for (const d of docs) {
       const unsetSet = {};
       if (d.cloud_cache_provider === provider && d.cloud_cache_key) {
-        if (inst?.isConfigured()) await inst.deleteObject(d.cloud_cache_key).catch(() => {});
-        deletedCount += 1;
-        deletedBytes += Number(d.cloud_cache_size || d.size || 0);
+        await deleteProviderObject(d.cloud_cache_key, d.cloud_cache_size || d.size);
         Object.assign(unsetSet, { cloud_cache_provider: '', cloud_cache_key: '', cloud_cache_size: '', cloud_cache_last_accessed_at: '' });
       }
       if (provider === 'filebase' && d.filebase_object_key) {
-        if (inst?.isConfigured() && d.filebase_object_key !== d.cloud_cache_key) {
-          await inst.deleteObject(d.filebase_object_key).catch(() => {});
-          deletedCount += 1;
-          deletedBytes += Number(d.filebase_size || d.size || 0);
+        if (d.filebase_object_key !== d.cloud_cache_key) {
+          await deleteProviderObject(d.filebase_object_key, d.filebase_size || d.size);
         }
         Object.assign(unsetSet, { filebase_object_key: '', filebase_size: '', filebase_last_accessed_at: '' });
       }
       if (d.video_cache_provider === provider && d.video_cache_key) {
-        if (inst?.isConfigured()) await inst.deleteObject(d.video_cache_key).catch(() => {});
-        deletedCount += 1;
-        deletedBytes += Number(d.video_cache_size || 0);
+        await deleteProviderObject(d.video_cache_key, d.video_cache_size);
         Object.assign(unsetSet, {
           video_cache_provider: '',
           video_cache_key: '',
@@ -601,18 +621,19 @@ router.post('/providers/:provider/purge', requireAuthOrAgentDevice, async (req, 
         });
       }
       if (d.video_cache_stage_provider === provider && d.video_cache_stage_key) {
-        if (inst?.isConfigured()) await inst.deleteObject(d.video_cache_stage_key).catch(() => {});
-        deletedCount += 1;
+        await deleteProviderObject(d.video_cache_stage_key);
         Object.assign(unsetSet, { video_cache_stage_provider: '', video_cache_stage_key: '', video_cache_stage_at: '' });
       }
       if (provider === 'b2_emergency') {
-        if (d.b2_head_key && d.b2_head_key !== d.video_cache_key && inst?.isConfigured()) {
-          await inst.deleteObject(d.b2_head_key).catch(() => {});
-          deletedCount += 1;
+        if (d.b2_object_key) {
+          await deleteProviderObject(d.b2_object_key, d.size);
+          Object.assign(unsetSet, { b2_object_key: '' });
         }
-        if (d.b2_stage_key && d.b2_stage_key !== d.video_cache_stage_key && inst?.isConfigured()) {
-          await inst.deleteObject(d.b2_stage_key).catch(() => {});
-          deletedCount += 1;
+        if (d.b2_head_key && d.b2_head_key !== d.video_cache_key) {
+          await deleteProviderObject(d.b2_head_key, d.b2_head_size);
+        }
+        if (d.b2_stage_key && d.b2_stage_key !== d.video_cache_stage_key) {
+          await deleteProviderObject(d.b2_stage_key);
         }
         Object.assign(unsetSet, { b2_head_key: '', b2_head_size: '', b2_stage_key: '', b2_stage_at: '' });
       }
@@ -621,7 +642,8 @@ router.post('/providers/:provider/purge', requireAuthOrAgentDevice, async (req, 
           d.drive_file_id ||
             (d.cloud_cache_provider && d.cloud_cache_provider !== provider && d.cloud_cache_key) ||
             (provider !== 'filebase' && d.filebase_object_key) ||
-            (d.video_cache_provider && d.video_cache_provider !== provider && d.video_cache_key)
+          (d.video_cache_provider && d.video_cache_provider !== provider && d.video_cache_key) ||
+          (provider !== 'b2_emergency' && (d.b2_object_key || d.b2_head_key || d.b2_stage_key))
         );
         await cacheCol.updateOne(
           { id: d.id },
@@ -635,11 +657,7 @@ router.post('/providers/:provider/purge', requireAuthOrAgentDevice, async (req, 
 
     const jobs = await jobsCol.find({ user_id: userId, provider, object_key: { $exists: true, $ne: '' } }).toArray();
     for (const j of jobs) {
-      if (inst?.isConfigured() && j.object_key) {
-        await inst.deleteObject(j.object_key).catch(() => {});
-        deletedCount += 1;
-        deletedBytes += Number(j.encrypted_size || 0);
-      }
+      await deleteProviderObject(j.object_key, j.encrypted_size);
       await jobsCol.updateOne(
         { id: j.id },
         {
@@ -659,7 +677,7 @@ router.post('/providers/:provider/purge', requireAuthOrAgentDevice, async (req, 
     const summary = await getStagingUsageSummary(userId);
     return res.json({ ok: true, provider, deletedCount, deletedBytes, summary });
   } catch (err) {
-    return res.status(500).json({ error: err.message || 'Failed to delete provider data' });
+    return res.status(err.status || 500).json({ error: err.message || 'Failed to delete provider data' });
   }
 });
 

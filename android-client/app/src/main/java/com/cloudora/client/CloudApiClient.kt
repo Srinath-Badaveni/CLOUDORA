@@ -107,12 +107,6 @@ object CloudApiClient {
         .retryOnConnectionFailure(true)
         .build()
 
-    private val lanProbeHttp: OkHttpClient = OkHttpClient.Builder()
-        .protocols(listOf(okhttp3.Protocol.HTTP_1_1))
-        .connectTimeout(1200, TimeUnit.MILLISECONDS)
-        .readTimeout(1500, TimeUnit.MILLISECONDS)
-        .build()
-
     private fun <T> withNetworkRetry(maxAttempts: Int = 3, block: () -> T): T {
         var lastErr: Throwable? = null
         for (attempt in 0 until maxAttempts) {

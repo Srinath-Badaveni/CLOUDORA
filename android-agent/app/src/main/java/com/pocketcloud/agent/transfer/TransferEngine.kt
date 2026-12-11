@@ -1025,7 +1025,7 @@ class TransferEngine(
         }
     }
 
-    private data class OutboundCipherSource(
+    data class OutboundCipherSource(
         val displayName: String,
         val totalSize: Long,
         val inputStream: java.io.InputStream,

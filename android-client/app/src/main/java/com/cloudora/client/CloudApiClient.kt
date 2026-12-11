@@ -156,6 +156,53 @@ object CloudApiClient {
         }
     }
 
+    fun fetchGoogleLoginUrl(serverUrl: String, loginHint: String = ""): Result<String> {
+        val base = serverUrl.trim().trimEnd('/')
+        return runCatching {
+            val hintParam = if (loginHint.trim().contains("@")) {
+                "&loginHint=${enc(loginHint.trim())}"
+            } else {
+                ""
+            }
+            val url = "$base/api/auth/google/url?platform=android&origin=${enc(base)}$hintParam"
+            val req = Request.Builder().url(url).get().build()
+            http.newCall(req).execute().use { resp ->
+                val raw = resp.body?.string() ?: "{}"
+                val json = runCatching { JSONObject(raw) }.getOrNull() ?: JSONObject()
+                if (!resp.isSuccessful) {
+                    throw IllegalStateException(json.optString("error", "Google Sign-In unavailable (${resp.code})"))
+                }
+                val authUrl = json.optString("authUrl", "")
+                if (authUrl.isBlank()) throw IllegalStateException("Server did not return a Google Sign-In URL")
+                authUrl
+            }
+        }
+    }
+
+    fun exchangeGoogleLoginCode(serverUrl: String, code: String): Result<Pair<String, String>> {
+        val base = serverUrl.trim().trimEnd('/')
+        return runCatching {
+            val body = JSONObject().apply { put("code", code.trim()) }
+            val req = Request.Builder()
+                .url("$base/api/auth/google/exchange")
+                .post(body.toString().toRequestBody("application/json".toMediaType()))
+                .build()
+            http.newCall(req).execute().use { resp ->
+                val raw = resp.body?.string() ?: "{}"
+                val json = runCatching { JSONObject(raw) }.getOrNull() ?: JSONObject()
+                if (!resp.isSuccessful) {
+                    throw IllegalStateException(json.optString("error", "Google Sign-In exchange failed (${resp.code})"))
+                }
+                val cookie = resp.headers("Set-Cookie")
+                    .firstOrNull { it.startsWith("cloudora.sid=") }
+                    ?.substringBefore(";")
+                    ?: throw IllegalStateException("Missing session cookie")
+                val email = json.optJSONObject("user")?.optString("email", "") ?: ""
+                Pair(cookie, email)
+            }
+        }
+    }
+
     fun getVaultInitialized(serverUrl: String, cookie: String): Result<Boolean> {
         val base = serverUrl.trim().trimEnd('/')
         return runCatching {

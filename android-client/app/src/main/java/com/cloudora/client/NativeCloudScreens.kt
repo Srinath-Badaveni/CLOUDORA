@@ -110,8 +110,11 @@ fun fmtBytes(bytes: Long): String {
 fun SingleSignInScreen(
     initialServerUrl: String,
     initialEmail: String,
+    pendingGoogleCode: String? = null,
+    onConsumeGoogleCode: () -> Unit = {},
     onSignedIn: (serverUrl: String, cookie: String, email: String) -> Unit,
 ) {
+    val context = LocalContext.current
     val palette = CloudoraTheme.palette
     var serverUrl by remember(initialServerUrl) { mutableStateOf(initialServerUrl.ifBlank { "https://" }) }
     var email by remember(initialEmail) { mutableStateOf(initialEmail) }
@@ -119,10 +122,29 @@ fun SingleSignInScreen(
     val otpDigits = remember { mutableStateListOf("", "", "", "", "", "") }
     var needs2fa by remember { mutableStateOf(false) }
     var loading by remember { mutableStateOf(false) }
+    var googleLoading by remember { mutableStateOf(false) }
     var error by remember { mutableStateOf<String?>(null) }
     val scope = rememberCoroutineScope()
     val otpRequesters = remember { List(6) { FocusRequester() } }
     val totp = otpDigits.joinToString("")
+
+    LaunchedEffect(pendingGoogleCode) {
+        val code = pendingGoogleCode?.takeIf { it.isNotBlank() } ?: return@LaunchedEffect
+        onConsumeGoogleCode()
+        if (!serverUrl.startsWith("http")) {
+            error = "Enter your Render Server URL before completing Google Sign-In."
+            return@LaunchedEffect
+        }
+        googleLoading = true
+        error = null
+        val res = withContext(Dispatchers.IO) { CloudApiClient.exchangeGoogleLoginCode(serverUrl, code) }
+        googleLoading = false
+        res.onSuccess { (cookie, gEmail) ->
+            onSignedIn(serverUrl, cookie, gEmail.ifBlank { email })
+        }.onFailure { err ->
+            error = err.message ?: "Google Sign-In failed"
+        }
+    }
 
     LaunchedEffect(needs2fa) {
         if (needs2fa) {
@@ -316,9 +338,38 @@ fun SingleSignInScreen(
             CloudoraButton(
                 text = if (loading) "Signing in..." else "Sign In to Cloudora",
                 onClick = { submitSignIn() },
-                enabled = !loading && serverUrl.startsWith("http") && email.isNotBlank() && password.isNotBlank() && (!needs2fa || totp.length == 6),
+                enabled = !loading && !googleLoading && serverUrl.startsWith("http") && email.isNotBlank() && password.isNotBlank() && (!needs2fa || totp.length == 6),
                 leadingIcon = Icons.Rounded.Lock,
                 height = 52.dp,
+                modifier = Modifier.fillMaxWidth(),
+            )
+            Spacer(Modifier.height(CloudoraSpacing.sm))
+            CloudoraButton(
+                text = if (googleLoading) "Opening Google..." else "Sign in with Google",
+                variant = ButtonVariant.Secondary,
+                onClick = {
+                    if (loading || googleLoading || !serverUrl.startsWith("http")) return@CloudoraButton
+                    googleLoading = true
+                    error = null
+                    scope.launchSafe(
+                        work = { CloudApiClient.fetchGoogleLoginUrl(serverUrl, email) },
+                        onDone = { res ->
+                            googleLoading = false
+                            res.onSuccess { authUrl ->
+                                runCatching {
+                                    context.startActivity(Intent(Intent.ACTION_VIEW, Uri.parse(authUrl)))
+                                }.onFailure { err ->
+                                    error = err.message ?: "Cannot open browser for Google Sign-In"
+                                }
+                            }.onFailure { err ->
+                                error = err.message ?: "Google Sign-In failed"
+                            }
+                        },
+                    )
+                },
+                enabled = !loading && !googleLoading && serverUrl.startsWith("http"),
+                leadingIcon = Icons.Rounded.AccountCircle,
+                height = 48.dp,
                 modifier = Modifier.fillMaxWidth(),
             )
         }

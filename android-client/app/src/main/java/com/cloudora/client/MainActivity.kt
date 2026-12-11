@@ -552,10 +552,29 @@ class MainActivity : ComponentActivity() {
         return Pair(name, size)
     }
 
+    private var pendingGoogleAuthCodeState by mutableStateOf<String?>(null)
+
+    private fun handleGoogleAuthIntent(intent: Intent?) {
+        val data = intent?.data ?: return
+        if (data.scheme == "cloudora" && data.host == "auth" && data.path?.startsWith("/google") == true) {
+            val code = data.getQueryParameter("code")?.trim().orEmpty()
+            if (code.isNotEmpty()) {
+                pendingGoogleAuthCodeState = code
+            }
+        }
+    }
+
+    override fun onNewIntent(intent: Intent) {
+        super.onNewIntent(intent)
+        setIntent(intent)
+        handleGoogleAuthIntent(intent)
+    }
+
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         enableEdgeToEdge()
         prefs = ClientPrefs(this)
+        handleGoogleAuthIntent(intent)
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU &&
             ContextCompat.checkSelfPermission(this, Manifest.permission.POST_NOTIFICATIONS) != PackageManager.PERMISSION_GRANTED
         ) {
@@ -627,6 +646,8 @@ class MainActivity : ComponentActivity() {
                             SingleSignInScreen(
                                 initialServerUrl = serverUrl,
                                 initialEmail = prefs.getEmail(),
+                                pendingGoogleCode = pendingGoogleAuthCodeState,
+                                onConsumeGoogleCode = { pendingGoogleAuthCodeState = null },
                                 onSignedIn = { url, newCookie, email ->
                                     if (!prefs.getEmail().equals(email.trim(), ignoreCase = true)) {
                                         prefs.clearVaultKey()

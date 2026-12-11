@@ -1,17 +1,68 @@
 import crypto from 'crypto';
 import argon2 from 'argon2';
 import { Router } from 'express';
+import { config } from '../config.js';
 import { col } from '../db/mongo.js';
 import { authLimiter } from '../middleware/rateLimit.js';
 import { requireAuth } from '../middleware/auth.js';
 import { logAudit } from '../utils/audit.js';
 import { decryptSecret, encryptSecret } from '../utils/cryptoBox.js';
+import { unsealSecret } from '../utils/secretSeal.js';
 import { buildOtpAuthUri, generateTotpSecret, verifyTotp } from '../utils/totp.js';
 import { createClientTicket } from '../ws/clientHub.js';
 
 const router = Router();
 const MAX_FAILED_ATTEMPTS = 5;
 const LOCKOUT_MS = 15 * 60 * 1000; // 15 minutes
+const GOOGLE_AUTH_ENDPOINT = 'https://accounts.google.com/o/oauth2/v2/auth';
+const GOOGLE_TOKEN_ENDPOINT = 'https://oauth2.googleapis.com/token';
+const GOOGLE_USERINFO_ENDPOINT = 'https://openidconnect.googleapis.com/v1/userinfo';
+
+async function resolveGoogleSignInCredentials() {
+  if (config.googleDrive.clientId && config.googleDrive.clientSecret) {
+    return {
+      clientId: config.googleDrive.clientId,
+      clientSecret: config.googleDrive.clientSecret,
+    };
+  }
+  const apps = await col('google_oauth_apps');
+  const saved = await apps.findOne({});
+  if (saved?.client_id && saved?.client_secret_enc) {
+    try {
+      return {
+        clientId: String(saved.client_id).trim(),
+        clientSecret: unsealSecret(saved.client_secret_enc),
+      };
+    } catch {
+      return { clientId: '', clientSecret: '' };
+    }
+  }
+  return { clientId: '', clientSecret: '' };
+}
+
+function signGoogleState(payload) {
+  const secret = config.sessionSecret || 'dev-google-auth-secret';
+  const encoded = Buffer.from(JSON.stringify(payload), 'utf8').toString('base64url');
+  const sig = crypto.createHmac('sha256', secret).update(encoded).digest('base64url');
+  return `${encoded}.${sig}`;
+}
+
+function verifyGoogleState(token) {
+  const secret = config.sessionSecret || 'dev-google-auth-secret';
+  const [encoded, sig] = String(token || '').split('.');
+  if (!encoded || !sig) throw new Error('Invalid OAuth state');
+  const expected = crypto.createHmac('sha256', secret).update(encoded).digest('base64url');
+  const a = Buffer.from(sig);
+  const b = Buffer.from(expected);
+  if (a.length !== b.length || !crypto.timingSafeEqual(a, b)) {
+    throw new Error('OAuth state signature mismatch');
+  }
+  const parsed = JSON.parse(Buffer.from(encoded, 'base64url').toString('utf8'));
+  if (!parsed?.exp || parsed.exp < Date.now()) {
+    throw new Error('OAuth state expired');
+  }
+  return parsed;
+}
 
 router.post('/ws-ticket', requireAuth, async (req, res) => {
   try {
@@ -127,6 +178,12 @@ router.post('/login', authLimiter, async (req, res) => {
       const minsLeft = Math.ceil((new Date(user.locked_until).getTime() - Date.now()) / 60000);
       return res.status(423).json({
         error: `Account temporarily locked due to repeated failed attempts. Try again in ${minsLeft} minute(s).`,
+      });
+    }
+
+    if (!user.password_hash) {
+      return res.status(401).json({
+        error: 'This account uses Sign in with Google. Please click "Sign in with Google".',
       });
     }
 
@@ -329,6 +386,9 @@ router.post('/2fa/disable', requireAuth, async (req, res) => {
     const user = await users.findOne({ id: req.session.userId });
     if (!user) return res.status(404).json({ error: 'User not found' });
 
+    if (!user.password_hash) {
+      return res.status(400).json({ error: 'Password verification is unavailable for Google-only accounts' });
+    }
     const passOk = await argon2.verify(user.password_hash, String(password || ''));
     if (!passOk) return res.status(401).json({ error: 'Invalid password' });
 
@@ -360,6 +420,240 @@ router.post('/2fa/disable', requireAuth, async (req, res) => {
     return res.json({ ok: true, totpEnabled: false });
   } catch {
     return res.status(500).json({ error: 'Failed to disable 2FA' });
+  }
+});
+
+// Google Sign-In (select any Gmail via prompt=select_account)
+router.get('/google/url', async (req, res) => {
+  try {
+    const { clientId, clientSecret } = await resolveGoogleSignInCredentials();
+    if (!clientId || !clientSecret) {
+      return res.status(400).json({
+        error:
+          'Google Sign-In is not configured yet. Set GOOGLE_CLIENT_ID and GOOGLE_CLIENT_SECRET in backend .env (or configure Google OAuth in Cloud Services).',
+      });
+    }
+
+    const origin = String(req.query.origin || req.headers.origin || '').trim().replace(/\/+$/, '');
+    const platform = req.query.platform === 'android' ? 'android' : 'web';
+    const loginHint = String(req.query.loginHint || '').trim();
+    const redirectUri = origin
+      ? `${origin}/api/auth/google/callback`
+      : req.headers.host
+      ? `${req.protocol}://${req.headers.host}/api/auth/google/callback`
+      : config.googleDrive.redirectUri;
+
+    if (!redirectUri) {
+      return res.status(400).json({ error: 'Unable to determine Google OAuth redirect URI' });
+    }
+
+    const state = signGoogleState({
+      redirectUri,
+      returnOrigin: origin || '/',
+      platform,
+      exp: Date.now() + 15 * 60 * 1000,
+    });
+
+    const params = new URLSearchParams({
+      client_id: clientId,
+      redirect_uri: redirectUri,
+      response_type: 'code',
+      scope: 'openid email profile',
+      prompt: 'select_account',
+      state,
+    });
+    if (loginHint && loginHint.includes('@')) {
+      params.set('login_hint', loginHint);
+    }
+
+    return res.json({
+      authUrl: `${GOOGLE_AUTH_ENDPOINT}?${params.toString()}`,
+      redirectUri,
+    });
+  } catch (err) {
+    console.error('[Auth] Google OAuth URL error:', err);
+    return res.status(500).json({ error: 'Failed to build Google Sign-In URL' });
+  }
+});
+
+router.get('/google/callback', async (req, res) => {
+  try {
+    const { code, state, error: oauthErr } = req.query || {};
+    if (oauthErr) {
+      return res.status(400).send(`Google Sign-In cancelled: ${String(oauthErr)}`);
+    }
+    const parsedState = verifyGoogleState(state);
+    const { clientId, clientSecret } = await resolveGoogleSignInCredentials();
+    if (!clientId || !clientSecret) {
+      return res.status(400).send('Google OAuth client credentials are not configured on the server.');
+    }
+
+    const tokenRes = await fetch(GOOGLE_TOKEN_ENDPOINT, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/x-www-form-urlencoded' },
+      body: new URLSearchParams({
+        code: String(code || ''),
+        client_id: clientId,
+        client_secret: clientSecret,
+        redirect_uri: parsedState.redirectUri,
+        grant_type: 'authorization_code',
+      }).toString(),
+    });
+    const tokenJson = await tokenRes.json().catch(() => ({}));
+    if (!tokenRes.ok || !tokenJson?.access_token) {
+      return res
+        .status(400)
+        .send(`Google token exchange failed: ${tokenJson?.error_description || tokenJson?.error || tokenRes.status}`);
+    }
+
+    const infoRes = await fetch(GOOGLE_USERINFO_ENDPOINT, {
+      headers: { Authorization: `Bearer ${tokenJson.access_token}` },
+    });
+    const profile = await infoRes.json().catch(() => ({}));
+    if (!infoRes.ok || !profile?.email || profile?.email_verified !== true) {
+      return res.status(403).send('Google account must have a verified email address.');
+    }
+
+    const normalizedEmail = String(profile.email).trim().toLowerCase();
+    const users = await col('users');
+    let user = await users.findOne({ email: normalizedEmail });
+
+    if (!user) {
+      const existingCount = await users.countDocuments({});
+      const allowedEmails = String(process.env.GOOGLE_ALLOWED_EMAILS || '')
+        .split(',')
+        .map((e) => e.trim().toLowerCase())
+        .filter(Boolean);
+      const allowSignup = process.env.GOOGLE_ALLOW_SIGNUP === 'true';
+
+      if (existingCount > 0 && !allowSignup && !allowedEmails.includes(normalizedEmail)) {
+        return res
+          .status(403)
+          .send(
+            `No Cloudora account exists for ${normalizedEmail}. Sign in with your owner Gmail or enable GOOGLE_ALLOW_SIGNUP / GOOGLE_ALLOWED_EMAILS.`
+          );
+      }
+
+      const userId = crypto.randomUUID();
+      const role = existingCount === 0 ? 'owner' : 'user';
+      const safeName = String(profile.name || '').trim() || normalizedEmail.split('@')[0];
+      user = {
+        id: userId,
+        email: normalizedEmail,
+        display_name: safeName,
+        password_hash: null,
+        auth_provider: 'google',
+        role,
+        totp_enabled: false,
+        totp_secret_enc: null,
+        failed_login_attempts: 0,
+        locked_until: null,
+        created_at: new Date(),
+      };
+      await users.insertOne(user);
+      await logAudit({
+        userId,
+        eventType: 'USER_REGISTERED_GOOGLE',
+        ipAddress: req.ip,
+        details: { email: normalizedEmail, role },
+      });
+    }
+
+    if (user.locked_until && new Date(user.locked_until).getTime() > Date.now()) {
+      return res.status(423).send('Account temporarily locked. Try again later.');
+    }
+
+    if (parsedState.platform === 'android') {
+      const handoffCode = crypto.randomBytes(24).toString('hex');
+      const handoffs = await col('auth_handoffs');
+      await handoffs.insertOne({
+        code: handoffCode,
+        user_id: user.id,
+        expires_at: new Date(Date.now() + 2 * 60 * 1000),
+        created_at: new Date(),
+      });
+      return res.redirect(`cloudora://auth/google?code=${encodeURIComponent(handoffCode)}`);
+    }
+
+    req.session.regenerate((err) => {
+      if (err) {
+        console.error('[Auth] Google session regenerate error:', err);
+        return res.status(500).send('Session error');
+      }
+      req.session.userId = user.id;
+      req.session.userRole = user.role;
+      req.session.userEmail = user.email;
+      req.session.displayName = user.display_name;
+
+      logAudit({
+        userId: user.id,
+        eventType: 'USER_LOGIN_GOOGLE',
+        ipAddress: req.ip,
+        details: { email: user.email },
+      });
+
+      const target = parsedState.returnOrigin && parsedState.returnOrigin !== '/'
+        ? `${parsedState.returnOrigin}/`
+        : '/';
+      return res.redirect(target);
+    });
+  } catch (err) {
+    console.error('[Auth] Google OAuth callback error:', err);
+    return res.status(400).send(err?.message || 'Google Sign-In failed');
+  }
+});
+
+router.post('/google/exchange', authLimiter, async (req, res) => {
+  try {
+    const code = String(req.body?.code || '').trim();
+    if (!code) {
+      return res.status(400).json({ error: 'Missing Google handoff code' });
+    }
+    const handoffs = await col('auth_handoffs');
+    const handoff = await handoffs.findOne({ code });
+    if (!handoff) {
+      return res.status(401).json({ error: 'Invalid or already-used Google sign-in code' });
+    }
+    await handoffs.deleteOne({ code });
+    if (!handoff.expires_at || new Date(handoff.expires_at).getTime() < Date.now()) {
+      return res.status(401).json({ error: 'Google sign-in code expired' });
+    }
+
+    const users = await col('users');
+    const user = await users.findOne({ id: handoff.user_id });
+    if (!user) {
+      return res.status(404).json({ error: 'User not found' });
+    }
+
+    req.session.regenerate((err) => {
+      if (err) {
+        return res.status(500).json({ error: 'Session error' });
+      }
+      req.session.userId = user.id;
+      req.session.userRole = user.role;
+      req.session.userEmail = user.email;
+      req.session.displayName = user.display_name;
+
+      logAudit({
+        userId: user.id,
+        eventType: 'USER_LOGIN_GOOGLE',
+        ipAddress: req.ip,
+        details: { email: user.email, platform: 'android' },
+      });
+
+      return res.json({
+        user: {
+          id: user.id,
+          email: user.email,
+          displayName: user.display_name,
+          role: user.role,
+          totpEnabled: Boolean(user.totp_enabled),
+        },
+      });
+    });
+  } catch (err) {
+    console.error('[Auth] Google exchange error:', err);
+    return res.status(500).json({ error: 'Google sign-in exchange failed' });
   }
 });
 

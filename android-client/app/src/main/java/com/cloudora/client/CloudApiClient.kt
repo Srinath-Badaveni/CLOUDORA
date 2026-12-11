@@ -92,6 +92,12 @@ object CloudApiClient {
         .retryOnConnectionFailure(true)
         .build()
 
+    private val lanProbeHttp: OkHttpClient = OkHttpClient.Builder()
+        .protocols(listOf(okhttp3.Protocol.HTTP_1_1))
+        .connectTimeout(1200, TimeUnit.MILLISECONDS)
+        .readTimeout(1500, TimeUnit.MILLISECONDS)
+        .build()
+
     // Dedicated HTTP/1.1 client for long-lived binary streams to avoid HTTP/2 RST_STREAM (INTERNAL_ERROR) on proxies
     val streamHttp: OkHttpClient = OkHttpClient.Builder()
         .protocols(listOf(okhttp3.Protocol.HTTP_1_1))
@@ -99,6 +105,12 @@ object CloudApiClient {
         .readTimeout(180, TimeUnit.SECONDS)
         .writeTimeout(180, TimeUnit.SECONDS)
         .retryOnConnectionFailure(true)
+        .build()
+
+    private val lanProbeHttp: OkHttpClient = OkHttpClient.Builder()
+        .protocols(listOf(okhttp3.Protocol.HTTP_1_1))
+        .connectTimeout(1200, TimeUnit.MILLISECONDS)
+        .readTimeout(1500, TimeUnit.MILLISECONDS)
         .build()
 
     private fun <T> withNetworkRetry(maxAttempts: Int = 3, block: () -> T): T {
@@ -1294,6 +1306,24 @@ object CloudApiClient {
         if (pMode == "offline_unavail") {
             onDiagnostic?.invoke(plan.optString("message", "Agent offline and file not in Cloud cache"))
             return null
+        }
+        if (pMode == "agent_online" && !skipCloudCache) {
+            val dUrl = plan.optString("directUrl", "").trimEnd('/')
+            val dTok = plan.optString("directToken", "")
+            if (dUrl.isNotBlank() && dTok.isNotBlank()) {
+                val lanReachable = runCatching {
+                    val pingReq = Request.Builder().url("$dUrl/direct/ping").get().build()
+                    lanProbeHttp.newCall(pingReq).execute().use { it.isSuccessful }
+                }.getOrDefault(false)
+                if (lanReachable) {
+                    return DirectCloudTicket(
+                        plan = plan,
+                        mode = "agent_lan_direct",
+                        downloadUrl = "$dUrl/direct/file?fileId=${enc(entryId)}&volumeKey=${enc(volumeKey)}&token=${enc(dTok)}",
+                        accessToken = "",
+                    )
+                }
+            }
         }
         if (pMode == "agent_online" && !plan.optBoolean("canStageToDrive", false)) {
             onDiagnostic?.invoke("Cloud storage unavailable or full for staging — trying Agent WS relay")

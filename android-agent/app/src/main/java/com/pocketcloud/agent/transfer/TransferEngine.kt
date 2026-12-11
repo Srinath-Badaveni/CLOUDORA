@@ -1066,6 +1066,22 @@ class TransferEngine(
     private fun lookupPlainIndexEntry(fileId: String): JSONObject? =
         PlainIndexStore.lookup(context, fileId)
 
+    fun openDirectCipherSource(
+        volumeKey: String,
+        fileId: String,
+        relPath: String = "",
+    ): OutboundCipherSource {
+        val adapter = adapters[volumeKey] ?: adapters["internal"]
+            ?: throw IllegalStateException("Storage volume unavailable")
+        return resolveOutboundEncryptedSource(
+            adapter = adapter,
+            volumeKey = volumeKey,
+            relPath = relPath,
+            fileId = fileId,
+            materializeTempFile = false,
+        )
+    }
+
     /**
      * Resolves an outbound transfer source as ENCRYPTED bytes only:
      * - If the ciphertext blob exists directly in .cloudora-vault/, streams it directly.

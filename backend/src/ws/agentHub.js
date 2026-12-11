@@ -228,10 +228,11 @@ export function getDeviceAgentPubKey(deviceId) {
 
 export function getDeviceDirectEndpoints(deviceId) {
   const entry = activeAgents.get(deviceId);
-  if (!entry) return { tailscaleIp: null, directUrl: null };
+  if (!entry) return { tailscaleIp: null, directUrl: null, directSecret: null };
   return {
     tailscaleIp: entry.tailscaleIp || null,
     directUrl: entry.directUrl || null,
+    directSecret: entry.directSecret || null,
   };
 }
 
@@ -520,6 +521,8 @@ export function createAgentWss() {
           );
           await redisCoordinator.setPresence(deviceId, true);
 
+          const cleanDirectUrl = typeof directUrl === 'string' && directUrl.trim() ? directUrl.trim().slice(0, 256) : null;
+          const directSecret = cleanDirectUrl ? crypto.randomBytes(32).toString('hex') : null;
           const existing = activeAgents.get(deviceId);
           activeAgents.set(deviceId, {
             connectionId,
@@ -529,7 +532,8 @@ export function createAgentWss() {
             agentVersion: safeVersion,
             agentBoxPub: typeof agentBoxPub === 'string' ? agentBoxPub.slice(0, 128) : null,
             tailscaleIp: typeof tailscaleIp === 'string' ? tailscaleIp.slice(0, 64) : null,
-            directUrl: typeof directUrl === 'string' ? directUrl.slice(0, 256) : null,
+            directUrl: cleanDirectUrl,
+            directSecret,
             connectedAtMs: nowMs,
             lastHeartbeatMs: nowMs,
             telemetry: null,
@@ -555,6 +559,7 @@ export function createAgentWss() {
               deviceName: safeName,
               heartbeatIntervalMs: 30000,
               serverTime: now.toISOString(),
+              ...(directSecret ? { directSecret } : {}),
             })
           );
 

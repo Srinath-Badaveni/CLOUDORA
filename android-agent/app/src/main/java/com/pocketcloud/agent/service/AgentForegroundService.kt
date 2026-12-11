@@ -17,6 +17,7 @@ import androidx.work.PeriodicWorkRequestBuilder
 import androidx.work.WorkManager
 import com.pocketcloud.agent.MainActivity
 import com.pocketcloud.agent.network.AgentStateStore
+import com.pocketcloud.agent.network.LanDirectServer
 import com.pocketcloud.agent.network.PocketCloudClient
 import com.pocketcloud.agent.security.CredentialStore
 import com.pocketcloud.agent.security.LocalVaultCrypto
@@ -33,6 +34,7 @@ class AgentForegroundService : Service() {
     private val serviceScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
     private var connectivityManager: ConnectivityManager? = null
     private var networkCallback: ConnectivityManager.NetworkCallback? = null
+    private var lanDirectServer: LanDirectServer? = null
 
     companion object {
         private const val CHANNEL_ID = "pocketcloud_agent_channel"
@@ -66,7 +68,11 @@ class AgentForegroundService : Service() {
             "microsd" to SafStorageAdapter(this, credStore, "microsd", "Portable microSD"),
         )
         val transferEngine = TransferEngine(this, adapters)
-        sharedClient = PocketCloudClient(this, credStore, adapters, transferEngine, serviceScope)
+        val directSrv = LanDirectServer(transferEngine).also {
+            it.start()
+            lanDirectServer = it
+        }
+        sharedClient = PocketCloudClient(this, credStore, adapters, transferEngine, serviceScope, directSrv)
 
         connectivityManager = getSystemService(ConnectivityManager::class.java)
         val cb = object : ConnectivityManager.NetworkCallback() {
@@ -106,6 +112,7 @@ class AgentForegroundService : Service() {
 
     override fun onDestroy() {
         networkCallback?.let { runCatching { connectivityManager?.unregisterNetworkCallback(it) } }
+        lanDirectServer?.stop()
         sharedClient?.disconnect()
         AgentStateStore.update { it.copy(isServiceRunning = false) }
         serviceScope.cancel()

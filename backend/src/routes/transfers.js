@@ -2724,11 +2724,21 @@ router.post('/resolve-source', requireAuth, async (req, res) => {
             allowStagingFallback: !cached.pinned_important,
           })).ok);
       const canStageToDrive = Boolean(canWholePlan.ok || canWindow);
+      let directToken = null;
+      if (endpoints.directUrl && endpoints.directSecret) {
+        const exp = Date.now() + 10 * 60 * 1000;
+        const sig = crypto
+          .createHmac('sha256', endpoints.directSecret)
+          .update(`${String(fileId)}:${String(volumeKey)}:${exp}`)
+          .digest('hex');
+        directToken = `${exp}.${sig}`;
+      }
       return res.json({
         ...baseEnvelope,
         mode: 'agent_online',
         tailscaleIp: endpoints.tailscaleIp,
         directUrl: endpoints.directUrl,
+        ...(directToken ? { directToken } : {}),
         canStageToDrive,
         canStageToCloud: canStageToDrive,
         selectedProvider: canWholePlan.ok ? canWholePlan.providerName : null,

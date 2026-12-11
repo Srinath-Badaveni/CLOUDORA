@@ -20,6 +20,8 @@ interface ResolvePlan {
   mode: 'gdrive_direct' | 's3_direct' | 'agent_online' | 'agent_offline';
   downloadUrl?: string;
   accessToken?: string;
+  directUrl?: string;
+  directToken?: string;
   canStageToDrive?: boolean;
   wrappedFek?: string;
   keyVersion?: number;
@@ -309,7 +311,27 @@ export async function createProgressiveVideoStream(
       }
       fek = resolvedFek;
 
-      if (plan.mode === 'agent_online' && plan.canStageToDrive && !backgroundStageStarted) {
+      if (plan.mode === 'agent_online' && plan.directUrl && plan.directToken) {
+        const canFetchDirect =
+          typeof window === 'undefined' ||
+          window.location.protocol === 'http:' ||
+          plan.directUrl.startsWith('https://');
+        if (canFetchDirect) {
+          const baseLan = plan.directUrl.replace(/\/+$/, '');
+          const pingOk = await fetch(`${baseLan}/direct/ping`, { signal: AbortSignal.timeout(1200) })
+            .then((r) => r.ok)
+            .catch(() => false);
+          if (pingOk && !destroyed) {
+            cloudPlan = {
+              ...(cloudPlan || plan),
+              mode: 's3_direct',
+              downloadUrl: `${baseLan}/direct/file?fileId=${encodeURIComponent(fileId)}&volumeKey=${encodeURIComponent(volumeKey)}&token=${encodeURIComponent(plan.directToken)}`,
+            };
+          }
+        }
+      }
+
+      if (cloudPlan?.mode === 'agent_online' && plan.canStageToDrive && !backgroundStageStarted) {
         backgroundStageStarted = true;
         void triggerOnDemandDrivePull(deviceId, volumeKey, fileId)
           .then((ready) => {

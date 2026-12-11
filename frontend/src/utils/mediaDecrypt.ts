@@ -412,6 +412,8 @@ export async function decryptEntryForViewer(
       mode: string;
       downloadUrl?: string;
       accessToken?: string;
+      directUrl?: string;
+      directToken?: string;
       canStageToDrive?: boolean;
       wrappedFek?: string;
       keyVersion?: number;
@@ -507,6 +509,20 @@ export async function decryptEntryForViewer(
               }
             }
           }
+        }
+      }
+    }
+
+    if (!netCipher && plan?.mode === 'agent_online' && plan.directUrl && plan.directToken) {
+      const canFetchDirect =
+        typeof window === 'undefined' ||
+        window.location.protocol === 'http:' ||
+        plan.directUrl.startsWith('https://');
+      if (canFetchDirect) {
+        const directFileUrl = `${plan.directUrl.replace(/\/+$/, '')}/direct/file?fileId=${encodeURIComponent(entry.entryId!)}&volumeKey=${encodeURIComponent(volumeKey)}&token=${encodeURIComponent(plan.directToken)}`;
+        const lanResp = await fetch(directFileUrl, { signal: AbortSignal.timeout(1500) }).catch(() => null);
+        if (lanResp?.ok) {
+          netCipher = new Uint8Array(await lanResp.arrayBuffer());
         }
       }
     }

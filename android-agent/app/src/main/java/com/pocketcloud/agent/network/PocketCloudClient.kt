@@ -42,6 +42,7 @@ class PocketCloudClient(
     val adapters: Map<String, SafStorageAdapter>,
     val transferEngine: TransferEngine,
     private val scope: CoroutineScope,
+    private val lanDirectServer: LanDirectServer? = null,
 ) {
     private val httpClient = OkHttpClient.Builder()
         .connectTimeout(15, TimeUnit.SECONDS)
@@ -275,6 +276,7 @@ class PocketCloudClient(
                         put("agentVersion", BuildConfig.VERSION_NAME)
                         put("agentBoxPub", agentBoxKeyPair.publicKeyB64)
                         GoogleDriveTransferHelper.detectTailscaleIpv4()?.let { put("tailscaleIp", it) }
+                        lanDirectServer?.buildDirectUrl()?.let { put("directUrl", it) }
                         put("volumes", arr)
                         put("timestamp", Instant.now().toString())
                     }.toString()
@@ -340,6 +342,8 @@ class PocketCloudClient(
                 if (msg.optString("status") == "ok") {
                     reconnectAttempt = 0
                     lastHeartbeatAckMs.set(System.currentTimeMillis())
+                    val directSec = msg.optString("directSecret", "")
+                    if (directSec.isNotBlank()) lanDirectServer?.updateSecret(directSec)
                     AgentStateStore.update {
                         it.copy(connectionState = "Online", reconnectAttempt = 0, lastError = null)
                     }

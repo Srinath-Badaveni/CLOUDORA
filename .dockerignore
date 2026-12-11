@@ -1,0 +1,25 @@
+node_modules/
+dist/
+.env
+.env.local
+android-storage-agent/.env
+android-storage-agent/device-credentials.json
+android-storage-agent/.agent.pid
+*.log
+.DS_Store
+
+# Android / Gradle build outputs & caches
+.gradle/
+**/.gradle/
+build/
+**/build/
+release-out/
+**/release-out/
+*.apk
+*.aab
+*.jks
+*.keystore
+local.properties
+.idea/
+captures/
+.cxx/

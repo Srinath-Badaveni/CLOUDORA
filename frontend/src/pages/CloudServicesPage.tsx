@@ -593,7 +593,9 @@ export const CloudServicesPage: React.FC<Props> = ({ devices, onReload }) => {
       const res = await apiFetch<{ authUrl: string }>(
         `/api/cloud/google-drive/auth-url?origin=${encodeURIComponent(origin)}`
       );
-      window.location.href = res.authUrl;
+      const authUrl = new URL(res.authUrl);
+      authUrl.searchParams.set('prompt', 'select_account consent');
+      window.location.href = authUrl.toString();
     } catch {
       showToast('Paste your free Google OAuth Client ID & Secret once to enable Google Sign-In', 'info');
       setDriveConnectTab('setup');

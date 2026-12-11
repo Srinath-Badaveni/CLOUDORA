@@ -3,7 +3,7 @@ import {
   ArrowLeft, Bell, Clock, Download, Image, Layers, Library, Lock, LogOut, Moon, RefreshCw, Search, Settings, ShieldCheck,
   Sparkles, Sun, Upload, Wifi, WifiOff, X,
 } from 'lucide-react';
-import { apiFetch } from './api/client';
+import { apiFetch, createClientWebSocket } from './api/client';
 import { Button, IconButton } from './components/Button';
 import { Card, StatusPill } from './components/Card';
 import { AddToAlbumModal } from './components/AddToAlbumModal';
@@ -280,26 +280,40 @@ export const App: React.FC = () => {
     if (!user) return;
     loadData();
 
-    const proto = window.location.protocol === 'https:' ? 'wss:' : 'ws:';
-    const ws = new WebSocket(`${proto}//${window.location.host}/ws/client`);
-    ws.onmessage = (ev) => {
-      try {
-        const msg = JSON.parse(ev.data);
-        if (
-          msg.type === 'DEVICE_ONLINE' ||
-          msg.type === 'DEVICE_OFFLINE' ||
-          msg.type === 'STORAGE_STATUS_UPDATE' ||
-          msg.type === 'UPLOAD_PROGRESS' ||
-          msg.type === 'CATALOG_UPDATED' ||
-          msg.type === 'INTELLIGENCE_NOTIFICATION'
-        ) {
-          loadData();
+    let active = true;
+    let ws: WebSocket | null = null;
+    void createClientWebSocket()
+      .then((socket) => {
+        if (!active) {
+          socket.close();
+          return;
         }
-      } catch {
-        // ignore
-      }
+        ws = socket;
+        ws.onmessage = (ev) => {
+          try {
+            const msg = JSON.parse(ev.data);
+            if (
+              msg.type === 'DEVICE_ONLINE' ||
+              msg.type === 'DEVICE_OFFLINE' ||
+              msg.type === 'STORAGE_STATUS_UPDATE' ||
+              msg.type === 'UPLOAD_PROGRESS' ||
+              msg.type === 'CATALOG_UPDATED' ||
+              msg.type === 'INTELLIGENCE_NOTIFICATION'
+            ) {
+              loadData();
+            }
+          } catch {
+            // ignore
+          }
+        };
+      })
+      .catch(() => {
+        // API polling remains available when the live socket is unavailable.
+      });
+    return () => {
+      active = false;
+      ws?.close();
     };
-    return () => ws.close();
   }, [user, loadData]);
 
   const handleLogout = async () => {

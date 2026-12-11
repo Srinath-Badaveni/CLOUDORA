@@ -2099,7 +2099,9 @@ object CloudApiClient {
         }
 
         fun stageUriOffline(): UploadOutcome {
-            tryStageViaCloud(onlineFallback = false)
+            if (!tryStageViaCloud(onlineFallback = false)) {
+                throw IllegalStateException("Direct cloud staging could not be completed; no file was uploaded.")
+            }
             return UploadOutcome(resumedFromBytes = 0L, sha256 = fileSha256)
         }
 
@@ -2115,11 +2117,12 @@ object CloudApiClient {
             }
         }.getOrDefault(true)
         if (useCloudStage) {
-            val directOk = runCatching { tryStageViaCloud(onlineFallback = true) }.getOrDefault(false)
+            val directOk = tryStageViaCloud(onlineFallback = true)
             if (directOk) {
                 fek.fill(0)
                 return@runCatching UploadOutcome(resumedFromBytes = 0L, sha256 = fileSha256)
             }
+            throw IllegalStateException("Direct cloud upload could not be completed. Render file relay is disabled; check cloud-provider configuration and retry.")
         }
 
         // Videos use e2ee-v2 (1 MiB independent chunks) stored permanently on Redmi Agent,

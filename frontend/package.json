@@ -6,6 +6,7 @@
   "scripts": {
     "dev": "vite",
     "build": "tsc && vite build",
+    "postbuild": "node scripts/write-netlify-config.mjs",
     "preview": "vite preview"
   },
   "dependencies": {

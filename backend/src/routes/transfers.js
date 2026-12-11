@@ -66,6 +66,24 @@ const MAX_CONCURRENT_DOWNLOADS_TOTAL = parseInt(process.env.MAX_DOWNLOADS_TOTAL 
 const TRANSFER_IDLE_TIMEOUT_MS = parseInt(process.env.TRANSFER_IDLE_TIMEOUT_MS || '45000', 10);
 const MAX_HTTP_WRITE_BUFFER_BYTES = 8 * 1024 * 1024; // 8 MiB cap per stream for 512 MB Render Free
 
+function renderRelayDenied(sizeBytes) {
+  return (
+    config.maxRenderFileRelayBytes === 0 ||
+    sizeBytes === undefined ||
+    sizeBytes === null ||
+    !Number.isFinite(Number(sizeBytes)) ||
+    Number(sizeBytes) <= 0 ||
+    Number(sizeBytes) > config.maxRenderFileRelayBytes
+  );
+}
+
+function renderRelayDeniedResponse(res) {
+  return res.status(409).json({
+    error: 'File relay through the application server is disabled. Use a direct provider URL or stage the file to cloud storage.',
+    code: 'DIRECT_TRANSFER_REQUIRED',
+  });
+}
+
 function getCloudCacheRole(doc) {
   if (doc?.cloud_cache_role) return doc.cloud_cache_role;
   if (doc?.pinned_important) return 'important_only';
@@ -107,6 +125,7 @@ router.post('/upload', requireAuth, async (req, res) => {
   const encryptedMeta = String(req.headers['x-cloudora-encrypted-meta'] || req.query.encryptedMeta || '');
   const keyVersion = Number(req.headers['x-cloudora-key-version'] || req.query.keyVersion || 1);
   const totalSize = Number(req.headers['content-length'] || req.query.totalSize || 0);
+  if (renderRelayDenied(totalSize)) return renderRelayDeniedResponse(res);
   const expectedSha256 = req.query.sha256 ? String(req.query.sha256).toLowerCase() : null;
 
   if (!deviceId || !['internal', 'microsd'].includes(volumeKey)) {
@@ -276,7 +295,7 @@ router.post('/upload', requireAuth, async (req, res) => {
       relativePath: completeAck.relativePath,
       size: completeAck.size,
       sha256: completeAck.sha256,
-      encryptionVersion: tr.encryption_version || 'e2ee-v1',
+      encryptionVersion,
     });
   } catch (err) {
     await transfersCol.updateOne(
@@ -420,6 +439,12 @@ export async function streamFileFromDevice({
   e2eeMeta = null,
   ip,
 }) {
+  if (!fileId) return renderRelayDeniedResponse(res);
+  const cacheCol = await col('file_metadata_cache');
+  const cached =
+    (await cacheCol.findOne({ id: `${deviceId}:${volumeKey}:${fileId}` })) ||
+    (await cacheCol.findOne({ user_id: userId, device_id: deviceId, entry_id: fileId }));
+  if (!cached || renderRelayDenied(Number(cached.size))) return renderRelayDeniedResponse(res);
   const presence = getDevicePresence(deviceId);
   if (!presence.connected) {
     if (fileId && (await streamFromAnyCloudCache({ res, userId, deviceId, volumeKey, fileId }))) {
@@ -740,6 +765,7 @@ router.get('/download', requireAuth, async (req, res) => {
 
   let storagePath = rawPath;
   let e2eeMeta = null;
+  let relaySize = null;
 
   let effectiveVolumeKey = volumeKey;
   if (fileId) {
@@ -748,6 +774,7 @@ router.get('/download', requireAuth, async (req, res) => {
       (await cacheCol.findOne({ id: `${deviceId}:${volumeKey}:${fileId}` })) ||
       (await cacheCol.findOne({ user_id: req.session.userId, device_id: deviceId, entry_id: fileId }));
     if (cached) {
+      relaySize = Number(cached.size);
       effectiveVolumeKey = cached.volume_key || volumeKey;
       storagePath = cached.relative_path || `.cloudora-vault/${fileId}.clde`;
       if (['e2ee-v1', 'e2ee-v2', 'e2ee-v3'].includes(cached.encryption_version)) {
@@ -769,6 +796,8 @@ router.get('/download', requireAuth, async (req, res) => {
       storagePath = `.cloudora-vault/${fileId}.clde`;
     }
   }
+
+  if (renderRelayDenied(relaySize)) return renderRelayDeniedResponse(res);
 
   if (fileId) {
     const jobsCol = await col('delivery_jobs');
@@ -910,6 +939,7 @@ router.get('/range', requireAuth, async (req, res) => {
   const rawPath = String(req.query.path || '').replace(/^\/+/, '');
   const offset = Math.max(0, Number.parseInt(String(req.query.offset || '0'), 10) || 0);
   const length = Math.min(2 * 1024 * 1024, Math.max(1, Number.parseInt(String(req.query.length || String(1024 * 1024)), 10) || 1024 * 1024));
+  if (renderRelayDenied(length)) return renderRelayDeniedResponse(res);
   const clientEphPub = String(req.query.clientEphPub || '');
   const sealedKey = String(req.query.sealedKey || '');
 
@@ -1101,6 +1131,8 @@ router.post('/upload/init', requireAuth, async (req, res) => {
       resume = false,
     } = req.body || {};
 
+    if (renderRelayDenied(Number(totalSize || 0))) return renderRelayDeniedResponse(res);
+
     if (!deviceId || !['internal', 'microsd'].includes(volumeKey)) {
       return res.status(400).json({ error: 'Valid deviceId and volumeKey are required' });
     }
@@ -1223,6 +1255,7 @@ router.post('/upload/chunk', requireAuth, async (req, res) => {
   const transfersCol = await col('transfers');
   const tr = await transfersCol.findOne({ id: transferId, user_id: req.session.userId });
   if (!tr) return res.status(404).json({ error: 'Transfer not found' });
+  if (renderRelayDenied(Number(tr.total_size || 0))) return renderRelayDeniedResponse(res);
   if (!isDeviceConnected(tr.device_id)) return res.status(503).json({ error: 'Device is offline' });
 
   try {
@@ -2338,6 +2371,18 @@ router.post('/b2/headtail-complete', requireAuth, handleHeadTailComplete);
 router.post('/video-cache/headtail-complete', requireAuth, handleHeadTailComplete);
 router.post('/agent/video-cache/headtail-complete', requireAuthOrAgentDevice, handleHeadTailComplete);
 router.put('/video-cache/proxy-upload', requireAuth, async (req, res) => {
+  const proxySizeBytes = Number(req.headers['content-length'] || 0);
+  if (
+    config.maxRenderFileRelayBytes === 0 ||
+    !Number.isSafeInteger(proxySizeBytes) ||
+    proxySizeBytes <= 0 ||
+    proxySizeBytes > config.maxRenderFileRelayBytes
+  ) {
+    return res.status(409).json({
+      error: 'Proxy uploads through the application server are disabled. Upload directly to the configured cloud provider.',
+      code: 'DIRECT_TRANSFER_REQUIRED',
+    });
+  }
   try {
     const userId = String(req.session.userId || '');
     const providerName = String(req.query.provider || '').trim();
@@ -2397,6 +2442,7 @@ router.get('/drive-proxy', requireAuth, async (req, res) => {
         { drive_thumb_id: driveFileId },
       ],
     });
+    let relaySize = doc ? Number(doc.size) : null;
     let candidateAccIds = [];
     let requiredDriveRole = '';
     if (doc) {
@@ -2416,11 +2462,13 @@ router.get('/drive-proxy', requireAuth, async (req, res) => {
       if (job?.drive_account_id) {
         candidateAccIds.push(job.drive_account_id);
         requiredDriveRole = getDeliveryJobRole(job);
+        relaySize = Number(job.encrypted_size || job.total_size || 0);
       }
     }
     if (!requiredDriveRole || candidateAccIds.length === 0) {
       return res.status(404).json({ error: 'Google Drive file is not available for its assigned role' });
     }
+    if (renderRelayDenied(relaySize)) return renderRelayDeniedResponse(res);
 
     const allUserAccounts = await drivesCol.find({ user_id: userId }).toArray();
     if (allUserAccounts.length === 0) {
@@ -2478,11 +2526,10 @@ router.post('/b2/stage-done', requireAuth, handleStageDone);
 router.post('/video-cache/stage-done', requireAuth, handleStageDone);
 
 /**
- * 4-Tier Instant Source Waterfall (Zero Render File Bytes):
+ * Source resolution (file payloads stay off Render):
  *   1. Direct Google Drive (`gdrive_direct`) when cached or pinned
  *   2. Direct S3 cache (`s3_direct`) if stored in Filebase/B2
- *   3. Direct Device P2P (`agent_online`: WebRTC STUN / Tailscale) when NOT in Drive
- *   4. On-Demand Agent -> Google Drive Push (`on-demand-stage`) when P2P is blocked by CGNAT
+ *   3. Online agent for on-demand cloud staging when no cloud copy exists
  */
 router.post('/resolve-source', requireAuth, async (req, res) => {
   try {
@@ -2682,14 +2729,13 @@ router.post('/resolve-source', requireAuth, async (req, res) => {
         mode: 'agent_online',
         tailscaleIp: endpoints.tailscaleIp,
         directUrl: endpoints.directUrl,
-        webrtcCapable: true,
         canStageToDrive,
         canStageToCloud: canStageToDrive,
         selectedProvider: canWholePlan.ok ? canWholePlan.providerName : null,
         selectedAccountLabel: canWholePlan.ok ? canWholePlan.accountLabel : null,
         selectedRole: canWholePlan.ok ? canWholePlan.role : null,
         headTicket,
-        fallbackDownloadUrl: `/api/transfers/download?deviceId=${encodeURIComponent(String(deviceId))}&volumeKey=${encodeURIComponent(cached.volume_key || volumeKey)}&fileId=${encodeURIComponent(cached.entry_id)}`,
+        serverRelayAvailable: config.maxRenderFileRelayBytes > 0,
       });
     }
 

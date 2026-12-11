@@ -550,32 +550,12 @@ export async function decryptEntryForViewer(
         }
       }
     } else if (!netCipher && plan?.mode === 'agent_online' && !plan.canStageToDrive) {
-      cloudFailureReason = 'No active Cloud storage headroom for on-demand stage — trying WebSocket relay';
+      cloudFailureReason = 'No active cloud storage headroom for on-demand staging';
     }
 
     if (!netCipher) {
-      const qs = new URLSearchParams({ deviceId, volumeKey, fileId: entry.entryId! });
-      let resp = await fetch(`/api/transfers/download?${qs.toString()}`, { credentials: 'include' });
-      if (resp.status === 503) {
-        await new Promise((r) => setTimeout(r, 1500));
-        resp = await fetch(`/api/transfers/download?${qs.toString()}`, { credentials: 'include' });
-      }
-      if (!resp.ok) {
-        const errJson = await resp.json().catch(() => ({}));
-        const codeTag = errJson.code ? `[${errJson.code}] ` : `[HTTP ${resp.status}] `;
-        const relayMsg = errJson.error || `Relay download failed (${resp.status})`;
-        const extra = cloudFailureReason ? ` (Cloud step: ${cloudFailureReason})` : '';
-        throw new Error(`${codeTag}${relayMsg}${extra}`);
-      }
-      hdrEncVer = resp.headers.get('X-Cloudora-E2EE') || hdrEncVer;
-      hdrWrappedFek = resp.headers.get('X-Cloudora-Wrapped-Fek') || hdrWrappedFek;
-      hdrStreamHeader = resp.headers.get('X-Cloudora-Stream-Header') || hdrStreamHeader;
-      hdrKeyVer = Number(resp.headers.get('X-Cloudora-Key-Version') || 0) || hdrKeyVer;
-      hdrVaultId = resp.headers.get('X-Cloudora-Vault-Id') || hdrVaultId;
-      hdrWrapNonce = resp.headers.get('X-Cloudora-Key-Wrap-Nonce') || hdrWrapNonce;
-      hdrVaultKeyVer = Number(resp.headers.get('X-Cloudora-Vault-Key-Version') || 0) || hdrVaultKeyVer;
-      hdrFrameSize = Number(resp.headers.get('X-Cloudora-Frame-Size') || 0) || hdrFrameSize;
-      netCipher = new Uint8Array(await resp.arrayBuffer());
+      const detail = cloudFailureReason ? ` ${cloudFailureReason}.` : '';
+      throw new Error(`DIRECT_TRANSFER_REQUIRED: File relay through Render is disabled.${detail} Stage the file to cloud storage or connect a supported direct-device transfer.`);
     }
 
     return {

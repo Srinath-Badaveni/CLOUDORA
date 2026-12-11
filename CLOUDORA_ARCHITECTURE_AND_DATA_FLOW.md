@@ -10,9 +10,9 @@
 3. [Cloud Provider Roles, Quotas & Isolation Rules](#3-cloud-provider-roles-quotas--isolation-rules)
 4. [Two-Way Data Flow Architecture & Exact Routing Hops](#4-two-way-data-flow-architecture--exact-routing-hops)
    - [4.1 Client -> Cloud Staging -> Agent Upload Flow](#41-client---cloud-staging---agent-upload-flow)
-   - [4.2 Direct Proxy Upload & Chunked WS Tunnel (Fallback)](#42-direct-proxy-upload--chunked-ws-tunnel-fallback)
+   - [4.2 Render File-Relay Policy](#42-render-file-relay-policy)
    - [4.3 Explicit Cloud LRU & Pin Important Persistence](#43-explicit-cloud-lru--pin-important-persistence)
-   - [4.4 Client Download / Retrieval Waterfall (4 Tiers)](#44-client-download--retrieval-waterfall-4-tiers)
+   - [4.4 Client Download / Retrieval Waterfall](#44-client-download--retrieval-waterfall)
    - [4.5 Single-Flight Agent -> Retrieve Drive Upload & 404 Self-Healing](#45-single-flight-agent---retrieve-drive-upload--404-self-healing)
    - [4.6 Fast-Start Video Streaming (`video_cache` Head+Tail Split)](#46-fast-start-video-streaming-video_cache-headtail-split)
    - [4.7 Encrypted Thumbnail Sprite & Single-Thumb Pipeline](#47-encrypted-thumbnail-sprite--single-thumb-pipeline)
@@ -26,12 +26,12 @@
 
 ## 1. System Overview & Component Inventory
 
-Cloudora is a **zero-knowledge, multi-cloud-assisted personal storage system**. User-owned storage lives primarily on an **Android Storage Agent** device (`internal` and `microsd` volumes inside `.cloudora-vault`) while multi-provider object storage (Google Drive pool + S3-compatible providers) acts as transient encrypted staging, durable cache, high-priority pin storage, fast-start video cache, and agent-to-client retrieval bridge—without the Render/Node control plane holding plaintext keys or file names, and with direct presigned/resumable cloud transfers keeping Render RAM/bandwidth overhead minimal (`MAX_HTTP_WRITE_BUFFER_BYTES = 8 MiB` for fallback WS HTTP streams).
+Cloudora is a **zero-knowledge, multi-cloud-assisted personal storage system**. User-owned storage lives primarily on an **Android Storage Agent** device (`internal` and `microsd` volumes inside `.cloudora-vault`) while multi-provider object storage (Google Drive pool + S3-compatible providers) acts as encrypted staging, durable cache, high-priority pin storage, and fast-start video cache. The API service is a control plane; production sets `MAX_RENDER_FILE_RELAY_BYTES=0` so file payloads cannot silently fall back to HTTP or WebSocket relays.
 
 | Component | Path | Stack / Runtime | Primary Responsibility |
 | :--- | :--- | :--- | :--- |
 | **Control Plane Backend** | `backend/` | Node.js ESM, Express, `ws`, MongoDB, optional Redis | Auth/2FA, device pairing, Mongo metadata index (`file_metadata_cache`), zero-knowledge E2EE key metadata/envelopes, multi-cloud role routing, WebSocket coordinator (`/ws/agent`, `/ws/client`), flow telemetry, cleanup schedulers. |
-| **Web Client SPA / PWA** | `frontend/` | React, TypeScript, Vite, libsodium (`e2ee-v1/v2/v3`) | Browser E2EE encrypt/decrypt, chunked media playback, floating bottom-dock navigation, photos/collections/memories/highlights, search & built-in viewers for images/videos/audio/PDF/docs, WebRTC P2P + multi-cloud control UI. |
+| **Web Client SPA / PWA** | `frontend/` | React, TypeScript, Vite, libsodium (`e2ee-v1/v2/v3`) | Browser E2EE encrypt/decrypt, direct cloud transfers, chunked media playback, photos/collections/memories/highlights, search & built-in viewers. Deployed separately from the Render API. |
 | **Android Client App** | `android-client/` | Kotlin, Jetpack Compose, OkHttp, Tink/XChaCha20-Poly1305 | Native Android client with hardware Keystore vault sealing, local `E2eeVideoStreamProxy` (`http://127.0.0.1` ExoPlayer seeking), `MediaCacheManager`, `VideoTranscoder`, `FolderBackupWorker`, Photos/Library/Collections/Memories/Search/Highlights UI. |
 | **Android Storage Agent** | `android-agent/` | Kotlin, Jetpack Compose, `AgentForegroundService`, `TransferEngine`, WorkManager | Dedicated Always-On phone agent owning `internal` & `microsd` SAF vaults; authenticates via device token over `/ws/agent`, pulls `delivery_jobs`, serves on-demand `STAGE_TO_DRIVE` / `STAGE_TO_B2` / `GET_THUMBNAIL` / binary download streams, syncs index deltas, encrypts USB/local vault (`UsbVaultEncryptor`, `LocalVaultCrypto`). |
 | **Termux / Node Storage Agent (Legacy)** | `android-storage-agent/` | Node.js (`ws`, `dotenv`) | Lightweight Termux/Node.js storage agent (`pocketcloud-android-agent`) for headless Linux/Android shell environments. |
@@ -43,11 +43,12 @@ flowchart LR
     AC["Android Client<br/>(android-client/)"]
   end
 
-  subgraph ControlPlane["Render Control Plane (Zero Plaintext)"]
-    API["Express HTTP API<br/>(/api/*)"]
+  subgraph ControlPlane["Health-Checked API Control Plane (Zero Plaintext)"]
+    LB["Stable API Hostname<br/>Health-checking Load Balancer"]
+    API["Express API Deployments<br/>(/api/*)"]
     WS["WebSocket Hubs<br/>(/ws/client & /ws/agent)"]
-    DB[("MongoDB<br/>(file_metadata_cache, jobs, keys)")]
-    RD[("Optional Redis<br/>(lock/coordinator)")]
+    DB[("Shared MongoDB<br/>(sessions, tickets, metadata)")]
+    RD[("Optional Shared Redis<br/>(lock/coordinator)")]
   end
 
   subgraph CloudRoles["Multi-Cloud Role Pool (Ciphertext Only)"]
@@ -59,15 +60,20 @@ flowchart LR
     AA["Android Agent / Termux Node<br/>(internal + microsd)"]
   end
 
-  Clients <-->|"HTTPS / JSON + Direct Resumable/Presigned PUT/GET"| API
-  Clients <-->|"WSS Control / Binary Fallback"| WS
+  Clients <-->|"HTTPS API / JSON"| LB
+  Clients <-->|"WSS Control only"| LB
+  LB --> API
+  LB --> WS
   Clients <-->|"Direct Encrypted PUT / Range GET"| CloudRoles
-  Clients <-.->|"WebRTC DataChannel / Tailscale LAN"| Agent
-  Agent <-->|"WSS RPC + Binary Chunks"| WS
+  Agent <-->|"WSS RPC / Control only"| WS
   Agent <-->|"Direct Resumable PUT / Stream GET"| CloudRoles
   API --- DB
   API --- RD
 ```
+
+For automatic backend failover, DNS must direct `VITE_API_BASE_URL` to a health-checking load balancer with at least two API deployments in its origin pool. All instances share MongoDB-backed sessions and atomic, expiring WebSocket tickets, so a ticket issued by one instance can authenticate at another. A failed instance's existing WebSocket connections are not migrated; clients reconnect through the stable hostname. See [DEPLOYMENT.md](./DEPLOYMENT.md) for the deployment contract.
+
+**Current limitation:** direct same-Wi-Fi client-to-agent transfer (LAN HTTP or WebRTC DataChannel) is not implemented yet. When a file has no cloud copy, production `MAX_RENDER_FILE_RELAY_BYTES=0` means clients must stage it directly to configured cloud storage before downloading; they cannot retrieve it locally through Render.
 
 ---
 
@@ -118,7 +124,7 @@ Every provider (S3 provider or individual Google Drive account) is assigned **ex
 | **`lru_cache`** | Normal cloud durability/LRU save (`lru_cache`) + upload staging when `selectStagingProvider` runs with Drive/S3 in `lru_cache`. Also usable for `POST /api/files/save-cloud-lru`. | **Persistent LRU.** Kept after agent `ack` (`storage_backend` kept as durable cache: `cloud_cache_provider` or `drive_file_id`). Evicted oldest-first (`evictOldestDriveObjects` / `evictOldestS3CacheObjects`) when quota fills. `pinned_important` entries are protected from LRU eviction. | `isDocInCloudLruStorage()`, `POST /api/files/save-cloud-lru`, `GoogleDrivePoolProvider.evictOldestDriveObjects()` |
 | **`important_only`** | Dedicated storage **only** for files pinned as Important (`important` purpose via `PATCH /api/files/:entryId/pin` or `delivery.js` job with `pinnedImportant: true`). | **Permanent / Protected.** Exempt from normal LRU eviction and exempted from `agent_retrieve` 60-day idle pruning (`isDocInDedicatedImportantStorage()`). | `PATCH /api/files/:entryId/pin`, `pushDocToPermittedCloud(..., 'important')`, `selectCloudTargetForPurpose(..., 'important')` |
 | **`video_cache`** | Fast-start video playback cache (`video_cache` purpose): stores split encrypted Head (`<= 64 MiB`) & Tail (`<= 16 MiB`) slices in `cloudora-video-cache` (Drive) or S3 object keys. Also serves as video-only fallback staging if needed when `purpose === 'video_cache'`. | **LRU / Capped.** Evicted oldest-first (`evictOldestVideoCacheObjects()`) when capacity is constrained; deleted recursively on file deletion (`DELETE /api/files`). | `POST /api/transfers/video-cache/headtail-init`, `GET /api/transfers/video-cache/stream-plan`, `POST /api/transfers/video-cache/stage-done` |
-| **`agent_retrieve`** | Strictly scoped bridge for **Agent -> Cloud -> Client** retrieval when the client cannot reach the agent via LAN/Tailscale/WebRTC P2P (`resolveAgentRetrievePlan()`). **Upload staging & Pin Important are blocked from using `agent_retrieve` accounts** (`selectStagingProvider` and `important` ignore `agent_retrieve`). | **Auto-evicted & Idle-Pruned.** On quota pressure, `evictOldestDriveObjects` deletes `33%` of `limitBytes` of `agent_retrieve` items first (skipping `pinned_important`, `is_thumb_pack`, and `on_agent === false`). Server cron (`pruneUntouchedAgentRetrieveCache()`) prunes untouched items older than **60 days** (`60 * 86400s`, run every 6 hours) as long as `on_agent !== false`. | `resolveAgentRetrievePlan()`, `selectAgentRetrieveTarget()`, `POST /api/transfers/on-demand-stage`, `agentHub.js` `MSG.STAGE_TO_DRIVE` |
+| **`agent_retrieve`** | Strictly scoped bridge for **Agent -> Cloud -> Client** retrieval when no supported direct client-to-agent path is available (`resolveAgentRetrievePlan()`). **Upload staging & Pin Important are blocked from using `agent_retrieve` accounts** (`selectStagingProvider` and `important` ignore `agent_retrieve`). | **Auto-evicted & Idle-Pruned.** On quota pressure, `evictOldestDriveObjects` deletes `33%` of `limitBytes` of `agent_retrieve` items first (skipping `pinned_important`, `is_thumb_pack`, and `on_agent === false`). Server cron (`pruneUntouchedAgentRetrieveCache()`) prunes untouched items older than **60 days** (`60 * 86400s`, run every 6 hours) as long as `on_agent !== false`. | `resolveAgentRetrievePlan()`, `selectAgentRetrieveTarget()`, `POST /api/transfers/on-demand-stage`, `agentHub.js` `MSG.STAGE_TO_DRIVE` |
 | **`emergency`** | Last-resort fallback (typically `b2_emergency`) **only** when Tier 1 staging providers are saturated/unavailable AND `allowEmergencyFallback: true` (or `b2_emergency` is explicitly targeted under daily `800 MiB` egress guard). | **Ephemeral fallback.** Cleaned up after agent `ack`. | `selectStagingProvider({ allowEmergencyFallback: true })`, `config.staging.b2EmergencyDailyEgressBudgetBytes` |
 | **`disabled`** | Excluded from **all** routing, uploads, caches, and retrieval staging. Existing pointers fail safely or fall back to remaining enabled accounts / agent P2P / WS relay. | Manual purge or re-enable via Cloud Services UI (`DELETE /api/cloud/providers/:provider`, `POST /api/cloud/google-drive/accounts/:id/purge`). | `StorageProviderRouter.js` filter (`control.enabled !== false && mode !== 'disabled'`) |
 
@@ -153,7 +159,7 @@ sequenceDiagram
     Client->>Cloud: Direct Resumable PUT encrypted ciphertext
   else Provider == S3 (Tigris / DBByte / Filebase / B2)
     API-->>Client: 201 { job, upload: { method: 'PUT'|'MULTIPART', presignedUrl|partUrls } }
-    Client->>Cloud: Direct Presigned PUT / Multipart Upload (or PUT /api/delivery/jobs/:id/proxy-upload if CORS/fallback)
+    Client->>Cloud: Direct Presigned PUT / Multipart Upload
   end
   Client->>API: POST /api/delivery/jobs/:id/staged (totalSize, driveFileId, multipartParts)
   API->>API: Transition job -> STAGED / WAITING_FOR_AGENT, upsert file_metadata_cache
@@ -163,7 +169,7 @@ sequenceDiagram
     Note over API,Agent: Queued in Mongo delivery_jobs;<br/>delivered automatically on next MSG.DEVICE_REGISTER or GET /api/delivery/jobs/pending
   end
   Agent->>API: GET /api/delivery/jobs/:id/download-url
-  API-->>Agent: Signed GET URL (S3 presigned or /api/delivery/jobs/:id/drive-proxy or direct token)
+  API-->>Agent: Direct provider URL + credentials (Google Drive or S3 presigned)
   Agent->>Cloud: Download ciphertext & stream-write to .cloudora-vault/<fileId>.clde
   Agent->>Agent: Decrypt/verify frame tags or verify plainSha256 / integrityHash
   Agent->>API: POST /api/delivery/jobs/:id/ack (status: DELIVERED)
@@ -175,12 +181,9 @@ sequenceDiagram
   end
 ```
 
-### 4.2 Direct Proxy Upload & Chunked WS Tunnel (Fallback)
+### 4.2 Render File-Relay Policy
 
-If a client explicitly streams ciphertext to the backend when the agent is online and direct cloud upload is bypassed (`zeroRenderOnlineUploads === false`):
-1. **Single-Stream Upload (`POST /api/transfers/upload`)**: Requires `encryptionVersion=e2ee-v1`, `fileId`, `wrappedFek`, `streamHeader`, `encryptedMeta`. Sends `MSG.UPLOAD_START`, chunks request body into binary WebSocket frames over `/ws/agent` (`encodeBinaryFrame(transferId, chunkIndex, buf)`), and awaits `MSG.UPLOAD_COMPLETE`.
-2. **Resumable Chunk Upload (`POST /api/transfers/upload/init` -> `POST /api/transfers/upload/chunk` -> `POST /api/transfers/upload/finish`)**: Streams chunk-by-chunk over `/ws/agent` with monotonic `chunkIndex` validation.
-3. **Proxy Upload Fallback (`PUT /api/delivery/jobs/:id/proxy-upload`)**: Streams request bytes through Render directly into Google Drive / S3 when direct CORS/resumable PUT fails on restrictive networks.
+Production sets `MAX_RENDER_FILE_RELAY_BYTES=0`. File payload requests through `/api/transfers/download`, `/range`, WebSocket-backed upload routes, and proxy-upload endpoints are rejected. Direct cloud transfer failures are surfaced to clients instead of silently retrying through Render. A positive limit permits only known, non-empty payloads at or below that configured cap.
 
 ### 4.3 Explicit Cloud LRU & Pin Important Persistence
 
@@ -195,7 +198,7 @@ If a client explicitly streams ciphertext to the backend when the agent is onlin
    - Protected against duplicate staging via single-flight `activeStageFlights`.
    - If offline, queues `fetch_when_online: true` or returns offline guidance; if on Filebase pin flow, inserts `pending_pins` consumed via `GET /api/delivery/filebase/pending-pins`.
 
-### 4.4 Client Download / Retrieval Waterfall (4 Tiers)
+### 4.4 Client Download / Retrieval Waterfall
 
 Initiated by `GET /api/transfers/download` (streaming/download) and `POST /api/transfers/resolve-source` (source discovery for viewers/ExoPlayer/direct URLs):
 
@@ -204,13 +207,11 @@ flowchart TD
   REQ["Client requests file<br/>GET /api/transfers/download or POST /resolve-source"]
   T1{"Tier 1: Is file already cached<br/>in S3 / Google Drive / Staged Job?"}
   T1_CHECK["Probe Cloud Object (verify exists & not 404/410)"]
-  T1_OK["Return direct presigned S3 GET or Drive Range Proxy<br/>Record flow: cloud_to_client"]
+  T1_OK["Return provider URL / credentials or presigned S3 URL<br/>Client downloads directly from cloud"]
   T1_HEAL["404/410 Cloud Self-Heal:<br/>Clear stale drive_file_id / cloud_cache_key in Mongo"]
-  T2{"Tier 2: Is WebRTC / Tailscale P2P<br/>available & reachable?"}
-  T2_OK["WebRTC DataChannel / Tailscale LAN direct transfer<br/>(0 cloud egress, 0 Render traffic)"]
-  T3{"Tier 3: Is Agent online &<br/>agent_retrieve cloud configured?"}
-  T3_OK["Trigger Single-Flight On-Demand Stage<br/>Agent uploads once to agent_retrieve Drive -> Client downloads<br/>(Flow: agent_to_cloud -> cloud_to_client)"]
-  T4["Tier 4: Render WS Binary Relay Fallback<br/>sendDeviceRpc(MSG.DOWNLOAD_START) -> stream WS frames -> HTTP pipe<br/>(Flow: agent_to_client_ws)"]
+  T2{"Agent online & cloud staging available?"}
+  T2_OK["Single-flight on-demand stage<br/>Agent -> Cloud -> Client"]
+  T3["No cloud copy or staging capacity:<br/>return direct-transfer-required error"]
 
   REQ --> T1
   T1 -->|Pointer exists| T1_CHECK
@@ -219,8 +220,6 @@ flowchart TD
   T1_CHECK -->|404 / 410 Deleted in Cloud| T1_HEAL --> T2
   T2 -->|Yes| T2_OK
   T2 -->|No| T3
-  T3 -->|Yes| T3_OK
-  T3 -->|No| T4
 ```
 
 ### 4.5 Single-Flight Agent -> Retrieve Drive Upload & 404 Self-Healing
@@ -348,15 +347,15 @@ All API endpoints live under `backend/src/routes/` and mount on `backend/src/ind
 | `GET /api/delivery/jobs` | List latest 100 delivery jobs for user |
 | `GET /api/delivery/jobs/pending` | Agent HTTP polling fallback for pending jobs targeting `deviceId` |
 | `POST /api/delivery/jobs` | Idempotently create delivery job (`userId + idempotencyKey`) & return direct upload target |
-| `PUT /api/delivery/jobs/:id/proxy-upload` | Fallback stream upload via backend when direct client->cloud PUT fails |
+| `PUT /api/delivery/jobs/:id/proxy-upload` | Size-limited stream fallback; disabled in production when relay limit is zero |
 | `POST /api/delivery/jobs/:id/multipart-complete` | Complete S3 multipart staged upload |
 | `POST /api/delivery/jobs/:id/staged` | Mark upload staged, upsert metadata into `file_metadata_cache`, notify agent via WS |
-| `POST /api/delivery/jobs/:id/download-url` | Mint signed download URL (S3 presigned or Drive proxy/token) for agent retrieval |
-| `GET /api/delivery/jobs/:id/drive-proxy` | Authenticated backend stream proxy for Google Drive job payload |
+| `POST /api/delivery/jobs/:id/download-url` | Mint direct provider URL/credentials for agent retrieval; legacy Drive proxy is disabled when relay limit is zero |
+| `GET /api/delivery/jobs/:id/drive-proxy` | Size-limited legacy Google Drive proxy; disabled in production when relay limit is zero |
 | `POST /api/delivery/jobs/:id/ack` | Agent marks job `DELIVERED` after SHA-256 verification; cleans staging or preserves cache per role |
 | `POST /api/delivery/jobs/:id/fail` | Mark job `FAILED_RETRYABLE` or `FAILED_PERMANENT` |
 | `POST /api/delivery/filebase/cache-init` | Initialize direct S3 LRU cache upload (Filebase/LRU role) |
-| `PUT /api/delivery/filebase/proxy-upload` | Proxy stream upload for S3 LRU cache |
+| `PUT /api/delivery/filebase/proxy-upload` | Size-limited S3 upload proxy; disabled in production when relay limit is zero |
 | `POST /api/delivery/filebase/cache-complete` | Commit S3 LRU cache object key in `file_metadata_cache` |
 | `GET /api/delivery/filebase/cached` | List cached entries stored on S3 LRU cache |
 | `POST /api/delivery/filebase/pin` | Queue pin-to-cache request for offline/online agent execution |

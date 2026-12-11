@@ -7,10 +7,21 @@ import { requireAuth } from '../middleware/auth.js';
 import { logAudit } from '../utils/audit.js';
 import { decryptSecret, encryptSecret } from '../utils/cryptoBox.js';
 import { buildOtpAuthUri, generateTotpSecret, verifyTotp } from '../utils/totp.js';
+import { createClientTicket } from '../ws/clientHub.js';
 
 const router = Router();
 const MAX_FAILED_ATTEMPTS = 5;
 const LOCKOUT_MS = 15 * 60 * 1000; // 15 minutes
+
+router.post('/ws-ticket', requireAuth, async (req, res) => {
+  try {
+    const ticket = await createClientTicket(req.session.userId);
+    return res.json({ ticket, expiresIn: 60 });
+  } catch (err) {
+    console.error('[Auth] WebSocket ticket creation error:', err);
+    return res.status(503).json({ error: 'Unable to create WebSocket ticket' });
+  }
+});
 
 router.get('/setup-status', async (_req, res) => {
   try {

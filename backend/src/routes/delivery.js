@@ -57,6 +57,16 @@ const VALID_TRANSITIONS = {
   EXPIRED: new Set([]),
 };
 
+function renderProxyUploadDenied(req) {
+  const sizeBytes = Number(req.headers['content-length'] || 0);
+  return (
+    config.maxRenderFileRelayBytes === 0 ||
+    !Number.isSafeInteger(sizeBytes) ||
+    sizeBytes <= 0 ||
+    sizeBytes > config.maxRenderFileRelayBytes
+  );
+}
+
 function getProvider(providerName) {
   if (providerName === 'tigris') return new TigrisStorageProvider();
   if (providerName === 'dbbyte') return new DbbyteStorageProvider();
@@ -109,6 +119,13 @@ router.get('/usage', requireAuthOrAgentDevice, async (req, res) => {
     const summary = await getStagingUsageSummary(req.authUserId);
     return res.json({
       ...summary,
+      routing: {
+        ...summary.routing,
+        zeroRenderOnlineUploads: config.maxRenderFileRelayBytes === 0
+          ? true
+          : summary.routing?.zeroRenderOnlineUploads ?? true,
+        renderRelayDisabled: config.maxRenderFileRelayBytes === 0,
+      },
       redis: redisCoordinator.status(),
       retentionDays: config.staging.retentionDays,
     });
@@ -121,6 +138,12 @@ router.get('/usage', requireAuthOrAgentDevice, async (req, res) => {
 router.post('/routing/primary', requireAuthOrAgentDevice, async (req, res) => {
   try {
     const { primaryProvider, zeroRenderOnlineUploads } = req.body || {};
+    if (zeroRenderOnlineUploads === false && config.maxRenderFileRelayBytes === 0) {
+      return res.status(409).json({
+        error: 'Render file relay is disabled for this deployment.',
+        code: 'DIRECT_TRANSFER_REQUIRED',
+      });
+    }
     let active = null;
     if (primaryProvider !== undefined) {
       if (!['gdrive', 'tigris', 'dbbyte', 'filebase'].includes(String(primaryProvider))) {
@@ -516,6 +539,12 @@ router.post('/jobs', requireAuth, async (req, res) => {
 
 // Streaming encrypted proxy upload fallback when browser CORS blocks direct PUT (e.g. Filebase OPTIONS 403)
 router.put('/jobs/:id/proxy-upload', requireAuth, async (req, res) => {
+  if (renderProxyUploadDenied(req)) {
+    return res.status(409).json({
+      error: 'Proxy uploads through the application server are disabled. Upload directly to the configured cloud provider.',
+      code: 'DIRECT_TRANSFER_REQUIRED',
+    });
+  }
   try {
     const jobsCol = await col('delivery_jobs');
     const job = await jobsCol.findOne({ id: req.params.id, user_id: req.session.userId });
@@ -766,6 +795,12 @@ router.post('/jobs/:id/download-url', requireAuthOrAgentDevice, async (req, res)
         downloadUrl = ticket.downloadUrl;
         driveAccessToken = ticket.accessToken;
       } else {
+        if (config.maxRenderFileRelayBytes === 0) {
+          return res.status(409).json({
+            error: 'This agent version must support direct Google Drive downloads to avoid Render file relay.',
+            code: 'DIRECT_TRANSFER_REQUIRED',
+          });
+        }
         // Legacy Agent APK fallback (< v1.0.79 without Authorization: Bearer header support)
         const exp = Date.now() + 15 * 60 * 1000;
         const payload = Buffer.from(JSON.stringify({ jobId: job.id, userId: req.authUserId, exp })).toString('base64url');
@@ -827,6 +862,12 @@ router.post('/jobs/:id/download-url', requireAuthOrAgentDevice, async (req, res)
 
 // Fallback stream for legacy Agent APKs without Authorization header support on Google Drive URLs
 router.get('/jobs/:id/drive-proxy', async (req, res) => {
+  if (config.maxRenderFileRelayBytes === 0) {
+    return res.status(409).json({
+      error: 'Google Drive downloads through the application server are disabled.',
+      code: 'DIRECT_TRANSFER_REQUIRED',
+    });
+  }
   try {
     const token = String(req.query.token || '');
     const parts = token.split('.');
@@ -848,6 +889,13 @@ router.get('/jobs/:id/drive-proxy', async (req, res) => {
     const job = await jobsCol.findOne({ id: req.params.id, user_id: parsed.userId });
     if (!job || job.provider !== 'gdrive' || !job.drive_account_id || !job.drive_file_id) {
       return res.status(404).json({ error: 'Google Drive delivery job not found' });
+    }
+    const relaySize = Number(job.encrypted_size || job.total_size || 0);
+    if (!Number.isSafeInteger(relaySize) || relaySize <= 0 || relaySize > config.maxRenderFileRelayBytes) {
+      return res.status(409).json({
+        error: 'Google Drive download exceeds the configured Render relay limit.',
+        code: 'DIRECT_TRANSFER_REQUIRED',
+      });
     }
     if (!(await isDeliveryProviderRoleActive(parsed.userId, job))) {
       return res.status(503).json({ error: 'The Google Drive account is disabled or no longer assigned its required role' });
@@ -1181,6 +1229,12 @@ router.post('/filebase/cache-init', requireAuth, async (req, res) => {
 
 // Streaming encrypted proxy upload fallback for Filebase LRU cache when browser CORS blocks OPTIONS
 router.put('/filebase/proxy-upload', requireAuth, async (req, res) => {
+  if (renderProxyUploadDenied(req)) {
+    return res.status(409).json({
+      error: 'Proxy uploads through the application server are disabled. Upload directly to the configured cloud provider.',
+      code: 'DIRECT_TRANSFER_REQUIRED',
+    });
+  }
   try {
     const fb = await getEnabledProviderForUser(req.session.userId, 'filebase', ['lru_cache']);
     if (!fb) {

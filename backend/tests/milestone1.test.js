@@ -9,6 +9,7 @@ process.env.NODE_ENV = 'test';
 process.env.SESSION_SECRET = 'test-session-secret-only-for-automated-tests';
 
 const { createAppServer } = await import('../src/index.js');
+const { config } = await import('../src/config.js');
 const { InternalStorageAdapter } = await import('../../android-storage-agent/src/adapters/internalStorage.js');
 const { MicroSdStorageAdapter } = await import('../../android-storage-agent/src/adapters/microSdStorage.js');
 const { TransferManager } = await import('../../android-storage-agent/src/transferManager.js');
@@ -24,11 +25,14 @@ async function runTests() {
   fs.mkdirSync(internalDir, { recursive: true });
   fs.mkdirSync(microSdDir, { recursive: true });
 
-  const { server, shutdown } = await createAppServer();
+  const { server } = await createAppServer();
   await new Promise((resolve) => server.listen(0, '127.0.0.1', resolve));
   const port = server.address().port;
   const baseUrl = `http://127.0.0.1:${port}`;
   const wsUrl = `ws://127.0.0.1:${port}/ws/agent`;
+  const { server: failoverServer } = await createAppServer();
+  await new Promise((resolve) => failoverServer.listen(0, '127.0.0.1', resolve));
+  const failoverWsUrl = `ws://127.0.0.1:${failoverServer.address().port}/ws/client`;
 
   let cookie = '';
   let agentWs = null;
@@ -56,6 +60,33 @@ async function runTests() {
     });
     assert.equal(regRes.status, 201);
     cookie = regRes.headers.get('set-cookie').split(';')[0];
+
+    const wsTicketRes = await fetch(`${baseUrl}/api/auth/ws-ticket`, {
+      method: 'POST',
+      headers: { Cookie: cookie },
+    });
+    assert.equal(wsTicketRes.status, 200);
+    const { ticket } = await wsTicketRes.json();
+    assert.equal(typeof ticket, 'string');
+    const clientWs = new WebSocket(`${failoverWsUrl}?ticket=${ticket}`);
+    await new Promise((resolve, reject) => {
+      clientWs.once('open', resolve);
+      clientWs.once('error', reject);
+    });
+    const clientWsClosed = new Promise((resolve) => clientWs.once('close', resolve));
+    clientWs.close();
+    await clientWsClosed;
+
+    const replayWs = new WebSocket(`${failoverWsUrl}?ticket=${ticket}`);
+    const replayStatus = await new Promise((resolve, reject) => {
+      replayWs.once('unexpected-response', (_request, response) => resolve(response.statusCode));
+      replayWs.once('open', () => {
+        replayWs.close();
+        reject(new Error('WebSocket ticket was accepted more than once'));
+      });
+      replayWs.once('error', reject);
+    });
+    assert.equal(replayStatus, 401);
 
     // 4. Create pairing code & complete pairing
     const pairRes = await fetch(`${baseUrl}/api/devices/pair`, {
@@ -196,10 +227,31 @@ async function runTests() {
         body: cipherBuf,
       }
     );
-    assert.equal(upRes.status, 201);
     const upData = await upRes.json();
+    assert.equal(upRes.status, 201, JSON.stringify(upData));
     assert.equal(upData.sha256, cipherSha);
     assert.ok(fs.existsSync(path.join(microSdDir, '.cloudora-vault', `${fileId}.clde`)));
+
+    const relayLimit = config.maxRenderFileRelayBytes;
+    config.maxRenderFileRelayBytes = 256 * 1024;
+    const oversizedRelayRes = await fetch(
+      `${baseUrl}/api/transfers/download?deviceId=${deviceId}&volumeKey=microsd&fileId=${fileId}`,
+      { headers: { Cookie: cookie } }
+    );
+    assert.equal(oversizedRelayRes.status, 409);
+
+    config.maxRenderFileRelayBytes = 0;
+    const disabledRelayRes = await fetch(
+      `${baseUrl}/api/transfers/download?deviceId=${deviceId}&volumeKey=microsd&fileId=${fileId}`,
+      { headers: { Cookie: cookie } }
+    );
+    assert.equal(disabledRelayRes.status, 409);
+    const disabledRangeRes = await fetch(
+      `${baseUrl}/api/transfers/range?deviceId=${deviceId}&volumeKey=microsd&fileId=${fileId}&length=1024`,
+      { headers: { Cookie: cookie } }
+    );
+    assert.equal(disabledRangeRes.status, 409);
+    config.maxRenderFileRelayBytes = relayLimit;
 
     // 10. Stream download ciphertext and decrypt + verify exact plaintext SHA-256
     const expectedPlainSha = crypto.createHash('sha256').update(payloadBuf).digest('hex');
@@ -240,11 +292,13 @@ async function runTests() {
     fs.rmSync(tmpRoot, { recursive: true, force: true });
     // Close server cleanly without exiting process before returning
     await new Promise((resolve) => server.close(resolve));
-    process.exit(0);
+    await new Promise((resolve) => failoverServer.close(resolve));
   }
 }
 
-runTests().catch((err) => {
-  console.error('❌ Test failed:', err);
-  process.exit(1);
-});
+runTests()
+  .then(() => process.exit(0))
+  .catch((err) => {
+    console.error('❌ Test failed:', err);
+    process.exit(1);
+  });

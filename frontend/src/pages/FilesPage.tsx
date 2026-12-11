@@ -878,17 +878,7 @@ export const FilesPage: React.FC<Props> = ({
             putOk = false;
           }
           if (!putOk) {
-            // When online, skip Render /proxy-upload so we fall back directly to WebSocket relay rather than 2 hops
-            if (isOnlineFallback) return false;
-            const proxyResp = await fetch(`/api/delivery/jobs/${encodeURIComponent(jobId)}/proxy-upload`, {
-              method: 'PUT',
-              credentials: 'include',
-              headers: { 'Content-Type': 'text/plain' },
-              body: cipherBlob,
-            });
-            if (!proxyResp.ok) {
-              throw new Error(`Staging upload failed (${putStatus || proxyResp.status})`);
-            }
+            throw new Error(`Direct cloud staging upload failed (${putStatus || 'network error'}). Render relay fallback is disabled.`);
           }
         }
         await apiFetch(`/api/delivery/jobs/${encodeURIComponent(jobId)}/staged`, {
@@ -928,8 +918,9 @@ export const FilesPage: React.FC<Props> = ({
       }>('/api/delivery/usage').catch(() => null);
       const useCloudUpload = routingUsage?.routing?.zeroRenderOnlineUploads !== false;
       if (useCloudUpload) {
-        const directOk = await stageViaCloud(true).catch(() => false);
+        const directOk = await stageViaCloud(true);
         if (directOk) return;
+        throw new Error('Direct cloud upload could not be completed. Render file relay is disabled; retry after checking cloud-provider configuration.');
       }
 
       if (mimeCat === 'video') {
@@ -1823,7 +1814,6 @@ export const FilesPage: React.FC<Props> = ({
           downloadUrl?: string;
           accessToken?: string;
           canStageToDrive?: boolean;
-          fallbackDownloadUrl?: string;
         }>('/api/transfers/resolve-source', {
           method: 'POST',
           body: JSON.stringify({ deviceId, volumeKey, fileId: entry.entryId }),

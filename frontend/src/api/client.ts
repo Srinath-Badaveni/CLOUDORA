@@ -21,6 +21,20 @@ export async function apiFetch<T>(url: string, options: RequestInit = {}): Promi
   return res.json() as Promise<T>;
 }
 
+export async function createClientWebSocket(): Promise<WebSocket> {
+  const { ticket } = await apiFetch<{ ticket: string }>('/api/auth/ws-ticket', {
+    method: 'POST',
+  });
+  const wsBase =
+    import.meta.env.VITE_API_BASE_URL ||
+    import.meta.env.VITE_WS_URL ||
+    window.location.origin;
+  const url = new URL('/ws/client', wsBase);
+  url.protocol = url.protocol === 'https:' || url.protocol === 'wss:' ? 'wss:' : 'ws:';
+  url.searchParams.set('ticket', ticket);
+  return new WebSocket(url.toString());
+}
+
 export function formatBytes(bytes: number): string {
   if (!Number.isFinite(bytes) || bytes <= 0) return '0 B';
   const units = ['B', 'KB', 'MB', 'GB', 'TB'];

@@ -1,4 +1,10 @@
+import { config } from '../config.js';
+
 const SAFE_METHODS = new Set(['GET', 'HEAD', 'OPTIONS']);
+
+export function isAllowedFrontendOrigin(origin) {
+  return config.frontendOrigins.includes(origin);
+}
 
 export function csrfOriginGuard(req, res, next) {
   if (SAFE_METHODS.has(req.method)) return next();
@@ -14,7 +20,11 @@ export function csrfOriginGuard(req, res, next) {
   if (origin && host) {
     try {
       const originHost = new URL(origin).host;
-      if (originHost !== host && process.env.NODE_ENV === 'production') {
+      if (
+        originHost !== host &&
+        process.env.NODE_ENV === 'production' &&
+        !isAllowedFrontendOrigin(origin)
+      ) {
         return res.status(403).json({ error: 'Cross-site request blocked (CSRF protection)' });
       }
     } catch {

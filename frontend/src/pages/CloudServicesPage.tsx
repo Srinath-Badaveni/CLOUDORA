@@ -137,6 +137,7 @@ interface UsageSummary {
   routing?: {
     primaryProvider?: 'gdrive' | 'tigris' | 'dbbyte' | 'filebase';
     zeroRenderOnlineUploads?: boolean;
+    renderRelayDisabled?: boolean;
     hasLruCacheProvider?: boolean;
     videoCacheAllowed?: boolean;
     nextOfflineProvider: string | null;
@@ -897,10 +898,14 @@ export const CloudServicesPage: React.FC<Props> = ({ devices, onReload }) => {
             <span style={{ fontSize: 'var(--text-xs)', color: 'var(--muted)' }}>Online Upload Path</span>
             <Chip
               active={usage?.routing?.zeroRenderOnlineUploads !== false}
-              disabled={switchingPrimary}
+              disabled={switchingPrimary || Boolean(usage?.routing?.renderRelayDisabled)}
               onClick={handleToggleZeroRenderUploads}
             >
-              {usage?.routing?.zeroRenderOnlineUploads !== false ? 'Zero-Render Cloud' : 'Render Relay'}
+              {usage?.routing?.renderRelayDisabled
+                ? 'Zero-Render Only'
+                : usage?.routing?.zeroRenderOnlineUploads !== false
+                  ? 'Zero-Render Cloud'
+                  : 'Render Relay'}
             </Chip>
           </div>
           <div style={{ display: 'flex', alignItems: 'center', gap: 8, fontWeight: 600 }}>
@@ -1299,7 +1304,7 @@ export const CloudServicesPage: React.FC<Props> = ({ devices, onReload }) => {
             {jobs.length === 0 ? (
               <div style={{ display: 'flex', alignItems: 'center', gap: 8, color: 'var(--muted)', fontSize: 'var(--text-sm)' }}>
                 <CheckCircle2 size={15} />
-                <span>No staging jobs recorded. Direct P2P transfers bypass staging completely.</span>
+                <span>No staging jobs recorded.</span>
               </div>
             ) : (
               <div style={{ overflowX: 'auto' }}>

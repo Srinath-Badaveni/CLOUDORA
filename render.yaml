@@ -3,7 +3,7 @@ services:
     name: cloudora
     runtime: node
     plan: free
-    buildCommand: npm install --prefix backend && npm install --prefix frontend --include=dev && npm run build
+    buildCommand: npm install --prefix backend
     startCommand: npm start
     healthCheckPath: /api/health
     envVars:
@@ -17,3 +17,7 @@ services:
         sync: false
       - key: MONGODB_DB_NAME
         value: cloudora
+      - key: FRONTEND_ORIGINS
+        sync: false
+      - key: MAX_RENDER_FILE_RELAY_BYTES
+        value: "0"

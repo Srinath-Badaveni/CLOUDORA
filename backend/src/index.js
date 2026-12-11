@@ -5,14 +5,11 @@ import cors from 'cors';
 import crypto from 'crypto';
 import express from 'express';
 import session from 'express-session';
-import fs from 'fs';
 import helmet from 'helmet';
 import http from 'http';
-import path from 'path';
-import { fileURLToPath } from 'url';
 import { config } from './config.js';
 import { closeDb, col, getMongoClient, initSchema } from './db/mongo.js';
-import { csrfOriginGuard } from './middleware/csrf.js';
+import { csrfOriginGuard, isAllowedFrontendOrigin } from './middleware/csrf.js';
 import { agentSyncLimiter, apiLimiter, authLimiter } from './middleware/rateLimit.js';
 import authRoutes from './routes/auth.js';
 import cloudRoutes from './routes/cloud.js';
@@ -30,9 +27,7 @@ import transferRoutes, { streamFileFromDevice, streamFromAnyCloudCache } from '.
 import { runGlobalIntelligenceSweep } from './services/intelligence/scheduler.js';
 import { logAudit } from './utils/audit.js';
 import { closeAllAgents, createAgentWss, getDevicePresence, isDeviceConnected } from './ws/agentHub.js';
-import { closeAllClients, createClientWss } from './ws/clientHub.js';
-
-const __dirname = path.dirname(fileURLToPath(import.meta.url));
+import { closeAllClients, consumeClientTicket, createClientWss } from './ws/clientHub.js';
 
 export async function createAppServer() {
   await initSchema();
@@ -241,55 +236,67 @@ export async function createAppServer() {
     }
   });
 
-  const distDir = path.resolve(__dirname, '../../frontend/dist');
-  if (fs.existsSync(distDir)) {
-    app.use(express.static(distDir));
-    app.get('*', (req, res, next) => {
-      if (req.path.startsWith('/api') || req.path.startsWith('/ws')) return next();
-      return res.sendFile(path.join(distDir, 'index.html'));
-    });
-  }
-
   const server = http.createServer(app);
   const agentWss = createAgentWss();
   const clientWss = createClientWss();
 
-  server.on('upgrade', (req, socket, head) => {
-    const urlPath = (req.url || '').split('?')[0];
-    if (urlPath === '/ws/agent') {
-      agentWss.handleUpgrade(req, socket, head, (ws) => {
-        agentWss.emit('connection', ws, req);
-      });
-      return;
-    }
+  server.on('upgrade', async (req, socket, head) => {
+    try {
+      const urlPath = (req.url || '').split('?')[0];
+      if (urlPath === '/ws/agent') {
+        agentWss.handleUpgrade(req, socket, head, (ws) => {
+          agentWss.emit('connection', ws, req);
+        });
+        return;
+      }
 
-    if (urlPath === '/ws/client') {
-      if (config.isProd && req.headers.origin && req.headers.host) {
-        try {
-          if (new URL(req.headers.origin).host !== req.headers.host) {
-            socket.write('HTTP/1.1 403 Forbidden\r\n\r\n');
+      if (urlPath === '/ws/client') {
+        if (config.isProd && req.headers.origin && req.headers.host) {
+          try {
+            if (
+              new URL(req.headers.origin).host !== req.headers.host &&
+              !isAllowedFrontendOrigin(req.headers.origin)
+            ) {
+              socket.write('HTTP/1.1 403 Forbidden\r\n\r\n');
+              socket.destroy();
+              return;
+            }
+          } catch {
             socket.destroy();
             return;
           }
-        } catch {
-          socket.destroy();
+        }
+        const ticket = new URL(req.url || '/', 'http://localhost').searchParams.get('ticket');
+        if (ticket) {
+          const ticketUserId = await consumeClientTicket(ticket);
+          if (!ticketUserId) {
+            socket.write('HTTP/1.1 401 Unauthorized\r\n\r\n');
+            socket.destroy();
+            return;
+          }
+          clientWss.handleUpgrade(req, socket, head, (ws) => {
+            clientWss.emit('connection', ws, req, ticketUserId);
+          });
           return;
         }
-      }
-      sessionMiddleware(req, {}, () => {
-        if (!req.session || !req.session.userId) {
-          socket.write('HTTP/1.1 401 Unauthorized\r\n\r\n');
-          socket.destroy();
-          return;
-        }
-        clientWss.handleUpgrade(req, socket, head, (ws) => {
-          clientWss.emit('connection', ws, req, req.session.userId);
+        sessionMiddleware(req, {}, () => {
+          if (!req.session || !req.session.userId) {
+            socket.write('HTTP/1.1 401 Unauthorized\r\n\r\n');
+            socket.destroy();
+            return;
+          }
+          clientWss.handleUpgrade(req, socket, head, (ws) => {
+            clientWss.emit('connection', ws, req, req.session.userId);
+          });
         });
-      });
-      return;
-    }
+        return;
+      }
 
-    socket.destroy();
+      socket.destroy();
+    } catch (err) {
+      console.error('[WebSocket] Upgrade authentication failed:', err);
+      socket.destroy();
+    }
   });
 
   const cleanupTimer = setInterval(() => {

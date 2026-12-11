@@ -1,3 +1,5 @@
+import { createClientWebSocket } from '../api/client';
+
 const DRIVE_CHUNK_SIZE = 4 * 1024 * 1024; // Exact multiple of 256 KiB required by Google Drive resumable API
 
 /**
@@ -190,13 +192,12 @@ export async function triggerOnDemandDrivePull(
     // Wait up to 60s for the WebSocket STAGE_TO_DRIVE_READY event, with fast adaptive status polling
     return await new Promise<OnDemandPullResult>((resolve, reject) => {
       let settled = false;
-      const proto = window.location.protocol === 'https:' ? 'wss:' : 'ws:';
-      const ws = new WebSocket(`${proto}//${window.location.host}/ws/client`);
+      let ws: WebSocket | null = null;
       const earlyTimers: number[] = [];
 
       const cleanup = () => {
         try {
-          ws.close();
+          ws?.close();
         } catch {
           // ignore
         }
@@ -264,32 +265,50 @@ export async function triggerOnDemandDrivePull(
       earlyTimers.push(window.setTimeout(() => void pollOnce(), 600));
       const pollTimer = window.setInterval(() => void pollOnce(), 900);
 
-      ws.onmessage = (evt) => {
-        if (settled) return;
-        try {
-          const msg = JSON.parse(String(evt.data || '{}'));
-          if (
-            msg.type === 'STAGE_TO_DRIVE_FAILED' &&
-            (!targetRequestId || !msg.requestId || msg.requestId === targetRequestId)
-          ) {
-            settled = true;
-            cleanup();
-            reject(new Error(msg.error || 'Agent cloud staging failed'));
+      void createClientWebSocket()
+        .then((socket) => {
+          if (settled) {
+            socket.close();
             return;
           }
-          if (
-            msg.type === 'STAGE_TO_DRIVE_READY' &&
-            msg.fileId === fileId &&
-            (!targetRequestId || !msg.requestId || msg.requestId === targetRequestId)
-          ) {
+          ws = socket;
+          socket.onmessage = (evt) => {
+            if (settled) return;
+            try {
+              const msg = JSON.parse(String(evt.data || '{}'));
+              if (
+                msg.type === 'STAGE_TO_DRIVE_FAILED' &&
+                (!targetRequestId || !msg.requestId || msg.requestId === targetRequestId)
+              ) {
+                settled = true;
+                cleanup();
+                reject(new Error(msg.error || 'Agent cloud staging failed'));
+                return;
+              }
+              if (
+                msg.type === 'STAGE_TO_DRIVE_READY' &&
+                msg.fileId === fileId &&
+                (!targetRequestId || !msg.requestId || msg.requestId === targetRequestId)
+              ) {
+                settled = true;
+                cleanup();
+                resolve(mapEnvelope(msg));
+              }
+            } catch {
+              // ignore parse
+            }
+          };
+          socket.onerror = () => {
+            if (!settled) void pollOnce();
+          };
+        })
+        .catch((err) => {
+          if (!settled) {
             settled = true;
             cleanup();
-            resolve(mapEnvelope(msg));
+            reject(err);
           }
-        } catch {
-          // ignore parse
-        }
-      };
+        });
     });
   })().finally(() => {
     activeStagePulls.delete(flightKey);

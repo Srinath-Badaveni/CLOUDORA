@@ -1,7 +1,31 @@
 import { WebSocketServer } from 'ws';
+import crypto from 'crypto';
+import { col } from '../db/mongo.js';
 
 // Map<userId, Set<WebSocket>>
 const userClients = new Map();
+const CLIENT_TICKET_TTL_MS = 60_000;
+
+export async function createClientTicket(userId) {
+  const ticket = crypto.randomBytes(32).toString('base64url');
+  const tickets = await col('client_ws_tickets');
+  await tickets.insertOne({
+    _id: crypto.createHash('sha256').update(ticket).digest('hex'),
+    user_id: String(userId),
+    expires_at: new Date(Date.now() + CLIENT_TICKET_TTL_MS),
+  });
+  return ticket;
+}
+
+export async function consumeClientTicket(ticket) {
+  if (!ticket) return null;
+  const tickets = await col('client_ws_tickets');
+  const entry = await tickets.findOneAndDelete({
+    _id: crypto.createHash('sha256').update(String(ticket)).digest('hex'),
+    expires_at: { $gt: new Date() },
+  });
+  return entry?.user_id || null;
+}
 
 export function createClientWss() {
   const wss = new WebSocketServer({ noServer: true });

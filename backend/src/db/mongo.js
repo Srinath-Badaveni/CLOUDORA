@@ -172,6 +172,11 @@ function createInMemoryDb() {
           arr.splice(idx, 1);
           return { deletedCount: 1 };
         },
+        findOneAndDelete: async (filter) => {
+          const idx = arr.findIndex((d) => matchComplex(d, filter));
+          if (idx === -1) return null;
+          return structuredClone(arr.splice(idx, 1)[0]);
+        },
         deleteMany: async (filter) => {
           let deleted = 0;
           for (let i = arr.length - 1; i >= 0; i--) {
@@ -275,6 +280,7 @@ export async function initSchema() {
   await db.collection('storage_volumes').createIndex({ device_id: 1 });
 
   await db.collection('pairing_codes').createIndex({ code: 1 }, { unique: true });
+  await db.collection('client_ws_tickets').createIndex({ expires_at: 1 }, { expireAfterSeconds: 0 });
 
   await db.collection('file_metadata_cache').createIndex({ id: 1 }, { unique: true });
   await db.collection('file_metadata_cache').createIndex({ device_id: 1, volume_key: 1, parent_path: 1 });

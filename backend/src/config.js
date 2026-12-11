@@ -5,6 +5,15 @@ import { fileURLToPath } from 'url';
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 dotenv.config({ path: path.resolve(__dirname, '../../.env') });
 
+const maxRenderFileRelayBytesRaw = process.env.MAX_RENDER_FILE_RELAY_BYTES;
+const maxRenderFileRelayBytes = Number(
+  maxRenderFileRelayBytesRaw ||
+    (process.env.NODE_ENV === 'production' ? 0 : 10 * 1024 * 1024)
+);
+if (!Number.isSafeInteger(maxRenderFileRelayBytes) || maxRenderFileRelayBytes < 0) {
+  throw new Error('MAX_RENDER_FILE_RELAY_BYTES must be a non-negative integer');
+}
+
 export const config = {
   port: parseInt(process.env.PORT || '3000', 10),
   nodeEnv: process.env.NODE_ENV || 'development',
@@ -19,6 +28,11 @@ export const config = {
       : 'dev-insecure-session-secret-change-in-production'),
   trustProxy: parseInt(process.env.TRUST_PROXY || '1', 10),
   corsOrigin: process.env.CORS_ORIGIN || 'http://localhost:5173',
+  frontendOrigins: String(process.env.FRONTEND_ORIGINS || '')
+    .split(',')
+    .map((origin) => origin.trim())
+    .filter(Boolean),
+  maxRenderFileRelayBytes,
   heartbeatTimeoutMs: parseInt(process.env.HEARTBEAT_TIMEOUT_MS || '90000', 10),
   pairingCodeTtlMs: parseInt(process.env.PAIRING_CODE_TTL_MS || '600000', 10),
   b2: {

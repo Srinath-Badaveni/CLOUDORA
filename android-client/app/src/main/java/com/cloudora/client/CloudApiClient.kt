@@ -156,15 +156,10 @@ object CloudApiClient {
         }
     }
 
-    fun fetchGoogleLoginUrl(serverUrl: String, loginHint: String = ""): Result<String> {
+    fun fetchGoogleLoginUrl(serverUrl: String, @Suppress("UNUSED_PARAMETER") loginHint: String = ""): Result<String> {
         val base = serverUrl.trim().trimEnd('/')
         return runCatching {
-            val hintParam = if (loginHint.trim().contains("@")) {
-                "&loginHint=${enc(loginHint.trim())}"
-            } else {
-                ""
-            }
-            val url = "$base/api/auth/google/url?platform=android&origin=${enc(base)}$hintParam"
+            val url = "$base/api/auth/google/url?platform=android&origin=${enc(base)}"
             val req = Request.Builder().url(url).get().build()
             http.newCall(req).execute().use { resp ->
                 val raw = resp.body?.string() ?: "{}"

@@ -125,9 +125,8 @@ export const AuthPage: React.FC<Props> = ({ onAuthed }) => {
     setGoogleLoading(true);
     try {
       const origin = window.location.origin;
-      const hint = email.trim().includes('@') ? `&loginHint=${encodeURIComponent(email.trim())}` : '';
       const res = await apiFetch<{ authUrl: string }>(
-        `/api/auth/google/url?origin=${encodeURIComponent(origin)}${hint}`
+        `/api/auth/google/url?origin=${encodeURIComponent(origin)}`
       );
       window.location.href = res.authUrl;
     } catch (err) {

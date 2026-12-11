@@ -28,6 +28,7 @@ import { recordActivityEvent } from '../services/intelligence/activityService.js
 import { logAudit } from '../utils/audit.js';
 import { clearFlowLogs, listFlowLogs } from '../services/flowLogger.js';
 import { sealSecret, unsealSecret } from '../utils/secretSeal.js';
+import { handleGoogleLoginCallback, isGoogleLoginState } from './auth.js';
 
 const router = Router();
 const VALID_S3_PROVIDERS = new Set(['tigris', 'dbbyte', 'filebase', 'b2_emergency']);
@@ -380,6 +381,9 @@ router.get('/google-drive/auth-url', requireAuth, async (req, res) => {
 });
 
 router.get('/google-drive/callback', async (req, res) => {
+  if (isGoogleLoginState(req.query?.state)) {
+    return handleGoogleLoginCallback(req, res);
+  }
   try {
     const { code, state, error: oauthErr } = req.query || {};
     if (oauthErr) {

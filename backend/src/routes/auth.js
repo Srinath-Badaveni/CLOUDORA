@@ -23,6 +23,7 @@ async function resolveGoogleSignInCredentials() {
     return {
       clientId: config.googleDrive.clientId,
       clientSecret: config.googleDrive.clientSecret,
+      redirectUri: '',
     };
   }
   const apps = await col('google_oauth_apps');
@@ -32,12 +33,24 @@ async function resolveGoogleSignInCredentials() {
       return {
         clientId: String(saved.client_id).trim(),
         clientSecret: unsealSecret(saved.client_secret_enc),
+        redirectUri: String(saved.redirect_uri || '').trim(),
       };
     } catch {
-      return { clientId: '', clientSecret: '' };
+      return { clientId: '', clientSecret: '', redirectUri: '' };
     }
   }
-  return { clientId: '', clientSecret: '' };
+  return { clientId: '', clientSecret: '', redirectUri: '' };
+}
+
+export function isGoogleLoginState(token) {
+  try {
+    const [encoded] = String(token || '').split('.');
+    if (!encoded) return false;
+    const parsed = JSON.parse(Buffer.from(encoded, 'base64url').toString('utf8'));
+    return parsed?.flow === 'auth_login';
+  } catch {
+    return false;
+  }
 }
 
 function signGoogleState(payload) {
@@ -426,7 +439,7 @@ router.post('/2fa/disable', requireAuth, async (req, res) => {
 // Google Sign-In (select any Gmail via prompt=select_account)
 router.get('/google/url', async (req, res) => {
   try {
-    const { clientId, clientSecret } = await resolveGoogleSignInCredentials();
+    const { clientId, clientSecret, redirectUri: savedRedirectUri } = await resolveGoogleSignInCredentials();
     if (!clientId || !clientSecret) {
       return res.status(400).json({
         error:
@@ -436,18 +449,19 @@ router.get('/google/url', async (req, res) => {
 
     const origin = String(req.query.origin || req.headers.origin || '').trim().replace(/\/+$/, '');
     const platform = req.query.platform === 'android' ? 'android' : 'web';
-    const loginHint = String(req.query.loginHint || '').trim();
-    const redirectUri = origin
-      ? `${origin}/api/auth/google/callback`
+    const defaultDriveCallback = origin
+      ? `${origin}/api/cloud/google-drive/callback`
       : req.headers.host
-      ? `${req.protocol}://${req.headers.host}/api/auth/google/callback`
-      : config.googleDrive.redirectUri;
+      ? `${req.protocol}://${req.headers.host}/api/cloud/google-drive/callback`
+      : '';
+    const redirectUri = defaultDriveCallback || savedRedirectUri || config.googleDrive.redirectUri;
 
     if (!redirectUri) {
       return res.status(400).json({ error: 'Unable to determine Google OAuth redirect URI' });
     }
 
     const state = signGoogleState({
+      flow: 'auth_login',
       redirectUri,
       returnOrigin: origin || '/',
       platform,
@@ -462,9 +476,6 @@ router.get('/google/url', async (req, res) => {
       prompt: 'select_account',
       state,
     });
-    if (loginHint && loginHint.includes('@')) {
-      params.set('login_hint', loginHint);
-    }
 
     return res.json({
       authUrl: `${GOOGLE_AUTH_ENDPOINT}?${params.toString()}`,
@@ -476,7 +487,7 @@ router.get('/google/url', async (req, res) => {
   }
 });
 
-router.get('/google/callback', async (req, res) => {
+export async function handleGoogleLoginCallback(req, res) {
   try {
     const { code, state, error: oauthErr } = req.query || {};
     if (oauthErr) {
@@ -601,7 +612,9 @@ router.get('/google/callback', async (req, res) => {
     console.error('[Auth] Google OAuth callback error:', err);
     return res.status(400).send(err?.message || 'Google Sign-In failed');
   }
-});
+}
+
+router.get('/google/callback', handleGoogleLoginCallback);
 
 router.post('/google/exchange', authLimiter, async (req, res) => {
   try {

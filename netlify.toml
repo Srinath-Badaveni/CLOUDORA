@@ -4,4 +4,4 @@
   publish = "dist"
 
 [build.environment]
-  VITE_API_BASE_URL = "https://cloudora.onrender.com"
+  VITE_API_BASE_URL = "https://cloudora-nc4z.onrender.com"

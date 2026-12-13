@@ -552,6 +552,8 @@ class MainActivity : ComponentActivity() {
         return Pair(name, size)
     }
 
+    private var lanNsdDiscovery: LanNsdDiscoveryManager? = null
+
     private var pendingGoogleAuthCodeState by mutableStateOf<String?>(null)
 
     private fun handleGoogleAuthIntent(intent: Intent?) {
@@ -570,11 +572,21 @@ class MainActivity : ComponentActivity() {
         handleGoogleAuthIntent(intent)
     }
 
+    override fun onDestroy() {
+        lanNsdDiscovery?.stopDiscovery()
+        CloudApiClient.lanDiscoveryProvider = null
+        super.onDestroy()
+    }
+
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         enableEdgeToEdge()
         prefs = ClientPrefs(this)
         handleGoogleAuthIntent(intent)
+        lanNsdDiscovery = LanNsdDiscoveryManager(this).also { mgr ->
+            CloudApiClient.lanDiscoveryProvider = { mgr.devices.value }
+            mgr.startDiscovery()
+        }
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU &&
             ContextCompat.checkSelfPermission(this, Manifest.permission.POST_NOTIFICATIONS) != PackageManager.PERMISSION_GRANTED
         ) {
@@ -935,6 +947,7 @@ class MainActivity : ComponentActivity() {
                                             LibraryRoute.Backup -> "Auto Backup"
                                             LibraryRoute.CloudServices -> "Cloud Services"
                                             LibraryRoute.Progress -> "Upload Progress"
+                                            LibraryRoute.Diagnostics -> "LAN & Speed Diagnostics"
                                             LibraryRoute.Overview -> "Storage Overview"
                                             LibraryRoute.Profile -> "Account & Updates"
                                             LibraryRoute.Highlights -> "Yearly Highlights"
@@ -1170,6 +1183,10 @@ class MainActivity : ComponentActivity() {
                                         cookie = cookie ?: "",
                                         onBack = { libraryRoute = LibraryRoute.Intelligence },
                                     )
+                                    LibraryRoute.Diagnostics -> {
+                                        val peers by (lanNsdDiscovery?.devices ?: kotlinx.coroutines.flow.MutableStateFlow(emptyList())).collectAsState()
+                                        DiagnosticsScreen(nsdDevices = peers)
+                                    }
                                     LibraryRoute.Profile -> ServerSetupTab(
                                         currentUrl = serverUrl,
                                         isSignedIn = cookie != null,

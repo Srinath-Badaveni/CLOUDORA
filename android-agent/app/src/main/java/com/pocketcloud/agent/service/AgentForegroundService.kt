@@ -18,6 +18,7 @@ import androidx.work.WorkManager
 import com.pocketcloud.agent.MainActivity
 import com.pocketcloud.agent.network.AgentStateStore
 import com.pocketcloud.agent.network.LanDirectServer
+import com.pocketcloud.agent.network.LanNsdAdvertiser
 import com.pocketcloud.agent.network.PocketCloudClient
 import com.pocketcloud.agent.network.WifiDirectGroupManager
 import com.pocketcloud.agent.security.CredentialStore
@@ -36,6 +37,7 @@ class AgentForegroundService : Service() {
     private var connectivityManager: ConnectivityManager? = null
     private var networkCallback: ConnectivityManager.NetworkCallback? = null
     private var lanDirectServer: LanDirectServer? = null
+    private var lanNsdAdvertiser: LanNsdAdvertiser? = null
     private var wifiDirectGroupManager: WifiDirectGroupManager? = null
 
     companion object {
@@ -70,9 +72,13 @@ class AgentForegroundService : Service() {
             "microsd" to SafStorageAdapter(this, credStore, "microsd", "Portable microSD"),
         )
         val transferEngine = TransferEngine(this, adapters)
-        val directSrv = LanDirectServer(transferEngine).also {
+        val directSrv = LanDirectServer(transferEngine, this, adapters).also {
             it.start()
             lanDirectServer = it
+        }
+        val devId = credStore.load()?.deviceId.orEmpty()
+        lanNsdAdvertiser = LanNsdAdvertiser(this).also {
+            if (directSrv.port > 0) it.start(directSrv.port, devId)
         }
         wifiDirectGroupManager = WifiDirectGroupManager(this).also { it.startGroup() }
         sharedClient = PocketCloudClient(this, credStore, adapters, transferEngine, serviceScope, directSrv)
@@ -81,6 +87,10 @@ class AgentForegroundService : Service() {
         val cb = object : ConnectivityManager.NetworkCallback() {
             override fun onAvailable(network: Network) {
                 sharedClient?.reconnectNow()
+                val p = lanDirectServer?.port ?: 0
+                if (p > 0) {
+                    lanNsdAdvertiser?.start(p, credStore.load()?.deviceId.orEmpty())
+                }
             }
 
             override fun onLost(network: Network) {
@@ -115,6 +125,7 @@ class AgentForegroundService : Service() {
 
     override fun onDestroy() {
         networkCallback?.let { runCatching { connectivityManager?.unregisterNetworkCallback(it) } }
+        lanNsdAdvertiser?.stop()
         lanDirectServer?.stop()
         wifiDirectGroupManager?.stopGroup()
         sharedClient?.disconnect()

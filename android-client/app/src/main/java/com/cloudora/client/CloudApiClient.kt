@@ -92,6 +92,9 @@ object CloudApiClient {
         .retryOnConnectionFailure(true)
         .build()
 
+    @Volatile
+    var lanDiscoveryProvider: (() -> List<DiscoveredLanDevice>)? = null
+
     private val lanProbeHttp: OkHttpClient = OkHttpClient.Builder()
         .protocols(listOf(okhttp3.Protocol.HTTP_1_1))
         .connectTimeout(350, TimeUnit.MILLISECONDS)
@@ -1348,16 +1351,29 @@ object CloudApiClient {
             val dTok = plan.optString("directToken", "")
             if (dUrl.isNotBlank() && dTok.isNotBlank()) {
                 val tsIp = plan.optString("tailscaleIp", "").trim()
+                val nsdUrls = lanDiscoveryProvider?.invoke().orEmpty()
+                    .filter { it.deviceId == deviceId || it.deviceId.isBlank() || it.host.isNotBlank() }
+                    .map { it.baseUrl }
                 val candidates = buildList {
                     add(dUrl)
+                    addAll(nsdUrls)
                     if (tsIp.isNotBlank()) add("http://$tsIp:8765")
                     add("http://192.168.49.1:8765")
                 }.distinct()
                 val reachableBase = candidates.firstOrNull { candidate ->
-                    runCatching {
+                    val t0 = System.currentTimeMillis()
+                    val ok = runCatching {
                         val pingReq = Request.Builder().url("$candidate/direct/ping").get().build()
                         lanProbeHttp.newCall(pingReq).execute().use { it.isSuccessful }
                     }.getOrDefault(false)
+                    TransferDiagnosticsLog.record(
+                        mode = "lan_probe",
+                        target = candidate,
+                        durationMs = System.currentTimeMillis() - t0,
+                        ok = ok,
+                        detail = if (ok) "Reachable" else "Unreachable / timeout",
+                    )
+                    ok
                 }
                 if (reachableBase != null) {
                     if (plan.optBoolean("canStageToDrive", false)) {

@@ -870,6 +870,7 @@ class E2eeVideoStreamProxy(
                 throw IllegalStateException("Cloud video range exceeds encrypted file size")
             }
 
+            val t0 = System.currentTimeMillis()
             try {
                 var req = Request.Builder()
                     .url(cloudDownloadUrl)
@@ -919,8 +920,22 @@ class E2eeVideoStreamProxy(
                     writtenBytes.addAndGet(plain.size.toLong())
                     synchronized(dataLock) { dataLock.notifyAll() }
                     maybeMarkRangeComplete(file)
+                    com.cloudora.client.TransferDiagnosticsLog.record(
+                        mode = if (cloudDownloadUrl.contains(":8765")) "lan_video_chunk" else "cloud_video_chunk",
+                        target = "$entryId#$chunkIndex",
+                        bytes = plain.size.toLong(),
+                        durationMs = System.currentTimeMillis() - t0,
+                        ok = true,
+                    )
                 }
             } catch (e: Throwable) {
+                com.cloudora.client.TransferDiagnosticsLog.record(
+                    mode = if (cloudDownloadUrl.contains(":8765")) "lan_video_chunk" else "cloud_video_chunk",
+                    target = "$entryId#$chunkIndex",
+                    durationMs = System.currentTimeMillis() - t0,
+                    ok = false,
+                    detail = e.message ?: "Range failed",
+                )
                 if (reportError && !stopped.get()) {
                     upstreamError.compareAndSet(null, e.message ?: "Cloud video range failed")
                     upstreamDone.set(true)
@@ -984,8 +999,22 @@ class E2eeVideoStreamProxy(
                     writtenBytes.addAndGet(plain.size.toLong())
                     synchronized(dataLock) { dataLock.notifyAll() }
                     maybeMarkRangeComplete(file)
+                    com.cloudora.client.TransferDiagnosticsLog.record(
+                        mode = if (cloudDownloadUrl.contains(":8765")) "lan_video_chunk" else "cloud_video_chunk",
+                        target = "$entryId#$chunkIndex",
+                        bytes = plain.size.toLong(),
+                        durationMs = System.currentTimeMillis() - t0,
+                        ok = true,
+                    )
                 }
             } catch (e: Throwable) {
+                com.cloudora.client.TransferDiagnosticsLog.record(
+                    mode = if (cloudDownloadUrl.contains(":8765")) "lan_video_chunk" else "cloud_video_chunk",
+                    target = "$entryId#$chunkIndex",
+                    durationMs = System.currentTimeMillis() - t0,
+                    ok = false,
+                    detail = e.message ?: "Range failed",
+                )
                 if (reportError && !stopped.get()) {
                     upstreamError.compareAndSet(null, e.message ?: "Video cache range failed")
                     upstreamDone.set(true)

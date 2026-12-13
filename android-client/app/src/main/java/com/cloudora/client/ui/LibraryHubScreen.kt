@@ -38,6 +38,7 @@ enum class LibraryRoute {
     Backup,
     CloudServices,
     Progress,
+    Diagnostics,
     Overview,
     Profile,
     Highlights,
@@ -100,6 +101,7 @@ fun LibraryHubScreen(
             listOf(
                 LibraryDest(LibraryRoute.Backup, "Auto Backup & Sync", if (backupEnabled) backupSummary else "Paused", Icons.Rounded.CloudUpload),
                 LibraryDest(LibraryRoute.Progress, "Upload Progress", uploadStatus ?: "Active and recent uploads", Icons.Rounded.Sync),
+                LibraryDest(LibraryRoute.Diagnostics, "LAN & Speed Diagnostics", "Live Wi-Fi speed, NSD peers & errors", Icons.Rounded.Speed),
             ),
         ),
         LibraryGroup(

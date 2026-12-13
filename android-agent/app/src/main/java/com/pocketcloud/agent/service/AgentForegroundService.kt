@@ -23,6 +23,7 @@ import com.pocketcloud.agent.network.PocketCloudClient
 import com.pocketcloud.agent.network.WifiDirectGroupManager
 import com.pocketcloud.agent.security.CredentialStore
 import com.pocketcloud.agent.security.LocalVaultCrypto
+import com.pocketcloud.agent.storage.MediaStoreContentWatcher
 import com.pocketcloud.agent.storage.SafStorageAdapter
 import com.pocketcloud.agent.transfer.TransferEngine
 import com.pocketcloud.agent.ui.AgentVaultSession
@@ -39,6 +40,7 @@ class AgentForegroundService : Service() {
     private var lanDirectServer: LanDirectServer? = null
     private var lanNsdAdvertiser: LanNsdAdvertiser? = null
     private var wifiDirectGroupManager: WifiDirectGroupManager? = null
+    private var mediaStoreWatcher: MediaStoreContentWatcher? = null
 
     companion object {
         private const val CHANNEL_ID = "pocketcloud_agent_channel"
@@ -82,6 +84,10 @@ class AgentForegroundService : Service() {
         }
         wifiDirectGroupManager = WifiDirectGroupManager(this).also { it.startGroup() }
         sharedClient = PocketCloudClient(this, credStore, adapters, transferEngine, serviceScope, directSrv)
+        mediaStoreWatcher = MediaStoreContentWatcher(this) {
+            adapters.values.forEach { it.invalidateCache() }
+            sharedClient?.triggerUsbVaultSync(force = true)
+        }.also { it.start() }
 
         connectivityManager = getSystemService(ConnectivityManager::class.java)
         val cb = object : ConnectivityManager.NetworkCallback() {
@@ -125,6 +131,7 @@ class AgentForegroundService : Service() {
 
     override fun onDestroy() {
         networkCallback?.let { runCatching { connectivityManager?.unregisterNetworkCallback(it) } }
+        mediaStoreWatcher?.stop()
         lanNsdAdvertiser?.stop()
         lanDirectServer?.stop()
         wifiDirectGroupManager?.stopGroup()

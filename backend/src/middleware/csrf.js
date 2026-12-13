@@ -3,7 +3,9 @@ import { config } from '../config.js';
 const SAFE_METHODS = new Set(['GET', 'HEAD', 'OPTIONS']);
 
 export function isAllowedFrontendOrigin(origin) {
-  return config.frontendOrigins.includes(origin) || (Boolean(config.corsOrigin) && origin === config.corsOrigin);
+  const norm = String(origin || '').trim().replace(/\/+$/, '');
+  const corsNorm = String(config.corsOrigin || '').trim().replace(/\/+$/, '');
+  return config.frontendOrigins.some((o) => o.replace(/\/+$/, '') === norm) || (Boolean(corsNorm) && norm === corsNorm);
 }
 
 export function csrfOriginGuard(req, res, next) {

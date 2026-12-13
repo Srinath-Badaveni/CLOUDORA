@@ -100,9 +100,13 @@ class SafStorageAdapter(
 
     private data class CachedDirList(val cachedAtMs: Long, val items: List<FileEntryDto>)
     private val dirCache = ConcurrentHashMap<String, CachedDirList>()
+    private val pathDocCache = ConcurrentHashMap<String, DocumentFile>()
+    private val vaultDocCache = ConcurrentHashMap<String, DocumentFile>()
 
     fun invalidateCache() {
         dirCache.clear()
+        pathDocCache.clear()
+        vaultDocCache.clear()
     }
 
     fun persistUri(uri: Uri) {
@@ -234,12 +238,15 @@ class SafStorageAdapter(
     }
 
     private fun resolvePath(relPath: String): DocumentFile {
-        val root = resolveRootDoc() ?: throw IllegalStateException("$label is not mounted or accessible")
         val segments = PathSanitizer.normalizeRelativePath(relPath)
+        val cacheKey = segments.joinToString("/")
+        pathDocCache[cacheKey]?.let { return it }
+        val root = resolveRootDoc() ?: throw IllegalStateException("$label is not mounted or accessible")
         var current = root
         for (seg in segments) {
             current = current.findFile(seg) ?: throw NoSuchElementException("Path not found: $relPath")
         }
+        pathDocCache[cacheKey] = current
         return current
     }
 
@@ -442,23 +449,40 @@ class SafStorageAdapter(
     }
 
     fun openFileInputStream(relPath: String): Pair<DocumentFile, InputStream> {
-        val doc = resolvePath(relPath)
+        var doc = resolvePath(relPath)
         if (doc.isDirectory) throw IllegalArgumentException("Cannot download a directory")
-        val stream = context.contentResolver.openInputStream(doc.uri)
-            ?: throw IllegalStateException("Cannot open input stream for $relPath")
+        val stream = runCatching { context.contentResolver.openInputStream(doc.uri) }.getOrNull() ?: run {
+            val cacheKey = PathSanitizer.normalizeRelativePath(relPath).joinToString("/")
+            pathDocCache.remove(cacheKey)
+            doc = resolvePath(relPath)
+            context.contentResolver.openInputStream(doc.uri)
+        } ?: throw IllegalStateException("Cannot open input stream for $relPath")
         return Pair(doc, stream)
     }
 
     fun openVaultFileInputStream(fileId: String): Pair<DocumentFile, InputStream>? {
+        val cached = vaultDocCache[fileId]
+        if (cached != null) {
+            val s = runCatching { context.contentResolver.openInputStream(cached.uri) }.getOrNull()
+            if (s != null) return Pair(cached, s)
+            vaultDocCache.remove(fileId)
+        }
         val root = resolveRootDoc() ?: return null
         val vaultDir = root.findFile(".cloudora-vault") ?: return null
         if (!vaultDir.isDirectory) return null
-        val match = vaultDir.listFiles().firstOrNull { f ->
-            val n = f.name ?: return@firstOrNull false
-            !f.isDirectory && (n == "$fileId.clde" || n.startsWith("$fileId.") || n.startsWith("$fileId "))
-        } ?: return null
-        val stream = context.contentResolver.openInputStream(match.uri) ?: return null
-        return Pair(match, stream)
+        var match: DocumentFile? = null
+        for (f in vaultDir.listFiles()) {
+            val n = f.name ?: continue
+            if (f.isDirectory) continue
+            val fid = n.substringBefore('.').substringBefore(' ')
+            if (fid.isNotBlank()) vaultDocCache[fid] = f
+            if (n == "$fileId.clde" || n.startsWith("$fileId.") || n.startsWith("$fileId ")) {
+                match = f
+            }
+        }
+        val resolved = match ?: return null
+        val stream = context.contentResolver.openInputStream(resolved.uri) ?: return null
+        return Pair(resolved, stream)
     }
 
     fun resolveDirectory(relPath: String): DocumentFile {

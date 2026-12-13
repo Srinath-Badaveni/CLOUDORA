@@ -507,6 +507,22 @@ object LocalVaultCrypto {
                 skipped += take
             }
             // Fast-skip whole 1 MiB plaintext chunks without invoking AEAD crypto
+            if (plainIn is java.io.FileInputStream && n - skipped >= cipherStride && !eof) {
+                val maxChunksBySize = if (knownPlainTotal >= 0L) {
+                    ((knownPlainTotal - plainConsumed).coerceAtLeast(0L) - 1L).coerceAtLeast(0L) / V2_PLAIN_CHUNK_SIZE.toLong()
+                } else {
+                    Long.MAX_VALUE
+                }
+                val wantedChunks = (n - skipped) / cipherStride
+                val chunks = minOf(wantedChunks, maxChunksBySize)
+                if (chunks > 0L) {
+                    val pSkip = chunks * V2_PLAIN_CHUNK_SIZE.toLong()
+                    plainIn.channel.position(plainIn.channel.position() + pSkip)
+                    plainConsumed += pSkip
+                    chunkIdx += chunks.toInt()
+                    skipped += chunks * cipherStride
+                }
+            }
             while (n - skipped >= cipherStride && !eof) {
                 val plainRemaining = if (knownPlainTotal >= 0L) (knownPlainTotal - plainConsumed).coerceAtLeast(0L) else -1L
                 if (plainRemaining in 0L..V2_PLAIN_CHUNK_SIZE.toLong()) break

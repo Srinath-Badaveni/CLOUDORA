@@ -77,6 +77,29 @@ function verifyGoogleState(token) {
   return parsed;
 }
 
+export function resolveGoogleLoginRedirectUri({
+  platform,
+  origin,
+  apiCallback,
+  savedRedirectUri,
+  configuredRedirectUri,
+}) {
+  const callbackPath = '/api/cloud/google-drive/callback';
+  const frontendCallback = origin ? `${origin}${callbackPath}` : '';
+  if (platform === 'android') {
+    return frontendCallback || apiCallback || savedRedirectUri || configuredRedirectUri;
+  }
+
+  const savedRedirectIsFrontendDefault = savedRedirectUri === frontendCallback;
+  return (
+    configuredRedirectUri ||
+    (savedRedirectUri && !savedRedirectIsFrontendDefault ? savedRedirectUri : '') ||
+    apiCallback ||
+    savedRedirectUri ||
+    frontendCallback
+  );
+}
+
 router.post('/ws-ticket', requireAuth, async (req, res) => {
   try {
     const ticket = await createClientTicket(req.session.userId);
@@ -449,12 +472,15 @@ router.get('/google/url', async (req, res) => {
 
     const origin = String(req.query.origin || req.headers.origin || '').trim().replace(/\/+$/, '');
     const platform = req.query.platform === 'android' ? 'android' : 'web';
-    const defaultDriveCallback = origin
-      ? `${origin}/api/cloud/google-drive/callback`
-      : req.headers.host
-      ? `${req.protocol}://${req.headers.host}/api/cloud/google-drive/callback`
-      : '';
-    const redirectUri = defaultDriveCallback || savedRedirectUri || config.googleDrive.redirectUri;
+    const callbackPath = '/api/cloud/google-drive/callback';
+    const apiCallback = req.headers.host ? `${req.protocol}://${req.headers.host}${callbackPath}` : '';
+    const redirectUri = resolveGoogleLoginRedirectUri({
+      platform,
+      origin,
+      apiCallback,
+      savedRedirectUri,
+      configuredRedirectUri: config.googleDrive.redirectUri,
+    });
 
     if (!redirectUri) {
       return res.status(400).json({ error: 'Unable to determine Google OAuth redirect URI' });

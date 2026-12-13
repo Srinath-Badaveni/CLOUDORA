@@ -3,6 +3,7 @@ package com.cloudora.client.ui
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.lazy.LazyColumn
+import androidx.compose.foundation.lazy.LazyRow
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.material.icons.Icons
@@ -71,6 +72,7 @@ fun LibraryHubScreen(
     val palette = CloudoraTheme.palette
     val onlineCount = devices.count { it.status == "online" }
     var cloudSnap by remember { mutableStateOf<CloudApiClient.CloudServicesSnapshot?>(null) }
+    var activeSubTab by remember { mutableStateOf("all") }
 
     LaunchedEffect(serverUrl, cookie) {
         if (cookie.isNotBlank() && serverUrl.startsWith("http")) {
@@ -80,38 +82,55 @@ fun LibraryHubScreen(
         }
     }
 
-    val groups = listOf(
-        LibraryGroup(
-            "Explore",
-            listOf(
-                LibraryDest(LibraryRoute.Intelligence, "Personal Intelligence", "Briefings and activity", Icons.Rounded.Insights),
-                LibraryDest(LibraryRoute.Highlights, "Yearly Highlights", "Your annual photo and video recap", Icons.Rounded.AutoAwesome),
+    val subTabs = remember {
+        listOf(
+            "all" to "All",
+            "files" to "Files & Storage",
+            "backup" to "Backup & LAN",
+            "intelligence" to "Intelligence",
+            "account" to "Account & Security",
+        )
+    }
+
+    val allGroups = remember(backupEnabled, backupSummary, uploadStatus) {
+        listOf(
+            "files" to LibraryGroup(
+                "Files & Storage",
+                listOf(
+                    LibraryDest(LibraryRoute.Files, "My Files & Folders", "Browse device folders", Icons.Rounded.FolderOpen),
+                    LibraryDest(LibraryRoute.Overview, "Storage Overview", "Device volumes and activity", Icons.Rounded.Dashboard),
+                    LibraryDest(LibraryRoute.CloudServices, "Cloud Services", "Providers and capacity", Icons.Rounded.Cloud),
+                ),
             ),
-        ),
-        LibraryGroup(
-            "Files & storage",
-            listOf(
-                LibraryDest(LibraryRoute.Files, "My Files & Folders", "Browse device folders", Icons.Rounded.FolderOpen),
-                LibraryDest(LibraryRoute.Overview, "Storage Overview", "Device volumes and activity", Icons.Rounded.Dashboard),
-                LibraryDest(LibraryRoute.CloudServices, "Cloud Services", "Providers and capacity", Icons.Rounded.Cloud),
+            "backup" to LibraryGroup(
+                "Backup, Transfers & LAN",
+                listOf(
+                    LibraryDest(LibraryRoute.Backup, "Auto Backup & Sync", if (backupEnabled) backupSummary else "Paused", Icons.Rounded.CloudUpload),
+                    LibraryDest(LibraryRoute.Progress, "Upload Progress", uploadStatus ?: "Active and recent uploads", Icons.Rounded.Sync),
+                    LibraryDest(LibraryRoute.Diagnostics, "LAN & Speed Diagnostics", "Live Wi-Fi speed, NSD peers & errors", Icons.Rounded.Speed),
+                ),
             ),
-        ),
-        LibraryGroup(
-            "Backup & transfers",
-            listOf(
-                LibraryDest(LibraryRoute.Backup, "Auto Backup & Sync", if (backupEnabled) backupSummary else "Paused", Icons.Rounded.CloudUpload),
-                LibraryDest(LibraryRoute.Progress, "Upload Progress", uploadStatus ?: "Active and recent uploads", Icons.Rounded.Sync),
-                LibraryDest(LibraryRoute.Diagnostics, "LAN & Speed Diagnostics", "Live Wi-Fi speed, NSD peers & errors", Icons.Rounded.Speed),
+            "intelligence" to LibraryGroup(
+                "Personal Intelligence",
+                listOf(
+                    LibraryDest(LibraryRoute.Intelligence, "Personal Intelligence", "Briefings and activity", Icons.Rounded.Insights),
+                    LibraryDest(LibraryRoute.Highlights, "Yearly Highlights", "Your annual photo and video recap", Icons.Rounded.AutoAwesome),
+                    LibraryDest(LibraryRoute.IntelligenceSettings, "Intelligence & Privacy", "Briefing and privacy controls", Icons.Rounded.Tune),
+                ),
             ),
-        ),
-        LibraryGroup(
-            "Account & privacy",
-            listOf(
-                LibraryDest(LibraryRoute.Profile, "Account, Theme & Updates", "Server, security and app settings", Icons.Rounded.Settings),
-                LibraryDest(LibraryRoute.IntelligenceSettings, "Intelligence & Privacy", "Briefing and privacy controls", Icons.Rounded.Tune),
+            "account" to LibraryGroup(
+                "Account & Security",
+                listOf(
+                    LibraryDest(LibraryRoute.Profile, "Account, Theme & Updates", "Server, security and app settings", Icons.Rounded.Settings),
+                ),
             ),
-        ),
-    )
+        )
+    }
+
+    val groups = remember(activeSubTab, allGroups) {
+        if (activeSubTab == "all") allGroups.map { it.second }
+        else allGroups.filter { it.first == activeSubTab }.map { it.second }
+    }
 
     val bottomInset = rememberCloudoraBottomBarInset()
 
@@ -145,6 +164,21 @@ fun LibraryHubScreen(
                         leadingIcon = Icons.Rounded.Upload,
                         onClick = onUploadClick,
                         height = 38.dp,
+                    )
+                }
+            }
+        }
+
+        item {
+            LazyRow(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.spacedBy(CloudoraSpacing.xs),
+            ) {
+                items(subTabs, key = { it.first }) { (key, label) ->
+                    CloudoraChip(
+                        label = label,
+                        selected = activeSubTab == key,
+                        onClick = { activeSubTab = key },
                     )
                 }
             }

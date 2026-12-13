@@ -1,4 +1,4 @@
-import React, { useEffect, useState } from 'react';
+import React, { useEffect, useMemo, useState } from 'react';
 import {
   ArrowUpDown,
   Cloud,
@@ -47,6 +47,16 @@ interface LibraryPageProps {
   onUploadClick: () => void;
 }
 
+type LibraryCategory = 'all' | 'files' | 'cloud' | 'intelligence' | 'account';
+
+const LIBRARY_SUBTABS: Array<{ id: LibraryCategory; label: string }> = [
+  { id: 'all', label: 'All' },
+  { id: 'files', label: 'Files & Storage' },
+  { id: 'cloud', label: 'Cloud & Transfers' },
+  { id: 'intelligence', label: 'Intelligence' },
+  { id: 'account', label: 'Devices & Security' },
+];
+
 export const LibraryPage: React.FC<LibraryPageProps> = ({
   devices,
   transfers,
@@ -57,84 +67,120 @@ export const LibraryPage: React.FC<LibraryPageProps> = ({
   const activeDevice = devices.find((d) => d.status === 'online') || devices[0];
   const pendingCount = transfers.filter((t) => t.status === 'pending' || t.status === 'in_progress').length;
   const failedCount = transfers.filter((t) => t.status === 'failed').length;
-  const [cloud, setCloud] = useState<CloudOverviewCompact | null>(null);
+  const [activeCategory, setActiveCategory] = useState<LibraryCategory>('all');
+  const [cloud, setCloud] = useState<CloudOverviewCompact | null>(() => {
+    try {
+      const cached = sessionStorage.getItem('cloudora_library_cloud_overview');
+      return cached ? (JSON.parse(cached) as CloudOverviewCompact) : null;
+    } catch {
+      return null;
+    }
+  });
 
   useEffect(() => {
     if (!online) return;
     apiFetch<CloudOverviewCompact>('/api/cloud/overview')
-      .then((d) => setCloud(d))
+      .then((d) => {
+        setCloud(d);
+        try {
+          sessionStorage.setItem('cloudora_library_cloud_overview', JSON.stringify(d));
+        } catch {
+          // ignore
+        }
+      })
       .catch(() => {});
   }, [online]);
 
-  const sections: {
-    tab: LibrarySubRoute;
-    title: string;
-    subtitle: string;
-    icon: React.ReactNode;
-    badge?: string;
-  }[] = [
-    {
-      tab: 'intelligence',
-      title: 'Personal Intelligence & Briefing',
-      subtitle: 'Daily briefing, Storage Guardian health, detected trips & activity timeline',
-      icon: <Sparkles size={18} strokeWidth={1.75} />,
-    },
-    {
-      tab: 'files',
-      title: 'My Files & Vault Folders',
-      subtitle: 'Browse Internal & SD storage trees, upload files, manage folders',
-      icon: <FolderOpen size={18} strokeWidth={1.75} />,
-    },
-    {
-      tab: 'cloud',
-      title: 'Cloud Services & Routing',
-      subtitle: 'Configure Google Drive pool, Tigris, DBByte, Filebase LRU & B2',
-      icon: <Cloud size={18} strokeWidth={1.75} />,
-    },
-    {
-      tab: 'transfers',
-      title: 'Upload Queue & Activity',
-      subtitle: pendingCount > 0 ? `${pendingCount} active transfer(s)` : failedCount > 0 ? `${failedCount} failed upload(s)` : 'All transfers synced',
-      icon: <ArrowUpDown size={18} strokeWidth={1.75} />,
-      badge: failedCount > 0 ? `${failedCount} failed` : pendingCount > 0 ? `${pendingCount} active` : undefined,
-    },
-    {
-      tab: 'highlights',
-      title: 'Yearly Highlights',
-      subtitle: 'Your annual recap across photos, videos, and active days',
-      icon: <Sparkles size={18} strokeWidth={1.75} />,
-    },
-    {
-      tab: 'shares',
-      title: 'Shared Links',
-      subtitle: 'Zero-knowledge encrypted share links, expirations, and revocations',
-      icon: <Share2 size={18} strokeWidth={1.75} />,
-    },
-    {
-      tab: 'devices',
-      title: 'Devices & Agent Storage',
-      subtitle: `${devices.length} linked device(s)`,
-      icon: <Smartphone size={18} strokeWidth={1.75} />,
-    },
-    {
-      tab: 'dashboard',
-      title: 'Storage Overview',
-      subtitle: 'Volume capacities and recent activity summary',
-      icon: <LayoutDashboard size={18} strokeWidth={1.75} />,
-    },
-    {
-      tab: 'settings',
-      title: 'Settings & E2EE Keys',
-      subtitle: 'Master password, recovery keys, device approval, theme',
-      icon: <Settings size={18} strokeWidth={1.75} />,
-    },
-    {
-      tab: 'intelligence_settings',
-      title: 'Intelligence & Privacy Controls',
-      subtitle: 'Daily briefing schedule, location opt-in, learned preferences & wipe',
-      icon: <Sparkles size={18} strokeWidth={1.75} />,
-    },
-  ];
+  const sections = useMemo<
+    Array<{
+      tab: LibrarySubRoute;
+      category: Exclude<LibraryCategory, 'all'>;
+      title: string;
+      subtitle: string;
+      icon: React.ReactNode;
+      badge?: string;
+    }>
+  >(
+    () => [
+      {
+        tab: 'files',
+        category: 'files',
+        title: 'My Files & Vault Folders',
+        subtitle: 'Browse Internal & SD storage trees, upload files, manage folders',
+        icon: <FolderOpen size={18} strokeWidth={1.75} />,
+      },
+      {
+        tab: 'dashboard',
+        category: 'files',
+        title: 'Storage Overview',
+        subtitle: 'Volume capacities and recent activity summary',
+        icon: <LayoutDashboard size={18} strokeWidth={1.75} />,
+      },
+      {
+        tab: 'cloud',
+        category: 'cloud',
+        title: 'Cloud Services & Routing',
+        subtitle: 'Configure Google Drive pool, Tigris, DBByte, Filebase LRU & B2',
+        icon: <Cloud size={18} strokeWidth={1.75} />,
+      },
+      {
+        tab: 'transfers',
+        category: 'cloud',
+        title: 'Upload Queue & Activity',
+        subtitle: pendingCount > 0 ? `${pendingCount} active transfer(s)` : failedCount > 0 ? `${failedCount} failed upload(s)` : 'All transfers synced',
+        icon: <ArrowUpDown size={18} strokeWidth={1.75} />,
+        badge: failedCount > 0 ? `${failedCount} failed` : pendingCount > 0 ? `${pendingCount} active` : undefined,
+      },
+      {
+        tab: 'intelligence',
+        category: 'intelligence',
+        title: 'Personal Intelligence & Briefing',
+        subtitle: 'Daily briefing, Storage Guardian health, detected trips & activity timeline',
+        icon: <Sparkles size={18} strokeWidth={1.75} />,
+      },
+      {
+        tab: 'highlights',
+        category: 'intelligence',
+        title: 'Yearly Highlights',
+        subtitle: 'Your annual recap across photos, videos, and active days',
+        icon: <Sparkles size={18} strokeWidth={1.75} />,
+      },
+      {
+        tab: 'intelligence_settings',
+        category: 'intelligence',
+        title: 'Intelligence & Privacy Controls',
+        subtitle: 'Daily briefing schedule, location opt-in, learned preferences & wipe',
+        icon: <Sparkles size={18} strokeWidth={1.75} />,
+      },
+      {
+        tab: 'devices',
+        category: 'account',
+        title: 'Devices & Agent Storage',
+        subtitle: `${devices.length} linked device(s)`,
+        icon: <Smartphone size={18} strokeWidth={1.75} />,
+      },
+      {
+        tab: 'shares',
+        category: 'account',
+        title: 'Shared Links',
+        subtitle: 'Zero-knowledge encrypted share links, expirations, and revocations',
+        icon: <Share2 size={18} strokeWidth={1.75} />,
+      },
+      {
+        tab: 'settings',
+        category: 'account',
+        title: 'Settings & E2EE Keys',
+        subtitle: 'Master password, recovery keys, device approval, theme',
+        icon: <Settings size={18} strokeWidth={1.75} />,
+      },
+    ],
+    [devices.length, failedCount, pendingCount]
+  );
+
+  const visibleSections = useMemo(
+    () => (activeCategory === 'all' ? sections : sections.filter((s) => s.category === activeCategory)),
+    [activeCategory, sections]
+  );
 
   const providerRows = cloud
     ? [
@@ -247,8 +293,24 @@ export const LibraryPage: React.FC<LibraryPageProps> = ({
         </Card>
       )}
 
+      <div style={{ display: 'flex', flexWrap: 'wrap', gap: 8 }}>
+        {LIBRARY_SUBTABS.map((tab) => {
+          const active = activeCategory === tab.id;
+          return (
+            <Button
+              key={tab.id}
+              variant={active ? 'primary' : 'secondary'}
+              size="sm"
+              onClick={() => setActiveCategory(tab.id)}
+            >
+              {tab.label}
+            </Button>
+          );
+        })}
+      </div>
+
       <div className="c-grid-2">
-        {sections.map((s) => (
+        {visibleSections.map((s) => (
           <Card
             key={s.tab}
             variant="compact"

@@ -94,8 +94,8 @@ object CloudApiClient {
 
     private val lanProbeHttp: OkHttpClient = OkHttpClient.Builder()
         .protocols(listOf(okhttp3.Protocol.HTTP_1_1))
-        .connectTimeout(1200, TimeUnit.MILLISECONDS)
-        .readTimeout(1500, TimeUnit.MILLISECONDS)
+        .connectTimeout(350, TimeUnit.MILLISECONDS)
+        .readTimeout(500, TimeUnit.MILLISECONDS)
         .build()
 
     // Dedicated HTTP/1.1 client for long-lived binary streams to avoid HTTP/2 RST_STREAM (INTERNAL_ERROR) on proxies

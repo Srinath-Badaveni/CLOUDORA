@@ -92,6 +92,7 @@ class LanDirectServer(
     private fun handleClient(socket: Socket) {
         socket.use { sock ->
             sock.soTimeout = 30_000
+            sock.tcpNoDelay = true
             val rawIn = BufferedInputStream(sock.getInputStream())
             val out = BufferedOutputStream(sock.getOutputStream())
             val reqLine = readLineAscii(rawIn) ?: return

@@ -227,8 +227,8 @@ class LanDirectServer(
                         sendSimpleError(out, 403, "Forbidden")
                         return
                     }
-                    serveCipherSource(out, volumeKey, fileId, relPath, rangeHeader, keepAlive = wantKeepAlive)
-                    if (!wantKeepAlive) return else continue
+                    serveCipherSource(out, volumeKey, fileId, relPath, rangeHeader, keepAlive = false)
+                    return
                 }
 
                 // Public device info + LAN pairing verification

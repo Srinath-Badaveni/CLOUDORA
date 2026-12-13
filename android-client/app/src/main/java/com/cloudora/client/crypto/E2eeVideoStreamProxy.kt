@@ -865,8 +865,7 @@ class E2eeVideoStreamProxy(
 
     private fun fetchCloudChunk(file: File, chunkIndex: Int, reportError: Boolean = true) {
         if (stopped.get() || blocksPresent.containsKey(chunkIndex)) return
-        val lockObj = chunkLocks.getOrPut(chunkIndex) { Any() }
-        synchronized(lockObj) {
+        synchronized(rangeFetchLock) {
             if (stopped.get() || blocksPresent.containsKey(chunkIndex)) return
             val fek = cloudFek ?: throw IllegalStateException("Missing cloud video key")
             val total = totalPlainSize.get()
@@ -883,7 +882,7 @@ class E2eeVideoStreamProxy(
             }
 
             val isLan = cloudDownloadUrl.contains(":8765")
-            val maxBatch = if (isLan) 16 else 1
+            val maxBatch = if (isLan) 4 else 1
             var batchChunks = 1
             var batchCipherEnd = cipherEnd
             while (batchChunks < maxBatch) {

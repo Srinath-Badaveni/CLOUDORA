@@ -277,11 +277,15 @@ class LanDirectServer(
         private const val TAG = "LanDirectServer"
 
         fun detectLocalIpv4(): String? = runCatching {
+            var best192: String? = null
+            var fallbackRfc1918: String? = null
             var fallbackTailscale: String? = null
             val ifaces = NetworkInterface.getNetworkInterfaces() ?: return@runCatching null
             while (ifaces.hasMoreElements()) {
                 val iface = ifaces.nextElement()
                 if (!iface.isUp || iface.isLoopback) continue
+                val ifaceName = iface.name?.lowercase() ?: ""
+                if (ifaceName.startsWith("rmnet") || ifaceName.startsWith("ccmni") || ifaceName.startsWith("pdp")) continue
                 val addrs = iface.inetAddresses
                 while (addrs.hasMoreElements()) {
                     val addr = addrs.nextElement()
@@ -289,17 +293,19 @@ class LanDirectServer(
                         val b = addr.address
                         val b0 = b[0].toInt() and 0xFF
                         val b1 = b[1].toInt() and 0xFF
-                        val isRfc1918 = b0 == 192 && b1 == 168 ||
-                            b0 == 10 ||
-                            (b0 == 172 && b1 in 16..31)
-                        if (isRfc1918) return@runCatching addr.hostAddress
-                        if (b0 == 100 && (b1 and 0xC0) == 64 && fallbackTailscale == null) {
-                            fallbackTailscale = addr.hostAddress
+                        val ip = addr.hostAddress ?: continue
+                        if (b0 == 192 && b1 == 168) {
+                            if (ifaceName.startsWith("wlan")) return@runCatching ip
+                            if (best192 == null) best192 = ip
+                        } else if (b0 == 10 || (b0 == 172 && b1 in 16..31)) {
+                            if (fallbackRfc1918 == null) fallbackRfc1918 = ip
+                        } else if (b0 == 100 && (b1 and 0xC0) == 64 && fallbackTailscale == null) {
+                            fallbackTailscale = ip
                         }
                     }
                 }
             }
-            fallbackTailscale
+            best192 ?: fallbackRfc1918 ?: fallbackTailscale
         }.getOrNull()
     }
 }

@@ -882,7 +882,7 @@ class E2eeVideoStreamProxy(
                 if (resp.code == 401 || resp.code == 403) {
                     resp.close()
                     val refreshed = CloudApiClient.resolveOrStageDirectDownload(
-                        base = base,
+                        base = serverUrl.trim().trimEnd('/'),
                         cookie = cookie,
                         deviceId = deviceId,
                         volumeKey = volumeKey.ifBlank { "internal" },

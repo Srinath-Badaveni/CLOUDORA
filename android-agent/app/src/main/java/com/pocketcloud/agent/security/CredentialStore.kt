@@ -57,6 +57,17 @@ class CredentialStore(context: Context) {
 
     fun getServerUrl(): String = prefs.getString(KEY_SERVER_URL, "") ?: ""
 
+    fun setBackupServerUrls(urls: List<String>) {
+        val joined = urls.map { it.trim().trimEnd('/') }.filter { it.startsWith("http") }.distinct().joinToString(",")
+        prefs.edit().putString("backup_server_urls", joined).apply()
+    }
+
+    fun getBackupServerUrls(): List<String> =
+        (prefs.getString("backup_server_urls", "") ?: "")
+            .split(',')
+            .map { it.trim().trimEnd('/') }
+            .filter { it.startsWith("http") }
+
     fun saveVolumeUri(volumeKey: String, uri: Uri) {
         prefs.edit().putString("volume_uri_$volumeKey", uri.toString()).apply()
     }

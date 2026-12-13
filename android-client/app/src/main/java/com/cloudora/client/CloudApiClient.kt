@@ -95,6 +95,21 @@ object CloudApiClient {
     @Volatile
     var lanDiscoveryProvider: (() -> List<DiscoveredLanDevice>)? = null
 
+    fun resolveHealthyServerUrl(primaryUrl: String, backupUrls: List<String>): String {
+        val candidates = (listOf(primaryUrl) + backupUrls)
+            .map { it.trim().trimEnd('/') }
+            .filter { it.startsWith("http") }
+            .distinct()
+        for (base in candidates) {
+            val ok = runCatching {
+                val req = Request.Builder().url("$base/api/health").get().build()
+                lanProbeHttp.newCall(req).execute().use { it.isSuccessful }
+            }.getOrDefault(false)
+            if (ok) return base
+        }
+        return primaryUrl.trim().trimEnd('/')
+    }
+
     private val lanProbeHttp: OkHttpClient = OkHttpClient.Builder()
         .protocols(listOf(okhttp3.Protocol.HTTP_1_1))
         .connectTimeout(350, TimeUnit.MILLISECONDS)

@@ -217,15 +217,29 @@ class PocketCloudClient(
         launchIndexSync(creds, force = false)
     }
 
+    @Volatile
+    private var activeServerUrlOverride: String? = null
+    private val wsAttemptCounter = java.util.concurrent.atomic.AtomicInteger(0)
+
     private fun openSocket(creds: PairedCredentials) {
-        val wsUrl = creds.serverUrl
+        val candidates = (listOf(creds.serverUrl) + credentialStore.getBackupServerUrls())
+            .map { it.trim().trimEnd('/') }
+            .filter { it.startsWith("http") }
+            .distinct()
+        val chosenBase = if (candidates.isNotEmpty()) {
+            candidates[wsAttemptCounter.getAndIncrement() % candidates.size]
+        } else {
+            creds.serverUrl
+        }
+        activeServerUrlOverride = chosenBase
+        val wsUrl = chosenBase
             .replace(Regex("^http://", RegexOption.IGNORE_CASE), "ws://")
             .replace(Regex("^https://", RegexOption.IGNORE_CASE), "wss://") + "/ws/agent"
 
         AgentStateStore.update {
             it.copy(
                 isPaired = true,
-                serverUrl = creds.serverUrl,
+                serverUrl = chosenBase,
                 deviceId = creds.deviceId,
                 deviceName = creds.deviceName,
                 connectionState = "Connecting...",

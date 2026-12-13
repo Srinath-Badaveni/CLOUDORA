@@ -48,10 +48,27 @@ class ClientPrefs(context: Context) {
         } else {
             cleaned
         }
-        prefs.edit().putString("server_url", normalized).apply()
+        val parts = normalized.split(',').map { it.trim().trimEnd('/') }.filter { it.isNotBlank() }
+        val primary = parts.firstOrNull().orEmpty()
+        val backups = parts.drop(1).filter { it.startsWith("http") }.joinToString(",")
+        prefs.edit()
+            .putString("server_url", primary.ifBlank { normalized })
+            .apply { if (parts.size > 1) putString("backup_server_urls", backups) }
+            .apply()
     }
 
     fun getServerUrl(): String = prefs.getString("server_url", "") ?: ""
+
+    fun setBackupServerUrls(urls: List<String>) {
+        val joined = urls.map { it.trim().trimEnd('/') }.filter { it.startsWith("http") }.distinct().joinToString(",")
+        prefs.edit().putString("backup_server_urls", joined).apply()
+    }
+
+    fun getBackupServerUrls(): List<String> =
+        (prefs.getString("backup_server_urls", "") ?: "")
+            .split(',')
+            .map { it.trim().trimEnd('/') }
+            .filter { it.startsWith("http") }
 
     fun saveSession(email: String, cookie: String) {
         prefs.edit()

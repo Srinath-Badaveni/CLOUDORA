@@ -402,7 +402,8 @@ fun PhotosTimelineScreen(
                                                 Text(formatVideoDuration(entry.durationMs), style = MaterialTheme.typography.labelSmall, color = Color.White)
                                             }
                                         }
-                                    } else if (entry.inDrive || entry.inCloudCache) {
+                                    }
+                                    if (entry.inDrive || entry.inCloudCache || entry.hasVideoCache) {
                                         Icon(
                                             Icons.Rounded.CloudDone,
                                             contentDescription = "Backed up to cloud",

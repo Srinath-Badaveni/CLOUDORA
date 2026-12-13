@@ -28,7 +28,11 @@ import { recordActivityEvent } from '../services/intelligence/activityService.js
 import { logAudit } from '../utils/audit.js';
 import { clearFlowLogs, listFlowLogs } from '../services/flowLogger.js';
 import { sealSecret, unsealSecret } from '../utils/secretSeal.js';
-import { handleGoogleLoginCallback, isGoogleLoginState } from './auth.js';
+import {
+  handleGoogleLoginCallback,
+  isGoogleLoginState,
+  resolveGoogleDriveRedirectUri,
+} from './auth.js';
 
 const router = Router();
 const VALID_S3_PROVIDERS = new Set(['tigris', 'dbbyte', 'filebase', 'b2_emergency']);
@@ -353,14 +357,16 @@ router.post('/google-drive/oauth-app', requireAuth, async (req, res) => {
 
 router.get('/google-drive/auth-url', requireAuth, async (req, res) => {
   try {
-    const origin = String(req.query.origin || req.headers.origin || '').trim();
+    const origin = String(req.query.origin || req.headers.origin || '').trim().replace(/\/+$/, '');
     const savedApp = await getUserGoogleOAuthApp(req.session.userId);
-    const defaultCallback = origin
-      ? `${origin.replace(/\/+$/, '')}/api/cloud/google-drive/callback`
-      : req.headers.host
-      ? `${req.protocol}://${req.headers.host}/api/cloud/google-drive/callback`
-      : '';
-    const fallbackRedirect = savedApp?.redirectUri || defaultCallback || config.googleDrive.redirectUri;
+    const callbackPath = '/api/cloud/google-drive/callback';
+    const apiCallback = req.headers.host ? `${req.protocol}://${req.headers.host}${callbackPath}` : '';
+    const fallbackRedirect = resolveGoogleDriveRedirectUri({
+      origin,
+      apiCallback,
+      savedRedirectUri: savedApp?.redirectUri || '',
+      configuredRedirectUri: config.googleDrive.redirectUri,
+    });
     const customClientId = String(req.query.clientId || savedApp?.clientId || config.googleDrive.clientId || '').trim();
     const state = signOAuthState({
       userId: req.session.userId,

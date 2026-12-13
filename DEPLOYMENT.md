@@ -10,6 +10,7 @@
 | `SESSION_SECRET` | Yes | Secret for signing HTTP-only sessions. |
 | `TRUST_PROXY` | Yes (`1`) | Required behind a TLS reverse proxy for `req.ip` and secure cookies. |
 | `FRONTEND_ORIGINS` | Yes | Comma-separated exact web app origin(s). Required for the authenticated WebSocket ticket flow. |
+| `GOOGLE_REDIRECT_URI` | Recommended | Exact Google OAuth callback URI, `https://<API-origin>/api/cloud/google-drive/callback`. Register this API URI in Google Cloud Console; do not register the Netlify frontend URL as the callback. |
 | `MAX_RENDER_FILE_RELAY_BYTES` | `0` in `render.yaml` | Maximum payload relayed through the API. Keep `0` to disable file relay. |
 | `HEARTBEAT_TIMEOUT_MS` | Optional (`90000`) | Marks device offline if no heartbeat arrives within 90 seconds. |
 | `PAIRING_CODE_TTL_MS` | Optional (`600000`) | One-time pairing code expiration (10 minutes). |

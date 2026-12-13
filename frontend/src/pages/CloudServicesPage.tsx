@@ -205,6 +205,12 @@ function usageTone(percent: number): 'ok' | 'warn' | 'danger' {
   return 'ok';
 }
 
+function getGoogleDriveCallbackUri(): string {
+  if (typeof window === 'undefined') return '';
+  const apiOrigin = (import.meta.env.VITE_API_BASE_URL || window.location.origin).replace(/\/+$/, '');
+  return `${apiOrigin}/api/cloud/google-drive/callback`;
+}
+
 function jobTone(status: string): 'ok' | 'warn' | 'danger' | 'accent' {
   if (status === 'COMPLETED' || status === 'CLEANED_UP') return 'ok';
   if (status === 'FAILED_PERMANENT') return 'danger';
@@ -270,7 +276,7 @@ export const CloudServicesPage: React.FC<Props> = ({ devices, onReload }) => {
   const [driveOAuthForm, setDriveOAuthForm] = useState({
     clientId: '',
     clientSecret: '',
-    redirectUri: typeof window !== 'undefined' ? `${window.location.origin}/api/cloud/google-drive/callback` : '',
+    redirectUri: getGoogleDriveCallbackUri(),
   });
   const [driveTokenForm, setDriveTokenForm] = useState({
     email: '',
@@ -759,7 +765,16 @@ export const CloudServicesPage: React.FC<Props> = ({ devices, onReload }) => {
 
   const managingDriveAcc = usage?.gdrive?.accounts.find((a) => a.id === managingDriveId) || null;
   const managingS3Ctrl = managingS3 ? usage?.providerControls?.[managingS3] : undefined;
-  const redirectUri = usage?.gdrive?.redirectUri || (typeof window !== 'undefined' ? `${window.location.origin}/api/cloud/google-drive/callback` : '');
+  const defaultRedirectUri = getGoogleDriveCallbackUri();
+  const frontendDefaultRedirectUri =
+    typeof window !== 'undefined'
+      ? `${window.location.origin}/api/cloud/google-drive/callback`
+      : '';
+  const savedRedirectUri = usage?.gdrive?.redirectUri || '';
+  const redirectUri =
+    savedRedirectUri && savedRedirectUri !== frontendDefaultRedirectUri
+      ? savedRedirectUri
+      : defaultRedirectUri;
 
   const s3Cards: Array<{
     key: S3ProviderKey;

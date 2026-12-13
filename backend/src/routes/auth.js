@@ -100,6 +100,24 @@ export function resolveGoogleLoginRedirectUri({
   );
 }
 
+export function resolveGoogleDriveRedirectUri({
+  origin,
+  apiCallback,
+  savedRedirectUri,
+  configuredRedirectUri,
+}) {
+  const callbackPath = '/api/cloud/google-drive/callback';
+  const frontendCallback = origin ? `${origin.replace(/\/+$/, '')}${callbackPath}` : '';
+  const savedRedirectIsFrontendDefault = savedRedirectUri === frontendCallback;
+  return (
+    (savedRedirectUri && !savedRedirectIsFrontendDefault ? savedRedirectUri : '') ||
+    configuredRedirectUri ||
+    apiCallback ||
+    savedRedirectUri ||
+    frontendCallback
+  );
+}
+
 router.post('/ws-ticket', requireAuth, async (req, res) => {
   try {
     const ticket = await createClientTicket(req.session.userId);

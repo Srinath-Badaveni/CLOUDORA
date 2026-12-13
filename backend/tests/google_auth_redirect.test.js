@@ -1,6 +1,10 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
-import { resolveGoogleLoginRedirectUri } from '../src/routes/auth.js';
+import {
+  resolveGoogleDriveRedirectUri,
+  resolveGoogleLoginRedirectUri,
+} from '../src/routes/auth.js';
+import { buildGoogleAuthUrl } from '../src/services/storage/GoogleDrivePoolProvider.js';
 
 const callbackPath = '/api/cloud/google-drive/callback';
 const frontendOrigin = 'https://cloudora.example';
@@ -54,4 +58,39 @@ test('Android sign-in keeps its existing frontend callback selection', () => {
     }),
     frontendCallback
   );
+});
+
+test('Drive account linking replaces a saved frontend callback with the API callback', () => {
+  assert.equal(
+    resolveGoogleDriveRedirectUri({
+      origin: frontendOrigin,
+      apiCallback,
+      savedRedirectUri: frontendCallback,
+      configuredRedirectUri: '',
+    }),
+    apiCallback
+  );
+});
+
+test('Drive account linking preserves a custom saved OAuth callback', () => {
+  assert.equal(
+    resolveGoogleDriveRedirectUri({
+      origin: frontendOrigin,
+      apiCallback,
+      savedRedirectUri: 'https://login.cloudora.example/oauth/callback',
+      configuredRedirectUri: 'https://configured.cloudora.example/oauth/callback',
+    }),
+    'https://login.cloudora.example/oauth/callback'
+  );
+});
+
+test('Drive account linking asks Google to show the account picker', () => {
+  const authUrl = new URL(
+    buildGoogleAuthUrl({
+      state: 'test-state',
+      redirectUri: apiCallback,
+      clientId: 'test-client-id',
+    })
+  );
+  assert.equal(authUrl.searchParams.get('prompt'), 'select_account consent');
 });

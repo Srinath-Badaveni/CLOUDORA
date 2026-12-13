@@ -1347,7 +1347,12 @@ object CloudApiClient {
             val dUrl = plan.optString("directUrl", "").trimEnd('/')
             val dTok = plan.optString("directToken", "")
             if (dUrl.isNotBlank() && dTok.isNotBlank()) {
-                val candidates = listOf(dUrl, "http://192.168.49.1:8765").distinct()
+                val tsIp = plan.optString("tailscaleIp", "").trim()
+                val candidates = buildList {
+                    add(dUrl)
+                    if (tsIp.isNotBlank()) add("http://$tsIp:8765")
+                    add("http://192.168.49.1:8765")
+                }.distinct()
                 val reachableBase = candidates.firstOrNull { candidate ->
                     runCatching {
                         val pingReq = Request.Builder().url("$candidate/direct/ping").get().build()

@@ -575,6 +575,7 @@ class SafStorageAdapter(
             try {
                 retriever.setDataSource(context, doc.uri)
                 val frame = retriever.getFrameAtTime(1_000_000, MediaMetadataRetriever.OPTION_CLOSEST_SYNC)
+                    ?: retriever.getFrameAtTime(0L, MediaMetadataRetriever.OPTION_CLOSEST_SYNC)
                     ?: retriever.frameAtTime
                     ?: throw IllegalStateException("Failed to extract video frame")
                 scaleBitmap(frame, maxSize)

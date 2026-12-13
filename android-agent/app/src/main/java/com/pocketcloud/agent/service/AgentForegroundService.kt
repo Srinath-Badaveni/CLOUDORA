@@ -19,6 +19,7 @@ import com.pocketcloud.agent.MainActivity
 import com.pocketcloud.agent.network.AgentStateStore
 import com.pocketcloud.agent.network.LanDirectServer
 import com.pocketcloud.agent.network.PocketCloudClient
+import com.pocketcloud.agent.network.WifiDirectGroupManager
 import com.pocketcloud.agent.security.CredentialStore
 import com.pocketcloud.agent.security.LocalVaultCrypto
 import com.pocketcloud.agent.storage.SafStorageAdapter
@@ -35,6 +36,7 @@ class AgentForegroundService : Service() {
     private var connectivityManager: ConnectivityManager? = null
     private var networkCallback: ConnectivityManager.NetworkCallback? = null
     private var lanDirectServer: LanDirectServer? = null
+    private var wifiDirectGroupManager: WifiDirectGroupManager? = null
 
     companion object {
         private const val CHANNEL_ID = "pocketcloud_agent_channel"
@@ -72,6 +74,7 @@ class AgentForegroundService : Service() {
             it.start()
             lanDirectServer = it
         }
+        wifiDirectGroupManager = WifiDirectGroupManager(this).also { it.startGroup() }
         sharedClient = PocketCloudClient(this, credStore, adapters, transferEngine, serviceScope, directSrv)
 
         connectivityManager = getSystemService(ConnectivityManager::class.java)
@@ -113,6 +116,7 @@ class AgentForegroundService : Service() {
     override fun onDestroy() {
         networkCallback?.let { runCatching { connectivityManager?.unregisterNetworkCallback(it) } }
         lanDirectServer?.stop()
+        wifiDirectGroupManager?.stopGroup()
         sharedClient?.disconnect()
         AgentStateStore.update { it.copy(isServiceRunning = false) }
         serviceScope.cancel()

@@ -1347,11 +1347,14 @@ object CloudApiClient {
             val dUrl = plan.optString("directUrl", "").trimEnd('/')
             val dTok = plan.optString("directToken", "")
             if (dUrl.isNotBlank() && dTok.isNotBlank()) {
-                val lanReachable = runCatching {
-                    val pingReq = Request.Builder().url("$dUrl/direct/ping").get().build()
-                    lanProbeHttp.newCall(pingReq).execute().use { it.isSuccessful }
-                }.getOrDefault(false)
-                if (lanReachable) {
+                val candidates = listOf(dUrl, "http://192.168.49.1:8765").distinct()
+                val reachableBase = candidates.firstOrNull { candidate ->
+                    runCatching {
+                        val pingReq = Request.Builder().url("$candidate/direct/ping").get().build()
+                        lanProbeHttp.newCall(pingReq).execute().use { it.isSuccessful }
+                    }.getOrDefault(false)
+                }
+                if (reachableBase != null) {
                     if (plan.optBoolean("canStageToDrive", false)) {
                         Thread {
                             runCatching {
@@ -1374,7 +1377,7 @@ object CloudApiClient {
                     return DirectCloudTicket(
                         plan = plan,
                         mode = "agent_lan_direct",
-                        downloadUrl = "$dUrl/direct/file?fileId=${enc(entryId)}&volumeKey=${enc(volumeKey)}&token=${enc(dTok)}",
+                        downloadUrl = "$reachableBase/direct/file?fileId=${enc(entryId)}&volumeKey=${enc(volumeKey)}&token=${enc(dTok)}",
                         accessToken = "",
                     )
                 }

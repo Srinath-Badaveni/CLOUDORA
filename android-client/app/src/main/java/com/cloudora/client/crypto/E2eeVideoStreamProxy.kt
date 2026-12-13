@@ -871,18 +871,43 @@ class E2eeVideoStreamProxy(
             }
 
             try {
-                val req = Request.Builder()
+                var req = Request.Builder()
                     .url(cloudDownloadUrl)
                     .apply { if (cloudAccessToken.isNotBlank()) header("Authorization", "Bearer $cloudAccessToken") }
                     .header("Range", "bytes=$cipherStart-$cipherEnd")
                     .build()
-                val call = CloudApiClient.streamHttp.newCall(req)
+                var call = CloudApiClient.streamHttp.newCall(req)
                 activeCall = call
-                call.execute().use { resp ->
-                    if (resp.code != 206) {
-                        throw IllegalStateException("Cloud video range was not honored (${resp.code})")
+                var resp = call.execute()
+                if (resp.code == 401 || resp.code == 403) {
+                    resp.close()
+                    val refreshed = CloudApiClient.resolveOrStageDirectDownload(
+                        base = base,
+                        cookie = cookie,
+                        deviceId = deviceId,
+                        volumeKey = volumeKey.ifBlank { "internal" },
+                        entryId = entryId,
+                        shouldCancel = { stopped.get() },
+                        maxWaitAttempts = 15,
+                    )
+                    if (refreshed != null) {
+                        cloudDownloadUrl = refreshed.downloadUrl
+                        cloudAccessToken = refreshed.accessToken
+                        req = Request.Builder()
+                            .url(cloudDownloadUrl)
+                            .apply { if (cloudAccessToken.isNotBlank()) header("Authorization", "Bearer $cloudAccessToken") }
+                            .header("Range", "bytes=$cipherStart-$cipherEnd")
+                            .build()
+                        call = CloudApiClient.streamHttp.newCall(req)
+                        activeCall = call
+                        resp = call.execute()
                     }
-                    val cipherBytes = readExactRangeBody(resp, cipherLength, "Cloud video")
+                }
+                resp.use { r ->
+                    if (r.code != 206) {
+                        throw IllegalStateException("Cloud video range was not honored (${r.code})")
+                    }
+                    val cipherBytes = readExactRangeBody(r, cipherLength, "Cloud video")
                     val plain = E2eeCrypto.decryptV2Chunk(fek, entryId, cloudKeyVersion, chunkIndex, cipherBytes)
                     synchronized(fileWriteLock) {
                         RandomAccessFile(file, "rw").use { raf ->

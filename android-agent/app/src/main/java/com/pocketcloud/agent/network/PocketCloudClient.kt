@@ -87,8 +87,8 @@ class PocketCloudClient(
         totpCode: String? = null,
         deviceName: String = "Redmi Storage Agent",
     ): Result<PairedCredentials> {
-        val cleanUrl = serverUrl.trim().trimEnd('/')
         return runCatching {
+            val cleanUrl = normalizeServerBaseUrl(serverUrl)
             val loginJson = JSONObject().apply {
                 put("email", email.trim())
                 put("password", password)
@@ -101,9 +101,8 @@ class PocketCloudClient(
 
             val cookie = httpClient.newCall(loginReq).execute().use { resp ->
                 val raw = resp.body?.string() ?: "{}"
-                val j = runCatching { JSONObject(raw) }.getOrNull()
                 if (!resp.isSuccessful) {
-                    throw IllegalStateException(j?.optString("error")?.ifBlank { null } ?: "Login failed (${resp.code})")
+                    throw IllegalStateException(serverApiErrorMessage("Login", resp.code, raw))
                 }
                 val cookie = resp.headers("Set-Cookie")
                     .firstOrNull { it.startsWith("cloudora.sid=") }
@@ -138,24 +137,23 @@ class PocketCloudClient(
     }
 
     fun pairDevice(serverUrl: String, code: String, deviceName: String): Result<PairedCredentials> {
-        val cleanUrl = serverUrl.trim().trimEnd('/')
-        val bodyJson = JSONObject().apply {
-            put("code", code.trim().uppercase())
-            put("deviceName", deviceName.trim().ifEmpty { "Redmi 9 Power" })
-        }
-
-        val req = Request.Builder()
-            .url("$cleanUrl/api/devices/complete-pairing")
-            .post(bodyJson.toString().toRequestBody("application/json".toMediaType()))
-            .build()
-
         return runCatching {
+            val cleanUrl = normalizeServerBaseUrl(serverUrl)
+            val bodyJson = JSONObject().apply {
+                put("code", code.trim().uppercase())
+                put("deviceName", deviceName.trim().ifEmpty { "Redmi 9 Power" })
+            }
+            val req = Request.Builder()
+                .url("$cleanUrl/api/devices/complete-pairing")
+                .post(bodyJson.toString().toRequestBody("application/json".toMediaType()))
+                .build()
+
             httpClient.newCall(req).execute().use { resp ->
                 val raw = resp.body?.string() ?: "{}"
-                val json = JSONObject(raw)
                 if (!resp.isSuccessful) {
-                    throw IllegalStateException(json.optString("error", "Pairing failed (${resp.code})"))
+                    throw IllegalStateException(serverApiErrorMessage("Pairing", resp.code, raw))
                 }
+                val json = JSONObject(raw)
                 val deviceId = json.getString("deviceId")
                 val deviceToken = json.getString("deviceToken")
                 val finalName = json.optString("deviceName", deviceName)

@@ -50,6 +50,7 @@ import androidx.compose.ui.window.Dialog
 import androidx.compose.ui.window.DialogProperties
 import androidx.core.content.FileProvider
 import com.pocketcloud.agent.BuildConfig
+import com.pocketcloud.agent.network.serverApiErrorMessage
 import com.pocketcloud.agent.security.CredentialStore
 import com.pocketcloud.agent.security.LocalVaultCrypto
 import com.pocketcloud.agent.storage.SafStorageAdapter
@@ -561,8 +562,7 @@ fun LocalVaultScreen(
                         if (errJson?.optBoolean("requires2fa", false) == true && !withTotp) {
                             return@runCatching "NEED_2FA"
                         }
-                        val msg = errJson?.optString("error")?.takeIf { it.isNotBlank() }
-                            ?: "Login failed (${resp.code})"
+                        val msg = serverApiErrorMessage("Login", resp.code, rawBody)
                         throw IllegalStateException(msg)
                     }
                     val cookie = resp.headers("Set-Cookie")

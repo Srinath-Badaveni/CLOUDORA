@@ -1063,6 +1063,16 @@ class TransferEngine(
         )
     }
 
+    private data class CachedPlainOutboundMeta(
+        val plainRelPath: String,
+        val plainTotal: Long,
+        val v2Total: Long,
+        val keyVersion: Int,
+        val fek: ByteArray,
+    )
+
+    private val plainOutboundMetaCache = ConcurrentHashMap<String, CachedPlainOutboundMeta>()
+
     private fun lookupPlainIndexEntry(fileId: String): JSONObject? =
         PlainIndexStore.lookup(context, fileId)
 
@@ -1102,6 +1112,30 @@ class TransferEngine(
         userIdHint: String = "",
         materializeTempFile: Boolean = false,
     ): OutboundCipherSource {
+        if (!materializeTempFile && fileId.isNotBlank()) {
+            val cachedMeta = plainOutboundMetaCache[fileId]
+            if (cachedMeta != null) {
+                val opened = runCatching { adapter.openSeekableInputStream(cachedMeta.plainRelPath) }.getOrNull()
+                if (opened != null) {
+                    val cipherStream = LocalVaultCrypto.openV2EncryptingStreamWithFek(
+                        fek = cachedMeta.fek,
+                        fileId = fileId,
+                        keyVersion = cachedMeta.keyVersion,
+                        plainIn = opened.second,
+                        knownPlainTotal = cachedMeta.plainTotal,
+                    )
+                    return OutboundCipherSource(
+                        displayName = cachedMeta.plainRelPath.substringAfterLast('/'),
+                        totalSize = cachedMeta.v2Total,
+                        inputStream = cipherStream,
+                        cleanupTempFile = null,
+                        encryptionVersion = "e2ee-v2",
+                        wasReencrypted = true,
+                    )
+                }
+                plainOutboundMetaCache.remove(fileId)
+            }
+        }
         val entry = lookupPlainIndexEntry(fileId)
         if (entry != null) {
             val vrk = resolveVrk()
@@ -1113,7 +1147,7 @@ class TransferEngine(
             val kwNonce = entry.optString("keyWrapNonce", keyWrapNonceHint)
             val uid = entry.optString("userId", userIdHint)
             val encVer = entry.optString("encryptionVersion", encryptionVersionHint.ifBlank { "e2ee-v2" })
-            val (plainDoc, plainIn) = adapter.openFileInputStream(plainRelPath)
+            val (plainDoc, plainIn) = adapter.openSeekableInputStream(plainRelPath)
             if (!materializeTempFile) {
                 val plainTotal = plainDoc.length().takeIf { it >= 0L }
                     ?: runCatching {
@@ -1126,19 +1160,38 @@ class TransferEngine(
                 } else {
                     0L
                 }
-                val cipherStream = LocalVaultCrypto.openV2EncryptingStream(
+                val resolvedFek = LocalVaultCrypto.resolveEntryFek(
                     vrk = vrk,
                     wrappedFekB64 = wrappedFek,
                     fileId = fileId,
                     keyVersion = keyVersion,
-                    plainIn = plainIn,
-                    knownPlainTotal = plainTotal,
+                    encryptionVersion = encVer,
                     vaultId = vId,
                     keyWrapNonce = kwNonce,
                     vaultKeyVersion = vVer,
                     userIdHint = uid,
-                    encryptionVersion = encVer,
                 )
+                if (plainTotal >= 0L) {
+                    if (plainOutboundMetaCache.size >= 64) plainOutboundMetaCache.clear()
+                    plainOutboundMetaCache[fileId] = CachedPlainOutboundMeta(
+                        plainRelPath = plainRelPath,
+                        plainTotal = plainTotal,
+                        v2Total = v2Total,
+                        keyVersion = keyVersion,
+                        fek = resolvedFek.copyOf(),
+                    )
+                }
+                val cipherStream = try {
+                    LocalVaultCrypto.openV2EncryptingStreamWithFek(
+                        fek = resolvedFek,
+                        fileId = fileId,
+                        keyVersion = keyVersion,
+                        plainIn = plainIn,
+                        knownPlainTotal = plainTotal,
+                    )
+                } finally {
+                    resolvedFek.fill(0)
+                }
                 return OutboundCipherSource(
                     displayName = plainRelPath.substringAfterLast('/'),
                     totalSize = v2Total,

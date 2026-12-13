@@ -570,14 +570,16 @@ class LanDirectServer(
         rangeHeader: String?,
         keepAlive: Boolean = false,
     ) {
+        val openStartNs = System.nanoTime()
         val source = runCatching {
             transferEngine.openDirectCipherSource(volumeKey, fileId, relPath)
         }.getOrNull() ?: run {
             sendSimpleError(out, 404, "File Not Found")
             return
         }
+        val openMs = (System.nanoTime() - openStartNs) / 1_000_000L
         try {
-            serveStreamWithRange(out, source.inputStream, source.totalSize, rangeHeader, keepAlive = keepAlive)
+            serveStreamWithRange(out, source.inputStream, source.totalSize, rangeHeader, keepAlive = keepAlive, openMs = openMs)
         } finally {
             runCatching { source.inputStream.close() }
             runCatching { source.cleanupTempFile?.delete() }
@@ -590,17 +592,28 @@ class LanDirectServer(
         totalSize: Long,
         rangeHeader: String?,
         keepAlive: Boolean = false,
+        openMs: Long = 0L,
     ) {
         val parsedRange = parseRange(rangeHeader, totalSize)
         if (parsedRange != null && totalSize > 0L) {
             val (start, end) = parsedRange
             val contentLen = (end - start) + 1L
+            val seekStartNs = System.nanoTime()
             skipFully(inputStream, start)
-            sendHeaders(out, 206, "Partial Content", contentLen, "bytes $start-$end/$totalSize", keepAlive = keepAlive)
+            val seekMs = (System.nanoTime() - seekStartNs) / 1_000_000L
+            sendHeaders(
+                out,
+                206,
+                "Partial Content",
+                contentLen,
+                "bytes $start-$end/$totalSize",
+                keepAlive = keepAlive,
+                extraTiming = "open=${openMs}ms;seek=${seekMs}ms",
+            )
             copyBounded(inputStream, out, contentLen)
         } else {
             val canKeepAlive = keepAlive && totalSize > 0L
-            sendHeaders(out, 200, "OK", if (totalSize > 0L) totalSize else -1L, null, keepAlive = canKeepAlive)
+            sendHeaders(out, 200, "OK", if (totalSize > 0L) totalSize else -1L, null, keepAlive = canKeepAlive, extraTiming = "open=${openMs}ms")
             val buf = ByteArray(256 * 1024)
             while (true) {
                 val n = inputStream.read(buf)
@@ -696,7 +709,7 @@ class LanDirectServer(
 
     private fun copyBounded(input: InputStream, out: BufferedOutputStream, count: Long) {
         var remaining = count
-        val buf = ByteArray(256 * 1024)
+        val buf = ByteArray(512 * 1024)
         while (remaining > 0L) {
             val toRead = minOf(buf.size.toLong(), remaining).toInt()
             val n = input.read(buf, 0, toRead)
@@ -714,6 +727,7 @@ class LanDirectServer(
         contentRange: String?,
         contentType: String = "application/octet-stream",
         keepAlive: Boolean = false,
+        extraTiming: String? = null,
     ) {
         val sb = StringBuilder()
         sb.append("HTTP/1.1 ").append(code).append(' ').append(reason).append("\r\n")
@@ -721,6 +735,7 @@ class LanDirectServer(
         sb.append("Accept-Ranges: bytes\r\n")
         if (contentLength >= 0L) sb.append("Content-Length: ").append(contentLength).append("\r\n")
         if (!contentRange.isNullOrBlank()) sb.append("Content-Range: ").append(contentRange).append("\r\n")
+        if (!extraTiming.isNullOrBlank()) sb.append("X-Agent-Timing: ").append(extraTiming).append("\r\n")
         sb.append("Access-Control-Allow-Origin: *\r\n")
         sb.append("Access-Control-Allow-Headers: Range, Content-Type, Authorization, X-Lan-Session, X-Offset\r\n")
         sb.append("Connection: ").append(if (keepAlive && contentLength >= 0L) "keep-alive" else "close").append("\r\n\r\n")

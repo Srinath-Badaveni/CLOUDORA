@@ -33,6 +33,8 @@ class LanNsdDiscoveryManager(
     private var nsdManager: NsdManager? = null
     private var discoveryListener: NsdManager.DiscoveryListener? = null
     private val discovering = AtomicBoolean(false)
+    private val multicastRunning = AtomicBoolean(false)
+    private var multicastThread: Thread? = null
     private val foundMap = ConcurrentHashMap<String, DiscoveredLanDevice>()
 
     private val _devices = MutableStateFlow<List<DiscoveredLanDevice>>(emptyList())
@@ -76,6 +78,62 @@ class LanNsdDiscoveryManager(
             mgr.discoverServices(SERVICE_TYPE, NsdManager.PROTOCOL_DNS_SD, listener)
         }.onFailure {
             Log.w(TAG, "NSD discovery init error: ${it.message}")
+        }
+        startMulticastListener()
+    }
+
+    private fun startMulticastListener() {
+        if (!multicastRunning.compareAndSet(false, true)) return
+        multicastThread = Thread {
+            runCatching {
+                val wm = context.applicationContext.getSystemService(Context.WIFI_SERVICE) as? android.net.wifi.WifiManager
+                val lock = wm?.createMulticastLock("cloudora_rx_mcast")?.apply {
+                    setReferenceCounted(false)
+                    acquire()
+                }
+                try {
+                    val group = java.net.InetAddress.getByName("224.0.0.167")
+                    java.net.MulticastSocket(8766).use { sock ->
+                        sock.reuseAddress = true
+                        sock.joinGroup(group)
+                        sock.soTimeout = 3000
+                        val buf = ByteArray(2048)
+                        while (multicastRunning.get()) {
+                            val pkt = java.net.DatagramPacket(buf, buf.size)
+                            val received = runCatching { sock.receive(pkt); true }.getOrDefault(false)
+                            if (!received) continue
+                            val msg = String(pkt.data, 0, pkt.length, Charsets.UTF_8)
+                            val json = runCatching { org.json.JSONObject(msg) }.getOrNull() ?: continue
+                            if (json.optString("type") != "cloudora_announce") continue
+                            val hostIp = pkt.address?.hostAddress?.trim().orEmpty()
+                            val port = json.optInt("port", 0)
+                            val devId = json.optString("deviceId", "").ifBlank { hostIp }
+                            val devName = json.optString("deviceName", "Cloudora").ifBlank { devId }
+                            val caps = json.optString("caps", "")
+                            if (hostIp.isNotBlank() && port > 0) {
+                                val key = "mcast:$devId"
+                                foundMap[key] = DiscoveredLanDevice(
+                                    serviceName = "$devName (LAN)",
+                                    deviceId = devId,
+                                    host = hostIp,
+                                    port = port,
+                                    protocolVersion = json.optString("proto", "3"),
+                                    capabilities = caps,
+                                )
+                                emitList()
+                            }
+                        }
+                    }
+                } finally {
+                    runCatching { if (lock?.isHeld == true) lock.release() }
+                }
+            }.onFailure {
+                Log.d(TAG, "Multicast listener stopped: ${it.message}")
+            }
+        }.apply {
+            isDaemon = true
+            name = "cloudora-mcast-rx"
+            start()
         }
     }
 
@@ -129,6 +187,9 @@ class LanNsdDiscoveryManager(
     }
 
     fun stopDiscovery() {
+        multicastRunning.set(false)
+        multicastThread?.interrupt()
+        multicastThread = null
         val mgr = nsdManager
         val listener = discoveryListener
         discoveryListener = null

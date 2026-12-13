@@ -570,6 +570,20 @@ object LocalVaultCrypto {
         }
     }
 
+    fun openV2EncryptingStreamWithFek(
+        fek: ByteArray,
+        fileId: String,
+        keyVersion: Int,
+        plainIn: InputStream,
+        knownPlainTotal: Long = -1L,
+    ): V2StreamingEncryptInputStream = V2StreamingEncryptInputStream(
+        plainIn = plainIn,
+        fekRaw = fek,
+        fileId = fileId,
+        keyVersion = keyVersion,
+        knownPlainTotal = knownPlainTotal,
+    )
+
     fun openV2EncryptingStream(
         vrk: ByteArray?,
         wrappedFekB64: String,

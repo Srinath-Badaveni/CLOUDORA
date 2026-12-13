@@ -460,6 +460,20 @@ class SafStorageAdapter(
         return Pair(doc, stream)
     }
 
+    /**
+     * Opens a seekable FileInputStream via ParcelFileDescriptor when supported by the SAF provider
+     * (enabling O(1) FileChannel.position seeks), falling back to standard openInputStream otherwise.
+     */
+    fun openSeekableInputStream(relPath: String): Pair<DocumentFile, InputStream> {
+        var doc = resolvePath(relPath)
+        if (doc.isDirectory) throw IllegalArgumentException("Cannot download a directory")
+        val pfd = runCatching { context.contentResolver.openFileDescriptor(doc.uri, "r") }.getOrNull()
+        if (pfd != null) {
+            return Pair(doc, android.os.ParcelFileDescriptor.AutoCloseInputStream(pfd))
+        }
+        return openFileInputStream(relPath)
+    }
+
     fun openVaultFileInputStream(fileId: String): Pair<DocumentFile, InputStream>? {
         val cached = vaultDocCache[fileId]
         if (cached != null) {

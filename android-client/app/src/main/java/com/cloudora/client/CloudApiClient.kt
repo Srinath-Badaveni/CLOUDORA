@@ -1347,29 +1347,30 @@ object CloudApiClient {
             return null
         }
         if (pMode == "agent_online" && !skipCloudCache) {
-            val dUrl = plan.optString("directUrl", "").trimEnd('/')
-            val dTok = plan.optString("directToken", "")
-            if (dUrl.isNotBlank() && dTok.isNotBlank()) {
-                val tsIp = plan.optString("tailscaleIp", "").trim()
+            val dUrl = plan.optString("directUrl", "").trim().trimEnd('/').takeIf { !it.equals("null", ignoreCase = true) }.orEmpty()
+            val dTok = plan.optString("directToken", "").trim().takeIf { !it.equals("null", ignoreCase = true) }.orEmpty()
+            if (dTok.isNotBlank()) {
+                val tsIp = plan.optString("tailscaleIp", "").trim().takeIf { !it.equals("null", ignoreCase = true) }.orEmpty()
                 val nsdUrls = lanDiscoveryProvider?.invoke().orEmpty()
                     .filter { it.deviceId == deviceId || it.deviceId.isBlank() || it.host.isNotBlank() }
                     .map { it.baseUrl }
                 val candidates = buildList {
-                    add(dUrl)
+                    if (dUrl.isNotBlank()) add(dUrl)
                     addAll(nsdUrls)
                     if (tsIp.isNotBlank()) add("http://$tsIp:8765")
                     add("http://192.168.49.1:8765")
                 }.distinct()
                 val reachableBase = candidates.firstOrNull { candidate ->
-                    val t0 = System.currentTimeMillis()
+                    val t0Ns = System.nanoTime()
                     val ok = runCatching {
                         val pingReq = Request.Builder().url("$candidate/direct/ping").get().build()
                         lanProbeHttp.newCall(pingReq).execute().use { it.isSuccessful }
                     }.getOrDefault(false)
+                    val dtMs = (System.nanoTime() - t0Ns) / 1_000_000L
                     TransferDiagnosticsLog.record(
                         mode = "lan_probe",
                         target = candidate,
-                        durationMs = System.currentTimeMillis() - t0,
+                        durationMs = dtMs,
                         ok = ok,
                         detail = if (ok) "Reachable" else "Unreachable / timeout",
                     )
@@ -1377,8 +1378,13 @@ object CloudApiClient {
                 }
                 if (reachableBase != null) {
                     if (plan.optBoolean("canStageToDrive", false)) {
+                        val plainSz = plan.optLong("plainSize", 0L)
                         Thread {
                             runCatching {
+                                // Prevent background Drive upload from competing with initial video playback
+                                if (plainSz > 10L * 1024L * 1024L) {
+                                    Thread.sleep(20_000L)
+                                }
                                 val bgStageReq = Request.Builder()
                                     .url("$base/api/transfers/on-demand-stage")
                                     .header("Cookie", cookie)

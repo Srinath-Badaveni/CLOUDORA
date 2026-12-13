@@ -18,6 +18,7 @@ import androidx.work.WorkManager
 import com.pocketcloud.agent.MainActivity
 import com.pocketcloud.agent.network.AgentStateStore
 import com.pocketcloud.agent.network.LanDirectServer
+import com.pocketcloud.agent.network.LanMulticastBeacon
 import com.pocketcloud.agent.network.LanNsdAdvertiser
 import com.pocketcloud.agent.network.PocketCloudClient
 import com.pocketcloud.agent.network.WifiDirectGroupManager
@@ -39,6 +40,7 @@ class AgentForegroundService : Service() {
     private var networkCallback: ConnectivityManager.NetworkCallback? = null
     private var lanDirectServer: LanDirectServer? = null
     private var lanNsdAdvertiser: LanNsdAdvertiser? = null
+    private var lanMulticastBeacon: LanMulticastBeacon? = null
     private var wifiDirectGroupManager: WifiDirectGroupManager? = null
     private var mediaStoreWatcher: MediaStoreContentWatcher? = null
 
@@ -80,6 +82,9 @@ class AgentForegroundService : Service() {
         }
         val devId = credStore.getCredentials()?.deviceId.orEmpty()
         lanNsdAdvertiser = LanNsdAdvertiser(this).also {
+            if (directSrv.port > 0) it.start(directSrv.port, devId)
+        }
+        lanMulticastBeacon = LanMulticastBeacon(this).also {
             if (directSrv.port > 0) it.start(directSrv.port, devId)
         }
         wifiDirectGroupManager = WifiDirectGroupManager(this).also { it.startGroup() }
@@ -132,6 +137,7 @@ class AgentForegroundService : Service() {
     override fun onDestroy() {
         networkCallback?.let { runCatching { connectivityManager?.unregisterNetworkCallback(it) } }
         mediaStoreWatcher?.stop()
+        lanMulticastBeacon?.stop()
         lanNsdAdvertiser?.stop()
         lanDirectServer?.stop()
         wifiDirectGroupManager?.stopGroup()

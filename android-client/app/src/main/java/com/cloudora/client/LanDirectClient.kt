@@ -286,6 +286,53 @@ object LanDirectClient {
         }
     }
 
+    data class BatchTransferItem(
+        val uri: Uri,
+        val fileName: String,
+        val totalSize: Long,
+        val parentPath: String = "",
+    )
+
+    /**
+     * LocalSend-inspired bounded parallel upload worker pool (default 2 concurrent streams)
+     * reusing persistent HTTP/1.1 connection pooling.
+     */
+    fun uploadFilesConcurrent(
+        context: Context,
+        baseUrl: String,
+        sessionToken: String,
+        volumeKey: String,
+        items: List<BatchTransferItem>,
+        maxConcurrent: Int = 2,
+        shouldCancel: () -> Boolean = { false },
+        onItemDone: (BatchTransferItem, Result<JSONObject>) -> Unit = { _, _ -> },
+    ): List<Pair<BatchTransferItem, Result<JSONObject>>> {
+        val workers = maxConcurrent.coerceIn(1, 4)
+        val pool = java.util.concurrent.Executors.newFixedThreadPool(workers)
+        return try {
+            val futures = items.map { item ->
+                pool.submit(java.util.concurrent.Callable {
+                    val res = uploadFileResumable(
+                        context = context,
+                        baseUrl = baseUrl,
+                        sessionToken = sessionToken,
+                        volumeKey = volumeKey,
+                        parentPath = item.parentPath,
+                        sourceUri = item.uri,
+                        fileName = item.fileName,
+                        totalSize = item.totalSize,
+                        shouldCancel = shouldCancel,
+                    )
+                    onItemDone(item, res)
+                    item to res
+                })
+            }
+            futures.map { it.get() }
+        } finally {
+            pool.shutdownNow()
+        }
+    }
+
     private fun computeUriSha256(context: Context, uri: Uri): String {
         val md = MessageDigest.getInstance("SHA-256")
         context.contentResolver.openInputStream(uri)?.use { ins ->

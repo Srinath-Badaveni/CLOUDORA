@@ -870,12 +870,29 @@ class E2eeVideoStreamProxy(
                 throw IllegalStateException("Cloud video range exceeds encrypted file size")
             }
 
+            val isLan = cloudDownloadUrl.contains(":8765")
+            val maxBatch = if (isLan) 4 else 1
+            var batchChunks = 1
+            var batchCipherEnd = cipherEnd
+            while (batchChunks < maxBatch) {
+                val nextIdx = chunkIndex + batchChunks
+                if (blocksPresent.containsKey(nextIdx)) break
+                val nextPlainOffset = nextIdx.toLong() * blockSize
+                if (total <= nextPlainOffset) break
+                val nextPlainLen = minOf(blockSize.toLong(), total - nextPlainOffset).toInt()
+                val nextCipherLen = nextPlainLen + E2eeCrypto.V2_OVERHEAD_BYTES
+                val nextCipherEnd = nextIdx.toLong() * E2eeCrypto.V2_CIPHER_CHUNK_SIZE + nextCipherLen - 1L
+                if (cloudCipherSize > 0L && nextCipherEnd >= cloudCipherSize) break
+                batchCipherEnd = nextCipherEnd
+                batchChunks++
+            }
+
             val t0 = System.currentTimeMillis()
             try {
                 var req = Request.Builder()
                     .url(cloudDownloadUrl)
                     .apply { if (cloudAccessToken.isNotBlank()) header("Authorization", "Bearer $cloudAccessToken") }
-                    .header("Range", "bytes=$cipherStart-$cipherEnd")
+                    .header("Range", "bytes=$cipherStart-$batchCipherEnd")
                     .build()
                 var call = CloudApiClient.streamHttp.newCall(req)
                 activeCall = call
@@ -908,22 +925,42 @@ class E2eeVideoStreamProxy(
                     if (r.code != 206) {
                         throw IllegalStateException("Cloud video range was not honored (${r.code})")
                     }
-                    val cipherBytes = readExactRangeBody(r, cipherLength, "Cloud video")
-                    val plain = E2eeCrypto.decryptV2Chunk(fek, entryId, cloudKeyVersion, chunkIndex, cipherBytes)
-                    synchronized(fileWriteLock) {
-                        RandomAccessFile(file, "rw").use { raf ->
-                            raf.seek(plainOffset)
-                            raf.write(plain)
+                    val stream = r.body?.byteStream() ?: throw IllegalStateException("Empty range body")
+                    var totalBatchPlain = 0L
+                    stream.use { ins ->
+                        for (bIdx in 0 until batchChunks) {
+                            val cIdx = chunkIndex + bIdx
+                            val cPlainOffset = cIdx.toLong() * blockSize
+                            val cPlainLen = minOf(blockSize.toLong(), total - cPlainOffset).toInt()
+                            val cCipherLen = cPlainLen + E2eeCrypto.V2_OVERHEAD_BYTES
+                            val cipherBytes = ByteArray(cCipherLen)
+                            var readOff = 0
+                            while (readOff < cCipherLen) {
+                                val n = ins.read(cipherBytes, readOff, cCipherLen - readOff)
+                                if (n < 0) break
+                                readOff += n
+                            }
+                            if (readOff != cCipherLen) {
+                                throw IllegalStateException("Cloud video range truncated at chunk $cIdx ($readOff/$cCipherLen)")
+                            }
+                            val plain = E2eeCrypto.decryptV2Chunk(fek, entryId, cloudKeyVersion, cIdx, cipherBytes)
+                            synchronized(fileWriteLock) {
+                                RandomAccessFile(file, "rw").use { raf ->
+                                    raf.seek(cPlainOffset)
+                                    raf.write(plain)
+                                }
+                            }
+                            blocksPresent[cIdx] = true
+                            writtenBytes.addAndGet(plain.size.toLong())
+                            totalBatchPlain += plain.size.toLong()
+                            synchronized(dataLock) { dataLock.notifyAll() }
+                            maybeMarkRangeComplete(file)
                         }
                     }
-                    blocksPresent[chunkIndex] = true
-                    writtenBytes.addAndGet(plain.size.toLong())
-                    synchronized(dataLock) { dataLock.notifyAll() }
-                    maybeMarkRangeComplete(file)
                     com.cloudora.client.TransferDiagnosticsLog.record(
-                        mode = if (cloudDownloadUrl.contains(":8765")) "lan_video_chunk" else "cloud_video_chunk",
-                        target = "$entryId#$chunkIndex",
-                        bytes = plain.size.toLong(),
+                        mode = if (isLan) "lan_video_chunk" else "cloud_video_chunk",
+                        target = if (batchChunks > 1) "$entryId#$chunkIndex..${chunkIndex + batchChunks - 1}" else "$entryId#$chunkIndex",
+                        bytes = totalBatchPlain,
                         durationMs = System.currentTimeMillis() - t0,
                         ok = true,
                     )

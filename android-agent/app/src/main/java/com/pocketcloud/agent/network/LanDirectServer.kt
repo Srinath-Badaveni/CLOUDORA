@@ -178,124 +178,129 @@ class LanDirectServer(
             sock.tcpNoDelay = true
             val rawIn = BufferedInputStream(sock.getInputStream())
             val out = BufferedOutputStream(sock.getOutputStream())
-            val reqLine = readLineAscii(rawIn) ?: return
-            val parts = reqLine.split(" ")
-            if (parts.size < 2) return
-            val method = parts[0].uppercase()
-            val fullTarget = parts[1]
+            while (running.get() && !sock.isClosed) {
+                val reqLine = readLineAscii(rawIn) ?: return
+                if (reqLine.isBlank()) continue
+                val parts = reqLine.split(" ")
+                if (parts.size < 2) return
+                val method = parts[0].uppercase()
+                val fullTarget = parts[1]
 
-            val headers = mutableMapOf<String, String>()
-            while (true) {
-                val h = readLineAscii(rawIn) ?: break
-                if (h.isEmpty()) break
-                val idx = h.indexOf(':')
-                if (idx > 0) {
-                    headers[h.substring(0, idx).trim().lowercase()] = h.substring(idx + 1).trim()
-                }
-            }
-            val rangeHeader = headers["range"]
-            val contentLength = headers["content-length"]?.toLongOrNull() ?: 0L
-
-            if (method == "OPTIONS") {
-                sendHeaders(out, 204, "No Content", 0L, null)
-                out.flush()
-                return
-            }
-
-            val pathOnly = fullTarget.substringBefore('?')
-            val queryMap = parseQuery(fullTarget.substringAfter('?', ""))
-
-            if (pathOnly == "/direct/ping" || pathOnly == "/v1/ping") {
-                sendJson(out, 200, JSONObject().apply {
-                    put("ok", true)
-                    put("proto", 3)
-                    put("port", port)
-                })
-                return
-            }
-
-            // Legacy /direct/file endpoint (HMAC per-file token)
-            if (method == "GET" && pathOnly == "/direct/file") {
-                val fileId = queryMap["fileId"].orEmpty()
-                val volumeKey = queryMap["volumeKey"].orEmpty().ifBlank { "internal" }
-                val relPath = queryMap["relPath"].orEmpty()
-                val token = queryMap["token"].orEmpty()
-                if (fileId.isBlank() || !verifyToken(token, fileId, volumeKey)) {
-                    sendSimpleError(out, 403, "Forbidden")
-                    return
-                }
-                serveCipherSource(out, volumeKey, fileId, relPath, rangeHeader)
-                return
-            }
-
-            // Public device info + LAN pairing verification
-            if (method == "GET" && pathOnly == "/v1/device/info") {
-                val devId = context?.let { CredentialStore(it).getCredentials()?.deviceId } ?: ""
-                sendJson(out, 200, JSONObject().apply {
-                    put("ok", true)
-                    put("deviceId", devId)
-                    put("deviceName", Build.MODEL ?: "Cloudora Agent")
-                    put("protocolVersion", 3)
-                    put("port", port)
-                    put("capabilities", JSONArray(listOf("browse", "range", "upload", "resume", "stream", "e2ee-v2", "e2ee-v3")))
-                })
-                return
-            }
-
-            if (method == "POST" && pathOnly == "/v1/pair/verify") {
-                val bodyBytes = readBoundedJsonBody(rawIn, contentLength)
-                val reqJson = runCatching { JSONObject(String(bodyBytes, Charsets.UTF_8)) }.getOrNull()
-                if (reqJson == null) {
-                    sendSimpleError(out, 400, "Invalid JSON")
-                    return
-                }
-                val code = reqJson.optString("pairingCode", "").trim()
-                val clientId = reqJson.optString("clientId", "").trim().ifBlank { UUID.randomUUID().toString() }
-                val nonce = reqJson.optString("nonce", "").trim()
-                if (nonce.isNotBlank()) {
-                    val now = System.currentTimeMillis()
-                    usedNonces.entries.removeIf { now - it.value > 10 * 60 * 1000L }
-                    if (usedNonces.putIfAbsent(nonce, now) != null) {
-                        sendSimpleError(out, 409, "Replay detected")
-                        return
+                val headers = mutableMapOf<String, String>()
+                while (true) {
+                    val h = readLineAscii(rawIn) ?: return
+                    if (h.isEmpty()) break
+                    val idx = h.indexOf(':')
+                    if (idx > 0) {
+                        headers[h.substring(0, idx).trim().lowercase()] = h.substring(idx + 1).trim()
                     }
                 }
-                if (revokedClientIds.contains(clientId)) {
-                    sendSimpleError(out, 403, "Device revoked")
+                val rangeHeader = headers["range"]
+                val contentLength = headers["content-length"]?.toLongOrNull() ?: 0L
+                val wantKeepAlive = !headers["connection"].equals("close", ignoreCase = true)
+
+                if (method == "OPTIONS") {
+                    sendHeaders(out, 204, "No Content", 0L, null, keepAlive = wantKeepAlive)
+                    out.flush()
+                    if (!wantKeepAlive) return else continue
+                }
+
+                val pathOnly = fullTarget.substringBefore('?')
+                val queryMap = parseQuery(fullTarget.substringAfter('?', ""))
+
+                if (pathOnly == "/direct/ping" || pathOnly == "/v1/ping") {
+                    sendJson(out, 200, JSONObject().apply {
+                        put("ok", true)
+                        put("proto", 3)
+                        put("port", port)
+                    }, keepAlive = wantKeepAlive)
+                    if (!wantKeepAlive) return else continue
+                }
+
+                // Legacy /direct/file endpoint (HMAC per-file token)
+                if (method == "GET" && pathOnly == "/direct/file") {
+                    val fileId = queryMap["fileId"].orEmpty()
+                    val volumeKey = queryMap["volumeKey"].orEmpty().ifBlank { "internal" }
+                    val relPath = queryMap["relPath"].orEmpty()
+                    val token = queryMap["token"].orEmpty()
+                    if (fileId.isBlank() || !verifyToken(token, fileId, volumeKey)) {
+                        sendSimpleError(out, 403, "Forbidden")
+                        return
+                    }
+                    serveCipherSource(out, volumeKey, fileId, relPath, rangeHeader, keepAlive = wantKeepAlive)
+                    if (!wantKeepAlive) return else continue
+                }
+
+                // Public device info + LAN pairing verification
+                if (method == "GET" && pathOnly == "/v1/device/info") {
+                    val devId = context?.let { CredentialStore(it).getCredentials()?.deviceId } ?: ""
+                    sendJson(out, 200, JSONObject().apply {
+                        put("ok", true)
+                        put("deviceId", devId)
+                        put("deviceName", Build.MODEL ?: "Cloudora Agent")
+                        put("protocolVersion", 3)
+                        put("port", port)
+                        put("capabilities", JSONArray(listOf("browse", "range", "upload", "resume", "stream", "e2ee-v2", "e2ee-v3")))
+                    })
                     return
                 }
-                val validCode = activePairingCode.isNotBlank() &&
-                    System.currentTimeMillis() <= activePairingExpiresMs &&
-                    code == activePairingCode
-                val validHmac = verifyToken(reqJson.optString("lanToken", ""), "lan", "*")
-                if (!validCode && !validHmac) {
-                    sendSimpleError(out, 403, "Invalid or expired pairing code")
+
+                if (method == "POST" && pathOnly == "/v1/pair/verify") {
+                    val bodyBytes = readBoundedJsonBody(rawIn, contentLength)
+                    val reqJson = runCatching { JSONObject(String(bodyBytes, Charsets.UTF_8)) }.getOrNull()
+                    if (reqJson == null) {
+                        sendSimpleError(out, 400, "Invalid JSON")
+                        return
+                    }
+                    val code = reqJson.optString("pairingCode", "").trim()
+                    val clientId = reqJson.optString("clientId", "").trim().ifBlank { UUID.randomUUID().toString() }
+                    val nonce = reqJson.optString("nonce", "").trim()
+                    if (nonce.isNotBlank()) {
+                        val now = System.currentTimeMillis()
+                        usedNonces.entries.removeIf { now - it.value > 10 * 60 * 1000L }
+                        if (usedNonces.putIfAbsent(nonce, now) != null) {
+                            sendSimpleError(out, 409, "Replay detected")
+                            return
+                        }
+                    }
+                    if (revokedClientIds.contains(clientId)) {
+                        sendSimpleError(out, 403, "Device revoked")
+                        return
+                    }
+                    val validCode = activePairingCode.isNotBlank() &&
+                        System.currentTimeMillis() <= activePairingExpiresMs &&
+                        code == activePairingCode
+                    val validHmac = verifyToken(reqJson.optString("lanToken", ""), "lan", "*")
+                    if (!validCode && !validHmac) {
+                        sendSimpleError(out, 403, "Invalid or expired pairing code")
+                        return
+                    }
+                    val tokBytes = ByteArray(24).also { secureRandom.nextBytes(it) }
+                    val sessionTok = tokBytes.joinToString("") { "%02x".format(it) }
+                    val exp = System.currentTimeMillis() + 12 * 60 * 60 * 1000L
+                    activeLanSessions[sessionTok] = LanSessionInfo(sessionTok, clientId, exp)
+                    sendJson(out, 200, JSONObject().apply {
+                        put("ok", true)
+                        put("sessionToken", sessionTok)
+                        put("expiresAtMs", exp)
+                        put("clientId", clientId)
+                    })
                     return
                 }
-                val tokBytes = ByteArray(24).also { secureRandom.nextBytes(it) }
-                val sessionTok = tokBytes.joinToString("") { "%02x".format(it) }
-                val exp = System.currentTimeMillis() + 12 * 60 * 60 * 1000L
-                activeLanSessions[sessionTok] = LanSessionInfo(sessionTok, clientId, exp)
-                sendJson(out, 200, JSONObject().apply {
-                    put("ok", true)
-                    put("sessionToken", sessionTok)
-                    put("expiresAtMs", exp)
-                    put("clientId", clientId)
-                })
+
+                // All other /v1/ routes require authenticated LAN session or HMAC token
+                if (pathOnly.startsWith("/v1/")) {
+                    if (!verifyLanAuth(headers, queryMap)) {
+                        sendSimpleError(out, 401, "Unauthorized")
+                        return
+                    }
+                    handleV1Authenticated(method, pathOnly, queryMap, headers, rangeHeader, contentLength, rawIn, out)
+                    return
+                }
+
+                sendSimpleError(out, 404, "Not Found")
                 return
             }
-
-            // All other /v1/ routes require authenticated LAN session or HMAC token
-            if (pathOnly.startsWith("/v1/")) {
-                if (!verifyLanAuth(headers, queryMap)) {
-                    sendSimpleError(out, 401, "Unauthorized")
-                    return
-                }
-                handleV1Authenticated(method, pathOnly, queryMap, headers, rangeHeader, contentLength, rawIn, out)
-                return
-            }
-
-            sendSimpleError(out, 404, "Not Found")
         }
     }
 
@@ -563,6 +568,7 @@ class LanDirectServer(
         fileId: String,
         relPath: String,
         rangeHeader: String?,
+        keepAlive: Boolean = false,
     ) {
         val source = runCatching {
             transferEngine.openDirectCipherSource(volumeKey, fileId, relPath)
@@ -571,7 +577,7 @@ class LanDirectServer(
             return
         }
         try {
-            serveStreamWithRange(out, source.inputStream, source.totalSize, rangeHeader)
+            serveStreamWithRange(out, source.inputStream, source.totalSize, rangeHeader, keepAlive = keepAlive)
         } finally {
             runCatching { source.inputStream.close() }
             runCatching { source.cleanupTempFile?.delete() }
@@ -583,16 +589,18 @@ class LanDirectServer(
         inputStream: InputStream,
         totalSize: Long,
         rangeHeader: String?,
+        keepAlive: Boolean = false,
     ) {
         val parsedRange = parseRange(rangeHeader, totalSize)
         if (parsedRange != null && totalSize > 0L) {
             val (start, end) = parsedRange
             val contentLen = (end - start) + 1L
             skipFully(inputStream, start)
-            sendHeaders(out, 206, "Partial Content", contentLen, "bytes $start-$end/$totalSize")
+            sendHeaders(out, 206, "Partial Content", contentLen, "bytes $start-$end/$totalSize", keepAlive = keepAlive)
             copyBounded(inputStream, out, contentLen)
         } else {
-            sendHeaders(out, 200, "OK", if (totalSize > 0L) totalSize else -1L, null)
+            val canKeepAlive = keepAlive && totalSize > 0L
+            sendHeaders(out, 200, "OK", if (totalSize > 0L) totalSize else -1L, null, keepAlive = canKeepAlive)
             val buf = ByteArray(256 * 1024)
             while (true) {
                 val n = inputStream.read(buf)
@@ -629,7 +637,7 @@ class LanDirectServer(
         return md.digest().joinToString("") { "%02x".format(it) }
     }
 
-    private fun sendJson(out: BufferedOutputStream, code: Int, json: JSONObject) {
+    private fun sendJson(out: BufferedOutputStream, code: Int, json: JSONObject, keepAlive: Boolean = false) {
         val bytes = json.toString().toByteArray(Charsets.UTF_8)
         val reason = when (code) {
             200 -> "OK"
@@ -639,7 +647,7 @@ class LanDirectServer(
             404 -> "Not Found"
             else -> "OK"
         }
-        sendHeaders(out, code, reason, bytes.size.toLong(), null, "application/json")
+        sendHeaders(out, code, reason, bytes.size.toLong(), null, "application/json", keepAlive = keepAlive)
         out.write(bytes)
         out.flush()
     }
@@ -705,6 +713,7 @@ class LanDirectServer(
         contentLength: Long,
         contentRange: String?,
         contentType: String = "application/octet-stream",
+        keepAlive: Boolean = false,
     ) {
         val sb = StringBuilder()
         sb.append("HTTP/1.1 ").append(code).append(' ').append(reason).append("\r\n")
@@ -714,7 +723,7 @@ class LanDirectServer(
         if (!contentRange.isNullOrBlank()) sb.append("Content-Range: ").append(contentRange).append("\r\n")
         sb.append("Access-Control-Allow-Origin: *\r\n")
         sb.append("Access-Control-Allow-Headers: Range, Content-Type, Authorization, X-Lan-Session, X-Offset\r\n")
-        sb.append("Connection: close\r\n\r\n")
+        sb.append("Connection: ").append(if (keepAlive && contentLength >= 0L) "keep-alive" else "close").append("\r\n\r\n")
         out.write(sb.toString().toByteArray(Charsets.US_ASCII))
     }
 

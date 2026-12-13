@@ -46,11 +46,13 @@ class WifiDirectGroupManager(private val context: Context) {
                 override fun onSuccess() {
                     isGroupActive = true
                     Log.i(TAG, "Wi-Fi Direct group created (GO IP 192.168.49.1)")
+                    mgr.discoverPeers(ch, null)
                 }
 
                 override fun onFailure(reason: Int) {
                     isGroupActive = false
                     Log.w(TAG, "Wi-Fi Direct createGroup failed: reason=$reason")
+                    mgr.discoverPeers(ch, null)
                 }
             })
         }.onFailure {

@@ -1352,6 +1352,25 @@ object CloudApiClient {
                     lanProbeHttp.newCall(pingReq).execute().use { it.isSuccessful }
                 }.getOrDefault(false)
                 if (lanReachable) {
+                    if (plan.optBoolean("canStageToDrive", false)) {
+                        Thread {
+                            runCatching {
+                                val bgStageReq = Request.Builder()
+                                    .url("$base/api/transfers/on-demand-stage")
+                                    .header("Cookie", cookie)
+                                    .post(
+                                        JSONObject().apply {
+                                            put("deviceId", deviceId)
+                                            put("volumeKey", volumeKey)
+                                            put("fileId", entryId)
+                                            put("purpose", "agent_retrieve")
+                                        }.toString().toRequestBody("application/json".toMediaType())
+                                    )
+                                    .build()
+                                http.newCall(bgStageReq).execute().close()
+                            }
+                        }.start()
+                    }
                     return DirectCloudTicket(
                         plan = plan,
                         mode = "agent_lan_direct",

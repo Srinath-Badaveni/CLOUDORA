@@ -963,6 +963,7 @@ class E2eeVideoStreamProxy(
             val bundleOffset = 4L + chunkIndex.toLong() * (8L + E2eeCrypto.V2_CIPHER_CHUNK_SIZE)
             val bundleEnd = bundleOffset + recordLength - 1L
 
+            val t0 = System.currentTimeMillis()
             try {
                 val req = Request.Builder()
                     .url(videoCacheBundleUrl)

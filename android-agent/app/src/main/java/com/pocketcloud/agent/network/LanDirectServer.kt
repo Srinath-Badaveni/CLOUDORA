@@ -230,7 +230,7 @@ class LanDirectServer(
 
             // Public device info + LAN pairing verification
             if (method == "GET" && pathOnly == "/v1/device/info") {
-                val devId = context?.let { CredentialStore(it).load()?.deviceId } ?: ""
+                val devId = context?.let { CredentialStore(it).getCredentials()?.deviceId } ?: ""
                 sendJson(out, 200, JSONObject().apply {
                     put("ok", true)
                     put("deviceId", devId)

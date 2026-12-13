@@ -76,7 +76,7 @@ class AgentForegroundService : Service() {
             it.start()
             lanDirectServer = it
         }
-        val devId = credStore.load()?.deviceId.orEmpty()
+        val devId = credStore.getCredentials()?.deviceId.orEmpty()
         lanNsdAdvertiser = LanNsdAdvertiser(this).also {
             if (directSrv.port > 0) it.start(directSrv.port, devId)
         }
@@ -89,7 +89,7 @@ class AgentForegroundService : Service() {
                 sharedClient?.reconnectNow()
                 val p = lanDirectServer?.port ?: 0
                 if (p > 0) {
-                    lanNsdAdvertiser?.start(p, credStore.load()?.deviceId.orEmpty())
+                    lanNsdAdvertiser?.start(p, credStore.getCredentials()?.deviceId.orEmpty())
                 }
             }
 

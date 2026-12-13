@@ -105,7 +105,7 @@ class LanNsdDiscoveryManager(
                         host = hostAddr,
                         port = serviceInfo.port,
                         protocolVersion = proto,
-                        caps = caps,
+                        capabilities = caps,
                     )
                     emitList()
                 }
@@ -123,7 +123,7 @@ class LanNsdDiscoveryManager(
             host = cleanHost,
             port = port,
             protocolVersion = "3",
-            caps = "manual",
+            capabilities = "manual",
         )
         emitList()
     }

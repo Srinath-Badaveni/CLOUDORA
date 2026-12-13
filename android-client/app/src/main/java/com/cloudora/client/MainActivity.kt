@@ -1185,7 +1185,7 @@ class MainActivity : ComponentActivity() {
                                     )
                                     LibraryRoute.Diagnostics -> {
                                         val peers by (lanNsdDiscovery?.devices ?: kotlinx.coroutines.flow.MutableStateFlow(emptyList())).collectAsState()
-                                        DiagnosticsScreen(nsdDevices = peers)
+                                        com.cloudora.client.ui.DiagnosticsScreen(nsdDevices = peers)
                                     }
                                     LibraryRoute.Profile -> ServerSetupTab(
                                         currentUrl = serverUrl,

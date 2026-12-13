@@ -4,13 +4,19 @@ import okhttp3.HttpUrl.Companion.toHttpUrlOrNull
 import org.json.JSONObject
 
 internal fun normalizeServerBaseUrl(raw: String): String {
-    val url = raw.trim().toHttpUrlOrNull()
+    val trimmed = raw.trim()
+    val withScheme = if (trimmed.startsWith("http://", ignoreCase = true) || trimmed.startsWith("https://", ignoreCase = true)) {
+        trimmed
+    } else {
+        "https://$trimmed"
+    }
+    val url = withScheme.toHttpUrlOrNull()
         ?: throw IllegalArgumentException("Enter a valid server URL, such as https://your-app.onrender.com")
     val builder = url.newBuilder().query(null).fragment(null)
-    val lastPathIndex = url.encodedPathSegments.indexOfLast { it.isNotEmpty() }
+    val apiIndex = url.encodedPathSegments.indexOfFirst { it.equals("api", ignoreCase = true) }
 
-    if (lastPathIndex >= 0 && url.encodedPathSegments[lastPathIndex].equals("api", ignoreCase = true)) {
-        for (index in url.encodedPathSegments.lastIndex downTo lastPathIndex) {
+    if (apiIndex >= 0) {
+        for (index in url.encodedPathSegments.lastIndex downTo apiIndex) {
             builder.removePathSegment(index)
         }
     }

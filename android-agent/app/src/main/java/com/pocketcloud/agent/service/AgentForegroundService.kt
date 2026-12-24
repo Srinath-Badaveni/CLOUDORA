@@ -117,6 +117,19 @@ class AgentForegroundService : Service() {
             ExistingPeriodicWorkPolicy.KEEP,
             work,
         )
+        if (com.pocketcloud.agent.drop.DropDeviceIdentityManager(this).isEnabled()) {
+            val dropConstraints = androidx.work.Constraints.Builder()
+                .setRequiredNetworkType(androidx.work.NetworkType.CONNECTED)
+                .build()
+            val dropWork = PeriodicWorkRequestBuilder<com.pocketcloud.agent.drop.DropSyncWorker>(15, TimeUnit.MINUTES)
+                .setConstraints(dropConstraints)
+                .build()
+            WorkManager.getInstance(this).enqueueUniquePeriodicWork(
+                "cloudora_drop_sync",
+                ExistingPeriodicWorkPolicy.KEEP,
+                dropWork,
+            )
+        }
     }
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {

@@ -21,6 +21,7 @@ export type LibrarySubRoute =
   | 'files'
   | 'cloud'
   | 'transfers'
+  | 'drop'
   | 'shares'
   | 'devices'
   | 'settings'
@@ -130,6 +131,13 @@ export const LibraryPage: React.FC<LibraryPageProps> = ({
         subtitle: pendingCount > 0 ? `${pendingCount} active transfer(s)` : failedCount > 0 ? `${failedCount} failed upload(s)` : 'All transfers synced',
         icon: <ArrowUpDown size={18} strokeWidth={1.75} />,
         badge: failedCount > 0 ? `${failedCount} failed` : pendingCount > 0 ? `${pendingCount} active` : undefined,
+      },
+      {
+        tab: 'drop',
+        category: 'cloud',
+        title: 'Cloudora Drop',
+        subtitle: 'WhatsApp-style encrypted photo & video sharing via Google Drive',
+        icon: <Share2 size={18} strokeWidth={1.75} />,
       },
       {
         tab: 'intelligence',

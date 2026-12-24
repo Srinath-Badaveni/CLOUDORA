@@ -1,0 +1,277 @@
+package com.pocketcloud.agent.drop
+
+import okhttp3.MediaType.Companion.toMediaType
+import okhttp3.OkHttpClient
+import okhttp3.Request
+import okhttp3.RequestBody.Companion.toRequestBody
+import org.json.JSONArray
+import org.json.JSONObject
+import java.io.File
+import java.io.FileOutputStream
+import java.net.URLEncoder
+import java.time.Instant
+import java.util.concurrent.TimeUnit
+
+/**
+ * Direct Google Drive v3 repository for Cloudora Drop on Android Agent.
+ * Discovers READY manifests addressed to this Agent, downloads encrypted blobs,
+ * updates versioned manifest revisions, and verifies remote backup objects.
+ */
+class DropDriveRepository(
+    private val identity: DropDeviceIdentityManager,
+) {
+    private val http = OkHttpClient.Builder()
+        .connectTimeout(20, TimeUnit.SECONDS)
+        .readTimeout(120, TimeUnit.SECONDS)
+        .writeTimeout(120, TimeUnit.SECONDS)
+        .retryOnConnectionFailure(true)
+        .build()
+
+    data class FolderIds(
+        val rootId: String,
+        val deviceRegistryId: String,
+        val devicePublicKeysId: String,
+        val transfersIncomingId: String,
+        val transfersCompletedId: String,
+        val transfersFailedId: String,
+        val manifestsId: String,
+    )
+
+    @Volatile
+    private var cachedFolders: FolderIds? = null
+
+    fun getValidAccessToken(): String {
+        val prefs = identity.securePrefs
+        val cached = prefs.getString("access_token", "") ?: ""
+        val exp = prefs.getLong("access_token_exp", 0L)
+        if (cached.isNotBlank() && System.currentTimeMillis() < exp) return cached
+        val refresh = prefs.getString("refresh_token", "") ?: ""
+        val clientId = identity.getOAuthClientId()
+        if (refresh.isBlank() || clientId.isBlank()) {
+            throw IllegalStateException("Cloudora Drop Agent Drive OAuth not configured")
+        }
+        val body = "client_id=${URLEncoder.encode(clientId, "UTF-8")}" +
+            "&refresh_token=${URLEncoder.encode(refresh, "UTF-8")}" +
+            "&grant_type=refresh_token"
+        val req = Request.Builder()
+            .url("https://oauth2.googleapis.com/token")
+            .post(body.toRequestBody("application/x-www-form-urlencoded".toMediaType()))
+            .build()
+        val j = http.newCall(req).execute().use { resp ->
+            val raw = resp.body?.string() ?: "{}"
+            if (!resp.isSuccessful) throw IllegalStateException("Drop OAuth refresh failed (${resp.code})")
+            JSONObject(raw)
+        }
+        val tok = j.getString("access_token")
+        val expIn = j.optLong("expires_in", 3600L)
+        prefs.edit()
+            .putString("access_token", tok)
+            .putLong("access_token_exp", System.currentTimeMillis() + (expIn - 60L) * 1000L)
+            .apply()
+        return tok
+    }
+
+    fun ensureFolderStructure(): FolderIds {
+        cachedFolders?.let { return it }
+        val root = ensureFolder("Cloudora-Drop", null)
+        val devices = ensureFolder("Devices", root)
+        val transfers = ensureFolder("Transfers", root)
+        val ids = FolderIds(
+            rootId = root,
+            deviceRegistryId = ensureFolder("Device-Registry", devices),
+            devicePublicKeysId = ensureFolder("Device-Public-Keys", devices),
+            transfersIncomingId = ensureFolder("Incoming", transfers),
+            transfersCompletedId = ensureFolder("Completed", transfers),
+            transfersFailedId = ensureFolder("Failed", transfers),
+            manifestsId = ensureFolder("Manifests", root),
+        )
+        cachedFolders = ids
+        return ids
+    }
+
+    private fun ensureFolder(name: String, parentId: String?): String {
+        val tok = getValidAccessToken()
+        val q = buildString {
+            append("name='").append(name.replace("'", "\\'")).append("'")
+            append(" and mimeType='application/vnd.google-apps.folder' and trashed=false")
+            if (!parentId.isNullOrBlank()) append(" and '").append(parentId).append("' in parents")
+        }
+        val listUrl = "https://www.googleapis.com/drive/v3/files?q=${URLEncoder.encode(q, "UTF-8")}&fields=files(id)&pageSize=1"
+        http.newCall(Request.Builder().url(listUrl).header("Authorization", "Bearer $tok").get().build()).execute().use { resp ->
+            if (resp.isSuccessful) {
+                val arr = JSONObject(resp.body?.string() ?: "{}").optJSONArray("files")
+                if (arr != null && arr.length() > 0) return arr.getJSONObject(0).getString("id")
+            }
+        }
+        val meta = JSONObject().apply {
+            put("name", name)
+            put("mimeType", "application/vnd.google-apps.folder")
+            if (!parentId.isNullOrBlank()) put("parents", JSONArray(listOf(parentId)))
+        }
+        val req = Request.Builder()
+            .url("https://www.googleapis.com/drive/v3/files?fields=id")
+            .header("Authorization", "Bearer $tok")
+            .post(meta.toString().toRequestBody("application/json".toMediaType()))
+            .build()
+        return http.newCall(req).execute().use { resp ->
+            if (!resp.isSuccessful) throw IllegalStateException("Create Drop folder '$name' failed (${resp.code})")
+            JSONObject(resp.body?.string() ?: "{}").getString("id")
+        }
+    }
+
+    fun registerSelfDevice() {
+        val folders = ensureFolderStructure()
+        val id = identity.getDeviceId()
+        val pub = identity.getPublicKeyB64()
+        val rec = JSONObject().apply {
+            put("deviceId", id)
+            put("deviceName", identity.getDeviceName())
+            put("platform", "android-agent")
+            put("publicKeyX25519B64", pub)
+            put("keyVersion", 1)
+            put("approved", true)
+            put("revoked", false)
+            put("lastSeenAtIso", Instant.now().toString())
+        }
+        upsertJsonFile(folders.deviceRegistryId, "$id.json", rec)
+        upsertJsonFile(
+            folders.devicePublicKeysId,
+            "$id.json",
+            JSONObject().apply {
+                put("deviceId", id)
+                put("publicKeyX25519B64", pub)
+                put("keyVersion", 1)
+            },
+        )
+    }
+
+    fun isSenderApproved(senderDeviceId: String): Boolean {
+        val folders = ensureFolderStructure()
+        val found = findFileInFolder(folders.deviceRegistryId, "$senderDeviceId.json") ?: return false
+        return runCatching {
+            val j = JSONObject(downloadSmallText(found.first))
+            j.optBoolean("approved", false) && !j.optBoolean("revoked", false)
+        }.getOrDefault(false)
+    }
+
+    fun listIncomingManifestsForSelf(): List<Pair<String, JSONObject>> {
+        val folders = ensureFolderStructure()
+        val myId = identity.getDeviceId()
+        val tok = getValidAccessToken()
+        val q = "'${folders.transfersIncomingId}' in parents and name contains '${myId}_' and trashed=false"
+        val url = "https://www.googleapis.com/drive/v3/files?q=${URLEncoder.encode(q, "UTF-8")}&fields=files(id,name)&pageSize=50"
+        val arr = http.newCall(Request.Builder().url(url).header("Authorization", "Bearer $tok").get().build()).execute().use { resp ->
+            if (!resp.isSuccessful) return emptyList()
+            JSONObject(resp.body?.string() ?: "{}").optJSONArray("files") ?: return emptyList()
+        }
+        return buildList {
+            for (i in 0 until arr.length()) {
+                val f = arr.getJSONObject(i)
+                val fid = f.getString("id")
+                val json = runCatching { JSONObject(downloadSmallText(fid)) }.getOrNull() ?: continue
+                if (json.optString("receiverDeviceId") == myId && json.optString("uploadStatus") == "READY") {
+                    add(fid to json)
+                }
+            }
+        }
+    }
+
+    fun verifyDriveFileExists(driveFileId: String, expectedCipherSize: Long): Boolean {
+        if (driveFileId.isBlank()) return false
+        val tok = getValidAccessToken()
+        val req = Request.Builder()
+            .url("https://www.googleapis.com/drive/v3/files/$driveFileId?fields=id,size,trashed")
+            .header("Authorization", "Bearer $tok")
+            .get()
+            .build()
+        return http.newCall(req).execute().use { resp ->
+            if (!resp.isSuccessful) return@use false
+            val j = JSONObject(resp.body?.string() ?: "{}")
+            !j.optBoolean("trashed", false) &&
+                (expectedCipherSize <= 0L || (j.optString("size", "0").toLongOrNull() ?: 0L) == expectedCipherSize)
+        }
+    }
+
+    fun downloadDriveFile(driveFileId: String, dest: File) {
+        val tok = getValidAccessToken()
+        val req = Request.Builder()
+            .url("https://www.googleapis.com/drive/v3/files/$driveFileId?alt=media")
+            .header("Authorization", "Bearer $tok")
+            .get()
+            .build()
+        http.newCall(req).execute().use { resp ->
+            if (!resp.isSuccessful) throw IllegalStateException("Drive download failed (${resp.code})")
+            val body = resp.body ?: throw IllegalStateException("Empty Drive response")
+            body.byteStream().use { ins ->
+                FileOutputStream(dest).use { fos ->
+                    val buf = ByteArray(256 * 1024)
+                    while (true) {
+                        val n = ins.read(buf)
+                        if (n <= 0) break
+                        fos.write(buf, 0, n)
+                    }
+                    fos.flush()
+                }
+            }
+        }
+    }
+
+    fun upsertJsonFile(folderId: String, name: String, json: JSONObject): String {
+        val tok = getValidAccessToken()
+        val existing = findFileInFolder(folderId, name)
+        val bytes = json.toString().toByteArray(Charsets.UTF_8)
+        val fileId = existing?.first ?: run {
+            val meta = JSONObject().apply {
+                put("name", name)
+                put("mimeType", "application/json")
+                put("parents", JSONArray(listOf(folderId)))
+            }
+            val cReq = Request.Builder()
+                .url("https://www.googleapis.com/drive/v3/files?fields=id")
+                .header("Authorization", "Bearer $tok")
+                .post(meta.toString().toRequestBody("application/json".toMediaType()))
+                .build()
+            http.newCall(cReq).execute().use { resp ->
+                if (!resp.isSuccessful) throw IllegalStateException("Create JSON failed (${resp.code})")
+                JSONObject(resp.body?.string() ?: "{}").getString("id")
+            }
+        }
+        val pReq = Request.Builder()
+            .url("https://www.googleapis.com/upload/drive/v3/files/$fileId?uploadType=media&fields=id")
+            .header("Authorization", "Bearer $tok")
+            .patch(bytes.toRequestBody("application/json".toMediaType()))
+            .build()
+        http.newCall(pReq).execute().use { resp ->
+            if (!resp.isSuccessful) throw IllegalStateException("Write JSON failed (${resp.code})")
+        }
+        return fileId
+    }
+
+    fun findFileInFolder(folderId: String, name: String): Pair<String, Long>? {
+        val tok = getValidAccessToken()
+        val q = "name='${name.replace("'", "\\'")}' and '$folderId' in parents and trashed=false"
+        val url = "https://www.googleapis.com/drive/v3/files?q=${URLEncoder.encode(q, "UTF-8")}&fields=files(id,size)&pageSize=1"
+        return http.newCall(Request.Builder().url(url).header("Authorization", "Bearer $tok").get().build()).execute().use { resp ->
+            if (!resp.isSuccessful) return@use null
+            val arr = JSONObject(resp.body?.string() ?: "{}").optJSONArray("files") ?: return@use null
+            if (arr.length() == 0) null
+            else {
+                val o = arr.getJSONObject(0)
+                o.getString("id") to (o.optString("size", "0").toLongOrNull() ?: 0L)
+            }
+        }
+    }
+
+    private fun downloadSmallText(fileId: String): String {
+        val tok = getValidAccessToken()
+        val req = Request.Builder()
+            .url("https://www.googleapis.com/drive/v3/files/$fileId?alt=media")
+            .header("Authorization", "Bearer $tok")
+            .get()
+            .build()
+        return http.newCall(req).execute().use { resp ->
+            if (!resp.isSuccessful) throw IllegalStateException("Download failed (${resp.code})")
+            resp.body?.string() ?: ""
+        }
+    }
+}

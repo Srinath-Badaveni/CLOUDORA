@@ -1,0 +1,150 @@
+package com.cloudora.client.drop
+
+import android.content.Context
+import android.os.Build
+import android.provider.Settings
+import com.cloudora.client.crypto.E2eeCrypto
+import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.flow.asStateFlow
+import org.json.JSONArray
+import org.json.JSONObject
+import java.time.Instant
+
+/**
+ * Local persistent state + Drive registry sync for Cloudora Drop on Android Client.
+ */
+class DropRepository(
+    private val context: Context,
+    val driveService: DropDriveService = DropDriveService(context),
+) {
+    private val prefs = context.getSharedPreferences("cloudora_drop_client_prefs", Context.MODE_PRIVATE)
+
+    private val _settings = MutableStateFlow(loadSettings())
+    val settings: StateFlow<DropSettingsState> = _settings.asStateFlow()
+
+    private val _history = MutableStateFlow(loadHistory())
+    val history: StateFlow<List<DropTransferManifest>> = _history.asStateFlow()
+
+    private val _devices = MutableStateFlow<List<DropDeviceRecord>>(emptyList())
+    val devices: StateFlow<List<DropDeviceRecord>> = _devices.asStateFlow()
+
+    fun getOrCreateDeviceId(): String {
+        val existing = prefs.getString("drop_device_id", "") ?: ""
+        if (existing.isNotBlank()) return existing
+        val androidId = runCatching {
+            Settings.Secure.getString(context.contentResolver, Settings.Secure.ANDROID_ID)
+        }.getOrNull().orEmpty().takeLast(6)
+        val created = "client-${androidId.ifBlank { java.util.UUID.randomUUID().toString().take(8) }}"
+        prefs.edit().putString("drop_device_id", created).apply()
+        return created
+    }
+
+    fun getOrCreateDeviceKeys(): Pair<ByteArray, ByteArray> {
+        val pubStr = prefs.getString("drop_pub_b64", "") ?: ""
+        val privStr = prefs.getString("drop_priv_b64", "") ?: ""
+        if (pubStr.isNotBlank() && privStr.isNotBlank()) {
+            return E2eeCrypto.fromB64Url(pubStr) to E2eeCrypto.fromB64Url(privStr)
+        }
+        val kp = DropEncryptionService.generateDeviceKeyPair()
+        prefs.edit()
+            .putString("drop_pub_b64", kp.publicKeyB64)
+            .putString("drop_priv_b64", E2eeCrypto.toB64Url(kp.secretKey))
+            .apply()
+        return kp.publicKey to kp.secretKey
+    }
+
+    fun getPublicKeyB64(): String {
+        getOrCreateDeviceKeys()
+        return prefs.getString("drop_pub_b64", "") ?: ""
+    }
+
+    fun updateSettings(transform: (DropSettingsState) -> DropSettingsState) {
+        val next = transform(_settings.value)
+        driveService.saveOAuthConfig(next.oauthClientId)
+        prefs.edit()
+            .putBoolean("enabled", next.enabled)
+            .putString("oauth_client_id", next.oauthClientId)
+            .putString("destination_folder", next.destinationFolder)
+            .putString("backup_target", next.backupTarget.name)
+            .putBoolean("auto_cleanup", next.autoCleanupAfterVerifiedBackup)
+            .putLong("daily_limit_bytes", next.dailyLimitBytes)
+            .putInt("chunk_size_bytes", next.chunkSizeBytes)
+            .apply()
+        _settings.value = next
+    }
+
+    fun refreshAuthSettings() {
+        _settings.value = _settings.value.copy(
+            oauthClientId = driveService.getOAuthClientId().ifBlank { _settings.value.oauthClientId },
+            connectedEmail = driveService.getConnectedEmail(),
+        )
+    }
+
+    private fun loadSettings(): DropSettingsState = DropSettingsState(
+        enabled = prefs.getBoolean("enabled", true),
+        oauthClientId = prefs.getString("oauth_client_id", "") ?: driveService.getOAuthClientId(),
+        connectedEmail = driveService.getConnectedEmail(),
+        destinationFolder = prefs.getString("destination_folder", "Pictures/Cloudora-Inbox") ?: "Pictures/Cloudora-Inbox",
+        backupTarget = DropBackupTarget.fromString(prefs.getString("backup_target", "GOOGLE_DRIVE")),
+        autoCleanupAfterVerifiedBackup = prefs.getBoolean("auto_cleanup", false),
+        dailyLimitBytes = prefs.getLong("daily_limit_bytes", 10L * 1024L * 1024L * 1024L),
+        chunkSizeBytes = prefs.getInt("chunk_size_bytes", 1024 * 1024),
+    )
+
+    fun saveManifestToHistory(manifest: DropTransferManifest) {
+        val list = _history.value.toMutableList()
+        val idx = list.indexOfFirst { it.transferId == manifest.transferId }
+        if (idx >= 0) list[idx] = manifest else list.add(0, manifest)
+        val trimmed = list.take(100)
+        val arr = JSONArray().apply { trimmed.forEach { put(it.toJson()) } }
+        prefs.edit().putString("drop_history_json", arr.toString()).apply()
+        _history.value = trimmed
+    }
+
+    private fun loadHistory(): List<DropTransferManifest> {
+        val raw = prefs.getString("drop_history_json", "[]") ?: "[]"
+        return runCatching {
+            val arr = JSONArray(raw)
+            buildList {
+                for (i in 0 until arr.length()) {
+                    arr.optJSONObject(i)?.let { add(DropTransferManifest.fromJson(it)) }
+                }
+            }
+        }.getOrDefault(emptyList())
+    }
+
+    fun registerSelfAndFetchDevices(): Result<List<DropDeviceRecord>> = runCatching {
+        val folders = driveService.ensureFolderStructure()
+        val myId = getOrCreateDeviceId()
+        val myPub = getPublicKeyB64()
+        val selfRec = DropDeviceRecord(
+            deviceId = myId,
+            deviceName = Build.MODEL ?: "Cloudora Client",
+            platform = "android-client",
+            publicKeyX25519B64 = myPub,
+            approved = true,
+            revoked = false,
+            lastSeenAtIso = Instant.now().toString(),
+        )
+        driveService.upsertJsonFile(folders.deviceRegistryId, "$myId.json", selfRec.toJson())
+        driveService.upsertJsonFile(
+            folders.devicePublicKeysId,
+            "$myId.json",
+            JSONObject().apply {
+                put("deviceId", myId)
+                put("publicKeyX25519B64", myPub)
+                put("keyVersion", 1)
+            },
+        )
+        val files = driveService.listFilesInFolder(folders.deviceRegistryId)
+        val list = files.mapNotNull { (fileId, _) ->
+            runCatching {
+                val txt = driveService.downloadSmallTextFile(fileId)
+                DropDeviceRecord.fromJson(JSONObject(txt))
+            }.getOrNull()
+        }.filter { it.approved && !it.revoked && it.publicKeyX25519B64.isNotBlank() }
+        _devices.value = list
+        list
+    }
+}

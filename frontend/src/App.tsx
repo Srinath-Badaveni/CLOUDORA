@@ -41,6 +41,7 @@ const CloudServicesPage = lazy(() => import('./pages/CloudServicesPage').then((m
 const SharesPage = lazy(() => import('./pages/SharesPage').then((m) => ({ default: m.SharesPage })));
 const DevicesPage = lazy(() => import('./pages/DevicesPage').then((m) => ({ default: m.DevicesPage })));
 const SettingsPage = lazy(() => import('./pages/SettingsPage').then((m) => ({ default: m.SettingsPage })));
+const DropPage = lazy(() => import('./modules/cloudora-drop').then((m) => ({ default: m.DropPage })));
 
 type Tab =
   | 'photos'
@@ -57,6 +58,7 @@ type Tab =
   | 'documents'
   | 'recent'
   | 'transfers'
+  | 'drop'
   | 'cloud'
   | 'shares'
   | 'devices'
@@ -80,6 +82,7 @@ const TAB_TITLES: Record<Tab, string> = {
   documents: 'Documents',
   recent: 'Recent Files',
   transfers: 'Upload Manager',
+  drop: 'Cloudora Drop',
   cloud: 'Cloud Services',
   shares: 'Shared Files',
   devices: 'Device Management',
@@ -540,7 +543,7 @@ const AppAuthed: React.FC<AppAuthedProps> = ({
   ];
 
   const isLibrarySubRoute = (
-    ['files', 'internal', 'microsd', 'videos', 'documents', 'recent', 'transfers', 'cloud', 'shares', 'devices', 'settings', 'dashboard', 'highlights', 'profile', 'intelligence', 'intelligence_settings'] as Tab[]
+    ['files', 'internal', 'microsd', 'videos', 'documents', 'recent', 'transfers', 'drop', 'cloud', 'shares', 'devices', 'settings', 'dashboard', 'highlights', 'profile', 'intelligence', 'intelligence_settings'] as Tab[]
   ).includes(tab);
 
   const primaryDevice = devices.find((d) => d.status !== 'revoked') || devices[0];
@@ -872,6 +875,7 @@ const AppAuthed: React.FC<AppAuthedProps> = ({
                 }}
               />
             )}
+            {tab === 'drop' && <DropPage />}
             {tab === 'highlights' && (
               <YearlyHighlightsPage
                 onOpenViewer={(entry, list) => setViewerState({ entry, items: list })}

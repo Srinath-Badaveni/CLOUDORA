@@ -555,13 +555,44 @@ class MainActivity : ComponentActivity() {
     private var lanNsdDiscovery: LanNsdDiscoveryManager? = null
 
     private var pendingGoogleAuthCodeState by mutableStateOf<String?>(null)
+    private var pendingDropOAuthCodeState by mutableStateOf<String?>(null)
+    private var pendingDropSharedUrisState by mutableStateOf<List<Uri>>(emptyList())
 
+    @Suppress("DEPRECATION")
     private fun handleGoogleAuthIntent(intent: Intent?) {
-        val data = intent?.data ?: return
+        if (intent == null) return
+        val action = intent.action
+        if (action == Intent.ACTION_SEND) {
+            val uri = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+                intent.getParcelableExtra(Intent.EXTRA_STREAM, Uri::class.java)
+            } else {
+                intent.getParcelableExtra(Intent.EXTRA_STREAM)
+            }
+            if (uri != null) {
+                pendingDropSharedUrisState = listOf(uri)
+                return
+            }
+        } else if (action == Intent.ACTION_SEND_MULTIPLE) {
+            val uris = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+                intent.getParcelableArrayListExtra(Intent.EXTRA_STREAM, Uri::class.java)
+            } else {
+                intent.getParcelableArrayListExtra(Intent.EXTRA_STREAM)
+            }
+            if (!uris.isNullOrEmpty()) {
+                pendingDropSharedUrisState = uris
+                return
+            }
+        }
+        val data = intent.data ?: return
         if (data.scheme == "cloudora" && data.host == "auth" && data.path?.startsWith("/google") == true) {
             val code = data.getQueryParameter("code")?.trim().orEmpty()
             if (code.isNotEmpty()) {
                 pendingGoogleAuthCodeState = code
+            }
+        } else if (data.scheme == "cloudora" && data.host == "drop" && data.path?.startsWith("/oauth") == true) {
+            val code = data.getQueryParameter("code")?.trim().orEmpty()
+            if (code.isNotEmpty()) {
+                pendingDropOAuthCodeState = code
             }
         }
     }
@@ -650,6 +681,13 @@ class MainActivity : ComponentActivity() {
                             else -> if (initialDeepLinkRoute.isNotBlank()) LibraryRoute.Intelligence else LibraryRoute.Hub
                         }
                     )
+                }
+
+                LaunchedEffect(pendingDropSharedUrisState) {
+                    if (pendingDropSharedUrisState.isNotEmpty()) {
+                        selectedTab = 4
+                        libraryRoute = LibraryRoute.Drop
+                    }
                 }
 
                 if (cookie == null || !serverUrl.startsWith("http")) {
@@ -948,6 +986,7 @@ class MainActivity : ComponentActivity() {
                                             LibraryRoute.CloudServices -> "Cloud Services"
                                             LibraryRoute.Progress -> "Upload Progress"
                                             LibraryRoute.Diagnostics -> "LAN & Speed Diagnostics"
+                                            LibraryRoute.Drop -> "Cloudora Drop"
                                             LibraryRoute.Overview -> "Storage Overview"
                                             LibraryRoute.Profile -> "Account & Updates"
                                             LibraryRoute.Highlights -> "Yearly Highlights"
@@ -1187,6 +1226,12 @@ class MainActivity : ComponentActivity() {
                                         val peers by (lanNsdDiscovery?.devices ?: kotlinx.coroutines.flow.MutableStateFlow(emptyList())).collectAsState()
                                         com.cloudora.client.ui.DiagnosticsScreen(nsdDevices = peers)
                                     }
+                                    LibraryRoute.Drop -> com.cloudora.client.drop.DropHomeScreen(
+                                        pendingOAuthCode = pendingDropOAuthCodeState,
+                                        onConsumeOAuthCode = { pendingDropOAuthCodeState = null },
+                                        initialSharedUris = pendingDropSharedUrisState,
+                                        onConsumeSharedUris = { pendingDropSharedUrisState = emptyList() },
+                                    )
                                     LibraryRoute.Profile -> ServerSetupTab(
                                         currentUrl = serverUrl,
                                         isSignedIn = cookie != null,

@@ -1,0 +1,216 @@
+package com.cloudora.client.drop
+
+import android.content.Context
+import android.net.Uri
+import android.provider.OpenableColumns
+import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.flow.asStateFlow
+import java.io.File
+import java.io.FileOutputStream
+import java.time.Instant
+import java.util.UUID
+import java.util.concurrent.atomic.AtomicBoolean
+
+data class DropSelectedMedia(
+    val uri: Uri,
+    val fileName: String,
+    val mimeType: String,
+    val sizeBytes: Long,
+    val mediaKind: String,
+)
+
+data class DropActiveProgress(
+    val transferId: String = "",
+    val state: DropTransferState = DropTransferState.CREATED,
+    val currentFileName: String = "",
+    val completedFiles: Int = 0,
+    val totalFiles: Int = 0,
+    val bytesTransferred: Long = 0L,
+    val totalBytes: Long = 0L,
+    val error: String = "",
+)
+
+/**
+ * Coordinates end-to-end Cloudora Drop sends:
+ * Select -> Reserve 10 GB/day quota -> Encrypt streaming (XChaCha20-Poly1305) ->
+ * Resumable Drive upload -> Immutable manifest publish to Cloudora-Drop/Manifests & Incoming.
+ */
+class DropTransferManager(
+    private val context: Context,
+    private val repository: DropRepository,
+) {
+    private val cancelled = AtomicBoolean(false)
+    private val _progress = MutableStateFlow(DropActiveProgress())
+    val progress: StateFlow<DropActiveProgress> = _progress.asStateFlow()
+
+    fun cancelActive() {
+        cancelled.set(true)
+    }
+
+    fun resolveMediaMeta(uri: Uri): DropSelectedMedia {
+        var name = "media_${System.currentTimeMillis()}"
+        var size = 0L
+        context.contentResolver.query(uri, null, null, null, null)?.use { c ->
+            if (c.moveToFirst()) {
+                val nIdx = c.getColumnIndex(OpenableColumns.DISPLAY_NAME)
+                val sIdx = c.getColumnIndex(OpenableColumns.SIZE)
+                if (nIdx >= 0) name = c.getString(nIdx) ?: name
+                if (sIdx >= 0) size = c.getLong(sIdx)
+            }
+        }
+        val mime = context.contentResolver.getType(uri) ?: "application/octet-stream"
+        val kind = if (mime.startsWith("video/") || name.lowercase().endsWith(".mp4") || name.lowercase().endsWith(".mkv")) {
+            "video"
+        } else {
+            "image"
+        }
+        return DropSelectedMedia(uri, name, mime, size, kind)
+    }
+
+    fun sendMediaBatch(
+        items: List<DropSelectedMedia>,
+        recipient: DropDeviceRecord,
+    ): Result<DropTransferManifest> = runCatching {
+        require(repository.settings.value.enabled) { "Cloudora Drop is disabled in Settings" }
+        require(items.isNotEmpty()) { "Select at least one photo or video" }
+        require(!recipient.revoked && recipient.approved) { "Recipient device is not approved" }
+        require(recipient.publicKeyX25519B64.isNotBlank()) { "Recipient device has no X25519 public key" }
+
+        cancelled.set(false)
+        val totalPlain = items.sumOf { it.sizeBytes }
+        val drive = repository.driveService
+        val folders = drive.ensureFolderStructure()
+
+        require(drive.checkDriveStorageAvailable(totalPlain + 1024L * 1024L)) {
+            "Insufficient Google Drive storage available"
+        }
+        drive.reserveDailyQuota(totalPlain, repository.settings.value.dailyLimitBytes).getOrThrow()
+
+        val transferId = "drop_${UUID.randomUUID()}"
+        val nowIso = Instant.now().toString()
+        val envelope = DropEncryptionService.createTransferEnvelope(transferId, recipient.publicKeyX25519B64)
+        val uploadedItems = mutableListOf<DropFileItem>()
+        var cumulativeBytes = 0L
+
+        try {
+            var manifest = DropTransferManifest(
+                transferId = transferId,
+                senderDeviceId = repository.getOrCreateDeviceId(),
+                receiverDeviceId = recipient.deviceId,
+                createdAt = nowIso,
+                updatedAt = nowIso,
+                files = emptyList(),
+                totalSize = totalPlain,
+                senderEphemeralPubB64 = envelope.senderEphemeralPubB64,
+                wrappedTransferKeyB64 = envelope.wrappedTransferKeyB64,
+                uploadStatus = DropTransferState.UPLOADING,
+                revision = 1,
+            )
+            repository.saveManifestToHistory(manifest)
+
+            val tmpDir = File(context.cacheDir, "drop_tx").apply { mkdirs() }
+            val chunkSz = repository.settings.value.chunkSizeBytes
+
+            items.forEachIndexed { idx, media ->
+                if (cancelled.get()) throw IllegalStateException("Transfer cancelled")
+                val fileId = UUID.randomUUID().toString().replace("-", "")
+                val tmpCipher = File(tmpDir, "$fileId.cldrop")
+                try {
+                    _progress.value = DropActiveProgress(
+                        transferId = transferId,
+                        state = DropTransferState.UPLOADING,
+                        currentFileName = media.fileName,
+                        completedFiles = idx,
+                        totalFiles = items.size,
+                        bytesTransferred = cumulativeBytes,
+                        totalBytes = totalPlain,
+                    )
+                    val (shaHex, cipherSize) = context.contentResolver.openInputStream(media.uri)?.use { plainIn ->
+                        FileOutputStream(tmpCipher).use { cipherOut ->
+                            DropEncryptionService.encryptStream(envelope.transferKey, fileId, plainIn, cipherOut)
+                        }
+                    } ?: throw IllegalStateException("Cannot read ${media.fileName}")
+
+                    val targetFolder = if (media.mediaKind == "video") folders.mediaVideosId else folders.mediaImagesId
+                    val driveId = drive.uploadFileResumable(
+                        folderId = targetFolder,
+                        fileName = "${transferId}_$fileId.cldrop",
+                        sourceFile = tmpCipher,
+                        chunkSizeBytes = chunkSz,
+                        shouldCancel = { cancelled.get() },
+                        onProgress = { sent, _ ->
+                            _progress.value = DropActiveProgress(
+                                transferId = transferId,
+                                state = DropTransferState.UPLOADING,
+                                currentFileName = media.fileName,
+                                completedFiles = idx,
+                                totalFiles = items.size,
+                                bytesTransferred = cumulativeBytes + minOf(sent, media.sizeBytes),
+                                totalBytes = totalPlain,
+                            )
+                        },
+                    )
+                    cumulativeBytes += media.sizeBytes
+                    uploadedItems.add(
+                        DropFileItem(
+                            fileId = fileId,
+                            fileName = media.fileName,
+                            mimeType = media.mimeType,
+                            plainSize = media.sizeBytes,
+                            cipherSize = cipherSize,
+                            sha256 = shaHex,
+                            driveFileId = driveId,
+                            capturedAtMs = System.currentTimeMillis(),
+                            mediaKind = media.mediaKind,
+                        )
+                    )
+                } finally {
+                    runCatching { tmpCipher.delete() }
+                }
+            }
+
+            val batchChecksum = uploadedItems.joinToString(":") { it.sha256 }
+            manifest = manifest.copy(
+                updatedAt = Instant.now().toString(),
+                files = uploadedItems,
+                checksum = batchChecksum,
+                uploadStatus = DropTransferState.READY,
+                revision = 2,
+            )
+            drive.upsertJsonFile(folders.manifestsId, "$transferId.json", manifest.toJson())
+            drive.upsertJsonFile(folders.transfersIncomingId, "${recipient.deviceId}_$transferId.json", manifest.toJson())
+            repository.saveManifestToHistory(manifest)
+            _progress.value = DropActiveProgress(
+                transferId = transferId,
+                state = DropTransferState.READY,
+                completedFiles = items.size,
+                totalFiles = items.size,
+                bytesTransferred = totalPlain,
+                totalBytes = totalPlain,
+            )
+            manifest
+        } catch (t: Throwable) {
+            val failState = if (cancelled.get()) DropTransferState.CANCELLED else DropTransferState.FAILED
+            val failedManifest = DropTransferManifest(
+                transferId = transferId,
+                senderDeviceId = repository.getOrCreateDeviceId(),
+                receiverDeviceId = recipient.deviceId,
+                createdAt = nowIso,
+                updatedAt = Instant.now().toString(),
+                files = uploadedItems,
+                totalSize = totalPlain,
+                senderEphemeralPubB64 = envelope.senderEphemeralPubB64,
+                wrappedTransferKeyB64 = envelope.wrappedTransferKeyB64,
+                uploadStatus = failState,
+                revision = 2,
+                errorMessage = t.message ?: "Upload failed",
+            )
+            repository.saveManifestToHistory(failedManifest)
+            _progress.value = _progress.value.copy(state = failState, error = t.message ?: "Upload failed")
+            throw t
+        } finally {
+            envelope.transferKey.fill(0)
+        }
+    }
+}

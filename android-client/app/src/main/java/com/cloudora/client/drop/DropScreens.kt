@@ -1,0 +1,483 @@
+package com.cloudora.client.drop
+
+import android.content.Intent
+import android.net.Uri
+import androidx.activity.compose.rememberLauncherForActivityResult
+import androidx.activity.result.contract.ActivityResultContracts
+import androidx.compose.foundation.clickable
+import androidx.compose.foundation.layout.*
+import androidx.compose.foundation.lazy.LazyColumn
+import androidx.compose.foundation.lazy.LazyRow
+import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.shape.CircleShape
+import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.automirrored.rounded.Send
+import androidx.compose.material.icons.rounded.*
+import androidx.compose.material3.*
+import androidx.compose.runtime.*
+import androidx.compose.ui.Alignment
+import androidx.compose.ui.Modifier
+import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.style.TextOverflow
+import androidx.compose.ui.unit.dp
+import com.cloudora.client.ui.components.*
+import com.cloudora.client.ui.theme.CloudoraSpacing
+import com.cloudora.client.ui.theme.CloudoraTheme
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
+
+enum class DropSubTab { SEND, HISTORY, SETTINGS }
+
+@Composable
+fun DropHomeScreen(
+    pendingOAuthCode: String? = null,
+    onConsumeOAuthCode: () -> Unit = {},
+    initialSharedUris: List<Uri> = emptyList(),
+    onConsumeSharedUris: () -> Unit = {},
+    modifier: Modifier = Modifier,
+) {
+    val context = LocalContext.current
+    val palette = CloudoraTheme.palette
+    val scope = rememberCoroutineScope()
+    val repository = remember { DropRepository(context) }
+    val transferManager = remember { DropTransferManager(context, repository) }
+    val settings by repository.settings.collectAsState()
+    val history by repository.history.collectAsState()
+    val devices by repository.devices.collectAsState()
+    val progress by transferManager.progress.collectAsState()
+
+    var subTab by remember { mutableStateOf(DropSubTab.SEND) }
+    var selectedMedia by remember { mutableStateOf<List<DropSelectedMedia>>(emptyList()) }
+    var selectedRecipient by remember { mutableStateOf<DropDeviceRecord?>(null) }
+    var statusMsg by remember { mutableStateOf("") }
+    var errorMsg by remember { mutableStateOf("") }
+    var busy by remember { mutableStateOf(false) }
+
+    val mediaPicker = rememberLauncherForActivityResult(
+        contract = ActivityResultContracts.OpenMultipleDocuments(),
+    ) { uris: List<Uri> ->
+        if (uris.isNotEmpty()) {
+            selectedMedia = uris.map { transferManager.resolveMediaMeta(it) }
+        }
+    }
+
+    LaunchedEffect(pendingOAuthCode) {
+        val code = pendingOAuthCode?.takeIf { it.isNotBlank() } ?: return@LaunchedEffect
+        onConsumeOAuthCode()
+        busy = true
+        errorMsg = ""
+        val res = withContext(Dispatchers.IO) { repository.driveService.exchangeAuthCode(code) }
+        busy = false
+        res.onSuccess { email ->
+            repository.refreshAuthSettings()
+            statusMsg = "Connected Google Drive: $email"
+            withContext(Dispatchers.IO) { repository.registerSelfAndFetchDevices() }
+        }.onFailure { err ->
+            errorMsg = err.message ?: "Drop OAuth failed"
+        }
+    }
+
+    LaunchedEffect(initialSharedUris) {
+        if (initialSharedUris.isNotEmpty()) {
+            val resolved = withContext(Dispatchers.IO) {
+                initialSharedUris.map { transferManager.resolveMediaMeta(it) }
+            }
+            selectedMedia = resolved
+            subTab = DropSubTab.SEND
+            statusMsg = "Loaded ${resolved.size} shared item(s) from Gallery"
+            onConsumeSharedUris()
+        }
+    }
+
+    val bottomInset = rememberCloudoraBottomBarInset()
+
+    LazyColumn(
+        modifier = modifier.fillMaxSize().padding(horizontal = CloudoraSpacing.md),
+        contentPadding = PaddingValues(top = CloudoraSpacing.sm, bottom = bottomInset),
+        verticalArrangement = Arrangement.spacedBy(CloudoraSpacing.sm),
+    ) {
+        item {
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.spacedBy(CloudoraSpacing.xs),
+            ) {
+                CloudoraChip("Send Media", selected = subTab == DropSubTab.SEND, onClick = { subTab = DropSubTab.SEND })
+                CloudoraChip("History (${history.size})", selected = subTab == DropSubTab.HISTORY, onClick = { subTab = DropSubTab.HISTORY })
+                CloudoraChip("Settings", selected = subTab == DropSubTab.SETTINGS, onClick = { subTab = DropSubTab.SETTINGS })
+            }
+        }
+
+        if (statusMsg.isNotBlank()) {
+            item { Text(statusMsg, style = MaterialTheme.typography.labelSmall, color = palette.ok) }
+        }
+        if (errorMsg.isNotBlank()) {
+            item { Text(errorMsg, style = MaterialTheme.typography.labelSmall, color = palette.danger) }
+        }
+
+        when (subTab) {
+            DropSubTab.SEND -> {
+                if (!settings.enabled) {
+                    item {
+                        DropDisabledCard(onEnable = {
+                            repository.updateSettings { it.copy(enabled = true) }
+                        })
+                    }
+                } else {
+                    item {
+                        DropMediaPickerCard(
+                            selected = selectedMedia,
+                            onPick = { mediaPicker.launch(arrayOf("image/*", "video/*")) },
+                            onClear = { selectedMedia = emptyList() },
+                        )
+                    }
+                    if (selectedMedia.isNotEmpty()) {
+                        item {
+                            DropPreviewCard(
+                                selected = selectedMedia,
+                                onRemove = { idx -> selectedMedia = selectedMedia.filterIndexed { i, _ -> i != idx } },
+                            )
+                        }
+                    }
+                    item {
+                        DropDeviceSelectorCard(
+                            devices = devices,
+                            selected = selectedRecipient,
+                            isAuthenticated = repository.driveService.isAuthenticated(),
+                            onRefreshDevices = {
+                                scope.launch {
+                                    busy = true
+                                    errorMsg = ""
+                                    val r = withContext(Dispatchers.IO) { repository.registerSelfAndFetchDevices() }
+                                    busy = false
+                                    r.onFailure { errorMsg = it.message ?: "Device sync failed" }
+                                }
+                            },
+                            onSelect = { selectedRecipient = it },
+                        )
+                    }
+                    item {
+                        DropTransferCard(
+                            progress = progress,
+                            canSend = !busy && selectedMedia.isNotEmpty() && selectedRecipient != null && repository.driveService.isAuthenticated(),
+                            onSend = {
+                                val rec = selectedRecipient ?: return@DropTransferCard
+                                scope.launch {
+                                    busy = true
+                                    errorMsg = ""
+                                    statusMsg = ""
+                                    val res = withContext(Dispatchers.IO) {
+                                        transferManager.sendMediaBatch(selectedMedia, rec)
+                                    }
+                                    busy = false
+                                    res.onSuccess {
+                                        statusMsg = "Sent ${it.files.size} file(s) encrypted to ${rec.deviceName}"
+                                        selectedMedia = emptyList()
+                                    }.onFailure { err ->
+                                        errorMsg = err.message ?: "Send failed"
+                                    }
+                                }
+                            },
+                            onCancel = { transferManager.cancelActive() },
+                        )
+                    }
+                }
+            }
+            DropSubTab.HISTORY -> {
+                item {
+                    DropHistorySection(
+                        history = history,
+                        onRetry = {
+                            subTab = DropSubTab.SEND
+                            statusMsg = "Select media and tap Send to retry"
+                        },
+                    )
+                }
+            }
+            DropSubTab.SETTINGS -> {
+                item {
+                    DropSettingsSection(
+                        settings = settings,
+                        isAuthenticated = repository.driveService.isAuthenticated(),
+                        deviceId = repository.getOrCreateDeviceId(),
+                        onUpdate = { fn -> repository.updateSettings(fn) },
+                        onConnectGoogle = {
+                            runCatching {
+                                val url = repository.driveService.buildPkceAuthUrl("cloudora://drop/oauth")
+                                context.startActivity(Intent(Intent.ACTION_VIEW, Uri.parse(url)))
+                            }.onFailure { errorMsg = it.message ?: "Cannot start Google OAuth" }
+                        },
+                        onDisconnectGoogle = {
+                            repository.driveService.disconnect()
+                            repository.refreshAuthSettings()
+                            statusMsg = "Disconnected Cloudora Drop Google Drive"
+                        },
+                    )
+                }
+            }
+        }
+    }
+}
+
+@Composable
+private fun DropDisabledCard(onEnable: () -> Unit) {
+    val palette = CloudoraTheme.palette
+    CloudoraCard(contentPadding = PaddingValues(CloudoraSpacing.md)) {
+        Text("Cloudora Drop is Disabled", style = MaterialTheme.typography.titleSmall, fontWeight = FontWeight.Bold, color = palette.text)
+        Spacer(Modifier.height(4.dp))
+        Text("Enable Cloudora Drop to share encrypted photos and videos via Google Drive.", style = MaterialTheme.typography.bodySmall, color = palette.muted)
+        Spacer(Modifier.height(8.dp))
+        CloudoraButton(text = "Enable Cloudora Drop", onClick = onEnable)
+    }
+}
+
+@Composable
+private fun DropMediaPickerCard(
+    selected: List<DropSelectedMedia>,
+    onPick: () -> Unit,
+    onClear: () -> Unit,
+) {
+    val palette = CloudoraTheme.palette
+    val totalBytes = selected.sumOf { it.sizeBytes }
+    CloudoraCard(contentPadding = PaddingValues(CloudoraSpacing.md)) {
+        Row(
+            modifier = Modifier.fillMaxWidth(),
+            horizontalArrangement = Arrangement.SpaceBetween,
+            verticalAlignment = Alignment.CenterVertically,
+        ) {
+            Column(modifier = Modifier.weight(1f)) {
+                Text("1. Select Photos & Videos", style = MaterialTheme.typography.titleSmall, fontWeight = FontWeight.Bold, color = palette.text)
+                Text(
+                    if (selected.isEmpty()) "Pick single or multiple photos/videos"
+                    else "${selected.size} selected · ${formatDropBytes(totalBytes)}",
+                    style = MaterialTheme.typography.bodySmall,
+                    color = palette.muted,
+                )
+            }
+            Row(horizontalArrangement = Arrangement.spacedBy(CloudoraSpacing.xs)) {
+                if (selected.isNotEmpty()) {
+                    CloudoraButton(text = "Clear", variant = ButtonVariant.Secondary, height = 36.dp, onClick = onClear)
+                }
+                CloudoraButton(text = "Pick Media", leadingIcon = Icons.Rounded.PhotoLibrary, height = 36.dp, onClick = onPick)
+            }
+        }
+    }
+}
+
+@Composable
+private fun DropPreviewCard(
+    selected: List<DropSelectedMedia>,
+    onRemove: (Int) -> Unit,
+) {
+    val palette = CloudoraTheme.palette
+    CloudoraCard(contentPadding = PaddingValues(CloudoraSpacing.md)) {
+        Text("Preview (${selected.size})", style = MaterialTheme.typography.labelMedium, color = palette.muted)
+        Spacer(Modifier.height(6.dp))
+        LazyRow(horizontalArrangement = Arrangement.spacedBy(CloudoraSpacing.xs)) {
+            items(selected.indices.toList()) { idx ->
+                val item = selected[idx]
+                Surface(
+                    shape = MaterialTheme.shapes.small,
+                    color = palette.surface2,
+                    modifier = Modifier.width(150.dp),
+                ) {
+                    Column(modifier = Modifier.padding(8.dp)) {
+                        Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.SpaceBetween, modifier = Modifier.fillMaxWidth()) {
+                            Icon(
+                                if (item.mediaKind == "video") Icons.Rounded.Videocam else Icons.Rounded.Image,
+                                contentDescription = null,
+                                tint = palette.accent2,
+                                modifier = Modifier.size(18.dp),
+                            )
+                            IconButton(onClick = { onRemove(idx) }, modifier = Modifier.size(22.dp)) {
+                                Icon(Icons.Rounded.Close, contentDescription = "Remove", tint = palette.muted, modifier = Modifier.size(14.dp))
+                            }
+                        }
+                        Text(item.fileName, style = MaterialTheme.typography.labelSmall, color = palette.text, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                        Text(formatDropBytes(item.sizeBytes), style = MaterialTheme.typography.labelSmall, color = palette.muted)
+                    }
+                }
+            }
+        }
+    }
+}
+
+@Composable
+private fun DropDeviceSelectorCard(
+    devices: List<DropDeviceRecord>,
+    selected: DropDeviceRecord?,
+    isAuthenticated: Boolean,
+    onRefreshDevices: () -> Unit,
+    onSelect: (DropDeviceRecord) -> Unit,
+) {
+    val palette = CloudoraTheme.palette
+    CloudoraCard(contentPadding = PaddingValues(CloudoraSpacing.md)) {
+        Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween, verticalAlignment = Alignment.CenterVertically) {
+            Text("2. Choose Recipient Device", style = MaterialTheme.typography.titleSmall, fontWeight = FontWeight.Bold, color = palette.text)
+            CloudoraButton(text = "Sync", variant = ButtonVariant.Secondary, height = 34.dp, enabled = isAuthenticated, onClick = onRefreshDevices)
+        }
+        Spacer(Modifier.height(6.dp))
+        if (!isAuthenticated) {
+            Text("Connect Google Drive in Drop Settings first.", style = MaterialTheme.typography.bodySmall, color = palette.warn)
+        } else if (devices.isEmpty()) {
+            Text("No approved Drop devices found yet. Tap Sync on both devices.", style = MaterialTheme.typography.bodySmall, color = palette.muted)
+        } else {
+            devices.forEach { dev ->
+                val isSel = selected?.deviceId == dev.deviceId
+                Row(
+                    modifier = Modifier.fillMaxWidth().clickable { onSelect(dev) }.padding(vertical = 6.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(CloudoraSpacing.sm),
+                ) {
+                    Surface(shape = CircleShape, color = if (isSel) palette.accent else palette.surface2, modifier = Modifier.size(34.dp)) {
+                        Box(contentAlignment = Alignment.Center) {
+                            Icon(Icons.Rounded.Smartphone, contentDescription = null, tint = if (isSel) palette.bg else palette.text, modifier = Modifier.size(18.dp))
+                        }
+                    }
+                    Column(modifier = Modifier.weight(1f)) {
+                        Text(dev.deviceName, style = MaterialTheme.typography.bodyMedium, fontWeight = FontWeight.SemiBold, color = palette.text)
+                        Text("${dev.platform} · ${dev.deviceId}", style = MaterialTheme.typography.labelSmall, color = palette.muted, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                    }
+                    if (isSel) {
+                        StatusPill(text = "Selected", tone = StatusTone.Ok)
+                    }
+                }
+            }
+        }
+    }
+}
+
+@Composable
+private fun DropTransferCard(
+    progress: DropActiveProgress,
+    canSend: Boolean,
+    onSend: () -> Unit,
+    onCancel: () -> Unit,
+) {
+    val palette = CloudoraTheme.palette
+    CloudoraCard(contentPadding = PaddingValues(CloudoraSpacing.md)) {
+        val isSending = progress.state == DropTransferState.UPLOADING
+        if (isSending) {
+            Text("Encrypting & Uploading: ${progress.currentFileName}", style = MaterialTheme.typography.labelMedium, color = palette.text)
+            Spacer(Modifier.height(6.dp))
+            val frac = if (progress.totalBytes > 0L) (progress.bytesTransferred.toFloat() / progress.totalBytes.toFloat()).coerceIn(0f, 1f) else 0f
+            LinearProgressIndicator(progress = { frac }, modifier = Modifier.fillMaxWidth())
+            Spacer(Modifier.height(6.dp))
+            Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween, verticalAlignment = Alignment.CenterVertically) {
+                Text("${progress.completedFiles}/${progress.totalFiles} files · ${formatDropBytes(progress.bytesTransferred)} / ${formatDropBytes(progress.totalBytes)}", style = MaterialTheme.typography.labelSmall, color = palette.muted)
+                CloudoraButton(text = "Cancel", variant = ButtonVariant.Danger, height = 34.dp, onClick = onCancel)
+            }
+        } else {
+            CloudoraButton(
+                text = "Encrypt & Send via Cloudora Drop",
+                leadingIcon = Icons.AutoMirrored.Rounded.Send,
+                enabled = canSend,
+                modifier = Modifier.fillMaxWidth(),
+                onClick = onSend,
+            )
+        }
+    }
+}
+
+@Composable
+private fun DropHistorySection(
+    history: List<DropTransferManifest>,
+    onRetry: () -> Unit,
+) {
+    val palette = CloudoraTheme.palette
+    if (history.isEmpty()) {
+        CloudoraCard(contentPadding = PaddingValues(CloudoraSpacing.md)) {
+            Text("No Cloudora Drop transfers yet.", style = MaterialTheme.typography.bodySmall, color = palette.muted)
+        }
+        return
+    }
+    Column(verticalArrangement = Arrangement.spacedBy(CloudoraSpacing.xs)) {
+        history.forEach { item ->
+            CloudoraCard(contentPadding = PaddingValues(CloudoraSpacing.sm)) {
+                Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween, verticalAlignment = Alignment.CenterVertically) {
+                    Text("${item.files.size} file(s) · ${formatDropBytes(item.totalSize)}", style = MaterialTheme.typography.bodyMedium, fontWeight = FontWeight.SemiBold, color = palette.text)
+                    StatusPill(
+                        text = item.uploadStatus.name,
+                        tone = when (item.uploadStatus) {
+                            DropTransferState.READY, DropTransferState.COMPLETED -> StatusTone.Ok
+                            DropTransferState.FAILED, DropTransferState.CANCELLED -> StatusTone.Danger
+                            else -> StatusTone.Muted
+                        },
+                    )
+                }
+                Text("To: ${item.receiverDeviceId} · Rev ${item.revision}", style = MaterialTheme.typography.labelSmall, color = palette.muted)
+                if (item.errorMessage.isNotBlank()) {
+                    Text(item.errorMessage, style = MaterialTheme.typography.labelSmall, color = palette.danger)
+                    Spacer(Modifier.height(4.dp))
+                    CloudoraButton(text = "Retry", variant = ButtonVariant.Secondary, height = 32.dp, onClick = onRetry)
+                }
+            }
+        }
+    }
+}
+
+@Composable
+private fun DropSettingsSection(
+    settings: DropSettingsState,
+    isAuthenticated: Boolean,
+    deviceId: String,
+    onUpdate: ((DropSettingsState) -> DropSettingsState) -> Unit,
+    onConnectGoogle: () -> Unit,
+    onDisconnectGoogle: () -> Unit,
+) {
+    val palette = CloudoraTheme.palette
+    var clientIdInput by remember(settings.oauthClientId) { mutableStateOf(settings.oauthClientId) }
+    CloudoraCard(contentPadding = PaddingValues(CloudoraSpacing.md)) {
+        Text("Cloudora Drop Configuration", style = MaterialTheme.typography.titleSmall, fontWeight = FontWeight.Bold, color = palette.text)
+        Text("Device ID: $deviceId · 10 GB/day app quota", style = MaterialTheme.typography.labelSmall, color = palette.muted)
+        Spacer(Modifier.height(8.dp))
+        Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween, verticalAlignment = Alignment.CenterVertically) {
+            Text("Enable Cloudora Drop", style = MaterialTheme.typography.bodyMedium, color = palette.text)
+            Switch(checked = settings.enabled, onCheckedChange = { v -> onUpdate { it.copy(enabled = v) } })
+        }
+        Spacer(Modifier.height(8.dp))
+        OutlinedTextField(
+            value = clientIdInput,
+            onValueChange = {
+                clientIdInput = it
+                onUpdate { s -> s.copy(oauthClientId = it.trim()) }
+            },
+            label = { Text("Dedicated Google OAuth Client ID") },
+            singleLine = true,
+            modifier = Modifier.fillMaxWidth(),
+        )
+        Spacer(Modifier.height(8.dp))
+        if (isAuthenticated) {
+            Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween, verticalAlignment = Alignment.CenterVertically) {
+                Text("Connected: ${settings.connectedEmail.ifBlank { "Google Drive" }}", style = MaterialTheme.typography.bodySmall, color = palette.ok)
+                CloudoraButton(text = "Disconnect", variant = ButtonVariant.Danger, height = 34.dp, onClick = onDisconnectGoogle)
+            }
+        } else {
+            CloudoraButton(text = "Sign in to Google Drive (PKCE)", onClick = onConnectGoogle, modifier = Modifier.fillMaxWidth())
+        }
+        Spacer(Modifier.height(8.dp))
+        Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween, verticalAlignment = Alignment.CenterVertically) {
+            Column(modifier = Modifier.weight(1f)) {
+                Text("Auto-delete receiver copy after verified backup", style = MaterialTheme.typography.bodySmall, color = palette.text)
+                Text("Off by default. Only deletes after Drive backup verification.", style = MaterialTheme.typography.labelSmall, color = palette.muted)
+            }
+            Switch(
+                checked = settings.autoCleanupAfterVerifiedBackup,
+                onCheckedChange = { v -> onUpdate { it.copy(autoCleanupAfterVerifiedBackup = v) } },
+            )
+        }
+    }
+}
+
+private fun formatDropBytes(bytes: Long): String {
+    if (bytes <= 0L) return "0 B"
+    val units = arrayOf("B", "KB", "MB", "GB")
+    var v = bytes.toDouble()
+    var i = 0
+    while (v >= 1024.0 && i < units.size - 1) {
+        v /= 1024.0
+        i++
+    }
+    return if (i == 0) "${v.toInt()} B" else String.format("%.2f %s", v, units[i])
+}

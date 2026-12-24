@@ -41,6 +41,7 @@ enum class LibraryRoute {
     CloudServices,
     Progress,
     Diagnostics,
+    Drop,
     Overview,
     Profile,
     Highlights,
@@ -109,6 +110,7 @@ fun LibraryHubScreen(
                     LibraryDest(LibraryRoute.Backup, "Auto Backup & Sync", if (backupEnabled) backupSummary else "Paused", Icons.Rounded.CloudUpload),
                     LibraryDest(LibraryRoute.Progress, "Upload Progress", uploadStatus ?: "Active and recent uploads", Icons.Rounded.Sync),
                     LibraryDest(LibraryRoute.Diagnostics, "LAN & Speed Diagnostics", "Live Wi-Fi speed, NSD peers & errors", Icons.Rounded.Speed),
+                    LibraryDest(LibraryRoute.Drop, "Cloudora Drop", "Encrypted Google Drive photo & video sharing", Icons.Rounded.Send),
                 ),
             ),
             "intelligence" to LibraryGroup(

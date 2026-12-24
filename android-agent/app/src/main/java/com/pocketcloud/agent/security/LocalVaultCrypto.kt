@@ -97,7 +97,7 @@ object LocalVaultCrypto {
         return toB64Url(packed)
     }
 
-    private fun aeadDecrypt(key: ByteArray, packedB64: String, aad: String): ByteArray {
+    internal fun aeadDecrypt(key: ByteArray, packedB64: String, aad: String): ByteArray {
         val packed = fromB64Url(packedB64)
         val npub = AEAD.XCHACHA20POLY1305_IETF_NPUBBYTES
         require(packed.size > npub + AEAD.XCHACHA20POLY1305_IETF_ABYTES) { "Ciphertext too short" }

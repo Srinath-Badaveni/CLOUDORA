@@ -245,8 +245,8 @@ class DropDriveRepository(
         val folders = ensureFolderStructure()
         val myId = identity.getDeviceId()
         val tok = getValidAccessToken()
-        val q = "'${folders.transfersIncomingId}' in parents and name contains '${myId}_' and trashed=false"
-        val url = "https://www.googleapis.com/drive/v3/files?q=${URLEncoder.encode(q, "UTF-8")}&fields=files(id,name)&pageSize=50"
+        val q = "'${folders.transfersIncomingId}' in parents and trashed=false"
+        val url = "https://www.googleapis.com/drive/v3/files?q=${URLEncoder.encode(q, "UTF-8")}&fields=files(id,name)&pageSize=100"
         val arr = http.newCall(Request.Builder().url(url).header("Authorization", "Bearer $tok").get().build()).execute().use { resp ->
             if (!resp.isSuccessful) return emptyList()
             JSONObject(resp.body?.string() ?: "{}").optJSONArray("files") ?: return emptyList()
@@ -261,6 +261,17 @@ class DropDriveRepository(
                 }
             }
         }
+    }
+
+    fun deleteDriveFile(driveFileId: String): Boolean {
+        if (driveFileId.isBlank()) return false
+        val tok = getValidAccessToken()
+        val req = Request.Builder()
+            .url("https://www.googleapis.com/drive/v3/files/$driveFileId")
+            .header("Authorization", "Bearer $tok")
+            .delete()
+            .build()
+        return http.newCall(req).execute().use { resp -> resp.isSuccessful || resp.code == 404 }
     }
 
     fun verifyDriveFileExists(driveFileId: String, expectedCipherSize: Long): Boolean {

@@ -78,6 +78,7 @@ class DropTransferManager(
         require(recipient.publicKeyX25519B64.isNotBlank()) { "Recipient device has no X25519 public key" }
 
         cancelled.set(false)
+        repository.registerSelfAndFetchDevices()
         val totalPlain = items.sumOf { it.sizeBytes }
         val drive = repository.driveService
         val folders = drive.ensureFolderStructure()

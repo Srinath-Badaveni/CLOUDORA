@@ -32,11 +32,12 @@ class DropTransferProcessor(
 
         val folders = driveRepo.ensureFolderStructure()
         var processed = 0
-        for ((_, manifest) in incoming) {
+        for ((incomingDriveFileId, manifest) in incoming) {
             val transferId = manifest.optString("transferId", "")
             val senderId = manifest.optString("senderDeviceId", "")
             if (transferId.isBlank() || senderId.isBlank()) continue
             if (driveRepo.findFileInFolder(folders.transfersCompletedId, "$transferId.json") != null) {
+                runCatching { driveRepo.deleteDriveFile(incomingDriveFileId) }
                 continue // Duplicate manifest detection
             }
             if (!driveRepo.isSenderApproved(senderId)) {
@@ -48,7 +49,7 @@ class DropTransferProcessor(
             }
 
             runCatching {
-                processSingleTransfer(manifest, folders)
+                processSingleTransfer(incomingDriveFileId, manifest, folders)
                 processed++
             }.onFailure { err ->
                 manifest.put("downloadStatus", "FAILED")
@@ -61,7 +62,11 @@ class DropTransferProcessor(
         return processed
     }
 
-    private fun processSingleTransfer(manifest: JSONObject, folders: DropDriveRepository.FolderIds) {
+    private fun processSingleTransfer(
+        incomingDriveFileId: String,
+        manifest: JSONObject,
+        folders: DropDriveRepository.FolderIds,
+    ) {
         val transferId = manifest.getString("transferId")
         val ephPub = manifest.getString("senderEphemeralPubB64")
         val wrappedKey = manifest.getString("wrappedTransferKeyB64")
@@ -113,9 +118,21 @@ class DropTransferProcessor(
             val ver = backupVerifier.verifyTransferBackup(manifest, backupTarget)
             val cleanupStatus = cleanupManager.cleanupIfVerified(transferId, savedUris, ver)
 
+            // Delete encrypted media blobs + incoming queue manifest from Google Drive once saved on Agent
+            val driveIdsToDelete = mutableListOf<String>()
+            for (i in 0 until files.length()) {
+                val fid = files.getJSONObject(i).optString("driveFileId", "")
+                if (fid.isNotBlank()) driveIdsToDelete.add(fid)
+            }
+            var deletedCount = 0
+            for (fid in driveIdsToDelete) {
+                if (runCatching { driveRepo.deleteDriveFile(fid) }.getOrDefault(false)) deletedCount++
+            }
+            runCatching { driveRepo.deleteDriveFile(incomingDriveFileId) }
+
             manifest.put("downloadStatus", "RECEIVED")
             manifest.put("backupStatus", if (ver.verified) "BACKED_UP" else "BACKUP_PENDING")
-            manifest.put("cleanupStatus", cleanupStatus)
+            manifest.put("cleanupStatus", "DELETED_FROM_DRIVE:$deletedCount/${driveIdsToDelete.size}:$cleanupStatus")
             manifest.put("updatedAt", Instant.now().toString())
             manifest.put("revision", manifest.optInt("revision", 1) + 1)
 

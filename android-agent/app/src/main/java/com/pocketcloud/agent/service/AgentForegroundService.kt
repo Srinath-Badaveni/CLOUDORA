@@ -105,6 +105,15 @@ class AgentForegroundService : Service() {
                 if (p > 0) {
                     lanNsdAdvertiser?.start(p, credStore.getCredentials()?.deviceId.orEmpty())
                 }
+                serviceScope.launch(Dispatchers.IO) {
+                    val dropIdentity = com.pocketcloud.agent.drop.DropDeviceIdentityManager(this@AgentForegroundService)
+                    if (dropIdentity.isEnabled() && dropIdentity.isAuthenticated()) {
+                        runCatching {
+                            com.pocketcloud.agent.drop.DropTransferProcessor(this@AgentForegroundService, dropIdentity)
+                                .processPendingIncoming()
+                        }
+                    }
+                }
             }
 
             override fun onLost(network: Network) {

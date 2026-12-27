@@ -129,6 +129,19 @@ fun DropHomeScreen(
         refreshConnectedAccounts()
     }
 
+    LaunchedEffect(isAuthed) {
+        if (isAuthed) {
+            withContext(Dispatchers.IO) { repository.registerSelfAndFetchDevices() }
+        }
+    }
+
+    LaunchedEffect(devices) {
+        if (selectedRecipient == null && devices.isNotEmpty()) {
+            selectedRecipient = devices.firstOrNull { it.platform == "android-agent" && it.approved && !it.revoked }
+                ?: devices.firstOrNull { it.approved && !it.revoked }
+        }
+    }
+
     val mediaPicker = rememberLauncherForActivityResult(
         contract = ActivityResultContracts.OpenMultipleDocuments(),
     ) { uris: List<Uri> ->

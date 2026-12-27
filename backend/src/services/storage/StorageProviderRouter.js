@@ -1084,7 +1084,12 @@ export async function selectStagingProvider({
     return 0;
   });
 
-  let firstReason = 'No cloud storage provider enabled';
+  const hasEnabledDriveNonStaging = (summary.gdrive?.accounts || []).some(
+    (a) => a.enabled && a.status !== 'reauth_required' && a.mode !== 'staging' && a.mode !== 'disabled'
+  );
+  let firstReason = hasEnabledDriveNonStaging
+    ? 'No cloud storage provider is assigned the Staging role (set Google Drive or another provider to Staging)'
+    : 'No cloud storage provider enabled';
   let allExceeded = s3Names.length > 0;
   for (let i = 0; i < stagingCandidates.length; i++) {
     const cand = stagingCandidates[i];

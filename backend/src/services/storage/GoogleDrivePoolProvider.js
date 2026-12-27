@@ -825,7 +825,7 @@ export async function connectDriveAccountWithTokens({
   refreshToken,
   clientId = '',
   clientSecret = '',
-  mode = 'lru_cache',
+  mode = undefined,
   limitBytes = config.googleDrive.defaultLimitBytes,
   reservedScratchBytes = config.googleDrive.defaultReservedScratchBytes,
   mockAccessToken = '',
@@ -839,6 +839,12 @@ export async function connectDriveAccountWithTokens({
   const accountId = existing?.id || `gdrive_${crypto.randomBytes(8).toString('hex')}`;
   const existingCount = await drivesCol.countDocuments({ user_id: userId });
   const now = new Date();
+  const validModes = ['staging', 'lru_cache', 'important_only', 'video_cache', 'agent_retrieve', 'emergency', 'disabled'];
+  const resolvedMode = validModes.includes(mode)
+    ? mode
+    : validModes.includes(existing?.mode)
+    ? existing.mode
+    : 'lru_cache';
 
   const doc = {
     id: accountId,
@@ -850,7 +856,7 @@ export async function connectDriveAccountWithTokens({
     ...(clientSecret ? { sealed_client_secret: sealSecret(clientSecret) } : {}),
     ...(mockAccessToken ? { mock_access_token: mockAccessToken } : {}),
     enabled: true,
-    mode: ['staging', 'lru_cache', 'important_only', 'video_cache', 'agent_retrieve', 'emergency', 'disabled'].includes(mode) ? mode : 'lru_cache',
+    mode: resolvedMode,
     priority: existing?.priority ?? existingCount + 1,
     limit_bytes: Number(limitBytes || config.googleDrive.defaultLimitBytes),
     reserved_scratch_bytes: Number(reservedScratchBytes ?? config.googleDrive.defaultReservedScratchBytes),

@@ -412,12 +412,19 @@ router.get('/google-drive/callback', async (req, res) => {
         .send('Google did not return a refresh_token. Revoke previous access in Google Account and reconnect with consent.');
     }
     const email = await fetchGoogleUserEmail(tokens.accessToken);
+    const drivesCol = await col('google_drive_accounts');
+    const existingStagingDrive = await drivesCol.findOne({
+      user_id: parsedState.userId,
+      mode: 'staging',
+      enabled: { $ne: false },
+    });
     const acc = await connectDriveAccountWithTokens({
       userId: parsedState.userId,
       email,
       refreshToken: tokens.refreshToken,
       clientId: savedApp?.clientId || '',
       clientSecret: savedApp?.clientSecret || '',
+      mode: existingStagingDrive ? undefined : 'staging',
     });
     await ensureDriveVaultFolder(acc).catch(() => {});
     await refreshDriveAccountQuota(acc).catch(() => {});

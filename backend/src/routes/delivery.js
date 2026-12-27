@@ -208,6 +208,18 @@ router.get('/jobs/pending', requireAuthOrAgentDevice, async (req, res) => {
  * Create an offline-first encrypted delivery job (idempotent by userId + idempotencyKey).
  * Enforces priority: Direct (if online & requested) -> Tigris -> Wait -> B2 emergency fallback (only if enabled).
  */
+function resolveRequestOrigin(req) {
+  const directOrigin = String(req.headers.origin || '').trim();
+  if (directOrigin) return directOrigin;
+  const referer = String(req.headers.referer || '').trim();
+  if (!referer) return '';
+  try {
+    return new URL(referer).origin;
+  } catch {
+    return '';
+  }
+}
+
 router.post('/jobs', requireAuth, async (req, res) => {
   try {
     const {
@@ -436,7 +448,7 @@ router.post('/jobs', requireAuth, async (req, res) => {
         accountDoc: selection.driveAccount._doc,
         fileName: `${String(fileId).replace(/[^a-zA-Z0-9_-]/g, '')}.clde3`,
         sizeBytes: Number(encryptedSize || 0),
-        origin: String(req.headers.origin || ''),
+        origin: resolveRequestOrigin(req),
       });
       uploadUrl = gSession.sessionUri;
       driveAccountId = gSession.accountId;
@@ -1551,7 +1563,7 @@ router.post('/jobs/initiate-batch', requireAuth, async (req, res) => {
         accountDoc: selection.driveAccount._doc,
         fileName: `${bundlePackId}.cldp`,
         sizeBytes: Number(totalEncryptedSize || 0),
-        origin: String(req.headers.origin || ''),
+        origin: resolveRequestOrigin(req),
       });
       uploadUrl = gSession.sessionUri;
       driveAccountId = gSession.accountId;

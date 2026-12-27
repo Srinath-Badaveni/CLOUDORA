@@ -734,6 +734,7 @@ export const FilesPage: React.FC<Props> = ({
         }
       };
 
+      let lastCloudSkipReason = '';
       const stageViaCloud = async (isOnlineFallback: boolean): Promise<boolean> => {
         const plainHasher = new IncrementalSha256();
         const cipherParts: Blob[] = [];
@@ -826,7 +827,10 @@ export const FilesPage: React.FC<Props> = ({
           }
         );
         if (jobResp.waiting) {
-          if (isOnlineFallback) return false;
+          if (isOnlineFallback) {
+            lastCloudSkipReason = jobResp.reason || '';
+            return false;
+          }
           throw new Error(jobResp.reason || 'Staging storage unavailable (queued as WAITING_FOR_STORAGE)');
         }
         const jobId = jobResp.job?.id || '';
@@ -862,8 +866,8 @@ export const FilesPage: React.FC<Props> = ({
             uploadedDriveFileId = driveUploaded.id || '';
             putOk = true;
           } catch (err) {
-            if (isOnlineFallback) return false;
-            throw err;
+            const detail = err instanceof Error ? err.message : 'network error';
+            throw new Error(`Direct Google Drive upload failed (${detail}). Render relay fallback is disabled.`);
           }
         } else {
           try {
@@ -920,7 +924,11 @@ export const FilesPage: React.FC<Props> = ({
       if (useCloudUpload) {
         const directOk = await stageViaCloud(true);
         if (directOk) return;
-        throw new Error('Direct cloud upload could not be completed. Render file relay is disabled; retry after checking cloud-provider configuration.');
+        throw new Error(
+          lastCloudSkipReason
+            ? `Direct cloud upload could not be completed: ${lastCloudSkipReason}. Render file relay is disabled; retry after checking cloud-provider configuration.`
+            : 'Direct cloud upload could not be completed. Render file relay is disabled; retry after checking cloud-provider configuration.'
+        );
       }
 
       if (mimeCat === 'video') {

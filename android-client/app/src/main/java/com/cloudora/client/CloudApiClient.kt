@@ -2899,9 +2899,14 @@ object CloudApiClient {
             )
         }
         if (uploadUrl.isBlank()) {
-            if (onlineDirectProbe) return@runCatching ""
             if (jobId.isNotBlank() && jobStatus in setOf("STAGED", "WAITING_FOR_AGENT", "AGENT_CONNECTED", "DELIVERING", "VERIFYING", "DELIVERED")) {
                 return@runCatching jobId
+            }
+            if (onlineDirectProbe) {
+                if (waitingReason.isNotBlank()) {
+                    throw IllegalStateException("Direct cloud upload could not be completed: $waitingReason. Render file relay is disabled; check cloud-provider configuration and retry.")
+                }
+                return@runCatching ""
             }
             throw IllegalStateException(waitingReason.ifBlank { "Staging storage unavailable; queued waiting for storage" })
         }

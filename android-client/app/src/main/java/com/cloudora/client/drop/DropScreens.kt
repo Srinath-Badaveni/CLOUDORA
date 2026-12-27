@@ -56,6 +56,8 @@ fun DropHomeScreen(
     var selectedRecipient by remember { mutableStateOf<DropDeviceRecord?>(null) }
     var connectedAccounts by remember { mutableStateOf<List<CloudApiClient.GoogleDriveAccountItem>>(emptyList()) }
     var loadingAccounts by remember { mutableStateOf(false) }
+    var isAuthed by remember { mutableStateOf(repository.driveService.isAuthenticated()) }
+    var authedEmail by remember { mutableStateOf(repository.driveService.getConnectedEmail()) }
     var statusMsg by remember { mutableStateOf("") }
     var errorMsg by remember { mutableStateOf("") }
     var busy by remember { mutableStateOf(false) }
@@ -104,6 +106,8 @@ fun DropHomeScreen(
         busy = false
         res.onSuccess { email ->
             repository.refreshAuthSettings()
+            isAuthed = repository.driveService.isAuthenticated()
+            authedEmail = repository.driveService.getConnectedEmail().ifBlank { email }
             statusMsg = "Connected Google Drive: $email"
             withContext(Dispatchers.IO) { repository.registerSelfAndFetchDevices() }
         }.onFailure { err ->
@@ -176,7 +180,7 @@ fun DropHomeScreen(
                         DropDeviceSelectorCard(
                             devices = devices,
                             selected = selectedRecipient,
-                            isAuthenticated = repository.driveService.isAuthenticated(),
+                            isAuthenticated = isAuthed,
                             onRefreshDevices = {
                                 scope.launch {
                                     busy = true
@@ -192,7 +196,7 @@ fun DropHomeScreen(
                     item {
                         DropTransferCard(
                             progress = progress,
-                            canSend = !busy && selectedMedia.isNotEmpty() && selectedRecipient != null && repository.driveService.isAuthenticated(),
+                            canSend = !busy && selectedMedia.isNotEmpty() && selectedRecipient != null && isAuthed,
                             onSend = {
                                 val rec = selectedRecipient ?: return@DropTransferCard
                                 scope.launch {
@@ -233,8 +237,8 @@ fun DropHomeScreen(
                         settings = settings,
                         connectedAccounts = connectedAccounts,
                         loadingAccounts = loadingAccounts,
-                        isAuthenticated = repository.driveService.isAuthenticated(),
-                        authedEmail = repository.driveService.getConnectedEmail(),
+                        isAuthenticated = isAuthed,
+                        authedEmail = authedEmail,
                         deviceId = repository.getOrCreateDeviceId(),
                         onRefreshAccounts = { refreshConnectedAccounts() },
                         onUpdate = { fn -> repository.updateSettings(fn) },
@@ -253,7 +257,12 @@ fun DropHomeScreen(
                                 busy = false
                                 res.onSuccess { email ->
                                     repository.refreshAuthSettings()
-                                    statusMsg = "Authorized Google Drive: $email"
+                                    isAuthed = repository.driveService.isAuthenticated()
+                                    authedEmail = repository.driveService.getConnectedEmail().ifBlank { email }
+                                    connectedAccounts.firstOrNull { it.email.equals(authedEmail, ignoreCase = true) }?.let { match ->
+                                        repository.updateSettings { it.copy(selectedAccountId = match.id, connectedEmail = match.email) }
+                                    }
+                                    statusMsg = "Authorized Google Drive: $authedEmail"
                                     withContext(Dispatchers.IO) { repository.registerSelfAndFetchDevices() }
                                 }.onFailure { err ->
                                     errorMsg = err.message ?: "Google OAuth failed"
@@ -263,6 +272,8 @@ fun DropHomeScreen(
                         onDisconnectGoogle = {
                             repository.driveService.disconnect()
                             repository.refreshAuthSettings()
+                            isAuthed = false
+                            authedEmail = ""
                             statusMsg = "Cleared Cloudora Drop session"
                         },
                     )
@@ -557,36 +568,36 @@ private fun DropSettingsSection(
                 }
             }
         }
-        if (selectedAccount != null) {
+        if (isAuthenticated) {
             Spacer(Modifier.height(8.dp))
-            if (sessionMatchesSelected) {
-                Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween, verticalAlignment = Alignment.CenterVertically) {
-                    Text("Authorized: ${authedEmail.ifBlank { targetEmail }}", style = MaterialTheme.typography.bodySmall, color = palette.ok)
-                    CloudoraButton(text = "Clear Session", variant = ButtonVariant.Danger, height = 34.dp, onClick = onDisconnectGoogle)
-                }
-            } else {
-                OutlinedTextField(
-                    value = clientIdInput,
-                    onValueChange = {
-                        clientIdInput = it
-                        onUpdate { s -> s.copy(oauthClientId = it.trim()) }
-                    },
-                    label = { Text("Desktop OAuth Client ID (for loopback PKCE)") },
-                    singleLine = true,
-                    modifier = Modifier.fillMaxWidth(),
-                )
-                Text(
-                    "Use a Google Cloud 'Desktop app' OAuth Client ID (no secret needed). Web OAuth Client IDs block mobile redirects with Error 400.",
-                    style = MaterialTheme.typography.labelSmall,
-                    color = palette.muted,
-                )
-                Spacer(Modifier.height(6.dp))
-                CloudoraButton(
-                    text = "Authorize $targetEmail",
-                    onClick = { onAuthorizeSelected(targetEmail) },
-                    modifier = Modifier.fillMaxWidth(),
-                )
+            Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween, verticalAlignment = Alignment.CenterVertically) {
+                Text("Authorized: ${authedEmail.ifBlank { targetEmail }}", style = MaterialTheme.typography.bodySmall, color = palette.ok)
+                CloudoraButton(text = "Clear Session", variant = ButtonVariant.Danger, height = 34.dp, onClick = onDisconnectGoogle)
             }
+        }
+        if (selectedAccount != null && !sessionMatchesSelected) {
+            Spacer(Modifier.height(8.dp))
+            OutlinedTextField(
+                value = clientIdInput,
+                onValueChange = {
+                    clientIdInput = it
+                    onUpdate { s -> s.copy(oauthClientId = it.trim()) }
+                },
+                label = { Text("Desktop OAuth Client ID (for loopback PKCE)") },
+                singleLine = true,
+                modifier = Modifier.fillMaxWidth(),
+            )
+            Text(
+                "Use a Google Cloud 'Desktop app' OAuth Client ID (no secret needed). Web OAuth Client IDs block mobile redirects with Error 400.",
+                style = MaterialTheme.typography.labelSmall,
+                color = palette.muted,
+            )
+            Spacer(Modifier.height(6.dp))
+            CloudoraButton(
+                text = "Authorize $targetEmail",
+                onClick = { onAuthorizeSelected(targetEmail) },
+                modifier = Modifier.fillMaxWidth(),
+            )
         }
         Spacer(Modifier.height(8.dp))
         Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween, verticalAlignment = Alignment.CenterVertically) {

@@ -85,7 +85,12 @@ class DropDriveService(private val context: Context) {
 
     fun getConnectedEmail(): String = securePrefs.getString("connected_email", "") ?: ""
 
-    fun isAuthenticated(): Boolean = !securePrefs.getString("refresh_token", "").isNullOrBlank()
+    fun isAuthenticated(): Boolean {
+        if (!securePrefs.getString("refresh_token", "").isNullOrBlank()) return true
+        val cached = securePrefs.getString("access_token", "") ?: ""
+        val exp = securePrefs.getLong("access_token_exp", 0L)
+        return cached.isNotBlank() && System.currentTimeMillis() < exp
+    }
 
     fun disconnect() {
         securePrefs.edit()

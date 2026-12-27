@@ -363,7 +363,7 @@ class PocketCloudClient(
                     sendStorageStatus()
                     launchIndexSync(creds, force = false)
                     pollPendingDeliveries(ws, creds)
-                    serviceScope.launch(Dispatchers.IO) {
+                    scope.launch(Dispatchers.IO) {
                         val dropIdentity = com.pocketcloud.agent.drop.DropDeviceIdentityManager(context)
                         if (dropIdentity.isEnabled() && dropIdentity.isAuthenticated()) {
                             runCatching {
@@ -380,7 +380,7 @@ class PocketCloudClient(
             }
 
             "drop_sync_now" -> {
-                serviceScope.launch(Dispatchers.IO) {
+                scope.launch(Dispatchers.IO) {
                     val dropIdentity = com.pocketcloud.agent.drop.DropDeviceIdentityManager(context)
                     if (dropIdentity.isEnabled() && dropIdentity.isAuthenticated()) {
                         runCatching {

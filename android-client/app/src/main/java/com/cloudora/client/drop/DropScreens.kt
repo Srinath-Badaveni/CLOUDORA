@@ -241,25 +241,23 @@ fun DropHomeScreen(
                         onAuthorizeSelected = { targetEmail ->
                             scope.launch {
                                 errorMsg = ""
-                                val cid = settings.oauthClientId.trim().ifBlank {
-                                    val ck = cookie?.takeIf { it.isNotBlank() }
-                                    if (ck != null && serverUrl.startsWith("http")) {
-                                        withContext(Dispatchers.IO) {
-                                            CloudApiClient.fetchGoogleDriveAuthUrl(serverUrl, ck).getOrNull()?.let { authUrl ->
-                                                Uri.parse(authUrl).getQueryParameter("client_id").orEmpty()
-                                            }.orEmpty()
+                                statusMsg = "Opening Google sign-in for $targetEmail..."
+                                busy = true
+                                val res = withContext(Dispatchers.IO) {
+                                    repository.driveService.runLoopbackPkceAuth(targetEmail) { authUrl ->
+                                        scope.launch(Dispatchers.Main) {
+                                            context.startActivity(Intent(Intent.ACTION_VIEW, Uri.parse(authUrl)))
                                         }
-                                    } else {
-                                        ""
                                     }
                                 }
-                                if (cid.isNotBlank() && cid != settings.oauthClientId) {
-                                    repository.updateSettings { it.copy(oauthClientId = cid) }
+                                busy = false
+                                res.onSuccess { email ->
+                                    repository.refreshAuthSettings()
+                                    statusMsg = "Authorized Google Drive: $email"
+                                    withContext(Dispatchers.IO) { repository.registerSelfAndFetchDevices() }
+                                }.onFailure { err ->
+                                    errorMsg = err.message ?: "Google OAuth failed"
                                 }
-                                runCatching {
-                                    val url = repository.driveService.buildPkceAuthUrl("cloudora://drop/oauth", targetEmail)
-                                    context.startActivity(Intent(Intent.ACTION_VIEW, Uri.parse(url)))
-                                }.onFailure { errorMsg = it.message ?: "Cannot start Google OAuth" }
                             }
                         },
                         onDisconnectGoogle = {
@@ -573,9 +571,14 @@ private fun DropSettingsSection(
                         clientIdInput = it
                         onUpdate { s -> s.copy(oauthClientId = it.trim()) }
                     },
-                    label = { Text("OAuth Client ID (auto-detected if blank)") },
+                    label = { Text("Desktop OAuth Client ID (for loopback PKCE)") },
                     singleLine = true,
                     modifier = Modifier.fillMaxWidth(),
+                )
+                Text(
+                    "Use a Google Cloud 'Desktop app' OAuth Client ID (no secret needed). Web OAuth Client IDs block mobile redirects with Error 400.",
+                    style = MaterialTheme.typography.labelSmall,
+                    color = palette.muted,
                 )
                 Spacer(Modifier.height(6.dp))
                 CloudoraButton(

@@ -14,9 +14,14 @@ import okhttp3.RequestBody.Companion.toRequestBody
 import okio.BufferedSink
 import org.json.JSONArray
 import org.json.JSONObject
+import java.io.BufferedReader
 import java.io.File
 import java.io.FileInputStream
 import java.io.FileOutputStream
+import java.io.InputStreamReader
+import java.net.InetAddress
+import java.net.ServerSocket
+import java.net.URLDecoder
 import java.net.URLEncoder
 import java.security.MessageDigest
 import java.security.SecureRandom
@@ -114,6 +119,67 @@ class DropDriveService(private val context: Context) {
             hintParam +
             "&code_challenge=$challenge" +
             "&code_challenge_method=S256"
+    }
+
+    /**
+     * RFC 8252 loopback OAuth2 PKCE flow (http://127.0.0.1:<port>/callback).
+     * Complies with Google's OAuth 2.0 policy for Desktop / Installed App OAuth Client IDs
+     * without custom URI scheme rejections.
+     */
+    fun runLoopbackPkceAuth(
+        loginHintEmail: String = "",
+        onOpenUrl: (String) -> Unit,
+    ): Result<String> = runCatching {
+        val server = ServerSocket(0, 1, InetAddress.getByName("127.0.0.1"))
+        server.soTimeout = 180_000
+        try {
+            val redirectUri = "http://127.0.0.1:${server.localPort}/callback"
+            val authUrl = buildPkceAuthUrl(redirectUri, loginHintEmail)
+            onOpenUrl(authUrl)
+
+            var authCode: String? = null
+            var authError: String? = null
+            val deadline = System.currentTimeMillis() + 180_000L
+            while (authCode == null && authError == null && System.currentTimeMillis() < deadline) {
+                val sock = server.accept()
+                sock.use { client ->
+                    val reader = BufferedReader(InputStreamReader(client.getInputStream()))
+                    val reqLine = reader.readLine() ?: ""
+                    val path = reqLine.split(" ").getOrNull(1) ?: "/"
+                    if (path.startsWith("/favicon")) {
+                        val out = client.getOutputStream()
+                        out.write("HTTP/1.1 404 Not Found\r\nConnection: close\r\n\r\n".toByteArray())
+                        out.flush()
+                        return@use
+                    }
+                    val query = path.substringAfter("?", "")
+                    val params = query.split("&").mapNotNull { part ->
+                        val eq = part.indexOf('=')
+                        if (eq <= 0) null
+                        else URLDecoder.decode(part.substring(0, eq), "UTF-8") to
+                            URLDecoder.decode(part.substring(eq + 1), "UTF-8")
+                    }.toMap()
+                    authCode = params["code"]
+                    authError = params["error"]
+
+                    val html = if (!authCode.isNullOrBlank()) {
+                        "<html><body style='background:#09090b;color:#fafafa;font-family:sans-serif;text-align:center;padding:48px'><h2>Cloudora Drop Authorized</h2><p>You can close this tab and return to the Cloudora app.</p></body></html>"
+                    } else {
+                        "<html><body style='background:#09090b;color:#f87171;font-family:sans-serif;text-align:center;padding:48px'><h2>Authorization Failed</h2><p>${authError ?: "Cancelled"}</p></body></html>"
+                    }
+                    val resp = "HTTP/1.1 200 OK\r\nContent-Type: text/html; charset=utf-8\r\nContent-Length: ${html.toByteArray().size}\r\nConnection: close\r\n\r\n$html"
+                    client.getOutputStream().apply {
+                        write(resp.toByteArray())
+                        flush()
+                    }
+                }
+            }
+            if (!authError.isNullOrBlank()) throw IllegalStateException("Google OAuth error: $authError")
+            val code = authCode ?: throw IllegalStateException("Timed out waiting for Google OAuth callback")
+            exchangeAuthCode(code).getOrThrow()
+        } finally {
+            runCatching { server.close() }
+        }
     }
 
     fun exchangeAuthCode(code: String): Result<String> = runCatching {

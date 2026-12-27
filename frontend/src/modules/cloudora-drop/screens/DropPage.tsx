@@ -6,10 +6,17 @@ import { Card, StatusPill } from '../../../components/Card';
 import {
   clearDropTokenState,
   consumeWebOAuthHashIfPresent,
+  fetchCloudoraDriveAccounts,
   getDropTokenState,
+  resolveCloudoraOAuthClientId,
   startWebGoogleDriveAuth,
 } from '../drive/dropDriveClient';
-import { DropDeviceRecord, DropSettingsState, DropTransferManifest } from '../models/dropTypes';
+import {
+  DropConnectedGoogleAccount,
+  DropDeviceRecord,
+  DropSettingsState,
+  DropTransferManifest,
+} from '../models/dropTypes';
 import {
   loadDropWebHistory,
   loadDropWebSettings,
@@ -29,9 +36,27 @@ export const DropPage: React.FC = () => {
   const [selectedRecipient, setSelectedRecipient] = useState<DropDeviceRecord | null>(null);
   const [selectedFiles, setSelectedFiles] = useState<File[]>([]);
   const [history, setHistory] = useState<DropTransferManifest[]>(() => loadDropWebHistory());
+  const [connectedAccounts, setConnectedAccounts] = useState<DropConnectedGoogleAccount[]>([]);
+  const [loadingAccounts, setLoadingAccounts] = useState(false);
   const [status, setStatus] = useState('');
   const [error, setError] = useState('');
   const [busy, setBusy] = useState(false);
+
+  const loadConnectedAccounts = async () => {
+    setLoadingAccounts(true);
+    try {
+      const list = await fetchCloudoraDriveAccounts();
+      setConnectedAccounts(list);
+      if (list.length > 0 && !settings.selectedAccountId) {
+        const preferred = list.find((a) => a.enabled) || list[0];
+        updateSettings({ selectedAccountId: preferred.id, connectedEmail: preferred.email });
+      }
+    } catch {
+      // Ignore if backend is unreachable
+    } finally {
+      setLoadingAccounts(false);
+    }
+  };
 
   useEffect(() => {
     consumeWebOAuthHashIfPresent().then((tok) => {
@@ -40,6 +65,7 @@ export const DropPage: React.FC = () => {
         setAuthedEmail(tok.email);
       }
     });
+    loadConnectedAccounts();
   }, []);
 
   const updateSettings = (patch: Partial<DropSettingsState>) => {
@@ -143,7 +169,7 @@ export const DropPage: React.FC = () => {
                 </div>
                 {!isAuthed ? (
                   <div style={{ fontSize: 'var(--text-xs)', color: 'var(--warn)' }}>
-                    Connect Google Drive in Cloudora Drop Settings first.
+                    Select &amp; authorize one of your previously connected Google accounts in Cloudora Drop Settings first.
                   </div>
                 ) : devices.length === 0 ? (
                   <div style={{ fontSize: 'var(--text-xs)', color: 'var(--muted)' }}>
@@ -229,49 +255,147 @@ export const DropPage: React.FC = () => {
               onChange={(e) => updateSettings({ enabled: e.target.checked })}
             />
           </div>
-          <label style={{ display: 'flex', flexDirection: 'column', gap: 4 }}>
-            <span style={{ fontSize: 'var(--text-xs)', color: 'var(--muted)' }}>Dedicated Google OAuth Client ID</span>
-            <input
-              className="c-input"
-              value={settings.oauthClientId}
-              placeholder="...apps.googleusercontent.com"
-              onChange={(e) => updateSettings({ oauthClientId: e.target.value })}
-            />
-          </label>
-          <div style={{ display: 'flex', alignItems: 'center', gap: 10 }}>
-            {isAuthed ? (
-              <>
-                <StatusPill tone="ok">Connected: {authedEmail || 'Google Drive'}</StatusPill>
-                <Button
-                  size="sm"
-                  variant="danger"
-                  onClick={() => {
-                    clearDropTokenState();
-                    setIsAuthed(false);
-                    setAuthedEmail('');
-                  }}
-                >
-                  Disconnect
-                </Button>
-              </>
-            ) : (
-              <Button
-                size="sm"
-                variant="primary"
-                onClick={() => {
-                  try {
-                    startWebGoogleDriveAuth(settings.oauthClientId);
-                  } catch (err) {
-                    setError(err instanceof Error ? err.message : 'OAuth error');
-                  }
-                }}
-              >
-                <UploadCloud size={14} /> Connect Google Drive
-              </Button>
-            )}
+
+          <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center' }}>
+            <span style={{ fontWeight: 600, fontSize: 'var(--text-xs)' }}>
+              Previously Connected Google Accounts (Cloudora)
+            </span>
+            <Button size="sm" variant="secondary" disabled={loadingAccounts} onClick={loadConnectedAccounts}>
+              {loadingAccounts ? 'Refreshing...' : 'Refresh List'}
+            </Button>
           </div>
+
+          {connectedAccounts.length === 0 ? (
+            <div style={{ fontSize: 'var(--text-xs)', color: 'var(--muted)' }}>
+              No previously connected Google Drive accounts found in Cloudora. Connect an account in Cloud Services → Google Drive Pool first.
+            </div>
+          ) : (
+            <div style={{ display: 'flex', flexDirection: 'column', gap: 8 }}>
+              {connectedAccounts.map((acc) => {
+                const isSelected =
+                  settings.selectedAccountId === acc.id ||
+                  (!!settings.connectedEmail && settings.connectedEmail.toLowerCase() === acc.email.toLowerCase());
+                const isSessionMatch =
+                  isAuthed && (!authedEmail || authedEmail.toLowerCase() === acc.email.toLowerCase());
+                return (
+                  <Card
+                    key={acc.id}
+                    variant="compact"
+                    interactive
+                    onClick={() => updateSettings({ selectedAccountId: acc.id, connectedEmail: acc.email })}
+                    style={{
+                      cursor: 'pointer',
+                      border: isSelected ? '1px solid var(--accent)' : undefined,
+                      display: 'flex',
+                      justifyContent: 'space-between',
+                      alignItems: 'center',
+                      gap: 10,
+                    }}
+                  >
+                    <div>
+                      <div style={{ fontWeight: 600, fontSize: 'var(--text-xs)' }}>
+                        {acc.email || acc.label || acc.id}
+                      </div>
+                      <div style={{ fontSize: 11, color: 'var(--muted)' }}>
+                        {acc.label ? `${acc.label} · ` : ''}
+                        {acc.status} · Free {formatBytes(acc.freeUsableBytes || 0)}
+                      </div>
+                    </div>
+                    <div style={{ display: 'flex', alignItems: 'center', gap: 6 }}>
+                      {isSessionMatch && isSelected ? (
+                        <StatusPill tone="ok">Active</StatusPill>
+                      ) : isSelected ? (
+                        <StatusPill tone="muted">Selected</StatusPill>
+                      ) : (
+                        <Button
+                          size="sm"
+                          variant="secondary"
+                          onClick={(e) => {
+                            e.stopPropagation();
+                            updateSettings({ selectedAccountId: acc.id, connectedEmail: acc.email });
+                          }}
+                        >
+                          Use
+                        </Button>
+                      )}
+                    </div>
+                  </Card>
+                );
+              })}
+            </div>
+          )}
+
+          {(() => {
+            const selectedAccount =
+              connectedAccounts.find((a) => a.id === settings.selectedAccountId) ||
+              connectedAccounts.find(
+                (a) => !!settings.connectedEmail && a.email.toLowerCase() === settings.connectedEmail.toLowerCase()
+              ) ||
+              null;
+            const targetEmail = selectedAccount?.email || settings.connectedEmail || '';
+            const sessionMatchesSelected =
+              isAuthed && (!targetEmail || !authedEmail || authedEmail.toLowerCase() === targetEmail.toLowerCase());
+
+            if (!selectedAccount) return null;
+
+            return (
+              <div style={{ display: 'flex', flexDirection: 'column', gap: 8 }}>
+                <div style={{ display: 'flex', alignItems: 'center', gap: 10, flexWrap: 'wrap' }}>
+                  {sessionMatchesSelected ? (
+                    <>
+                      <StatusPill tone="ok">Authorized for Drop: {authedEmail || targetEmail}</StatusPill>
+                      <Button
+                        size="sm"
+                        variant="danger"
+                        onClick={() => {
+                          clearDropTokenState();
+                          setIsAuthed(false);
+                          setAuthedEmail('');
+                        }}
+                      >
+                        Clear Session
+                      </Button>
+                    </>
+                  ) : (
+                    <Button
+                      size="sm"
+                      variant="primary"
+                      onClick={async () => {
+                        setError('');
+                        try {
+                          const cid = settings.oauthClientId.trim() || (await resolveCloudoraOAuthClientId());
+                          if (cid && cid !== settings.oauthClientId) {
+                            updateSettings({ oauthClientId: cid });
+                          }
+                          startWebGoogleDriveAuth(cid, targetEmail);
+                        } catch (err) {
+                          setError(err instanceof Error ? err.message : 'OAuth error');
+                        }
+                      }}
+                    >
+                      <UploadCloud size={14} /> Authorize {targetEmail}
+                    </Button>
+                  )}
+                </div>
+                {!sessionMatchesSelected && (
+                  <label style={{ display: 'flex', flexDirection: 'column', gap: 4 }}>
+                    <span style={{ fontSize: 'var(--text-xs)', color: 'var(--muted)' }}>
+                      OAuth Client ID (auto-detected from Cloudora if configured)
+                    </span>
+                    <input
+                      className="c-input"
+                      value={settings.oauthClientId}
+                      placeholder="Auto-detected or paste ...apps.googleusercontent.com"
+                      onChange={(e) => updateSettings({ oauthClientId: e.target.value })}
+                    />
+                  </label>
+                )}
+              </div>
+            );
+          })()}
+
           <div style={{ fontSize: 11, color: 'var(--muted)' }}>
-            Security note: Browser tokens are stored ephemerally in sessionStorage only (unlike Android Keystore on mobile). Daily app allowance: 10 GB/day.
+            Only your previously connected Cloudora Google accounts are shown here. Daily app allowance: 10 GB/day.
           </div>
         </Card>
       )}

@@ -186,6 +186,7 @@ data class DropTransferManifest(
 data class DropSettingsState(
     val enabled: Boolean = true,
     val oauthClientId: String = "",
+    val selectedAccountId: String = "",
     val connectedEmail: String = "",
     val destinationFolder: String = "Pictures/Cloudora-Inbox",
     val backupTarget: DropBackupTarget = DropBackupTarget.GOOGLE_DRIVE,

@@ -21,6 +21,7 @@ import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
+import com.cloudora.client.CloudApiClient
 import com.cloudora.client.ui.components.*
 import com.cloudora.client.ui.theme.CloudoraSpacing
 import com.cloudora.client.ui.theme.CloudoraTheme
@@ -32,6 +33,8 @@ enum class DropSubTab { SEND, HISTORY, SETTINGS }
 
 @Composable
 fun DropHomeScreen(
+    serverUrl: String = "",
+    cookie: String? = null,
     pendingOAuthCode: String? = null,
     onConsumeOAuthCode: () -> Unit = {},
     initialSharedUris: List<Uri> = emptyList(),
@@ -51,9 +54,38 @@ fun DropHomeScreen(
     var subTab by remember { mutableStateOf(DropSubTab.SEND) }
     var selectedMedia by remember { mutableStateOf<List<DropSelectedMedia>>(emptyList()) }
     var selectedRecipient by remember { mutableStateOf<DropDeviceRecord?>(null) }
+    var connectedAccounts by remember { mutableStateOf<List<CloudApiClient.GoogleDriveAccountItem>>(emptyList()) }
+    var loadingAccounts by remember { mutableStateOf(false) }
     var statusMsg by remember { mutableStateOf("") }
     var errorMsg by remember { mutableStateOf("") }
     var busy by remember { mutableStateOf(false) }
+
+    fun refreshConnectedAccounts() {
+        val ck = cookie?.takeIf { it.isNotBlank() } ?: return
+        if (!serverUrl.startsWith("http")) return
+        scope.launch {
+            loadingAccounts = true
+            val res = withContext(Dispatchers.IO) { CloudApiClient.fetchDeliveryUsage(serverUrl, ck) }
+            loadingAccounts = false
+            res.onSuccess { usage ->
+                val list = usage.gdrive.accounts
+                connectedAccounts = list
+                if (list.isNotEmpty() && settings.selectedAccountId.isBlank()) {
+                    val preferred = list.firstOrNull { it.enabled } ?: list.first()
+                    repository.updateSettings {
+                        it.copy(
+                            selectedAccountId = preferred.id,
+                            connectedEmail = preferred.email,
+                        )
+                    }
+                }
+            }
+        }
+    }
+
+    LaunchedEffect(serverUrl, cookie) {
+        refreshConnectedAccounts()
+    }
 
     val mediaPicker = rememberLauncherForActivityResult(
         contract = ActivityResultContracts.OpenMultipleDocuments(),
@@ -199,19 +231,41 @@ fun DropHomeScreen(
                 item {
                     DropSettingsSection(
                         settings = settings,
+                        connectedAccounts = connectedAccounts,
+                        loadingAccounts = loadingAccounts,
                         isAuthenticated = repository.driveService.isAuthenticated(),
+                        authedEmail = repository.driveService.getConnectedEmail(),
                         deviceId = repository.getOrCreateDeviceId(),
+                        onRefreshAccounts = { refreshConnectedAccounts() },
                         onUpdate = { fn -> repository.updateSettings(fn) },
-                        onConnectGoogle = {
-                            runCatching {
-                                val url = repository.driveService.buildPkceAuthUrl("cloudora://drop/oauth")
-                                context.startActivity(Intent(Intent.ACTION_VIEW, Uri.parse(url)))
-                            }.onFailure { errorMsg = it.message ?: "Cannot start Google OAuth" }
+                        onAuthorizeSelected = { targetEmail ->
+                            scope.launch {
+                                errorMsg = ""
+                                val cid = settings.oauthClientId.trim().ifBlank {
+                                    val ck = cookie?.takeIf { it.isNotBlank() }
+                                    if (ck != null && serverUrl.startsWith("http")) {
+                                        withContext(Dispatchers.IO) {
+                                            CloudApiClient.fetchGoogleDriveAuthUrl(serverUrl, ck).getOrNull()?.let { authUrl ->
+                                                Uri.parse(authUrl).getQueryParameter("client_id").orEmpty()
+                                            }.orEmpty()
+                                        }
+                                    } else {
+                                        ""
+                                    }
+                                }
+                                if (cid.isNotBlank() && cid != settings.oauthClientId) {
+                                    repository.updateSettings { it.copy(oauthClientId = cid) }
+                                }
+                                runCatching {
+                                    val url = repository.driveService.buildPkceAuthUrl("cloudora://drop/oauth", targetEmail)
+                                    context.startActivity(Intent(Intent.ACTION_VIEW, Uri.parse(url)))
+                                }.onFailure { errorMsg = it.message ?: "Cannot start Google OAuth" }
+                            }
                         },
                         onDisconnectGoogle = {
                             repository.driveService.disconnect()
                             repository.refreshAuthSettings()
-                            statusMsg = "Disconnected Cloudora Drop Google Drive"
+                            statusMsg = "Cleared Cloudora Drop session"
                         },
                     )
                 }
@@ -420,14 +474,25 @@ private fun DropHistorySection(
 @Composable
 private fun DropSettingsSection(
     settings: DropSettingsState,
+    connectedAccounts: List<CloudApiClient.GoogleDriveAccountItem>,
+    loadingAccounts: Boolean,
     isAuthenticated: Boolean,
+    authedEmail: String,
     deviceId: String,
+    onRefreshAccounts: () -> Unit,
     onUpdate: ((DropSettingsState) -> DropSettingsState) -> Unit,
-    onConnectGoogle: () -> Unit,
+    onAuthorizeSelected: (String) -> Unit,
     onDisconnectGoogle: () -> Unit,
 ) {
     val palette = CloudoraTheme.palette
     var clientIdInput by remember(settings.oauthClientId) { mutableStateOf(settings.oauthClientId) }
+    val selectedAccount = connectedAccounts.firstOrNull {
+        it.id == settings.selectedAccountId ||
+            (settings.connectedEmail.isNotBlank() && it.email.equals(settings.connectedEmail, ignoreCase = true))
+    }
+    val targetEmail = selectedAccount?.email ?: settings.connectedEmail
+    val sessionMatchesSelected = isAuthenticated && (targetEmail.isBlank() || authedEmail.isBlank() || authedEmail.equals(targetEmail, ignoreCase = true))
+
     CloudoraCard(contentPadding = PaddingValues(CloudoraSpacing.md)) {
         Text("Cloudora Drop Configuration", style = MaterialTheme.typography.titleSmall, fontWeight = FontWeight.Bold, color = palette.text)
         Text("Device ID: $deviceId · 10 GB/day app quota", style = MaterialTheme.typography.labelSmall, color = palette.muted)
@@ -437,24 +502,88 @@ private fun DropSettingsSection(
             Switch(checked = settings.enabled, onCheckedChange = { v -> onUpdate { it.copy(enabled = v) } })
         }
         Spacer(Modifier.height(8.dp))
-        OutlinedTextField(
-            value = clientIdInput,
-            onValueChange = {
-                clientIdInput = it
-                onUpdate { s -> s.copy(oauthClientId = it.trim()) }
-            },
-            label = { Text("Dedicated Google OAuth Client ID") },
-            singleLine = true,
-            modifier = Modifier.fillMaxWidth(),
-        )
-        Spacer(Modifier.height(8.dp))
-        if (isAuthenticated) {
-            Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween, verticalAlignment = Alignment.CenterVertically) {
-                Text("Connected: ${settings.connectedEmail.ifBlank { "Google Drive" }}", style = MaterialTheme.typography.bodySmall, color = palette.ok)
-                CloudoraButton(text = "Disconnect", variant = ButtonVariant.Danger, height = 34.dp, onClick = onDisconnectGoogle)
-            }
+        Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween, verticalAlignment = Alignment.CenterVertically) {
+            Text("Previously Connected Google Accounts", style = MaterialTheme.typography.bodySmall, fontWeight = FontWeight.SemiBold, color = palette.text)
+            CloudoraButton(
+                text = if (loadingAccounts) "Refreshing..." else "Refresh",
+                variant = ButtonVariant.Secondary,
+                height = 30.dp,
+                enabled = !loadingAccounts,
+                onClick = onRefreshAccounts,
+            )
+        }
+        Spacer(Modifier.height(6.dp))
+        if (connectedAccounts.isEmpty()) {
+            Text(
+                "No previously connected Google Drive accounts found in Cloudora. Connect an account in Cloud Services first.",
+                style = MaterialTheme.typography.labelSmall,
+                color = palette.muted,
+            )
         } else {
-            CloudoraButton(text = "Sign in to Google Drive (PKCE)", onClick = onConnectGoogle, modifier = Modifier.fillMaxWidth())
+            Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                connectedAccounts.forEach { acc ->
+                    val isSelected = selectedAccount?.id == acc.id
+                    val isActiveSession = isSelected && sessionMatchesSelected
+                    Surface(
+                        color = if (isSelected) palette.accentSoft else palette.surface,
+                        shape = MaterialTheme.shapes.small,
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .clickable {
+                                onUpdate { it.copy(selectedAccountId = acc.id, connectedEmail = acc.email) }
+                            },
+                    ) {
+                        Row(
+                            modifier = Modifier.padding(horizontal = 10.dp, vertical = 8.dp),
+                            horizontalArrangement = Arrangement.SpaceBetween,
+                            verticalAlignment = Alignment.CenterVertically,
+                        ) {
+                            Column(modifier = Modifier.weight(1f)) {
+                                Text(acc.email.ifBlank { acc.label.ifBlank { acc.id } }, style = MaterialTheme.typography.bodySmall, fontWeight = FontWeight.SemiBold, color = palette.text, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                                Text(
+                                    "${if (acc.label.isNotBlank()) "${acc.label} · " else ""}${acc.status} · Free ${formatDropBytes(acc.freeUsableBytes)}",
+                                    style = MaterialTheme.typography.labelSmall,
+                                    color = palette.muted,
+                                )
+                            }
+                            StatusPill(
+                                text = when {
+                                    isActiveSession -> "Active"
+                                    isSelected -> "Selected"
+                                    else -> "Use"
+                                },
+                                tone = if (isActiveSession) StatusTone.Ok else StatusTone.Muted,
+                            )
+                        }
+                    }
+                }
+            }
+        }
+        if (selectedAccount != null) {
+            Spacer(Modifier.height(8.dp))
+            if (sessionMatchesSelected) {
+                Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween, verticalAlignment = Alignment.CenterVertically) {
+                    Text("Authorized: ${authedEmail.ifBlank { targetEmail }}", style = MaterialTheme.typography.bodySmall, color = palette.ok)
+                    CloudoraButton(text = "Clear Session", variant = ButtonVariant.Danger, height = 34.dp, onClick = onDisconnectGoogle)
+                }
+            } else {
+                OutlinedTextField(
+                    value = clientIdInput,
+                    onValueChange = {
+                        clientIdInput = it
+                        onUpdate { s -> s.copy(oauthClientId = it.trim()) }
+                    },
+                    label = { Text("OAuth Client ID (auto-detected if blank)") },
+                    singleLine = true,
+                    modifier = Modifier.fillMaxWidth(),
+                )
+                Spacer(Modifier.height(6.dp))
+                CloudoraButton(
+                    text = "Authorize $targetEmail",
+                    onClick = { onAuthorizeSelected(targetEmail) },
+                    modifier = Modifier.fillMaxWidth(),
+                )
+            }
         }
         Spacer(Modifier.height(8.dp))
         Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween, verticalAlignment = Alignment.CenterVertically) {

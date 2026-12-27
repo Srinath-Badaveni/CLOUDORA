@@ -65,6 +65,8 @@ class DropRepository(
         prefs.edit()
             .putBoolean("enabled", next.enabled)
             .putString("oauth_client_id", next.oauthClientId)
+            .putString("selected_account_id", next.selectedAccountId)
+            .putString("selected_email", next.connectedEmail)
             .putString("destination_folder", next.destinationFolder)
             .putString("backup_target", next.backupTarget.name)
             .putBoolean("auto_cleanup", next.autoCleanupAfterVerifiedBackup)
@@ -84,7 +86,8 @@ class DropRepository(
     private fun loadSettings(): DropSettingsState = DropSettingsState(
         enabled = prefs.getBoolean("enabled", true),
         oauthClientId = prefs.getString("oauth_client_id", "") ?: driveService.getOAuthClientId(),
-        connectedEmail = driveService.getConnectedEmail(),
+        selectedAccountId = prefs.getString("selected_account_id", "") ?: "",
+        connectedEmail = driveService.getConnectedEmail().ifBlank { prefs.getString("selected_email", "") ?: "" },
         destinationFolder = prefs.getString("destination_folder", "Pictures/Cloudora-Inbox") ?: "Pictures/Cloudora-Inbox",
         backupTarget = DropBackupTarget.fromString(prefs.getString("backup_target", "GOOGLE_DRIVE")),
         autoCleanupAfterVerifiedBackup = prefs.getBoolean("auto_cleanup", false),

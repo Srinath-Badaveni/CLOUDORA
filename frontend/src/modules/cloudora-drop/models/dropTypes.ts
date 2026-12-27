@@ -59,9 +59,20 @@ export interface DropTransferManifest {
   errorMessage?: string;
 }
 
+export interface DropConnectedGoogleAccount {
+  id: string;
+  email: string;
+  label: string;
+  enabled: boolean;
+  status: string;
+  freeUsableBytes: number;
+  limitBytes: number;
+}
+
 export interface DropSettingsState {
   enabled: boolean;
   oauthClientId: string;
+  selectedAccountId?: string;
   connectedEmail: string;
   destinationFolder: string;
   backupTarget: DropBackupTarget;

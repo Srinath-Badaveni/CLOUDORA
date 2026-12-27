@@ -92,22 +92,26 @@ class DropDriveService(private val context: Context) {
         cachedFolders = null
     }
 
-    fun buildPkceAuthUrl(redirectUri: String): String {
+    fun buildPkceAuthUrl(redirectUri: String, loginHintEmail: String = ""): String {
         val clientId = getOAuthClientId()
-        require(clientId.isNotBlank()) { "Set Google OAuth Client ID in Cloudora Drop Settings first" }
+        require(clientId.isNotBlank()) { "Google OAuth Client ID is not configured in Cloudora or Drop Settings" }
         val verifierBytes = ByteArray(32).also { SecureRandom().nextBytes(it) }
         val verifier = Base64.encodeToString(verifierBytes, Base64.URL_SAFE or Base64.NO_WRAP or Base64.NO_PADDING)
         val challengeBytes = MessageDigest.getInstance("SHA-256").digest(verifier.toByteArray(Charsets.US_ASCII))
         val challenge = Base64.encodeToString(challengeBytes, Base64.URL_SAFE or Base64.NO_WRAP or Base64.NO_PADDING)
         securePrefs.edit().putString("pkce_verifier", verifier).putString("pkce_redirect", redirectUri).apply()
         val scope = URLEncoder.encode("https://www.googleapis.com/auth/drive.file openid email profile", "UTF-8")
+        val hint = loginHintEmail.trim()
+        val promptParam = if (hint.isNotBlank()) "consent" else "select_account%20consent"
+        val hintParam = if (hint.isNotBlank()) "&login_hint=${URLEncoder.encode(hint, "UTF-8")}" else ""
         return "https://accounts.google.com/o/oauth2/v2/auth" +
             "?client_id=${URLEncoder.encode(clientId, "UTF-8")}" +
             "&redirect_uri=${URLEncoder.encode(redirectUri, "UTF-8")}" +
             "&response_type=code" +
             "&scope=$scope" +
             "&access_type=offline" +
-            "&prompt=select_account%20consent" +
+            "&prompt=$promptParam" +
+            hintParam +
             "&code_challenge=$challenge" +
             "&code_challenge_method=S256"
     }

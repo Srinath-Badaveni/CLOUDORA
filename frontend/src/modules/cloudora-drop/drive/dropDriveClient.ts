@@ -1,4 +1,5 @@
-import { DROP_DEFAULT_DAILY_LIMIT_BYTES, DropDeviceRecord } from '../models/dropTypes';
+import { apiFetch } from '../../../api/client';
+import { DROP_DEFAULT_DAILY_LIMIT_BYTES, DropConnectedGoogleAccount, DropDeviceRecord } from '../models/dropTypes';
 
 const TOKEN_STORAGE_KEY = 'cloudora_drop_oauth_session';
 
@@ -29,18 +30,37 @@ export function clearDropTokenState(): void {
   sessionStorage.removeItem(TOKEN_STORAGE_KEY);
 }
 
-export function startWebGoogleDriveAuth(clientId: string): void {
+export async function fetchCloudoraDriveAccounts(): Promise<DropConnectedGoogleAccount[]> {
+  const res = await apiFetch<{ gdrive?: { accounts?: DropConnectedGoogleAccount[] } }>('/api/delivery/usage');
+  return Array.isArray(res?.gdrive?.accounts) ? res.gdrive.accounts : [];
+}
+
+export async function resolveCloudoraOAuthClientId(): Promise<string> {
+  try {
+    const res = await apiFetch<{ authUrl?: string }>(
+      `/api/cloud/google-drive/auth-url?origin=${encodeURIComponent(window.location.origin)}`
+    );
+    if (!res?.authUrl) return '';
+    return new URL(res.authUrl).searchParams.get('client_id') || '';
+  } catch {
+    return '';
+  }
+}
+
+export function startWebGoogleDriveAuth(clientId: string, loginHintEmail?: string): void {
   const cleanId = clientId.trim();
-  if (!cleanId) throw new Error('Enter a Google OAuth Client ID first');
+  if (!cleanId) throw new Error('Google OAuth Client ID is not configured on Cloudora or Drop Settings');
   const redirectUri = `${window.location.origin}/?tab=drop`;
   const scope = 'https://www.googleapis.com/auth/drive.file openid email profile';
+  const hint = (loginHintEmail || '').trim();
   const params = new URLSearchParams({
     client_id: cleanId,
     redirect_uri: redirectUri,
     response_type: 'token',
     scope,
-    prompt: 'select_account',
+    prompt: hint ? 'consent' : 'select_account',
   });
+  if (hint) params.set('login_hint', hint);
   window.location.href = `https://accounts.google.com/o/oauth2/v2/auth?${params.toString()}`;
 }
 

@@ -1227,6 +1227,8 @@ class MainActivity : ComponentActivity() {
                                         com.cloudora.client.ui.DiagnosticsScreen(nsdDevices = peers)
                                     }
                                     LibraryRoute.Drop -> com.cloudora.client.drop.DropHomeScreen(
+                                        serverUrl = serverUrl,
+                                        cookie = cookie,
                                         pendingOAuthCode = pendingDropOAuthCodeState,
                                         onConsumeOAuthCode = { pendingDropOAuthCodeState = null },
                                         initialSharedUris = pendingDropSharedUrisState,

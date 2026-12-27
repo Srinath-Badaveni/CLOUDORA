@@ -1,3 +1,4 @@
+import { apiFetch } from '../../../api/client';
 import {
   DROP_DEFAULT_DAILY_LIMIT_BYTES,
   DropDeviceRecord,
@@ -101,7 +102,8 @@ export async function syncDropDevicesWeb(): Promise<DropDeviceRecord[]> {
     lastSeenAtIso: new Date().toISOString(),
   };
   await upsertDropJsonFile(tok.accessToken, folders.deviceRegistryId, `${self.deviceId}.json`, selfRecord);
-  return fetchApprovedDropDevicesWeb(tok.accessToken, folders.deviceRegistryId);
+  const all = await fetchApprovedDropDevicesWeb(tok.accessToken, folders.deviceRegistryId);
+  return all.filter((d) => d.platform === 'android-agent');
 }
 
 export async function sendDropFilesWeb(
@@ -178,6 +180,7 @@ export async function sendDropFilesWeb(
   await upsertDropJsonFile(tok.accessToken, folders.manifestsId, `${transferId}.json`, manifest);
   await upsertDropJsonFile(tok.accessToken, folders.transfersIncomingId, `${recipient.deviceId}_${transferId}.json`, manifest);
   saveDropWebManifest(manifest);
+  apiFetch('/api/devices/drop-notify', { method: 'POST' }).catch(() => {});
   onProgress?.('Transfer ready for recipient', 100);
   return manifest;
 }

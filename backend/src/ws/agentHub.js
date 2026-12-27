@@ -277,6 +277,21 @@ export function requestDeviceStorageStatus(deviceId) {
   return true;
 }
 
+export function notifyDeviceDropSync(deviceId) {
+  const entry = activeAgents.get(deviceId);
+  if (!entry || entry.ws.readyState !== 1) return false;
+  entry.ws.send(
+    JSON.stringify({
+      protocolVersion: '1.0',
+      type: 'drop_sync_now',
+      requestId: crypto.randomUUID(),
+      deviceId,
+      timestamp: new Date().toISOString(),
+    })
+  );
+  return true;
+}
+
 export function requestDeviceIndexSync(deviceId, volumeKey = null) {
   const entry = activeAgents.get(deviceId);
   if (!entry || entry.ws.readyState !== 1) return false;

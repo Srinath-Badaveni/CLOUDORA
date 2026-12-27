@@ -363,9 +363,30 @@ class PocketCloudClient(
                     sendStorageStatus()
                     launchIndexSync(creds, force = false)
                     pollPendingDeliveries(ws, creds)
+                    serviceScope.launch(Dispatchers.IO) {
+                        val dropIdentity = com.pocketcloud.agent.drop.DropDeviceIdentityManager(context)
+                        if (dropIdentity.isEnabled() && dropIdentity.isAuthenticated()) {
+                            runCatching {
+                                com.pocketcloud.agent.drop.DropTransferProcessor(context, dropIdentity)
+                                    .processPendingIncoming()
+                            }
+                        }
+                    }
                 } else {
                     AgentStateStore.update {
                         it.copy(connectionState = "Rejected", lastError = msg.optString("error"))
+                    }
+                }
+            }
+
+            "drop_sync_now" -> {
+                serviceScope.launch(Dispatchers.IO) {
+                    val dropIdentity = com.pocketcloud.agent.drop.DropDeviceIdentityManager(context)
+                    if (dropIdentity.isEnabled() && dropIdentity.isAuthenticated()) {
+                        runCatching {
+                            com.pocketcloud.agent.drop.DropTransferProcessor(context, dropIdentity)
+                                .processPendingIncoming()
+                        }
                     }
                 }
             }

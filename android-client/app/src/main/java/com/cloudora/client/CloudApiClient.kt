@@ -3432,6 +3432,19 @@ object CloudApiClient {
         }
     }
 
+    fun notifyAgentDropSync(serverUrl: String, cookie: String) {
+        if (!serverUrl.startsWith("http") || cookie.isBlank()) return
+        runCatching {
+            val base = serverUrl.trim().trimEnd('/')
+            val req = Request.Builder()
+                .url("$base/api/devices/drop-notify")
+                .header("Cookie", cookie)
+                .post("{}".toRequestBody("application/json".toMediaType()))
+                .build()
+            http.newCall(req).execute().close()
+        }
+    }
+
     fun updateProviderControl(serverUrl: String, cookie: String, controlKey: String, mode: String? = null, enabled: Boolean? = null): Result<Unit> = runCatching {
         val base = serverUrl.trim().trimEnd('/')
         val payload = JSONObject().apply {

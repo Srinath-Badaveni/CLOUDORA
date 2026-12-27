@@ -6,7 +6,7 @@ import { config } from '../config.js';
 import { requireAuth } from '../middleware/auth.js';
 import { pairingLimiter } from '../middleware/rateLimit.js';
 import { logAudit } from '../utils/audit.js';
-import { disconnectDevice, isDeviceConnected, requestDeviceStorageStatus } from '../ws/agentHub.js';
+import { disconnectDevice, isDeviceConnected, notifyDeviceDropSync, requestDeviceStorageStatus } from '../ws/agentHub.js';
 
 const router = Router();
 
@@ -221,6 +221,20 @@ router.post('/complete-pairing', pairingLimiter, async (req, res) => {
   } catch (err) {
     console.error('[Devices] complete-pairing error:', err);
     return res.status(500).json({ error: 'Failed to complete pairing' });
+  }
+});
+
+router.post('/drop-notify', requireAuth, async (req, res) => {
+  try {
+    const devicesCol = await col('devices');
+    const list = await devicesCol.find({ user_id: req.session.userId, status: 'approved' }).toArray();
+    let notified = 0;
+    for (const d of list) {
+      if (notifyDeviceDropSync(d.id)) notified += 1;
+    }
+    return res.json({ ok: true, notified });
+  } catch (err) {
+    return res.status(500).json({ error: err.message || 'Failed to notify agent drop sync' });
   }
 });
 

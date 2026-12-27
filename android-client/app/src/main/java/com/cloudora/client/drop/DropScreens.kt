@@ -263,6 +263,10 @@ fun DropHomeScreen(
                                     res.onSuccess {
                                         statusMsg = "Sent ${it.files.size} file(s) encrypted to ${rec.deviceName}"
                                         selectedMedia = emptyList()
+                                        val ck = cookie.orEmpty()
+                                        if (ck.isNotBlank() && serverUrl.startsWith("http")) {
+                                            withContext(Dispatchers.IO) { CloudApiClient.notifyAgentDropSync(serverUrl, ck) }
+                                        }
                                     }.onFailure { err ->
                                         errorMsg = err.message ?: "Send failed"
                                     }
@@ -411,7 +415,7 @@ private fun DropDeviceSelectorCard(
         if (!isAuthenticated) {
             Text("Connect Google Drive in Drop Settings first.", style = MaterialTheme.typography.bodySmall, color = palette.warn)
         } else if (devices.isEmpty()) {
-            Text("No approved Drop devices found yet. Tap Sync on both devices.", style = MaterialTheme.typography.bodySmall, color = palette.muted)
+            Text("No connected Agent device found yet. Ensure Cloudora Agent is paired and has come online once, then tap Sync.", style = MaterialTheme.typography.bodySmall, color = palette.muted)
         } else {
             devices.forEach { dev ->
                 val isSel = selected?.deviceId == dev.deviceId

@@ -146,7 +146,12 @@ class DropRepository(
                 val txt = driveService.downloadSmallTextFile(fileId)
                 DropDeviceRecord.fromJson(JSONObject(txt))
             }.getOrNull()
-        }.filter { it.approved && !it.revoked && it.publicKeyX25519B64.isNotBlank() }
+        }.filter {
+            it.approved &&
+                !it.revoked &&
+                it.publicKeyX25519B64.isNotBlank() &&
+                it.platform.equals("android-agent", ignoreCase = true)
+        }
         _devices.value = list
         list
     }

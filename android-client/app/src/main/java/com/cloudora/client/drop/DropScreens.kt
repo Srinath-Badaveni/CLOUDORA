@@ -65,7 +65,7 @@ fun DropHomeScreen(
         if (!serverUrl.startsWith("http")) return
         scope.launch {
             loadingAccounts = true
-            val res = withContext(Dispatchers.IO) { CloudApiClient.fetchDeliveryUsage(serverUrl, ck) }
+            val res = withContext(Dispatchers.IO) { CloudApiClient.fetchCloudServicesState(serverUrl, ck) }
             loadingAccounts = false
             res.onSuccess { usage ->
                 val list = usage.gdrive.accounts

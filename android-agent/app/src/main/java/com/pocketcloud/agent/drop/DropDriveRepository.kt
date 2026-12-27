@@ -49,7 +49,7 @@ class DropDriveRepository(
         val refresh = prefs.getString("refresh_token", "") ?: ""
         val clientId = identity.getOAuthClientId()
         if (refresh.isBlank() || clientId.isBlank()) {
-            val creds = CredentialStore(identity.appContext).load()
+            val creds = CredentialStore(identity.appContext).getCredentials()
                 ?: throw IllegalStateException("Cloudora Drop Agent Drive OAuth not configured")
             val base = creds.serverUrl.trim().trimEnd('/')
             val ovReq = Request.Builder()

@@ -129,6 +129,11 @@ class AgentForegroundService : Service() {
                 ExistingPeriodicWorkPolicy.KEEP,
                 dropWork,
             )
+            WorkManager.getInstance(this).enqueue(
+                androidx.work.OneTimeWorkRequestBuilder<com.pocketcloud.agent.drop.DropSyncWorker>()
+                    .setConstraints(dropConstraints)
+                    .build(),
+            )
         }
     }
 

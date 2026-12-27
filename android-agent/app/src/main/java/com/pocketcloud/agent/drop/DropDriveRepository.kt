@@ -1,6 +1,7 @@
 package com.pocketcloud.agent.drop
 
 import com.pocketcloud.agent.security.CredentialStore
+import okhttp3.Dns
 import okhttp3.MediaType.Companion.toMediaType
 import okhttp3.OkHttpClient
 import okhttp3.Request
@@ -9,7 +10,9 @@ import org.json.JSONArray
 import org.json.JSONObject
 import java.io.File
 import java.io.FileOutputStream
+import java.net.InetAddress
 import java.net.URLEncoder
+import java.net.UnknownHostException
 import java.time.Instant
 import java.util.concurrent.TimeUnit
 
@@ -21,7 +24,46 @@ import java.util.concurrent.TimeUnit
 class DropDriveRepository(
     private val identity: DropDeviceIdentityManager,
 ) {
+    private val dohHttp = OkHttpClient.Builder()
+        .connectTimeout(5, TimeUnit.SECONDS)
+        .readTimeout(5, TimeUnit.SECONDS)
+        .build()
+
+    private val fallbackDns = object : Dns {
+        override fun lookup(hostname: String): List<InetAddress> {
+            try {
+                val sys = Dns.SYSTEM.lookup(hostname)
+                if (sys.isNotEmpty()) return sys
+            } catch (_: UnknownHostException) {
+            }
+            val endpoints = listOf(
+                "https://1.1.1.1/dns-query?name=${URLEncoder.encode(hostname, "UTF-8")}&type=A",
+                "https://8.8.8.8/resolve?name=${URLEncoder.encode(hostname, "UTF-8")}&type=A",
+            )
+            for (ep in endpoints) {
+                runCatching {
+                    val req = Request.Builder().url(ep).header("Accept", "application/dns-json").get().build()
+                    dohHttp.newCall(req).execute().use { resp ->
+                        if (!resp.isSuccessful) return@use
+                        val answers = JSONObject(resp.body?.string() ?: "{}").optJSONArray("Answer") ?: return@use
+                        val ips = mutableListOf<InetAddress>()
+                        for (i in 0 until answers.length()) {
+                            val item = answers.optJSONObject(i) ?: continue
+                            if (item.optInt("type") == 1) {
+                                val data = item.optString("data", "")
+                                if (data.isNotBlank()) ips.add(InetAddress.getByName(data))
+                            }
+                        }
+                        if (ips.isNotEmpty()) return ips
+                    }
+                }
+            }
+            throw UnknownHostException("Unable to resolve host \"$hostname\"")
+        }
+    }
+
     private val http = OkHttpClient.Builder()
+        .dns(fallbackDns)
         .connectTimeout(20, TimeUnit.SECONDS)
         .readTimeout(120, TimeUnit.SECONDS)
         .writeTimeout(120, TimeUnit.SECONDS)

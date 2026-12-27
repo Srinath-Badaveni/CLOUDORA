@@ -6,6 +6,7 @@ import android.os.Build
 import android.provider.Settings
 import androidx.security.crypto.EncryptedSharedPreferences
 import androidx.security.crypto.MasterKey
+import com.pocketcloud.agent.security.CredentialStore
 import com.pocketcloud.agent.security.LocalVaultCrypto
 import java.util.UUID
 
@@ -71,7 +72,10 @@ class DropDeviceIdentityManager(private val context: Context) {
         securePrefs.edit().putString("oauth_client_id", clientId.trim()).apply()
     }
 
-    fun isAuthenticated(): Boolean = !securePrefs.getString("refresh_token", "").isNullOrBlank()
+    fun isAuthenticated(): Boolean {
+        if (!securePrefs.getString("refresh_token", "").isNullOrBlank()) return true
+        return CredentialStore(context).getCredentials() != null
+    }
 
     fun getDeviceId(): String {
         val existing = securePrefs.getString("drop_device_id", "") ?: ""

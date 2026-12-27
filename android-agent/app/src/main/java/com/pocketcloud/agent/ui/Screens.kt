@@ -1079,6 +1079,79 @@ fun ServiceScreen(
             }
         }
 
+        // Cloudora Drop Receiver Approval & Sync
+        item {
+            val dropIdentity = remember { com.pocketcloud.agent.drop.DropDeviceIdentityManager(context) }
+            val dropScope = rememberCoroutineScope()
+            var dropEnabled by remember { mutableStateOf(dropIdentity.isEnabled()) }
+            var dropBusy by remember { mutableStateOf(false) }
+            var dropStatus by remember { mutableStateOf("") }
+            var dropErr by remember { mutableStateOf("") }
+
+            CloudoraCard {
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                    verticalAlignment = Alignment.CenterVertically,
+                ) {
+                    Column(modifier = Modifier.weight(1f)) {
+                        Text("Cloudora Drop Receiver", style = MaterialTheme.typography.titleMedium, color = palette.text)
+                        Text(
+                            "Device ID: ${dropIdentity.getDeviceId()} · Inbox: ${dropIdentity.getDestinationFolder()}",
+                            style = MaterialTheme.typography.labelSmall,
+                            color = palette.muted,
+                        )
+                    }
+                    StatusPill(
+                        text = if (dropEnabled && dropIdentity.isAuthenticated()) "Ready" else "Setup Needed",
+                        tone = if (dropEnabled && dropIdentity.isAuthenticated()) StatusTone.Ok else StatusTone.Warn,
+                    )
+                }
+                if (dropStatus.isNotBlank()) {
+                    Spacer(Modifier.height(4.dp))
+                    Text(dropStatus, style = MaterialTheme.typography.bodySmall, color = palette.ok)
+                }
+                if (dropErr.isNotBlank()) {
+                    Spacer(Modifier.height(4.dp))
+                    Text(dropErr, style = MaterialTheme.typography.bodySmall, color = palette.danger)
+                }
+                Spacer(Modifier.height(CloudoraSpacing.sm))
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.spacedBy(CloudoraSpacing.xs),
+                ) {
+                    CloudoraButton(
+                        text = if (dropBusy) "Approving..." else "Approve & Sync Drop",
+                        enabled = !dropBusy,
+                        onClick = {
+                            dropBusy = true
+                            dropErr = ""
+                            dropStatus = ""
+                            dropIdentity.setEnabled(true)
+                            dropEnabled = true
+                            dropScope.launch(Dispatchers.IO) {
+                                val res = runCatching {
+                                    val processor = com.pocketcloud.agent.drop.DropTransferProcessor(context, dropIdentity)
+                                    val driveRepo = com.pocketcloud.agent.drop.DropDriveRepository(dropIdentity)
+                                    driveRepo.registerSelfDevice()
+                                    processor.processPendingIncoming()
+                                }
+                                withContext(Dispatchers.Main) {
+                                    dropBusy = false
+                                    res.onSuccess { count ->
+                                        dropStatus = "Approved & registered on Drive · Received $count transfer(s)"
+                                    }.onFailure { err ->
+                                        dropErr = err.message ?: "Cloudora Drop registration failed"
+                                    }
+                                }
+                            }
+                        },
+                        modifier = Modifier.weight(1f),
+                    )
+                }
+            }
+        }
+
         // Appearance
         item {
             CloudoraCard {

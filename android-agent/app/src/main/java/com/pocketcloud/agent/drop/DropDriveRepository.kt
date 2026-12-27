@@ -1,5 +1,6 @@
 package com.pocketcloud.agent.drop
 
+import com.pocketcloud.agent.security.CredentialStore
 import okhttp3.MediaType.Companion.toMediaType
 import okhttp3.OkHttpClient
 import okhttp3.Request
@@ -48,7 +49,51 @@ class DropDriveRepository(
         val refresh = prefs.getString("refresh_token", "") ?: ""
         val clientId = identity.getOAuthClientId()
         if (refresh.isBlank() || clientId.isBlank()) {
-            throw IllegalStateException("Cloudora Drop Agent Drive OAuth not configured")
+            val creds = CredentialStore(identity.appContext).load()
+                ?: throw IllegalStateException("Cloudora Drop Agent Drive OAuth not configured")
+            val base = creds.serverUrl.trim().trimEnd('/')
+            val ovReq = Request.Builder()
+                .url("$base/api/cloud/overview")
+                .header("x-device-id", creds.deviceId)
+                .header("x-device-token", creds.deviceToken)
+                .get()
+                .build()
+            val ovJson = http.newCall(ovReq).execute().use { resp ->
+                val raw = resp.body?.string() ?: "{}"
+                if (!resp.isSuccessful) throw IllegalStateException("Failed to load Cloudora Drive accounts (${resp.code})")
+                JSONObject(raw)
+            }
+            val accounts = ovJson.optJSONObject("gdrive")?.optJSONArray("accounts") ?: JSONArray()
+            var pickedId = ""
+            for (i in 0 until accounts.length()) {
+                val a = accounts.optJSONObject(i) ?: continue
+                if (a.optBoolean("enabled", true)) {
+                    pickedId = a.optString("id", "")
+                    break
+                }
+                if (pickedId.isBlank()) pickedId = a.optString("id", "")
+            }
+            if (pickedId.isBlank()) {
+                throw IllegalStateException("No connected Google Drive account found in Cloudora Cloud Services")
+            }
+            val tokReq = Request.Builder()
+                .url("$base/api/cloud/google-drive/accounts/${URLEncoder.encode(pickedId, "UTF-8")}/token")
+                .header("x-device-id", creds.deviceId)
+                .header("x-device-token", creds.deviceToken)
+                .post("{}".toRequestBody("application/json".toMediaType()))
+                .build()
+            val tokJson = http.newCall(tokReq).execute().use { resp ->
+                val raw = resp.body?.string() ?: "{}"
+                if (!resp.isSuccessful) throw IllegalStateException("Cloudora Drive token mint failed (${resp.code})")
+                JSONObject(raw)
+            }
+            val tok = tokJson.getString("accessToken")
+            val expIn = tokJson.optLong("expiresInSec", 3000L)
+            prefs.edit()
+                .putString("access_token", tok)
+                .putLong("access_token_exp", System.currentTimeMillis() + (expIn - 60L).coerceAtLeast(60L) * 1000L)
+                .apply()
+            return tok
         }
         val body = "client_id=${URLEncoder.encode(clientId, "UTF-8")}" +
             "&refresh_token=${URLEncoder.encode(refresh, "UTF-8")}" +

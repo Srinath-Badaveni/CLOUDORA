@@ -35,6 +35,23 @@ export async function fetchCloudoraDriveAccounts(): Promise<DropConnectedGoogleA
   return Array.isArray(res?.gdrive?.accounts) ? res.gdrive.accounts : [];
 }
 
+export async function mintCloudoraDriveToken(accountId: string): Promise<DropOAuthTokenState> {
+  const res = await apiFetch<{ ok?: boolean; email?: string; accessToken?: string; expiresInSec?: number }>(
+    `/api/cloud/google-drive/accounts/${encodeURIComponent(accountId)}/token`,
+    { method: 'POST' }
+  );
+  if (!res?.accessToken) {
+    throw new Error('Backend did not return a Google Drive access token');
+  }
+  const state: DropOAuthTokenState = {
+    accessToken: res.accessToken,
+    expiresAtMs: Date.now() + Math.max(60, Number(res.expiresInSec || 3000) - 60) * 1000,
+    email: res.email || '',
+  };
+  sessionStorage.setItem(TOKEN_STORAGE_KEY, JSON.stringify(state));
+  return state;
+}
+
 export async function resolveCloudoraOAuthClientId(): Promise<string> {
   try {
     const res = await apiFetch<{ authUrl?: string }>(

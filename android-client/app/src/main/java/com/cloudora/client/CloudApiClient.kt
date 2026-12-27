@@ -3403,6 +3403,35 @@ object CloudApiClient {
         }
     }
 
+    data class MintedDriveToken(
+        val accountId: String,
+        val email: String,
+        val accessToken: String,
+        val expiresInSec: Long,
+    )
+
+    fun mintGoogleDriveAccountToken(serverUrl: String, cookie: String, accountId: String): Result<MintedDriveToken> = runCatching {
+        val base = serverUrl.trim().trimEnd('/')
+        val emptyBody = "{}".toRequestBody("application/json".toMediaType())
+        val req = Request.Builder()
+            .url("$base/api/cloud/google-drive/accounts/${enc(accountId)}/token")
+            .header("Cookie", cookie)
+            .post(emptyBody)
+            .build()
+        http.newCall(req).execute().use { resp ->
+            val j = JSONObject(resp.body?.string() ?: "{}")
+            if (!resp.isSuccessful) throw IllegalStateException(j.optString("error", "Drive token mint failed (${resp.code})"))
+            val token = j.optString("accessToken", "")
+            if (token.isBlank()) throw IllegalStateException("Backend returned empty Google Drive access token")
+            MintedDriveToken(
+                accountId = j.optString("accountId", accountId),
+                email = j.optString("email", ""),
+                accessToken = token,
+                expiresInSec = j.optLong("expiresInSec", 3000L),
+            )
+        }
+    }
+
     fun updateProviderControl(serverUrl: String, cookie: String, controlKey: String, mode: String? = null, enabled: Boolean? = null): Result<Unit> = runCatching {
         val base = serverUrl.trim().trimEnd('/')
         val payload = JSONObject().apply {

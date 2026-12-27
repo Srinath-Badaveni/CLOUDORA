@@ -8,8 +8,7 @@ import {
   consumeWebOAuthHashIfPresent,
   fetchCloudoraDriveAccounts,
   getDropTokenState,
-  resolveCloudoraOAuthClientId,
-  startWebGoogleDriveAuth,
+  mintCloudoraDriveToken,
 } from '../drive/dropDriveClient';
 import {
   DropConnectedGoogleAccount,
@@ -282,7 +281,21 @@ export const DropPage: React.FC = () => {
                     key={acc.id}
                     variant="compact"
                     interactive
-                    onClick={() => updateSettings({ selectedAccountId: acc.id, connectedEmail: acc.email })}
+                    onClick={async () => {
+                      setError('');
+                      updateSettings({ selectedAccountId: acc.id, connectedEmail: acc.email });
+                      try {
+                        setBusy(true);
+                        const tok = await mintCloudoraDriveToken(acc.id);
+                        setIsAuthed(true);
+                        setAuthedEmail(tok.email || acc.email);
+                        setStatus(`Activated Cloudora Drive account: ${tok.email || acc.email}`);
+                      } catch (err) {
+                        setError(err instanceof Error ? err.message : 'Failed to activate Drive account');
+                      } finally {
+                        setBusy(false);
+                      }
+                    }}
                     style={{
                       cursor: 'pointer',
                       border: isSelected ? '1px solid var(--accent)' : undefined,
@@ -310,9 +323,22 @@ export const DropPage: React.FC = () => {
                         <Button
                           size="sm"
                           variant="secondary"
-                          onClick={(e) => {
+                          disabled={busy}
+                          onClick={async (e) => {
                             e.stopPropagation();
+                            setError('');
                             updateSettings({ selectedAccountId: acc.id, connectedEmail: acc.email });
+                            try {
+                              setBusy(true);
+                              const tok = await mintCloudoraDriveToken(acc.id);
+                              setIsAuthed(true);
+                              setAuthedEmail(tok.email || acc.email);
+                              setStatus(`Activated Cloudora Drive account: ${tok.email || acc.email}`);
+                            } catch (err) {
+                              setError(err instanceof Error ? err.message : 'Failed to activate Drive account');
+                            } finally {
+                              setBusy(false);
+                            }
                           }}
                         >
                           Use
@@ -360,36 +386,26 @@ export const DropPage: React.FC = () => {
                     <Button
                       size="sm"
                       variant="primary"
+                      disabled={busy}
                       onClick={async () => {
                         setError('');
                         try {
-                          const cid = settings.oauthClientId.trim() || (await resolveCloudoraOAuthClientId());
-                          if (cid && cid !== settings.oauthClientId) {
-                            updateSettings({ oauthClientId: cid });
-                          }
-                          startWebGoogleDriveAuth(cid, targetEmail);
+                          setBusy(true);
+                          const tok = await mintCloudoraDriveToken(selectedAccount.id);
+                          setIsAuthed(true);
+                          setAuthedEmail(tok.email || targetEmail);
+                          setStatus(`Activated Cloudora Drive account: ${tok.email || targetEmail}`);
                         } catch (err) {
-                          setError(err instanceof Error ? err.message : 'OAuth error');
+                          setError(err instanceof Error ? err.message : 'Failed to activate Drive account');
+                        } finally {
+                          setBusy(false);
                         }
                       }}
                     >
-                      <UploadCloud size={14} /> Authorize {targetEmail}
+                      <UploadCloud size={14} /> Use {targetEmail}
                     </Button>
                   )}
                 </div>
-                {!sessionMatchesSelected && (
-                  <label style={{ display: 'flex', flexDirection: 'column', gap: 4 }}>
-                    <span style={{ fontSize: 'var(--text-xs)', color: 'var(--muted)' }}>
-                      OAuth Client ID (auto-detected from Cloudora if configured)
-                    </span>
-                    <input
-                      className="c-input"
-                      value={settings.oauthClientId}
-                      placeholder="Auto-detected or paste ...apps.googleusercontent.com"
-                      onChange={(e) => updateSettings({ oauthClientId: e.target.value })}
-                    />
-                  </label>
-                )}
               </div>
             );
           })()}

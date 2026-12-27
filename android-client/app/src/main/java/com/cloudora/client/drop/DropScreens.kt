@@ -62,6 +62,42 @@ fun DropHomeScreen(
     var errorMsg by remember { mutableStateOf("") }
     var busy by remember { mutableStateOf(false) }
 
+    fun activateBackendAccount(account: CloudApiClient.GoogleDriveAccountItem) {
+        val ck = cookie?.takeIf { it.isNotBlank() } ?: return
+        if (!serverUrl.startsWith("http")) return
+        scope.launch {
+            busy = true
+            errorMsg = ""
+            val res = withContext(Dispatchers.IO) {
+                CloudApiClient.mintGoogleDriveAccountToken(serverUrl, ck, account.id)
+            }
+            busy = false
+            res.onSuccess { minted ->
+                repository.driveService.setBackendAccountSession(
+                    serverUrl = serverUrl,
+                    cookie = ck,
+                    accountId = minted.accountId,
+                    email = minted.email.ifBlank { account.email },
+                    accessToken = minted.accessToken,
+                    expiresInSec = minted.expiresInSec,
+                )
+                repository.updateSettings {
+                    it.copy(
+                        selectedAccountId = minted.accountId,
+                        connectedEmail = minted.email.ifBlank { account.email },
+                    )
+                }
+                repository.refreshAuthSettings()
+                isAuthed = true
+                authedEmail = minted.email.ifBlank { account.email }
+                statusMsg = "Active Google Drive: $authedEmail"
+                withContext(Dispatchers.IO) { repository.registerSelfAndFetchDevices() }
+            }.onFailure { err ->
+                errorMsg = err.message ?: "Failed to activate Google Drive account"
+            }
+        }
+    }
+
     fun refreshConnectedAccounts() {
         val ck = cookie?.takeIf { it.isNotBlank() } ?: return
         if (!serverUrl.startsWith("http")) return
@@ -72,13 +108,17 @@ fun DropHomeScreen(
             res.onSuccess { usage ->
                 val list = usage.gdrive.accounts
                 connectedAccounts = list
-                if (list.isNotEmpty() && settings.selectedAccountId.isBlank()) {
-                    val preferred = list.firstOrNull { it.enabled } ?: list.first()
-                    repository.updateSettings {
-                        it.copy(
-                            selectedAccountId = preferred.id,
-                            connectedEmail = preferred.email,
-                        )
+                val preferred = list.firstOrNull { it.id == settings.selectedAccountId }
+                    ?: list.firstOrNull { it.enabled }
+                    ?: list.firstOrNull()
+                if (preferred != null) {
+                    if (settings.selectedAccountId.isBlank()) {
+                        repository.updateSettings {
+                            it.copy(selectedAccountId = preferred.id, connectedEmail = preferred.email)
+                        }
+                    }
+                    if (!isAuthed) {
+                        activateBackendAccount(preferred)
                     }
                 }
             }
@@ -242,33 +282,7 @@ fun DropHomeScreen(
                         deviceId = repository.getOrCreateDeviceId(),
                         onRefreshAccounts = { refreshConnectedAccounts() },
                         onUpdate = { fn -> repository.updateSettings(fn) },
-                        onAuthorizeSelected = { targetEmail ->
-                            scope.launch {
-                                errorMsg = ""
-                                statusMsg = "Opening Google sign-in for $targetEmail..."
-                                busy = true
-                                val res = withContext(Dispatchers.IO) {
-                                    repository.driveService.runLoopbackPkceAuth(targetEmail) { authUrl ->
-                                        scope.launch(Dispatchers.Main) {
-                                            context.startActivity(Intent(Intent.ACTION_VIEW, Uri.parse(authUrl)))
-                                        }
-                                    }
-                                }
-                                busy = false
-                                res.onSuccess { email ->
-                                    repository.refreshAuthSettings()
-                                    isAuthed = repository.driveService.isAuthenticated()
-                                    authedEmail = repository.driveService.getConnectedEmail().ifBlank { email }
-                                    connectedAccounts.firstOrNull { it.email.equals(authedEmail, ignoreCase = true) }?.let { match ->
-                                        repository.updateSettings { it.copy(selectedAccountId = match.id, connectedEmail = match.email) }
-                                    }
-                                    statusMsg = "Authorized Google Drive: $authedEmail"
-                                    withContext(Dispatchers.IO) { repository.registerSelfAndFetchDevices() }
-                                }.onFailure { err ->
-                                    errorMsg = err.message ?: "Google OAuth failed"
-                                }
-                            }
-                        },
+                        onSelectAccount = { acc -> activateBackendAccount(acc) },
                         onDisconnectGoogle = {
                             repository.driveService.disconnect()
                             repository.refreshAuthSettings()
@@ -490,11 +504,10 @@ private fun DropSettingsSection(
     deviceId: String,
     onRefreshAccounts: () -> Unit,
     onUpdate: ((DropSettingsState) -> DropSettingsState) -> Unit,
-    onAuthorizeSelected: (String) -> Unit,
+    onSelectAccount: (CloudApiClient.GoogleDriveAccountItem) -> Unit,
     onDisconnectGoogle: () -> Unit,
 ) {
     val palette = CloudoraTheme.palette
-    var clientIdInput by remember(settings.oauthClientId) { mutableStateOf(settings.oauthClientId) }
     val selectedAccount = connectedAccounts.firstOrNull {
         it.id == settings.selectedAccountId ||
             (settings.connectedEmail.isNotBlank() && it.email.equals(settings.connectedEmail, ignoreCase = true))
@@ -538,9 +551,7 @@ private fun DropSettingsSection(
                         shape = MaterialTheme.shapes.small,
                         modifier = Modifier
                             .fillMaxWidth()
-                            .clickable {
-                                onUpdate { it.copy(selectedAccountId = acc.id, connectedEmail = acc.email) }
-                            },
+                            .clickable { onSelectAccount(acc) },
                     ) {
                         Row(
                             modifier = Modifier.padding(horizontal = 10.dp, vertical = 8.dp),
@@ -577,25 +588,9 @@ private fun DropSettingsSection(
         }
         if (selectedAccount != null && !sessionMatchesSelected) {
             Spacer(Modifier.height(8.dp))
-            OutlinedTextField(
-                value = clientIdInput,
-                onValueChange = {
-                    clientIdInput = it
-                    onUpdate { s -> s.copy(oauthClientId = it.trim()) }
-                },
-                label = { Text("Desktop OAuth Client ID (for loopback PKCE)") },
-                singleLine = true,
-                modifier = Modifier.fillMaxWidth(),
-            )
-            Text(
-                "Use a Google Cloud 'Desktop app' OAuth Client ID (no secret needed). Web OAuth Client IDs block mobile redirects with Error 400.",
-                style = MaterialTheme.typography.labelSmall,
-                color = palette.muted,
-            )
-            Spacer(Modifier.height(6.dp))
             CloudoraButton(
-                text = "Authorize $targetEmail",
-                onClick = { onAuthorizeSelected(targetEmail) },
+                text = "Use $targetEmail",
+                onClick = { onSelectAccount(selectedAccount) },
                 modifier = Modifier.fillMaxWidth(),
             )
         }

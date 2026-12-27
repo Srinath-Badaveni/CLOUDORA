@@ -25,6 +25,7 @@ enum class AgentDropBackupTarget {
  * and Drop settings independently of the core Cloudora backend.
  */
 class DropDeviceIdentityManager(private val context: Context) {
+    internal val appContext: Context get() = context
     val securePrefs: SharedPreferences by lazy {
         val masterKey = MasterKey.Builder(context)
             .setKeyScheme(MasterKey.KeyScheme.AES256_GCM)

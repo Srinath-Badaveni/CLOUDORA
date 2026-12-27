@@ -87,9 +87,32 @@ class DropDriveService(private val context: Context) {
 
     fun isAuthenticated(): Boolean {
         if (!securePrefs.getString("refresh_token", "").isNullOrBlank()) return true
+        if (!securePrefs.getString("backend_account_id", "").isNullOrBlank() &&
+            !securePrefs.getString("backend_server_url", "").isNullOrBlank() &&
+            !securePrefs.getString("backend_cookie", "").isNullOrBlank()
+        ) return true
         val cached = securePrefs.getString("access_token", "") ?: ""
         val exp = securePrefs.getLong("access_token_exp", 0L)
         return cached.isNotBlank() && System.currentTimeMillis() < exp
+    }
+
+    fun setBackendAccountSession(
+        serverUrl: String,
+        cookie: String,
+        accountId: String,
+        email: String,
+        accessToken: String,
+        expiresInSec: Long,
+    ) {
+        securePrefs.edit()
+            .putString("backend_server_url", serverUrl.trim().trimEnd('/'))
+            .putString("backend_cookie", cookie)
+            .putString("backend_account_id", accountId)
+            .putString("connected_email", email)
+            .putString("access_token", accessToken)
+            .putLong("access_token_exp", System.currentTimeMillis() + (expiresInSec - 60L).coerceAtLeast(60L) * 1000L)
+            .apply()
+        cachedFolders = null
     }
 
     fun disconnect() {
@@ -98,6 +121,9 @@ class DropDriveService(private val context: Context) {
             .remove("access_token")
             .remove("access_token_exp")
             .remove("connected_email")
+            .remove("backend_account_id")
+            .remove("backend_server_url")
+            .remove("backend_cookie")
             .apply()
         cachedFolders = null
     }
@@ -242,6 +268,30 @@ class DropDriveService(private val context: Context) {
         val cached = securePrefs.getString("access_token", "") ?: ""
         val exp = securePrefs.getLong("access_token_exp", 0L)
         if (cached.isNotBlank() && System.currentTimeMillis() < exp) return cached
+
+        val backendAccountId = securePrefs.getString("backend_account_id", "") ?: ""
+        val backendServerUrl = securePrefs.getString("backend_server_url", "") ?: ""
+        val backendCookie = securePrefs.getString("backend_cookie", "") ?: ""
+        if (backendAccountId.isNotBlank() && backendServerUrl.startsWith("http") && backendCookie.isNotBlank()) {
+            val req = Request.Builder()
+                .url("$backendServerUrl/api/cloud/google-drive/accounts/${URLEncoder.encode(backendAccountId, "UTF-8")}/token")
+                .header("Cookie", backendCookie)
+                .post("{}".toRequestBody("application/json".toMediaType()))
+                .build()
+            val j = http.newCall(req).execute().use { resp ->
+                val parsed = JSONObject(resp.body?.string() ?: "{}")
+                if (!resp.isSuccessful) throw IllegalStateException(parsed.optString("error", "Drive token refresh failed (${resp.code})"))
+                parsed
+            }
+            val tok = j.getString("accessToken")
+            val expiresIn = j.optLong("expiresInSec", 3000L)
+            securePrefs.edit()
+                .putString("access_token", tok)
+                .putLong("access_token_exp", System.currentTimeMillis() + (expiresIn - 60L).coerceAtLeast(60L) * 1000L)
+                .apply()
+            return tok
+        }
+
         val refresh = securePrefs.getString("refresh_token", "") ?: ""
         val clientId = getOAuthClientId()
         if (refresh.isBlank() || clientId.isBlank()) {

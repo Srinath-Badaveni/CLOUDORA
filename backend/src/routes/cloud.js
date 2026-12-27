@@ -542,6 +542,26 @@ router.post('/google-drive/accounts/:id/refresh-quota', requireAuthOrAgentDevice
   }
 });
 
+router.post('/google-drive/accounts/:id/token', requireAuthOrAgentDevice, async (req, res) => {
+  try {
+    const userId = req.authUserId;
+    const drivesCol = await col('google_drive_accounts');
+    const acc = await drivesCol.findOne({ id: req.params.id, user_id: userId });
+    if (!acc) return res.status(404).json({ error: 'Google Drive account not found' });
+
+    const accessToken = await mintAccessTokenForAccount(acc);
+    return res.json({
+      ok: true,
+      accountId: acc.id,
+      email: acc.email || '',
+      accessToken,
+      expiresInSec: 3000,
+    });
+  } catch (err) {
+    return res.status(err.status || 502).json({ error: err.message || 'Failed to mint Drive access token' });
+  }
+});
+
 router.post('/google-drive/accounts/:id/evict', requireAuthOrAgentDevice, async (req, res) => {
   try {
     const userId = req.authUserId;

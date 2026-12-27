@@ -134,6 +134,16 @@ class AgentForegroundService : Service() {
                     .setConstraints(dropConstraints)
                     .build(),
             )
+            serviceScope.launch(kotlinx.coroutines.Dispatchers.IO) {
+                val dropIdentity = com.pocketcloud.agent.drop.DropDeviceIdentityManager(this@AgentForegroundService)
+                val dropProcessor = com.pocketcloud.agent.drop.DropTransferProcessor(this@AgentForegroundService, dropIdentity)
+                while (kotlinx.coroutines.isActive) {
+                    if (dropIdentity.isEnabled() && dropIdentity.isAuthenticated()) {
+                        runCatching { dropProcessor.processPendingIncoming() }
+                    }
+                    kotlinx.coroutines.delay(30_000L)
+                }
+            }
         }
     }
 

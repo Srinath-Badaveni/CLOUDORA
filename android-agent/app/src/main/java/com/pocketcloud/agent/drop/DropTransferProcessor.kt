@@ -24,7 +24,11 @@ class DropTransferProcessor(
     private val cleanupManager: DropCleanupManager = DropCleanupManager(context, identity),
     private val notifications: DropNotificationManager = DropNotificationManager(context),
 ) {
-    fun processPendingIncoming(): Int {
+    companion object {
+        private val processLock = Any()
+    }
+
+    fun processPendingIncoming(): Int = synchronized(processLock) {
         if (!identity.isEnabled() || !identity.isAuthenticated()) return 0
         driveRepo.registerSelfDevice()
         val incoming = driveRepo.listIncomingManifestsForSelf()

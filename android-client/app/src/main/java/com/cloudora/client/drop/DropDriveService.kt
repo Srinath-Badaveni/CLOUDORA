@@ -416,6 +416,25 @@ class DropDriveService(private val context: Context) {
         }
     }
 
+    fun getOrCreateDropAccountPublicKeyB64(folders: DropFolderIds): String {
+        val found = findFileInFolder(folders.deviceRegistryId, "drop_account_key.json")
+        if (found != null) {
+            val pub = runCatching {
+                JSONObject(downloadSmallTextFile(found.first)).optString("publicKeyX25519B64", "")
+            }.getOrDefault("")
+            if (pub.isNotBlank()) return pub
+        }
+        val kp = DropEncryptionService.generateDeviceKeyPair()
+        val privB64 = android.util.Base64.encodeToString(kp.secretKey, android.util.Base64.URL_SAFE or android.util.Base64.NO_WRAP or android.util.Base64.NO_PADDING)
+        val obj = JSONObject().apply {
+            put("publicKeyX25519B64", kp.publicKeyB64)
+            put("privateKeyX25519B64", privB64)
+            put("keyVersion", 1)
+        }
+        upsertJsonFile(folders.deviceRegistryId, "drop_account_key.json", obj)
+        return kp.publicKeyB64
+    }
+
     fun checkDriveStorageAvailable(requiredBytes: Long): Boolean {
         val tok = getValidAccessToken()
         val req = Request.Builder()

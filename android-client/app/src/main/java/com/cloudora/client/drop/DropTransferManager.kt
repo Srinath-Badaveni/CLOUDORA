@@ -75,13 +75,18 @@ class DropTransferManager(
         require(repository.settings.value.enabled) { "Cloudora Drop is disabled in Settings" }
         require(items.isNotEmpty()) { "Select at least one photo or video" }
         require(!recipient.revoked && recipient.approved) { "Recipient device is not approved" }
-        require(recipient.publicKeyX25519B64.isNotBlank()) { "Recipient device has no X25519 public key" }
 
         cancelled.set(false)
         repository.registerSelfAndFetchDevices()
         val totalPlain = items.sumOf { it.sizeBytes }
         val drive = repository.driveService
         val folders = drive.ensureFolderStructure()
+        val usesAccountFallbackKey = recipient.publicKeyX25519B64.isBlank()
+        val targetPubKey = if (usesAccountFallbackKey) {
+            drive.getOrCreateDropAccountPublicKeyB64(folders)
+        } else {
+            recipient.publicKeyX25519B64
+        }
 
         require(drive.checkDriveStorageAvailable(totalPlain + 1024L * 1024L)) {
             "Insufficient Google Drive storage available"
@@ -90,7 +95,7 @@ class DropTransferManager(
 
         val transferId = "drop_${UUID.randomUUID()}"
         val nowIso = Instant.now().toString()
-        val envelope = DropEncryptionService.createTransferEnvelope(transferId, recipient.publicKeyX25519B64)
+        val envelope = DropEncryptionService.createTransferEnvelope(transferId, targetPubKey)
         val uploadedItems = mutableListOf<DropFileItem>()
         var cumulativeBytes = 0L
 
@@ -179,8 +184,11 @@ class DropTransferManager(
                 uploadStatus = DropTransferState.READY,
                 revision = 2,
             )
-            drive.upsertJsonFile(folders.manifestsId, "$transferId.json", manifest.toJson())
-            drive.upsertJsonFile(folders.transfersIncomingId, "${recipient.deviceId}_$transferId.json", manifest.toJson())
+            val manifestJson = manifest.toJson().apply {
+                if (usesAccountFallbackKey) put("keyScope", "account")
+            }
+            drive.upsertJsonFile(folders.manifestsId, "$transferId.json", manifestJson)
+            drive.upsertJsonFile(folders.transfersIncomingId, "${recipient.deviceId}_$transferId.json", manifestJson)
             repository.saveManifestToHistory(manifest)
             _progress.value = DropActiveProgress(
                 transferId = transferId,

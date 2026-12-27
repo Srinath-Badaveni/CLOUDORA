@@ -67,6 +67,17 @@ export const DropPage: React.FC = () => {
     loadConnectedAccounts();
   }, []);
 
+  useEffect(() => {
+    if (isAuthed) {
+      syncDropDevicesWeb()
+        .then((list) => {
+          setDevices(list);
+          if (!selectedRecipient && list.length > 0) setSelectedRecipient(list[0]);
+        })
+        .catch(() => {});
+    }
+  }, [isAuthed]);
+
   const updateSettings = (patch: Partial<DropSettingsState>) => {
     const next = { ...settings, ...patch };
     setSettings(next);

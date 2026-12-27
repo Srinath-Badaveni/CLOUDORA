@@ -78,6 +78,8 @@ class DropDeviceIdentityManager(private val context: Context) {
     }
 
     fun getDeviceId(): String {
+        val pairedId = CredentialStore(context).getCredentials()?.deviceId?.trim().orEmpty()
+        if (pairedId.isNotBlank()) return pairedId
         val existing = securePrefs.getString("drop_device_id", "") ?: ""
         if (existing.isNotBlank()) return existing
         val androidId = runCatching {

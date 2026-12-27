@@ -44,9 +44,9 @@ class DropTransferProcessor(
                 runCatching { driveRepo.deleteDriveFile(incomingDriveFileId) }
                 continue // Duplicate manifest detection
             }
-            if (!driveRepo.isSenderApproved(senderId)) {
+            if (!senderId.equals("web", ignoreCase = true) && driveRepo.findFileInFolder(folders.deviceRegistryId, "$senderId.json") != null && !driveRepo.isSenderApproved(senderId)) {
                 manifest.put("downloadStatus", "FAILED")
-                manifest.put("errorMessage", "Sender device $senderId is not approved or revoked")
+                manifest.put("errorMessage", "Sender device $senderId is revoked")
                 manifest.put("revision", manifest.optInt("revision", 1) + 1)
                 driveRepo.upsertJsonFile(folders.transfersFailedId, "$transferId.json", manifest)
                 continue
@@ -74,7 +74,22 @@ class DropTransferProcessor(
         val transferId = manifest.getString("transferId")
         val ephPub = manifest.getString("senderEphemeralPubB64")
         val wrappedKey = manifest.getString("wrappedTransferKeyB64")
-        val transferKey = identity.unwrapTransferKey(transferId, ephPub, wrappedKey)
+        val transferKey = if (manifest.optString("keyScope") == "account") {
+            val (accPub, accPriv) = driveRepo.getDropAccountKeyPair()
+                ?: throw IllegalStateException("Missing Drop account fallback key on Drive")
+            val kek = LocalVaultCrypto.deriveTransitKey(
+                agentPriv = accPriv,
+                agentPub = accPub,
+                clientPubB64 = ephPub,
+            )
+            try {
+                LocalVaultCrypto.aeadDecrypt(kek, wrappedKey, "drop-key:$transferId")
+            } finally {
+                kek.fill(0)
+            }
+        } else {
+            identity.unwrapTransferKey(transferId, ephPub, wrappedKey)
+        }
         val tmpDir = File(context.cacheDir, "drop_rx").apply { mkdirs() }
         val savedUris = mutableListOf<Uri>()
 

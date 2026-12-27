@@ -102,8 +102,37 @@ export async function syncDropDevicesWeb(): Promise<DropDeviceRecord[]> {
     lastSeenAtIso: new Date().toISOString(),
   };
   await upsertDropJsonFile(tok.accessToken, folders.deviceRegistryId, `${self.deviceId}.json`, selfRecord);
-  const all = await fetchApprovedDropDevicesWeb(tok.accessToken, folders.deviceRegistryId);
-  return all.filter((d) => d.platform === 'android-agent');
+  const driveAgents = (await fetchApprovedDropDevicesWeb(tok.accessToken, folders.deviceRegistryId)).filter(
+    (d) => d.platform === 'android-agent'
+  );
+  const driveById = new Map(driveAgents.map((d) => [d.deviceId, d]));
+  let backendDevices: Array<{ id: string; deviceName?: string; status?: string }> = [];
+  try {
+    const devRes = await apiFetch<{ devices?: Array<{ id: string; deviceName?: string; status?: string }> }>('/api/devices');
+    backendDevices = Array.isArray(devRes?.devices) ? devRes.devices : [];
+  } catch {
+    // Fallback to Drive-only list if backend unreachable
+  }
+  if (backendDevices.length === 0) return driveAgents;
+  const merged: DropDeviceRecord[] = backendDevices.map((d) => {
+    const drv = driveById.get(d.id);
+    const isOnline = String(d.status || '').toLowerCase() === 'online';
+    return {
+      deviceId: d.id,
+      deviceName: d.deviceName || drv?.deviceName || d.id,
+      platform: isOnline ? 'android-agent · Online' : 'android-agent · Offline',
+      publicKeyX25519B64: drv?.publicKeyX25519B64 || '',
+      keyVersion: drv?.keyVersion || 1,
+      approved: true,
+      revoked: false,
+      lastSeenAtIso: drv?.lastSeenAtIso || '',
+    };
+  });
+  const backendIds = new Set(backendDevices.map((d) => d.id));
+  for (const drv of driveAgents) {
+    if (!backendIds.has(drv.deviceId)) merged.push(drv);
+  }
+  return merged;
 }
 
 export async function sendDropFilesWeb(

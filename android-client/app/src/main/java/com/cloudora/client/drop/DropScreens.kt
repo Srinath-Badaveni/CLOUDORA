@@ -22,6 +22,7 @@ import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import com.cloudora.client.CloudApiClient
+import com.cloudora.client.DeviceDto
 import com.cloudora.client.ui.components.*
 import com.cloudora.client.ui.theme.CloudoraSpacing
 import com.cloudora.client.ui.theme.CloudoraTheme
@@ -35,6 +36,7 @@ enum class DropSubTab { SEND, HISTORY, SETTINGS }
 fun DropHomeScreen(
     serverUrl: String = "",
     cookie: String? = null,
+    registeredDevices: List<DeviceDto> = emptyList(),
     pendingOAuthCode: String? = null,
     onConsumeOAuthCode: () -> Unit = {},
     initialSharedUris: List<Uri> = emptyList(),
@@ -91,7 +93,7 @@ fun DropHomeScreen(
                 isAuthed = true
                 authedEmail = minted.email.ifBlank { account.email }
                 statusMsg = "Active Google Drive: $authedEmail"
-                withContext(Dispatchers.IO) { repository.registerSelfAndFetchDevices() }
+                withContext(Dispatchers.IO) { repository.registerSelfAndFetchDevices(registeredDevices) }
             }.onFailure { err ->
                 errorMsg = err.message ?: "Failed to activate Google Drive account"
             }
@@ -129,15 +131,19 @@ fun DropHomeScreen(
         refreshConnectedAccounts()
     }
 
-    LaunchedEffect(isAuthed) {
+    LaunchedEffect(registeredDevices) {
+        repository.setRegisteredDevicesImmediate(registeredDevices)
+    }
+
+    LaunchedEffect(isAuthed, registeredDevices) {
         if (isAuthed) {
-            withContext(Dispatchers.IO) { repository.registerSelfAndFetchDevices() }
+            withContext(Dispatchers.IO) { repository.registerSelfAndFetchDevices(registeredDevices) }
         }
     }
 
     LaunchedEffect(devices) {
         if (selectedRecipient == null && devices.isNotEmpty()) {
-            selectedRecipient = devices.firstOrNull { it.platform == "android-agent" && it.approved && !it.revoked }
+            selectedRecipient = devices.firstOrNull { it.platform.startsWith("android-agent", ignoreCase = true) && it.approved && !it.revoked }
                 ?: devices.firstOrNull { it.approved && !it.revoked }
         }
     }
@@ -238,7 +244,7 @@ fun DropHomeScreen(
                                 scope.launch {
                                     busy = true
                                     errorMsg = ""
-                                    val r = withContext(Dispatchers.IO) { repository.registerSelfAndFetchDevices() }
+                                    val r = withContext(Dispatchers.IO) { repository.registerSelfAndFetchDevices(registeredDevices) }
                                     busy = false
                                     r.onFailure { errorMsg = it.message ?: "Device sync failed" }
                                 }

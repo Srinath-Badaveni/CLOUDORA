@@ -1229,6 +1229,7 @@ class MainActivity : ComponentActivity() {
                                     LibraryRoute.Drop -> com.cloudora.client.drop.DropHomeScreen(
                                         serverUrl = serverUrl,
                                         cookie = cookie,
+                                        registeredDevices = cloudState.devices,
                                         pendingOAuthCode = pendingDropOAuthCodeState,
                                         onConsumeOAuthCode = { pendingDropOAuthCodeState = null },
                                         initialSharedUris = pendingDropSharedUrisState,

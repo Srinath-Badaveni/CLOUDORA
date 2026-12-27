@@ -206,6 +206,17 @@ class DropDriveRepository(
         }
     }
 
+    fun getDropAccountKeyPair(): Pair<ByteArray, ByteArray>? {
+        val folders = ensureFolderStructure()
+        val found = findFileInFolder(folders.deviceRegistryId, "drop_account_key.json") ?: return null
+        return runCatching {
+            val j = JSONObject(downloadSmallText(found.first))
+            val pub = com.pocketcloud.agent.security.LocalVaultCrypto.fromB64Url(j.getString("publicKeyX25519B64"))
+            val priv = com.pocketcloud.agent.security.LocalVaultCrypto.fromB64Url(j.getString("privateKeyX25519B64"))
+            pub to priv
+        }.getOrNull()
+    }
+
     fun registerSelfDevice() {
         val folders = ensureFolderStructure()
         val id = identity.getDeviceId()

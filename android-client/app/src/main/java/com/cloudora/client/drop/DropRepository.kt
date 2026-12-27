@@ -3,6 +3,7 @@ package com.cloudora.client.drop
 import android.content.Context
 import android.os.Build
 import android.provider.Settings
+import com.cloudora.client.DeviceDto
 import com.cloudora.client.crypto.E2eeCrypto
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
@@ -117,7 +118,26 @@ class DropRepository(
         }.getOrDefault(emptyList())
     }
 
-    fun registerSelfAndFetchDevices(): Result<List<DropDeviceRecord>> = runCatching {
+    fun setRegisteredDevicesImmediate(registeredDevices: List<DeviceDto>) {
+        if (registeredDevices.isEmpty()) return
+        val existingById = _devices.value.associateBy { it.deviceId }
+        val merged = registeredDevices.map { d ->
+            val prev = existingById[d.id]
+            DropDeviceRecord(
+                deviceId = d.id,
+                deviceName = d.deviceName.ifBlank { d.id },
+                platform = if (d.status.equals("online", ignoreCase = true)) "android-agent · Online" else "android-agent · Offline",
+                publicKeyX25519B64 = prev?.publicKeyX25519B64.orEmpty(),
+                keyVersion = prev?.keyVersion ?: 1,
+                approved = true,
+                revoked = false,
+                lastSeenAtIso = prev?.lastSeenAtIso.orEmpty(),
+            )
+        }
+        _devices.value = merged
+    }
+
+    fun registerSelfAndFetchDevices(registeredDevices: List<DeviceDto> = emptyList()): Result<List<DropDeviceRecord>> = runCatching {
         val folders = driveService.ensureFolderStructure()
         val myId = getOrCreateDeviceId()
         val myPub = getPublicKeyB64()
@@ -141,7 +161,8 @@ class DropRepository(
             },
         )
         val files = driveService.listFilesInFolder(folders.deviceRegistryId)
-        val list = files.mapNotNull { (fileId, _) ->
+        val driveDevices = files.mapNotNull { (fileId, name) ->
+            if (name == "drop_account_key.json") return@mapNotNull null
             runCatching {
                 val txt = driveService.downloadSmallTextFile(fileId)
                 DropDeviceRecord.fromJson(JSONObject(txt))
@@ -152,7 +173,27 @@ class DropRepository(
                 it.publicKeyX25519B64.isNotBlank() &&
                 it.platform.equals("android-agent", ignoreCase = true)
         }
-        _devices.value = list
-        list
+        val driveById = driveDevices.associateBy { it.deviceId }
+        val merged = if (registeredDevices.isNotEmpty()) {
+            val fromBackend = registeredDevices.map { d ->
+                val drv = driveById[d.id]
+                DropDeviceRecord(
+                    deviceId = d.id,
+                    deviceName = d.deviceName.ifBlank { drv?.deviceName ?: d.id },
+                    platform = if (d.status.equals("online", ignoreCase = true)) "android-agent · Online" else "android-agent · Offline",
+                    publicKeyX25519B64 = drv?.publicKeyX25519B64.orEmpty(),
+                    keyVersion = drv?.keyVersion ?: 1,
+                    approved = true,
+                    revoked = false,
+                    lastSeenAtIso = drv?.lastSeenAtIso.orEmpty(),
+                )
+            }
+            val backendIds = registeredDevices.map { it.id }.toSet()
+            fromBackend + driveDevices.filter { it.deviceId !in backendIds }
+        } else {
+            driveDevices
+        }
+        _devices.value = merged
+        merged
     }
 }

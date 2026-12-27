@@ -35,6 +35,16 @@ class DropNotificationManager(private val context: Context) {
         nm.notify(NOTIF_ID + 1, b.build())
     }
 
+    fun showError(title: String, text: String) {
+        val b = NotificationCompat.Builder(context, CHANNEL_ID)
+            .setSmallIcon(android.R.drawable.stat_notify_error)
+            .setContentTitle(title)
+            .setContentText(text)
+            .setStyle(NotificationCompat.BigTextStyle().bigText(text))
+            .setAutoCancel(true)
+        nm.notify(NOTIF_ID + 2, b.build())
+    }
+
     companion object {
         private const val CHANNEL_ID = "cloudora_drop_channel"
         private const val NOTIF_ID = 3021

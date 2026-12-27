@@ -388,6 +388,8 @@ class PocketCloudClient(
                         runCatching {
                             com.pocketcloud.agent.drop.DropTransferProcessor(context, dropIdentity)
                                 .processPendingIncoming()
+                        }.onFailure { err ->
+                            AgentStateStore.update { it.copy(lastError = "Drop sync: ${err.message}") }
                         }
                     }
                 }

@@ -83,6 +83,42 @@ class DropDriveRepository(
     @Volatile
     private var cachedFolders: FolderIds? = null
 
+    @Volatile
+    private var activeBackendAccountId: String = ""
+
+    fun listBackendAccountIds(): List<String> {
+        val creds = CredentialStore(identity.appContext).getCredentials() ?: return emptyList()
+        val base = creds.serverUrl.trim().trimEnd('/')
+        val ovReq = Request.Builder()
+            .url("$base/api/cloud/overview")
+            .header("x-device-id", creds.deviceId)
+            .header("x-device-token", creds.deviceToken)
+            .get()
+            .build()
+        val ovJson = http.newCall(ovReq).execute().use { resp ->
+            val raw = resp.body?.string() ?: "{}"
+            if (!resp.isSuccessful) return emptyList()
+            JSONObject(raw)
+        }
+        val accounts = ovJson.optJSONObject("gdrive")?.optJSONArray("accounts") ?: return emptyList()
+        return buildList {
+            for (i in 0 until accounts.length()) {
+                val a = accounts.optJSONObject(i) ?: continue
+                if (a.optBoolean("enabled", true)) {
+                    val id = a.optString("id", "")
+                    if (id.isNotBlank()) add(id)
+                }
+            }
+        }
+    }
+
+    fun switchBackendAccount(accountId: String) {
+        if (accountId.isBlank() || accountId == activeBackendAccountId) return
+        identity.setPreferredAccountId(accountId)
+        cachedFolders = null
+        activeBackendAccountId = accountId
+    }
+
     fun getValidAccessToken(): String {
         val prefs = identity.securePrefs
         val cached = prefs.getString("access_token", "") ?: ""
@@ -185,7 +221,7 @@ class DropDriveRepository(
             append(" and mimeType='application/vnd.google-apps.folder' and trashed=false")
             if (!parentId.isNullOrBlank()) append(" and '").append(parentId).append("' in parents")
         }
-        val listUrl = "https://www.googleapis.com/drive/v3/files?q=${URLEncoder.encode(q, "UTF-8")}&fields=files(id)&pageSize=1"
+        val listUrl = "https://www.googleapis.com/drive/v3/files?q=${URLEncoder.encode(q, "UTF-8")}&orderBy=createdTime%20asc&fields=files(id)&pageSize=1"
         http.newCall(Request.Builder().url(listUrl).header("Authorization", "Bearer $tok").get().build()).execute().use { resp ->
             if (resp.isSuccessful) {
                 val arr = JSONObject(resp.body?.string() ?: "{}").optJSONArray("files")

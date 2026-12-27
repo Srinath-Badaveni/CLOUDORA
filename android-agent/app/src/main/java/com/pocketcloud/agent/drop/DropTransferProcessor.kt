@@ -30,10 +30,24 @@ class DropTransferProcessor(
 
     fun processPendingIncoming(): Int = synchronized(processLock) {
         if (!identity.isEnabled() || !identity.isAuthenticated()) return 0
-        driveRepo.registerSelfDevice()
-        val incoming = driveRepo.listIncomingManifestsForSelf()
-        if (incoming.isEmpty()) return 0
+        val preferred = identity.getPreferredAccountId()
+        val accountIdsToCheck = if (preferred.isNotBlank()) {
+            listOf(preferred)
+        } else {
+            driveRepo.listBackendAccountIds().ifEmpty { listOf("") }
+        }
+        var totalProcessed = 0
+        for (acctId in accountIdsToCheck) {
+            if (acctId.isNotBlank()) driveRepo.switchBackendAccount(acctId)
+            driveRepo.registerSelfDevice()
+            val incoming = driveRepo.listIncomingManifestsForSelf()
+            if (incoming.isEmpty()) continue
+            totalProcessed += processAccountIncoming(incoming)
+        }
+        return totalProcessed
+    }
 
+    private fun processAccountIncoming(incoming: List<Pair<String, JSONObject>>): Int {
         val folders = driveRepo.ensureFolderStructure()
         var processed = 0
         for ((incomingDriveFileId, manifest) in incoming) {
@@ -56,8 +70,12 @@ class DropTransferProcessor(
                 processSingleTransfer(incomingDriveFileId, manifest, folders)
                 processed++
             }.onFailure { err ->
+                val msg = err.message ?: "Receive failed"
+                android.util.Log.e("CloudoraDrop", "Drop transfer $transferId failed: $msg", err)
+                notifications.showError("Cloudora Drop Error", msg)
+                com.pocketcloud.agent.network.AgentStateStore.update { it.copy(lastError = "Drop: $msg") }
                 manifest.put("downloadStatus", "FAILED")
-                manifest.put("errorMessage", err.message ?: "Receive failed")
+                manifest.put("errorMessage", msg)
                 manifest.put("updatedAt", Instant.now().toString())
                 manifest.put("revision", manifest.optInt("revision", 1) + 1)
                 runCatching { driveRepo.upsertJsonFile(folders.transfersFailedId, "$transferId.json", manifest) }

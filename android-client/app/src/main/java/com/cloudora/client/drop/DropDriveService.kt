@@ -391,7 +391,7 @@ class DropDriveService(private val context: Context) {
             append(" and mimeType='application/vnd.google-apps.folder' and trashed=false")
             if (!parentId.isNullOrBlank()) append(" and '").append(parentId).append("' in parents")
         }
-        val listUrl = "https://www.googleapis.com/drive/v3/files?q=${URLEncoder.encode(q, "UTF-8")}&fields=files(id,name)&pageSize=1"
+        val listUrl = "https://www.googleapis.com/drive/v3/files?q=${URLEncoder.encode(q, "UTF-8")}&orderBy=createdTime%20asc&fields=files(id,name)&pageSize=1"
         val listReq = Request.Builder().url(listUrl).header("Authorization", "Bearer $tok").get().build()
         http.newCall(listReq).execute().use { resp ->
             if (resp.isSuccessful) {

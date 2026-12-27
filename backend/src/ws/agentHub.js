@@ -277,7 +277,7 @@ export function requestDeviceStorageStatus(deviceId) {
   return true;
 }
 
-export function notifyDeviceDropSync(deviceId) {
+export function notifyDeviceDropSync(deviceId, accountId = '') {
   const entry = activeAgents.get(deviceId);
   if (!entry || entry.ws.readyState !== 1) return false;
   entry.ws.send(
@@ -286,6 +286,7 @@ export function notifyDeviceDropSync(deviceId) {
       type: 'drop_sync_now',
       requestId: crypto.randomUUID(),
       deviceId,
+      accountId: String(accountId || ''),
       timestamp: new Date().toISOString(),
     })
   );

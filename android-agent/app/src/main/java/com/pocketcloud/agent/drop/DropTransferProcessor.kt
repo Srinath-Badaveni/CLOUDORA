@@ -190,6 +190,11 @@ class DropTransferProcessor(
     ): Uri {
         val destFolder = identity.getDestinationFolder()
         val isVideo = mediaKind == "video" || mimeType.startsWith("video/")
+        val safeMime = when {
+            mimeType.isNotBlank() && mimeType != "application/octet-stream" && !mimeType.endsWith("/*") -> mimeType
+            isVideo -> "video/mp4"
+            else -> "image/jpeg"
+        }
         val collection = if (isVideo) {
             MediaStore.Video.Media.getContentUri(MediaStore.VOLUME_EXTERNAL_PRIMARY)
         } else {
@@ -202,7 +207,7 @@ class DropTransferProcessor(
         }
         val values = ContentValues().apply {
             put(MediaStore.MediaColumns.DISPLAY_NAME, rawName)
-            put(MediaStore.MediaColumns.MIME_TYPE, mimeType)
+            put(MediaStore.MediaColumns.MIME_TYPE, safeMime)
             put(MediaStore.MediaColumns.RELATIVE_PATH, relPath)
             put(MediaStore.MediaColumns.DATE_TAKEN, capturedAtMs)
             put(MediaStore.MediaColumns.IS_PENDING, 1)

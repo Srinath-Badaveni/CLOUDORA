@@ -104,8 +104,12 @@ export const DropPage: React.FC = () => {
     setError('');
     setStatus('');
     try {
-      const manifest = await sendDropFilesWeb(selectedFiles, selectedRecipient, settings.dailyLimitBytes, (msg) =>
-        setStatus(msg)
+      const manifest = await sendDropFilesWeb(
+        selectedFiles,
+        selectedRecipient,
+        settings.dailyLimitBytes,
+        (msg) => setStatus(msg),
+        settings.selectedAccountId
       );
       setHistory(loadDropWebHistory());
       setSelectedFiles([]);

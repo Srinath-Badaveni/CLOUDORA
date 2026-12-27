@@ -226,11 +226,12 @@ router.post('/complete-pairing', pairingLimiter, async (req, res) => {
 
 router.post('/drop-notify', requireAuth, async (req, res) => {
   try {
+    const accountId = String(req.body?.accountId || '').trim();
     const devicesCol = await col('devices');
     const list = await devicesCol.find({ user_id: req.session.userId, status: 'approved' }).toArray();
     let notified = 0;
     for (const d of list) {
-      if (notifyDeviceDropSync(d.id)) notified += 1;
+      if (notifyDeviceDropSync(d.id, accountId)) notified += 1;
     }
     return res.json({ ok: true, notified });
   } catch (err) {

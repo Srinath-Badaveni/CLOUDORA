@@ -380,8 +380,10 @@ class PocketCloudClient(
             }
 
             "drop_sync_now" -> {
+                val acctId = msg.optString("accountId", "")
                 scope.launch(Dispatchers.IO) {
                     val dropIdentity = com.pocketcloud.agent.drop.DropDeviceIdentityManager(context)
+                    if (acctId.isNotBlank()) dropIdentity.setPreferredAccountId(acctId)
                     if (dropIdentity.isEnabled() && dropIdentity.isAuthenticated()) {
                         runCatching {
                             com.pocketcloud.agent.drop.DropTransferProcessor(context, dropIdentity)

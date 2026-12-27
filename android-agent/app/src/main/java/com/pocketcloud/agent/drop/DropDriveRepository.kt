@@ -94,26 +94,28 @@ class DropDriveRepository(
             val creds = CredentialStore(identity.appContext).getCredentials()
                 ?: throw IllegalStateException("Cloudora Drop Agent Drive OAuth not configured")
             val base = creds.serverUrl.trim().trimEnd('/')
-            val ovReq = Request.Builder()
-                .url("$base/api/cloud/overview")
-                .header("x-device-id", creds.deviceId)
-                .header("x-device-token", creds.deviceToken)
-                .get()
-                .build()
-            val ovJson = http.newCall(ovReq).execute().use { resp ->
-                val raw = resp.body?.string() ?: "{}"
-                if (!resp.isSuccessful) throw IllegalStateException("Failed to load Cloudora Drive accounts (${resp.code})")
-                JSONObject(raw)
-            }
-            val accounts = ovJson.optJSONObject("gdrive")?.optJSONArray("accounts") ?: JSONArray()
-            var pickedId = ""
-            for (i in 0 until accounts.length()) {
-                val a = accounts.optJSONObject(i) ?: continue
-                if (a.optBoolean("enabled", true)) {
-                    pickedId = a.optString("id", "")
-                    break
+            var pickedId = identity.getPreferredAccountId()
+            if (pickedId.isBlank()) {
+                val ovReq = Request.Builder()
+                    .url("$base/api/cloud/overview")
+                    .header("x-device-id", creds.deviceId)
+                    .header("x-device-token", creds.deviceToken)
+                    .get()
+                    .build()
+                val ovJson = http.newCall(ovReq).execute().use { resp ->
+                    val raw = resp.body?.string() ?: "{}"
+                    if (!resp.isSuccessful) throw IllegalStateException("Failed to load Cloudora Drive accounts (${resp.code})")
+                    JSONObject(raw)
                 }
-                if (pickedId.isBlank()) pickedId = a.optString("id", "")
+                val accounts = ovJson.optJSONObject("gdrive")?.optJSONArray("accounts") ?: JSONArray()
+                for (i in 0 until accounts.length()) {
+                    val a = accounts.optJSONObject(i) ?: continue
+                    if (a.optBoolean("enabled", true)) {
+                        pickedId = a.optString("id", "")
+                        break
+                    }
+                    if (pickedId.isBlank()) pickedId = a.optString("id", "")
+                }
             }
             if (pickedId.isBlank()) {
                 throw IllegalStateException("No connected Google Drive account found in Cloudora Cloud Services")

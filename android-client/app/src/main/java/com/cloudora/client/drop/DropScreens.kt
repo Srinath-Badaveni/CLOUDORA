@@ -271,7 +271,9 @@ fun DropHomeScreen(
                                         selectedMedia = emptyList()
                                         val ck = cookie.orEmpty()
                                         if (ck.isNotBlank() && serverUrl.startsWith("http")) {
-                                            withContext(Dispatchers.IO) { CloudApiClient.notifyAgentDropSync(serverUrl, ck) }
+                                            withContext(Dispatchers.IO) {
+                                                CloudApiClient.notifyAgentDropSync(serverUrl, ck, settings.selectedAccountId)
+                                            }
                                         }
                                     }.onFailure { err ->
                                         errorMsg = err.message ?: "Send failed"

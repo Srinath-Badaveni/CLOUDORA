@@ -3432,14 +3432,17 @@ object CloudApiClient {
         }
     }
 
-    fun notifyAgentDropSync(serverUrl: String, cookie: String) {
+    fun notifyAgentDropSync(serverUrl: String, cookie: String, accountId: String = "") {
         if (!serverUrl.startsWith("http") || cookie.isBlank()) return
         runCatching {
             val base = serverUrl.trim().trimEnd('/')
+            val body = JSONObject().apply {
+                if (accountId.isNotBlank()) put("accountId", accountId)
+            }.toString().toRequestBody("application/json".toMediaType())
             val req = Request.Builder()
                 .url("$base/api/devices/drop-notify")
                 .header("Cookie", cookie)
-                .post("{}".toRequestBody("application/json".toMediaType()))
+                .post(body)
                 .build()
             http.newCall(req).execute().close()
         }

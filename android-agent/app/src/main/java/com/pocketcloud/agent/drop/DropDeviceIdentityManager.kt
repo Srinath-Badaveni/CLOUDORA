@@ -72,6 +72,21 @@ class DropDeviceIdentityManager(private val context: Context) {
         securePrefs.edit().putString("oauth_client_id", clientId.trim()).apply()
     }
 
+    fun getPreferredAccountId(): String = securePrefs.getString("drop_preferred_account_id", "") ?: ""
+
+    fun setPreferredAccountId(accountId: String) {
+        val clean = accountId.trim()
+        if (clean.isBlank()) return
+        val prev = getPreferredAccountId()
+        if (clean != prev) {
+            securePrefs.edit()
+                .putString("drop_preferred_account_id", clean)
+                .remove("access_token")
+                .remove("access_token_exp")
+                .apply()
+        }
+    }
+
     fun isAuthenticated(): Boolean {
         if (!securePrefs.getString("refresh_token", "").isNullOrBlank()) return true
         return CredentialStore(context).getCredentials() != null

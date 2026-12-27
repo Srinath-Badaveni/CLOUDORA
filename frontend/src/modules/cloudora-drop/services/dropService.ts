@@ -139,7 +139,8 @@ export async function sendDropFilesWeb(
   files: File[],
   recipient: DropDeviceRecord,
   dailyLimitBytes: number = DROP_DEFAULT_DAILY_LIMIT_BYTES,
-  onProgress?: (msg: string, pct: number) => void
+  onProgress?: (msg: string, pct: number) => void,
+  accountId?: string
 ): Promise<DropTransferManifest> {
   const tok = getDropTokenState();
   if (!tok) throw new Error('Connect Google Drive in Cloudora Drop Settings first');
@@ -209,7 +210,10 @@ export async function sendDropFilesWeb(
   await upsertDropJsonFile(tok.accessToken, folders.manifestsId, `${transferId}.json`, manifest);
   await upsertDropJsonFile(tok.accessToken, folders.transfersIncomingId, `${recipient.deviceId}_${transferId}.json`, manifest);
   saveDropWebManifest(manifest);
-  apiFetch('/api/devices/drop-notify', { method: 'POST' }).catch(() => {});
+  apiFetch('/api/devices/drop-notify', {
+    method: 'POST',
+    body: JSON.stringify({ accountId: accountId || '' }),
+  }).catch(() => {});
   onProgress?.('Transfer ready for recipient', 100);
   return manifest;
 }

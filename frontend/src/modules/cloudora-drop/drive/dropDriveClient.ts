@@ -58,7 +58,7 @@ export function startWebGoogleDriveAuth(clientId: string, loginHintEmail?: strin
     redirect_uri: redirectUri,
     response_type: 'token',
     scope,
-    prompt: hint ? 'consent' : 'select_account',
+    prompt: 'select_account',
   });
   if (hint) params.set('login_hint', hint);
   window.location.href = `https://accounts.google.com/o/oauth2/v2/auth?${params.toString()}`;

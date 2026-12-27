@@ -102,7 +102,7 @@ class DropDriveService(private val context: Context) {
         securePrefs.edit().putString("pkce_verifier", verifier).putString("pkce_redirect", redirectUri).apply()
         val scope = URLEncoder.encode("https://www.googleapis.com/auth/drive.file openid email profile", "UTF-8")
         val hint = loginHintEmail.trim()
-        val promptParam = if (hint.isNotBlank()) "consent" else "select_account%20consent"
+        val promptParam = "select_account%20consent"
         val hintParam = if (hint.isNotBlank()) "&login_hint=${URLEncoder.encode(hint, "UTF-8")}" else ""
         return "https://accounts.google.com/o/oauth2/v2/auth" +
             "?client_id=${URLEncoder.encode(clientId, "UTF-8")}" +

@@ -32,6 +32,9 @@ import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.cancel
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.isActive
+import kotlinx.coroutines.launch
 import java.util.concurrent.TimeUnit
 
 class AgentForegroundService : Service() {
@@ -134,14 +137,14 @@ class AgentForegroundService : Service() {
                     .setConstraints(dropConstraints)
                     .build(),
             )
-            serviceScope.launch(kotlinx.coroutines.Dispatchers.IO) {
+            serviceScope.launch(Dispatchers.IO) {
                 val dropIdentity = com.pocketcloud.agent.drop.DropDeviceIdentityManager(this@AgentForegroundService)
                 val dropProcessor = com.pocketcloud.agent.drop.DropTransferProcessor(this@AgentForegroundService, dropIdentity)
-                while (kotlinx.coroutines.isActive) {
+                while (isActive) {
                     if (dropIdentity.isEnabled() && dropIdentity.isAuthenticated()) {
                         runCatching { dropProcessor.processPendingIncoming() }
                     }
-                    kotlinx.coroutines.delay(30_000L)
+                    delay(30_000L)
                 }
             }
         }

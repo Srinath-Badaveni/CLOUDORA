@@ -1079,6 +1079,36 @@ fun ServiceScreen(
             }
         }
 
+        // Cloudora Drop Save Location (Auto / Internal / SD Card)
+        item {
+            val dropIdentity = remember { com.pocketcloud.agent.drop.DropDeviceIdentityManager(context) }
+            var dropVol by remember { mutableStateOf(dropIdentity.getDestinationVolume()) }
+            val hasSd = remember { credStore.getVolumeUri("microsd") != null }
+            CloudoraCard {
+                Text("Cloudora Drop Save Location", style = MaterialTheme.typography.titleMedium, color = palette.text)
+                Spacer(Modifier.height(4.dp))
+                Text(
+                    if (hasSd) "SD Card authorized (Cloudora-Inbox/). Internal saves to Pictures/Movies/Cloudora-Inbox/."
+                    else "SD Card not authorized yet (authorize in Storage tab to use SD Card).",
+                    style = MaterialTheme.typography.bodySmall,
+                    color = palette.muted,
+                )
+                Spacer(Modifier.height(CloudoraSpacing.xs))
+                SegmentedControl(
+                    selected = dropVol,
+                    options = listOf(
+                        SegmentedOption("auto", "Auto"),
+                        SegmentedOption("internal", "Internal"),
+                        SegmentedOption("microsd", "SD Card"),
+                    ),
+                    onSelect = { next ->
+                        dropVol = next
+                        dropIdentity.setDestinationVolume(next)
+                    },
+                )
+            }
+        }
+
         // Appearance
         item {
             CloudoraCard {

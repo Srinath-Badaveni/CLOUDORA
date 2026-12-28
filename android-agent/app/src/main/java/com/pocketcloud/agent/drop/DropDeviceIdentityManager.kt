@@ -53,6 +53,18 @@ class DropDeviceIdentityManager(private val context: Context) {
         securePrefs.edit().putString("drop_dest_folder", folder.trim().ifBlank { "Pictures/Cloudora-Inbox" }).apply()
     }
 
+    /** "auto" (SD Card if authorized, else Internal), "internal", or "microsd" */
+    fun getDestinationVolume(): String =
+        securePrefs.getString("drop_dest_volume", "auto") ?: "auto"
+
+    fun setDestinationVolume(volume: String) {
+        val v = when (volume.lowercase()) {
+            "internal", "microsd", "auto" -> volume.lowercase()
+            else -> "auto"
+        }
+        securePrefs.edit().putString("drop_dest_volume", v).apply()
+    }
+
     fun getBackupTarget(): AgentDropBackupTarget =
         AgentDropBackupTarget.fromString(securePrefs.getString("drop_backup_target", "GOOGLE_DRIVE"))
 

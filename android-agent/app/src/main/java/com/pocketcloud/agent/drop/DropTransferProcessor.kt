@@ -4,6 +4,8 @@ import android.content.ContentValues
 import android.content.Context
 import android.net.Uri
 import android.provider.MediaStore
+import androidx.documentfile.provider.DocumentFile
+import com.pocketcloud.agent.security.CredentialStore
 import com.pocketcloud.agent.security.LocalVaultCrypto
 import org.json.JSONObject
 import java.io.File
@@ -173,7 +175,7 @@ class DropTransferProcessor(
                 val tmpCipher = File(tmpDir, "$fileId.cldrop")
                 try {
                     driveRepo.downloadDriveFile(driveFileId, tmpCipher)
-                    val destUri = insertMediaStoreEntry(fileName, mimeType, mediaKind, capturedAtMs)
+                    val (destUri, isSaf) = createDestinationEntry(fileName, mimeType, mediaKind, capturedAtMs)
                     try {
                         val actualSha = FileInputStream(tmpCipher).use { cin ->
                             context.contentResolver.openOutputStream(destUri)?.use { pout ->
@@ -181,13 +183,13 @@ class DropTransferProcessor(
                             } ?: throw IllegalStateException("Cannot write $fileName")
                         }
                         if (!actualSha.equals(expectedSha, ignoreCase = true)) {
-                            runCatching { context.contentResolver.delete(destUri, null, null) }
+                            deleteDestinationEntry(destUri, isSaf)
                             throw IllegalStateException("Checksum mismatch for $fileName")
                         }
-                        finalizeMediaStoreEntry(destUri)
+                        if (!isSaf) finalizeMediaStoreEntry(destUri)
                         savedUris.add(destUri)
                     } catch (t: Throwable) {
-                        runCatching { context.contentResolver.delete(destUri, null, null) }
+                        deleteDestinationEntry(destUri, isSaf)
                         throw t
                     }
                 } finally {
@@ -245,6 +247,71 @@ class DropTransferProcessor(
         )
         digestOut.flush()
         return md.digest().joinToString("") { "%02x".format(it) }
+    }
+
+    private fun createDestinationEntry(
+        rawName: String,
+        mimeType: String,
+        mediaKind: String,
+        capturedAtMs: Long,
+    ): Pair<Uri, Boolean> {
+        val vol = identity.getDestinationVolume()
+        val sdUri = CredentialStore(context).getVolumeUri("microsd")
+        val useSd = when (vol) {
+            "microsd" -> {
+                if (sdUri == null) throw IllegalStateException("SD Card is not authorized in Agent Storage tab")
+                true
+            }
+            "auto" -> sdUri != null
+            else -> false
+        }
+        if (useSd && sdUri != null) {
+            val root = DocumentFile.fromTreeUri(context, sdUri)
+            if (root != null && root.canWrite()) {
+                val inbox = root.findFile("Cloudora-Inbox")?.takeIf { it.isDirectory }
+                    ?: root.createDirectory("Cloudora-Inbox")
+                    ?: throw IllegalStateException("Cannot create Cloudora-Inbox on SD Card")
+                val safeMime = normalizeMime(mimeType, mediaKind)
+                val uniqueName = makeUniqueSafName(inbox, rawName)
+                val created = inbox.createFile(safeMime, uniqueName)
+                    ?: throw IllegalStateException("Cannot create $uniqueName on SD Card")
+                return created.uri to true
+            } else if (vol == "microsd") {
+                throw IllegalStateException("SD Card is not writable or mounted")
+            }
+        }
+        return insertMediaStoreEntry(rawName, mimeType, mediaKind, capturedAtMs) to false
+    }
+
+    private fun makeUniqueSafName(dir: DocumentFile, rawName: String): String {
+        if (dir.findFile(rawName) == null) return rawName
+        val dot = rawName.lastIndexOf('.')
+        val base = if (dot > 0) rawName.substring(0, dot) else rawName
+        val ext = if (dot > 0) rawName.substring(dot) else ""
+        var idx = 1
+        while (idx < 1000) {
+            val candidate = "${base}_$idx$ext"
+            if (dir.findFile(candidate) == null) return candidate
+            idx++
+        }
+        return "${base}_${System.currentTimeMillis()}$ext"
+    }
+
+    private fun deleteDestinationEntry(uri: Uri, isSaf: Boolean) {
+        if (isSaf) {
+            runCatching { DocumentFile.fromSingleUri(context, uri)?.delete() }
+        } else {
+            runCatching { context.contentResolver.delete(uri, null, null) }
+        }
+    }
+
+    private fun normalizeMime(mimeType: String, mediaKind: String): String {
+        val isVideo = mediaKind == "video" || mimeType.startsWith("video/")
+        return when {
+            mimeType.isNotBlank() && mimeType != "application/octet-stream" && !mimeType.endsWith("/*") -> mimeType
+            isVideo -> "video/mp4"
+            else -> "image/jpeg"
+        }
     }
 
     private fun insertMediaStoreEntry(

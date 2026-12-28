@@ -131,8 +131,21 @@ class DropUploadService : Service() {
                     batch.selectedAccountId,
                 )
                 val manager = DropTransferManager(applicationContext, repo)
-                val res = manager.sendMediaBatch(batch.items, batch.recipient)
+                val (filteredItems, skippedDupes) = manager.filterDuplicates(
+                    items = batch.items,
+                    receiverDeviceId = batch.recipient.deviceId,
+                    serverUrl = batch.serverUrl,
+                    cookie = batch.cookie,
+                )
+                if (filteredItems.isEmpty()) {
+                    val msg = "Skipped $skippedDupes duplicate file(s) already saved on ${batch.recipient.deviceName}"
+                    DropUploadStateBus.markFinished(msg)
+                    postFinalNotification("Cloudora Drop · Already Saved", msg)
+                    return@launch
+                }
+                val res = manager.sendMediaBatch(filteredItems, batch.recipient)
                 res.onSuccess { manifest ->
+                    val dupeSuffix = if (skippedDupes > 0) " (skipped $skippedDupes duplicate(s))" else ""
                     val msg = if (batch.cookie.isNotBlank() && batch.serverUrl.startsWith("http")) {
                         val dispatchRes = CloudApiClient.dispatchDropTransfer(
                             serverUrl = batch.serverUrl,
@@ -144,15 +157,15 @@ class DropUploadService : Service() {
                         )
                         dispatchRes.fold(
                             onSuccess = { n ->
-                                if (n > 0) "Sent ${manifest.files.size} file(s) · Agent downloading now"
-                                else "Sent ${manifest.files.size} file(s) to Drive · Queued for Agent when online"
+                                if (n > 0) "Sent ${manifest.files.size} file(s)$dupeSuffix · Agent downloading now"
+                                else "Sent ${manifest.files.size} file(s) to Drive$dupeSuffix · Queued for Agent"
                             },
                             onFailure = { e ->
-                                "Sent ${manifest.files.size} file(s) to Drive (Dispatch note: ${e.message})"
+                                "Sent ${manifest.files.size} file(s) to Drive$dupeSuffix (Dispatch note: ${e.message})"
                             },
                         )
                     } else {
-                        "Sent ${manifest.files.size} file(s) encrypted to ${batch.recipient.deviceName}"
+                        "Sent ${manifest.files.size} file(s)$dupeSuffix encrypted to ${batch.recipient.deviceName}"
                     }
                     DropUploadStateBus.markFinished(msg)
                     postFinalNotification("Cloudora Drop Sent", msg)

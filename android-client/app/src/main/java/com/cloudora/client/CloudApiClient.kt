@@ -3432,6 +3432,39 @@ object CloudApiClient {
         }
     }
 
+    fun checkDropDuplicates(
+        serverUrl: String,
+        cookie: String,
+        receiverDeviceId: String,
+        hashes: List<String>,
+    ): Set<String> {
+        if (!serverUrl.startsWith("http") || cookie.isBlank() || receiverDeviceId.isBlank() || hashes.isEmpty()) {
+            return emptySet()
+        }
+        return runCatching {
+            val base = serverUrl.trim().trimEnd('/')
+            val body = JSONObject().apply {
+                put("receiverDeviceId", receiverDeviceId)
+                put("hashes", org.json.JSONArray(hashes))
+            }.toString().toRequestBody("application/json".toMediaType())
+            val req = Request.Builder()
+                .url("$base/api/devices/drop-check-duplicates")
+                .header("Cookie", cookie)
+                .post(body)
+                .build()
+            http.newCall(req).execute().use { resp ->
+                if (!resp.isSuccessful) return@use emptySet()
+                val arr = JSONObject(resp.body?.string() ?: "{}").optJSONArray("existingHashes") ?: return@use emptySet()
+                buildSet {
+                    for (i in 0 until arr.length()) {
+                        val h = arr.optString(i, "").trim().lowercase()
+                        if (h.isNotBlank()) add(h)
+                    }
+                }
+            }
+        }.getOrDefault(emptySet())
+    }
+
     fun dispatchDropTransfer(
         serverUrl: String,
         cookie: String,

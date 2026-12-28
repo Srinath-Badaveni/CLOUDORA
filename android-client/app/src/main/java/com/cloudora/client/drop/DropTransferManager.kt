@@ -139,6 +139,47 @@ class DropTransferManager(
         DropUploadStateBus.cancel()
     }
 
+    fun computeSha256(uri: Uri): String {
+        val md = java.security.MessageDigest.getInstance("SHA-256")
+        val buf = ByteArray(256 * 1024)
+        context.contentResolver.openInputStream(uri)?.use { input ->
+            while (true) {
+                val n = input.read(buf)
+                if (n < 0) break
+                if (n > 0) md.update(buf, 0, n)
+            }
+        }
+        return md.digest().joinToString("") { "%02x".format(it) }
+    }
+
+    fun filterDuplicates(
+        items: List<DropSelectedMedia>,
+        receiverDeviceId: String,
+        serverUrl: String,
+        cookie: String,
+    ): Pair<List<DropSelectedMedia>, Int> {
+        if (items.isEmpty()) return items to 0
+        val itemHashes = items.map { it to runCatching { computeSha256(it.uri) }.getOrDefault("") }
+        val nonBlankHashes = itemHashes.mapNotNull { (_, h) -> h.takeIf { it.isNotBlank() } }.distinct()
+        val remoteExisting = com.cloudora.client.CloudApiClient.checkDropDuplicates(
+            serverUrl = serverUrl,
+            cookie = cookie,
+            receiverDeviceId = receiverDeviceId,
+            hashes = nonBlankHashes,
+        )
+        val seenInBatch = HashSet<String>()
+        val unique = mutableListOf<DropSelectedMedia>()
+        var skipped = 0
+        for ((item, hash) in itemHashes) {
+            if (hash.isNotBlank() && (hash in remoteExisting || !seenInBatch.add(hash))) {
+                skipped++
+            } else {
+                unique.add(item)
+            }
+        }
+        return unique to skipped
+    }
+
     private fun waitWhilePaused() {
         while (DropUploadStateBus.paused.get() && !DropUploadStateBus.cancelled.get()) {
             Thread.sleep(300L)

@@ -281,17 +281,61 @@ router.get('/drop-pending', requireAuthOrAgentDevice, async (req, res) => {
   }
 });
 
+router.post('/drop-check-duplicates', requireAuth, async (req, res) => {
+  try {
+    const receiverDeviceId = String(req.body?.receiverDeviceId || '').trim();
+    const hashes = Array.isArray(req.body?.hashes)
+      ? req.body.hashes.map((h) => String(h || '').trim().toLowerCase()).filter(Boolean).slice(0, 500)
+      : [];
+    if (!receiverDeviceId || hashes.length === 0) {
+      return res.json({ ok: true, existingHashes: [] });
+    }
+    const delCol = await col('drop_delivered');
+    const found = await delCol
+      .find({ user_id: req.session.userId, device_id: receiverDeviceId, sha256: { $in: hashes } })
+      .project({ sha256: 1, _id: 0 })
+      .toArray();
+    return res.json({ ok: true, existingHashes: found.map((x) => x.sha256) });
+  } catch (err) {
+    return res.status(500).json({ error: err.message || 'Failed to check duplicates' });
+  }
+});
+
 router.post('/drop-ack', requireAuthOrAgentDevice, async (req, res) => {
   try {
+    const deviceId = String(req.headers['x-device-id'] || req.body?.deviceId || '').trim();
     const transferId = String(req.body?.transferId || '').trim();
     const status = String(req.body?.status || 'RECEIVED').trim();
     const error = String(req.body?.error || '').trim();
+    const deliveredFiles = Array.isArray(req.body?.deliveredFiles) ? req.body.deliveredFiles : [];
     if (!transferId) return res.status(400).json({ error: 'transferId is required' });
     const queueCol = await col('drop_queue');
     await queueCol.updateOne(
       { transfer_id: transferId, user_id: req.authUserId },
       { $set: { status, error, updated_at: new Date() } }
     );
+    if (status === 'RECEIVED' && deviceId && deliveredFiles.length > 0) {
+      const delCol = await col('drop_delivered');
+      const now = new Date();
+      for (const f of deliveredFiles) {
+        const sha = String(f?.sha256 || '').trim().toLowerCase();
+        if (!sha) continue;
+        await delCol.updateOne(
+          { user_id: req.authUserId, device_id: deviceId, sha256: sha },
+          {
+            $set: {
+              user_id: req.authUserId,
+              device_id: deviceId,
+              sha256: sha,
+              file_name: String(f?.fileName || ''),
+              plain_size: Number(f?.plainSize || 0),
+              delivered_at: now,
+            },
+          },
+          { upsert: true }
+        );
+      }
+    }
     return res.json({ ok: true });
   } catch (err) {
     return res.status(500).json({ error: err.message || 'Failed to acknowledge drop transfer' });

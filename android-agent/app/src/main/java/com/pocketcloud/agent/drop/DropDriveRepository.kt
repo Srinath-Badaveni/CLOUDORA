@@ -137,13 +137,19 @@ class DropDriveRepository(
         }.getOrDefault(emptyList())
     }
 
-    fun ackTransferOnBackend(transferId: String, status: String, error: String = "") {
+    fun ackTransferOnBackend(
+        transferId: String,
+        status: String,
+        error: String = "",
+        deliveredFiles: JSONArray? = null,
+    ) {
         val creds = CredentialStore(identity.appContext).getCredentials() ?: return
         val base = creds.serverUrl.trim().trimEnd('/')
         val body = JSONObject().apply {
             put("transferId", transferId)
             put("status", status)
             if (error.isNotBlank()) put("error", error)
+            if (deliveredFiles != null && deliveredFiles.length() > 0) put("deliveredFiles", deliveredFiles)
         }.toString().toRequestBody("application/json".toMediaType())
         val req = Request.Builder()
             .url("$base/api/devices/drop-ack")

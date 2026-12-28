@@ -127,6 +127,7 @@ data class DropTransferManifest(
     val protocolVersion: Int = 1,
     val revision: Int = 1,
     val errorMessage: String = "",
+    val keyScope: String = "device",
 ) {
     fun toJson(): JSONObject = JSONObject().apply {
         put("transferId", transferId)
@@ -147,6 +148,7 @@ data class DropTransferManifest(
         put("cleanupStatus", cleanupStatus)
         put("protocolVersion", protocolVersion)
         put("revision", revision)
+        put("keyScope", keyScope)
         if (errorMessage.isNotBlank()) put("errorMessage", errorMessage)
     }
 
@@ -178,6 +180,7 @@ data class DropTransferManifest(
                 protocolVersion = j.optInt("protocolVersion", 1),
                 revision = j.optInt("revision", 1),
                 errorMessage = j.optString("errorMessage", ""),
+                keyScope = j.optString("keyScope", "device"),
             )
         }
     }

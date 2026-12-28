@@ -140,7 +140,7 @@ class DropTransferProcessor(
         val transferId = manifest.getString("transferId")
         val ephPub = manifest.getString("senderEphemeralPubB64")
         val wrappedKey = manifest.getString("wrappedTransferKeyB64")
-        val transferKey = if (manifest.optString("keyScope") == "account") {
+        fun unwrapWithAccountKey(): ByteArray {
             val (accPub, accPriv) = driveRepo.getDropAccountKeyPair()
                 ?: throw IllegalStateException("Missing Drop account fallback key on Drive")
             val kek = LocalVaultCrypto.deriveTransitKey(
@@ -148,13 +148,17 @@ class DropTransferProcessor(
                 agentPub = accPub,
                 clientPubB64 = ephPub,
             )
-            try {
+            return try {
                 LocalVaultCrypto.aeadDecrypt(kek, wrappedKey, "drop-key:$transferId")
             } finally {
                 kek.fill(0)
             }
+        }
+        val transferKey = if (manifest.optString("keyScope") == "account") {
+            unwrapWithAccountKey()
         } else {
-            identity.unwrapTransferKey(transferId, ephPub, wrappedKey)
+            runCatching { identity.unwrapTransferKey(transferId, ephPub, wrappedKey) }
+                .getOrElse { unwrapWithAccountKey() }
         }
         val tmpDir = File(context.cacheDir, "drop_rx").apply { mkdirs() }
         val savedUris = mutableListOf<Uri>()

@@ -330,10 +330,9 @@ class DropTransferManager(
                 checksum = batchChecksum,
                 uploadStatus = DropTransferState.READY,
                 revision = 2,
+                keyScope = if (usesAccountFallbackKey) "account" else "device",
             )
-            val manifestJson = manifest.toJson().apply {
-                if (usesAccountFallbackKey) put("keyScope", "account")
-            }
+            val manifestJson = manifest.toJson()
             drive.upsertJsonFile(folders.manifestsId, "$transferId.json", manifestJson)
             drive.upsertJsonFile(folders.transfersIncomingId, "${recipient.deviceId}_$transferId.json", manifestJson)
             repository.saveManifestToHistory(manifest)

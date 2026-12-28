@@ -1083,7 +1083,9 @@ fun ServiceScreen(
         item {
             val dropIdentity = remember { com.pocketcloud.agent.drop.DropDeviceIdentityManager(context) }
             var dropVol by remember { mutableStateOf(dropIdentity.getDestinationVolume()) }
-            val hasSd = remember { credStore.getVolumeUri("microsd") != null }
+            val hasSd = remember {
+                com.pocketcloud.agent.security.CredentialStore(context).getVolumeUri("microsd") != null
+            }
             CloudoraCard {
                 Text("Cloudora Drop Save Location", style = MaterialTheme.typography.titleMedium, color = palette.text)
                 Spacer(Modifier.height(4.dp))

@@ -166,7 +166,12 @@ class DropTransferManager(
             cookie = cookie,
             receiverDeviceId = receiverDeviceId,
             hashes = nonBlankHashes,
-        )
+        ).getOrElse {
+            runCatching {
+                val folders = repository.driveService.ensureFolderStructure()
+                repository.driveService.fetchDeliveredHashesFromDrive(folders, receiverDeviceId)
+            }.getOrDefault(emptySet())
+        }
         val seenInBatch = HashSet<String>()
         val unique = mutableListOf<DropSelectedMedia>()
         var skipped = 0

@@ -126,6 +126,9 @@ class DropDriveService(private val context: Context) {
 
     fun getConnectedEmail(): String = securePrefs.getString("connected_email", "") ?: ""
 
+    fun hasOfflinePkce(): Boolean =
+        !securePrefs.getString("refresh_token", "").isNullOrBlank() && getOAuthClientId().isNotBlank()
+
     fun isAuthenticated(): Boolean {
         if (!securePrefs.getString("refresh_token", "").isNullOrBlank()) return true
         if (!securePrefs.getString("backend_account_id", "").isNullOrBlank() &&
@@ -331,29 +334,32 @@ class DropDriveService(private val context: Context) {
         val backendServerUrl = securePrefs.getString("backend_server_url", "") ?: ""
         val backendCookie = securePrefs.getString("backend_cookie", "") ?: ""
         if (backendAccountId.isNotBlank() && backendServerUrl.startsWith("http") && backendCookie.isNotBlank()) {
-            val req = Request.Builder()
-                .url("$backendServerUrl/api/cloud/google-drive/accounts/${URLEncoder.encode(backendAccountId, "UTF-8")}/token")
-                .header("Cookie", backendCookie)
-                .post("{}".toRequestBody("application/json".toMediaType()))
-                .build()
-            val j = http.newCall(req).execute().use { resp ->
-                val parsed = JSONObject(resp.body?.string() ?: "{}")
-                if (!resp.isSuccessful) throw IllegalStateException(parsed.optString("error", "Drive token refresh failed (${resp.code})"))
-                parsed
-            }
-            val tok = j.getString("accessToken")
-            val expiresIn = j.optLong("expiresInSec", 3000L)
-            securePrefs.edit()
-                .putString("access_token", tok)
-                .putLong("access_token_exp", System.currentTimeMillis() + (expiresIn - 60L).coerceAtLeast(60L) * 1000L)
-                .apply()
-            return tok
+            val backendTok = runCatching {
+                val req = Request.Builder()
+                    .url("$backendServerUrl/api/cloud/google-drive/accounts/${URLEncoder.encode(backendAccountId, "UTF-8")}/token")
+                    .header("Cookie", backendCookie)
+                    .post("{}".toRequestBody("application/json".toMediaType()))
+                    .build()
+                val j = http.newCall(req).execute().use { resp ->
+                    val parsed = JSONObject(resp.body?.string() ?: "{}")
+                    if (!resp.isSuccessful) throw IllegalStateException(parsed.optString("error", "Drive token refresh failed (${resp.code})"))
+                    parsed
+                }
+                val tok = j.getString("accessToken")
+                val expiresIn = j.optLong("expiresInSec", 3000L)
+                securePrefs.edit()
+                    .putString("access_token", tok)
+                    .putLong("access_token_exp", System.currentTimeMillis() + (expiresIn - 60L).coerceAtLeast(60L) * 1000L)
+                    .apply()
+                tok
+            }.getOrNull()
+            if (!backendTok.isNullOrBlank()) return backendTok
         }
 
         val refresh = securePrefs.getString("refresh_token", "") ?: ""
         val clientId = getOAuthClientId()
         if (refresh.isBlank() || clientId.isBlank()) {
-            throw IllegalStateException("Cloudora Drop Google Drive is not authenticated")
+            throw IllegalStateException("Render unreachable and Offline PKCE not configured in Drop Settings")
         }
         val bodyStr = "client_id=${URLEncoder.encode(clientId, "UTF-8")}" +
             "&refresh_token=${URLEncoder.encode(refresh, "UTF-8")}" +
@@ -464,6 +470,20 @@ class DropDriveService(private val context: Context) {
         }
         upsertJsonFile(folders.deviceRegistryId, "drop_account_key.json", obj)
         return kp.publicKeyB64
+    }
+
+    fun fetchDeliveredHashesFromDrive(folders: DropFolderIds, receiverDeviceId: String): Set<String> {
+        if (receiverDeviceId.isBlank()) return emptySet()
+        val found = findFileInFolder(folders.deviceRegistryId, "delivered_$receiverDeviceId.json") ?: return emptySet()
+        return runCatching {
+            val arr = JSONObject(downloadSmallTextFile(found.first)).optJSONArray("hashes") ?: return@runCatching emptySet()
+            buildSet {
+                for (i in 0 until arr.length()) {
+                    val h = arr.optString(i, "").trim().lowercase()
+                    if (h.isNotBlank()) add(h)
+                }
+            }
+        }.getOrDefault(emptySet())
     }
 
     fun getDriveFreeBytes(): Long {

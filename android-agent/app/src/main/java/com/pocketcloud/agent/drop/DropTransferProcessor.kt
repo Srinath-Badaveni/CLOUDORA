@@ -45,19 +45,23 @@ class DropTransferProcessor(
             driveRepo.findFileInFolder(folders.transfersIncomingId, "${identity.getDeviceId()}_$transferId.json")?.let { (incId, _) ->
                 runCatching { driveRepo.deleteDriveFile(incId) }
             }
+            val deliveredHashes = mutableListOf<String>()
             val deliveredArr = org.json.JSONArray().apply {
                 val filesArr = manifest.optJSONArray("files") ?: org.json.JSONArray()
                 for (i in 0 until filesArr.length()) {
                     val f = filesArr.optJSONObject(i) ?: continue
+                    val sha = f.optString("sha256", "")
+                    if (sha.isNotBlank()) deliveredHashes.add(sha)
                     put(
                         JSONObject().apply {
-                            put("sha256", f.optString("sha256", ""))
+                            put("sha256", sha)
                             put("fileName", f.optString("fileName", ""))
                             put("plainSize", f.optLong("plainSize", 0L))
                         },
                     )
                 }
             }
+            runCatching { driveRepo.appendDeliveredHashesToDrive(identity.getDeviceId(), deliveredHashes) }
             driveRepo.ackTransferOnBackend(transferId, "RECEIVED", deliveredFiles = deliveredArr)
             true
         }.onFailure { err ->

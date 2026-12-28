@@ -303,6 +303,37 @@ class DropDriveRepository(
         }.getOrNull()
     }
 
+    fun appendDeliveredHashesToDrive(deviceId: String, newHashes: List<String>) {
+        if (deviceId.isBlank() || newHashes.isEmpty()) return
+        val folders = ensureFolderStructure()
+        val fileName = "delivered_$deviceId.json"
+        val existing = findFileInFolder(folders.deviceRegistryId, fileName)
+        val set = linkedSetOf<String>()
+        if (existing != null) {
+            runCatching {
+                val arr = JSONObject(downloadSmallText(existing.first)).optJSONArray("hashes")
+                if (arr != null) {
+                    for (i in 0 until arr.length()) {
+                        val h = arr.optString(i, "").trim().lowercase()
+                        if (h.isNotBlank()) set.add(h)
+                    }
+                }
+            }
+        }
+        for (h in newHashes) {
+            val clean = h.trim().lowercase()
+            if (clean.isNotBlank()) set.add(clean)
+        }
+        // Keep last 5000 hashes in Drive fallback file
+        val trimmed = set.toList().takeLast(5000)
+        val payload = JSONObject().apply {
+            put("deviceId", deviceId)
+            put("hashes", JSONArray(trimmed))
+            put("updatedAt", Instant.now().toString())
+        }
+        upsertJsonFile(folders.deviceRegistryId, fileName, payload)
+    }
+
     fun registerSelfDevice() {
         val folders = ensureFolderStructure()
         val id = identity.getDeviceId()

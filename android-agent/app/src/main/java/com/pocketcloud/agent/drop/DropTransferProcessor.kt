@@ -213,6 +213,9 @@ class DropTransferProcessor(
                 if (runCatching { driveRepo.deleteDriveFile(fid) }.getOrDefault(false)) deletedCount++
             }
             runCatching { driveRepo.deleteDriveFile(incomingDriveFileId) }
+            driveRepo.findFileInFolder(folders.manifestsId, "$transferId.json")?.let { (mId, _) ->
+                runCatching { driveRepo.deleteDriveFile(mId) }
+            }
 
             manifest.put("downloadStatus", "RECEIVED")
             manifest.put("backupStatus", if (ver.verified) "BACKED_UP" else "BACKUP_PENDING")
@@ -220,8 +223,6 @@ class DropTransferProcessor(
             manifest.put("updatedAt", Instant.now().toString())
             manifest.put("revision", manifest.optInt("revision", 1) + 1)
 
-            driveRepo.upsertJsonFile(folders.manifestsId, "$transferId.json", manifest)
-            driveRepo.upsertJsonFile(folders.transfersCompletedId, "$transferId.json", manifest)
             notifications.showCompleted("Cloudora Drop", "Saved ${savedUris.size} file(s) to ${identity.getDestinationFolder()}")
         } finally {
             transferKey.fill(0)

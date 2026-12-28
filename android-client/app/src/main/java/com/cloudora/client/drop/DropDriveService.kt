@@ -435,7 +435,7 @@ class DropDriveService(private val context: Context) {
         return kp.publicKeyB64
     }
 
-    fun checkDriveStorageAvailable(requiredBytes: Long): Boolean {
+    fun getDriveFreeBytes(): Long {
         val tok = getValidAccessToken()
         val req = Request.Builder()
             .url("https://www.googleapis.com/drive/v3/about?fields=storageQuota")
@@ -443,12 +443,50 @@ class DropDriveService(private val context: Context) {
             .get()
             .build()
         return http.newCall(req).execute().use { resp ->
-            if (!resp.isSuccessful) return@use true
-            val q = JSONObject(resp.body?.string() ?: "{}").optJSONObject("storageQuota") ?: return@use true
+            if (!resp.isSuccessful) return@use Long.MAX_VALUE
+            val q = JSONObject(resp.body?.string() ?: "{}").optJSONObject("storageQuota") ?: return@use Long.MAX_VALUE
             val limit = q.optString("limit", "0").toLongOrNull() ?: 0L
             val usage = q.optString("usage", "0").toLongOrNull() ?: 0L
-            if (limit <= 0L) true else (limit - usage) >= requiredBytes
+            if (limit <= 0L) Long.MAX_VALUE else (limit - usage).coerceAtLeast(0L)
         }
+    }
+
+    fun checkDriveStorageAvailable(requiredBytes: Long): Boolean =
+        getDriveFreeBytes() >= requiredBytes
+
+    fun deleteDriveFile(driveFileId: String): Boolean {
+        if (driveFileId.isBlank()) return false
+        val tok = getValidAccessToken()
+        val req = Request.Builder()
+            .url("https://www.googleapis.com/drive/v3/files/$driveFileId")
+            .header("Authorization", "Bearer $tok")
+            .delete()
+            .build()
+        return http.newCall(req).execute().use { resp -> resp.isSuccessful || resp.code == 404 }
+    }
+
+    fun sweepStaleDropMedia(folders: DropFolderIds, maxAgeMs: Long = 24L * 3600L * 1000L): Int {
+        val tok = getValidAccessToken()
+        val cutoff = System.currentTimeMillis() - maxAgeMs
+        var deleted = 0
+        for (folderId in listOf(folders.mediaImagesId, folders.mediaVideosId)) {
+            val q = "'$folderId' in parents and trashed=false"
+            val url = "https://www.googleapis.com/drive/v3/files?q=${URLEncoder.encode(q, "UTF-8")}&fields=files(id,createdTime)&pageSize=100"
+            val arr = http.newCall(Request.Builder().url(url).header("Authorization", "Bearer $tok").get().build()).execute().use { resp ->
+                if (!resp.isSuccessful) return@use null
+                JSONObject(resp.body?.string() ?: "{}").optJSONArray("files")
+            } ?: continue
+            for (i in 0 until arr.length()) {
+                val f = arr.optJSONObject(i) ?: continue
+                val id = f.optString("id", "")
+                val createdIso = f.optString("createdTime", "")
+                val createdMs = runCatching { java.time.Instant.parse(createdIso).toEpochMilli() }.getOrDefault(Long.MAX_VALUE)
+                if (id.isNotBlank() && createdMs < cutoff) {
+                    if (runCatching { deleteDriveFile(id) }.getOrDefault(false)) deleted++
+                }
+            }
+        }
+        return deleted
     }
 
     /**

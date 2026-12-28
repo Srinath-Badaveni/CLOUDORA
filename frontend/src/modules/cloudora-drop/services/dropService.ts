@@ -149,7 +149,6 @@ export async function sendDropFilesWeb(
 
   const totalSize = files.reduce((acc, f) => acc + f.size, 0);
   const folders = await ensureDropDriveFolders(tok.accessToken);
-  await reserveDropDailyQuotaWeb(tok.accessToken, folders.rootId, totalSize, dailyLimitBytes);
 
   const self = await getOrCreateWebDropDevice();
   const transferId = `drop_${crypto.randomUUID()}`;

@@ -187,11 +187,6 @@ class DropTransferManager(
             recipient.publicKeyX25519B64
         }
 
-        require(drive.checkDriveStorageAvailable(totalPlain + 1024L * 1024L)) {
-            "Insufficient Google Drive storage available"
-        }
-        drive.reserveDailyQuota(totalPlain, repository.settings.value.dailyLimitBytes).getOrThrow()
-
         val transferId = "drop_${UUID.randomUUID()}"
         val nowIso = Instant.now().toString()
         val envelope = DropEncryptionService.createTransferEnvelope(transferId, targetPubKey)
@@ -240,6 +235,30 @@ class DropTransferManager(
                     } ?: throw IllegalStateException("Cannot read ${media.fileName}")
 
                     val targetFolder = if (media.mediaKind == "video") folders.mediaVideosId else folders.mediaImagesId
+                    val neededBytes = cipherSize + 4L * 1024L * 1024L
+                    if (drive.getDriveFreeBytes() < neededBytes) {
+                        runCatching { drive.sweepStaleDropMedia(folders) }
+                        var waited = 0
+                        while (drive.getDriveFreeBytes() < neededBytes && waited < 90_000) {
+                            waitWhilePaused()
+                            publishProgress(
+                                DropActiveProgress(
+                                    transferId = transferId,
+                                    state = DropTransferState.UPLOADING,
+                                    currentFileName = "Waiting for Drive space (${media.fileName})",
+                                    completedFiles = idx,
+                                    totalFiles = items.size,
+                                    bytesTransferred = cumulativeBytes,
+                                    totalBytes = totalPlain,
+                                ),
+                            )
+                            Thread.sleep(3_000L)
+                            waited += 3_000
+                        }
+                        require(drive.getDriveFreeBytes() >= neededBytes) {
+                            "Insufficient Google Drive space for ${media.fileName}"
+                        }
+                    }
                     var driveId: String? = null
                     while (driveId == null) {
                         waitWhilePaused()
@@ -331,6 +350,9 @@ class DropTransferManager(
             )
             manifest
         } catch (t: Throwable) {
+            for (uploaded in uploadedItems) {
+                runCatching { drive.deleteDriveFile(uploaded.driveFileId) }
+            }
             val failState = if (DropUploadStateBus.cancelled.get()) DropTransferState.CANCELLED else DropTransferState.FAILED
             val failedManifest = DropTransferManifest(
                 transferId = transferId,

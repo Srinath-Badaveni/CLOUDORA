@@ -623,7 +623,7 @@ private fun DropSettingsSection(
 
     CloudoraCard(contentPadding = PaddingValues(CloudoraSpacing.md)) {
         Text("Cloudora Drop Configuration", style = MaterialTheme.typography.titleSmall, fontWeight = FontWeight.Bold, color = palette.text)
-        Text("Device ID: $deviceId · 10 GB/day app quota", style = MaterialTheme.typography.labelSmall, color = palette.muted)
+        Text("Device ID: $deviceId · Uses Drive free space (auto-freed after delivery)", style = MaterialTheme.typography.labelSmall, color = palette.muted)
         Spacer(Modifier.height(8.dp))
         Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween, verticalAlignment = Alignment.CenterVertically) {
             Text("Enable Cloudora Drop", style = MaterialTheme.typography.bodyMedium, color = palette.text)

@@ -426,7 +426,7 @@ export const DropPage: React.FC = () => {
           })()}
 
           <div style={{ fontSize: 11, color: 'var(--muted)' }}>
-            Only your previously connected Cloudora Google accounts are shown here. Daily app allowance: 10 GB/day.
+            Only your previously connected Cloudora Google accounts are shown here. Uses your existing Drive free space (auto-freed after delivery).
           </div>
         </Card>
       )}

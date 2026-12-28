@@ -73,9 +73,8 @@ class DropTransferProcessor(
             android.util.Log.e("CloudoraDrop", "Drop account lookup failed: $msg", err)
             notifications.showError("Cloudora Drop Error", msg)
             com.pocketcloud.agent.network.AgentStateStore.update { it.copy(lastError = "Drop: $msg") }
-        }.getOrElse { return 0 }
+        }.getOrElse { return totalProcessed }
 
-        var totalProcessed = 0
         for (acctId in accountIdsToCheck) {
             runCatching {
                 if (acctId.isNotBlank()) driveRepo.switchBackendAccount(acctId)

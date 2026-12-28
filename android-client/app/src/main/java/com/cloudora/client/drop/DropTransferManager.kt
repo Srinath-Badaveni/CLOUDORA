@@ -236,28 +236,27 @@ class DropTransferManager(
 
                     val targetFolder = if (media.mediaKind == "video") folders.mediaVideosId else folders.mediaImagesId
                     val neededBytes = cipherSize + 4L * 1024L * 1024L
-                    if (drive.getDriveFreeBytes() < neededBytes) {
-                        runCatching { drive.sweepStaleDropMedia(folders) }
-                        var waited = 0
-                        while (drive.getDriveFreeBytes() < neededBytes && waited < 90_000) {
-                            waitWhilePaused()
-                            publishProgress(
-                                DropActiveProgress(
-                                    transferId = transferId,
-                                    state = DropTransferState.UPLOADING,
-                                    currentFileName = "Waiting for Drive space (${media.fileName})",
-                                    completedFiles = idx,
-                                    totalFiles = items.size,
-                                    bytesTransferred = cumulativeBytes,
-                                    totalBytes = totalPlain,
-                                ),
-                            )
-                            Thread.sleep(3_000L)
-                            waited += 3_000
+                    while (drive.getDriveFreeBytes() < neededBytes) {
+                        DropUploadStateBus.pause(byNetwork = false)
+                        publishProgress(
+                            DropActiveProgress(
+                                transferId = transferId,
+                                state = DropTransferState.PAUSED,
+                                currentFileName = media.fileName,
+                                completedFiles = idx,
+                                totalFiles = items.size,
+                                bytesTransferred = cumulativeBytes,
+                                totalBytes = totalPlain,
+                                statusMessage = "Paused — Drive full (waiting for Agent to receive & free space)",
+                            ),
+                        )
+                        Thread.sleep(5_000L)
+                        if (DropUploadStateBus.cancelled.get()) throw IllegalStateException("Transfer cancelled")
+                        if (drive.getDriveFreeBytes() >= neededBytes) {
+                            DropUploadStateBus.resume()
+                            break
                         }
-                        require(drive.getDriveFreeBytes() >= neededBytes) {
-                            "Insufficient Google Drive space for ${media.fileName}"
-                        }
+                        waitWhilePaused()
                     }
                     var driveId: String? = null
                     while (driveId == null) {
@@ -350,8 +349,10 @@ class DropTransferManager(
             )
             manifest
         } catch (t: Throwable) {
-            for (uploaded in uploadedItems) {
-                runCatching { drive.deleteDriveFile(uploaded.driveFileId) }
+            if (DropUploadStateBus.cancelled.get()) {
+                for (uploaded in uploadedItems) {
+                    runCatching { drive.deleteDriveFile(uploaded.driveFileId) }
+                }
             }
             val failState = if (DropUploadStateBus.cancelled.get()) DropTransferState.CANCELLED else DropTransferState.FAILED
             val failedManifest = DropTransferManifest(

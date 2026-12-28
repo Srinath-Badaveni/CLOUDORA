@@ -686,81 +686,11 @@ private fun DropSettingsSection(
     CloudoraCard(contentPadding = PaddingValues(CloudoraSpacing.md)) {
         Text("Cloudora Drop Configuration", style = MaterialTheme.typography.titleSmall, fontWeight = FontWeight.Bold, color = palette.text)
         Text("Device ID: $deviceId · Uses Drive free space (auto-freed after delivery)", style = MaterialTheme.typography.labelSmall, color = palette.muted)
-        Spacer(Modifier.height(10.dp))
-        HorizontalDivider(color = palette.surface2)
-        Spacer(Modifier.height(8.dp))
-        Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween, verticalAlignment = Alignment.CenterVertically) {
-            Text("Zero-Render Fallback (PKCE · Optional)", style = MaterialTheme.typography.bodySmall, fontWeight = FontWeight.SemiBold, color = palette.text)
-            StatusPill(
-                text = if (hasOfflinePkce) "Ready" else "Optional",
-                tone = if (hasOfflinePkce) StatusTone.Ok else StatusTone.Muted,
-            )
-        }
-        Text(
-            "Only used if Render is unreachable after your 50-min token expires. Requires a Google Desktop OAuth Client ID.",
-            style = MaterialTheme.typography.labelSmall,
-            color = palette.muted,
-        )
-        Spacer(Modifier.height(6.dp))
-        var pkceClientId by remember(settings.oauthClientId) { mutableStateOf(settings.oauthClientId) }
-        OutlinedTextField(
-            value = pkceClientId,
-            onValueChange = {
-                pkceClientId = it
-                onUpdate { s -> s.copy(oauthClientId = it.trim()) }
-            },
-            label = { Text("Desktop OAuth Client ID (for PKCE fallback)") },
-            singleLine = true,
-            modifier = Modifier.fillMaxWidth(),
-        )
-        Spacer(Modifier.height(6.dp))
-        CloudoraButton(
-            text = if (hasOfflinePkce) "Re-authorize Offline PKCE" else "Enable Offline PKCE Fallback",
-            variant = ButtonVariant.Secondary,
-            enabled = pkceClientId.isNotBlank(),
-            onClick = onAuthorizePkce,
-            modifier = Modifier.fillMaxWidth(),
-        )
         Spacer(Modifier.height(8.dp))
         Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween, verticalAlignment = Alignment.CenterVertically) {
             Text("Enable Cloudora Drop", style = MaterialTheme.typography.bodyMedium, color = palette.text)
             Switch(checked = settings.enabled, onCheckedChange = { v -> onUpdate { it.copy(enabled = v) } })
         }
-        Spacer(Modifier.height(10.dp))
-        HorizontalDivider(color = palette.surface2)
-        Spacer(Modifier.height(8.dp))
-        Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween, verticalAlignment = Alignment.CenterVertically) {
-            Text("Zero-Render Fallback (PKCE · Optional)", style = MaterialTheme.typography.bodySmall, fontWeight = FontWeight.SemiBold, color = palette.text)
-            StatusPill(
-                text = if (hasOfflinePkce) "Ready" else "Optional",
-                tone = if (hasOfflinePkce) StatusTone.Ok else StatusTone.Muted,
-            )
-        }
-        Text(
-            "Only used if Render is unreachable after your 50-min token expires. Requires a Google Desktop OAuth Client ID.",
-            style = MaterialTheme.typography.labelSmall,
-            color = palette.muted,
-        )
-        Spacer(Modifier.height(6.dp))
-        var pkceClientId by remember(settings.oauthClientId) { mutableStateOf(settings.oauthClientId) }
-        OutlinedTextField(
-            value = pkceClientId,
-            onValueChange = {
-                pkceClientId = it
-                onUpdate { s -> s.copy(oauthClientId = it.trim()) }
-            },
-            label = { Text("Desktop OAuth Client ID (for PKCE fallback)") },
-            singleLine = true,
-            modifier = Modifier.fillMaxWidth(),
-        )
-        Spacer(Modifier.height(6.dp))
-        CloudoraButton(
-            text = if (hasOfflinePkce) "Re-authorize Offline PKCE" else "Enable Offline PKCE Fallback",
-            variant = ButtonVariant.Secondary,
-            enabled = pkceClientId.isNotBlank(),
-            onClick = onAuthorizePkce,
-            modifier = Modifier.fillMaxWidth(),
-        )
         Spacer(Modifier.height(8.dp))
         Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween, verticalAlignment = Alignment.CenterVertically) {
             Text("Previously Connected Google Accounts", style = MaterialTheme.typography.bodySmall, fontWeight = FontWeight.SemiBold, color = palette.text)

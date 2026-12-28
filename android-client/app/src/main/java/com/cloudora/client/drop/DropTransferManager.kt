@@ -161,17 +161,17 @@ class DropTransferManager(
         if (items.isEmpty()) return items to 0
         val itemHashes = items.map { it to runCatching { computeSha256(it.uri) }.getOrDefault("") }
         val nonBlankHashes = itemHashes.mapNotNull { (_, h) -> h.takeIf { it.isNotBlank() } }.distinct()
-        val remoteExisting = com.cloudora.client.CloudApiClient.checkDropDuplicates(
+        val backendHashes = com.cloudora.client.CloudApiClient.checkDropDuplicates(
             serverUrl = serverUrl,
             cookie = cookie,
             receiverDeviceId = receiverDeviceId,
             hashes = nonBlankHashes,
-        ).getOrElse {
-            runCatching {
-                val folders = repository.driveService.ensureFolderStructure()
-                repository.driveService.fetchDeliveredHashesFromDrive(folders, receiverDeviceId)
-            }.getOrDefault(emptySet())
-        }
+        ).getOrDefault(emptySet())
+        val driveHashes = runCatching {
+            val folders = repository.driveService.ensureFolderStructure()
+            repository.driveService.fetchDeliveredHashesFromDrive(folders, receiverDeviceId)
+        }.getOrDefault(emptySet())
+        val remoteExisting = backendHashes + driveHashes
         val seenInBatch = HashSet<String>()
         val unique = mutableListOf<DropSelectedMedia>()
         var skipped = 0
@@ -237,6 +237,10 @@ class DropTransferManager(
         val nowIso = Instant.now().toString()
         val envelope = DropEncryptionService.createTransferEnvelope(transferId, targetPubKey)
         val uploadedItems = mutableListOf<DropFileItem>()
+        val knownDeliveredHashes = runCatching {
+            drive.fetchDeliveredHashesFromDrive(folders, recipient.deviceId)
+        }.getOrDefault(emptySet())
+        val seenHashesInBatch = HashSet<String>()
         var cumulativeBytes = 0L
 
         try {
@@ -279,6 +283,12 @@ class DropTransferManager(
                             DropEncryptionService.encryptStream(envelope.transferKey, fileId, plainIn, cipherOut)
                         }
                     } ?: throw IllegalStateException("Cannot read ${media.fileName}")
+
+                    val normSha = shaHex.trim().lowercase()
+                    if (normSha in knownDeliveredHashes || !seenHashesInBatch.add(normSha)) {
+                        cumulativeBytes += media.sizeBytes
+                        return@forEachIndexed
+                    }
 
                     val targetFolder = if (media.mediaKind == "video") folders.mediaVideosId else folders.mediaImagesId
                     val neededBytes = cipherSize + 4L * 1024L * 1024L

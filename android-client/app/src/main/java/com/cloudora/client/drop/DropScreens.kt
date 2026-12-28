@@ -267,13 +267,24 @@ fun DropHomeScreen(
                                     }
                                     busy = false
                                     res.onSuccess {
-                                        statusMsg = "Sent ${it.files.size} file(s) encrypted to ${rec.deviceName}"
+                                        val sentCount = it.files.size
                                         selectedMedia = emptyList()
                                         val ck = cookie.orEmpty()
                                         if (ck.isNotBlank() && serverUrl.startsWith("http")) {
-                                            withContext(Dispatchers.IO) {
+                                            val notifyRes = withContext(Dispatchers.IO) {
                                                 CloudApiClient.notifyAgentDropSync(serverUrl, ck, settings.selectedAccountId)
                                             }
+                                            notifyRes.onSuccess { notified ->
+                                                statusMsg = if (notified > 0) {
+                                                    "Sent $sentCount file(s) · Agent woken up ($notified online)"
+                                                } else {
+                                                    "Sent $sentCount file(s) to Drive · Agent offline (will auto-download when online)"
+                                                }
+                                            }.onFailure { nErr ->
+                                                statusMsg = "Sent $sentCount file(s) to Drive (Agent wakeup failed: ${nErr.message})"
+                                            }
+                                        } else {
+                                            statusMsg = "Sent $sentCount file(s) encrypted to ${rec.deviceName}"
                                         }
                                     }.onFailure { err ->
                                         errorMsg = err.message ?: "Send failed"

@@ -31,18 +31,34 @@ class DropTransferProcessor(
     fun processPendingIncoming(): Int = synchronized(processLock) {
         if (!identity.isEnabled() || !identity.isAuthenticated()) return 0
         val preferred = identity.getPreferredAccountId()
-        val accountIdsToCheck = if (preferred.isNotBlank()) {
-            listOf(preferred)
-        } else {
-            driveRepo.listBackendAccountIds().ifEmpty { listOf("") }
-        }
+        val accountIdsToCheck = runCatching {
+            if (preferred.isNotBlank()) {
+                listOf(preferred)
+            } else {
+                driveRepo.listBackendAccountIds().ifEmpty { listOf("") }
+            }
+        }.onFailure { err ->
+            val msg = err.message ?: "Account lookup failed"
+            android.util.Log.e("CloudoraDrop", "Drop account lookup failed: $msg", err)
+            notifications.showError("Cloudora Drop Error", msg)
+            com.pocketcloud.agent.network.AgentStateStore.update { it.copy(lastError = "Drop: $msg") }
+        }.getOrElse { return 0 }
+
         var totalProcessed = 0
         for (acctId in accountIdsToCheck) {
-            if (acctId.isNotBlank()) driveRepo.switchBackendAccount(acctId)
-            driveRepo.registerSelfDevice()
-            val incoming = driveRepo.listIncomingManifestsForSelf()
-            if (incoming.isEmpty()) continue
-            totalProcessed += processAccountIncoming(incoming)
+            runCatching {
+                if (acctId.isNotBlank()) driveRepo.switchBackendAccount(acctId)
+                driveRepo.registerSelfDevice()
+                val incoming = driveRepo.listIncomingManifestsForSelf()
+                if (incoming.isNotEmpty()) {
+                    totalProcessed += processAccountIncoming(incoming)
+                }
+            }.onFailure { err ->
+                val msg = err.message ?: "Drop sync failed"
+                android.util.Log.e("CloudoraDrop", "Drop sync failed for $acctId: $msg", err)
+                notifications.showError("Cloudora Drop Error", msg)
+                com.pocketcloud.agent.network.AgentStateStore.update { it.copy(lastError = "Drop: $msg") }
+            }
         }
         return totalProcessed
     }
@@ -226,16 +242,20 @@ class DropTransferProcessor(
         val values = ContentValues().apply {
             put(MediaStore.MediaColumns.DISPLAY_NAME, rawName)
             put(MediaStore.MediaColumns.MIME_TYPE, safeMime)
-            put(MediaStore.MediaColumns.RELATIVE_PATH, relPath)
-            put(MediaStore.MediaColumns.DATE_TAKEN, capturedAtMs)
-            put(MediaStore.MediaColumns.IS_PENDING, 1)
+            if (android.os.Build.VERSION.SDK_INT >= android.os.Build.VERSION_CODES.Q) {
+                put(MediaStore.MediaColumns.RELATIVE_PATH, relPath)
+                put(MediaStore.MediaColumns.DATE_TAKEN, capturedAtMs)
+                put(MediaStore.MediaColumns.IS_PENDING, 1)
+            }
         }
         return context.contentResolver.insert(collection, values)
             ?: throw IllegalStateException("MediaStore insert failed for $rawName")
     }
 
     private fun finalizeMediaStoreEntry(uri: Uri) {
-        val values = ContentValues().apply { put(MediaStore.MediaColumns.IS_PENDING, 0) }
-        context.contentResolver.update(uri, values, null, null)
+        if (android.os.Build.VERSION.SDK_INT >= android.os.Build.VERSION_CODES.Q) {
+            val values = ContentValues().apply { put(MediaStore.MediaColumns.IS_PENDING, 0) }
+            context.contentResolver.update(uri, values, null, null)
+        }
     }
 }

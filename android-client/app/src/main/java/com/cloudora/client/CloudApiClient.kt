@@ -3432,19 +3432,26 @@ object CloudApiClient {
         }
     }
 
-    fun notifyAgentDropSync(serverUrl: String, cookie: String, accountId: String = "") {
-        if (!serverUrl.startsWith("http") || cookie.isBlank()) return
-        runCatching {
-            val base = serverUrl.trim().trimEnd('/')
-            val body = JSONObject().apply {
-                if (accountId.isNotBlank()) put("accountId", accountId)
-            }.toString().toRequestBody("application/json".toMediaType())
-            val req = Request.Builder()
-                .url("$base/api/devices/drop-notify")
-                .header("Cookie", cookie)
-                .post(body)
-                .build()
-            http.newCall(req).execute().close()
+    fun notifyAgentDropSync(serverUrl: String, cookie: String, accountId: String = ""): Result<Int> = runCatching {
+        if (!serverUrl.startsWith("http") || cookie.isBlank()) {
+            throw IllegalStateException("Not signed in to Cloudora backend")
+        }
+        val base = serverUrl.trim().trimEnd('/')
+        val body = JSONObject().apply {
+            if (accountId.isNotBlank()) put("accountId", accountId)
+        }.toString().toRequestBody("application/json".toMediaType())
+        val req = Request.Builder()
+            .url("$base/api/devices/drop-notify")
+            .header("Cookie", cookie)
+            .post(body)
+            .build()
+        http.newCall(req).execute().use { resp ->
+            val raw = resp.body?.string() ?: "{}"
+            val j = runCatching { JSONObject(raw) }.getOrElse { JSONObject() }
+            if (!resp.isSuccessful) {
+                throw IllegalStateException(j.optString("error", "Wakeup failed (${resp.code})"))
+            }
+            j.optInt("notified", 0)
         }
     }
 

@@ -137,6 +137,23 @@ class DropDriveService(private val context: Context) {
         return cached.isNotBlank() && System.currentTimeMillis() < exp
     }
 
+    fun ensureBackendCredentials(serverUrl: String, cookie: String, accountId: String) {
+        if (!serverUrl.startsWith("http") || cookie.isBlank() || accountId.isBlank()) return
+        securePrefs.edit()
+            .putString("backend_server_url", serverUrl.trim().trimEnd('/'))
+            .putString("backend_cookie", cookie)
+            .putString("backend_account_id", accountId)
+            .apply()
+    }
+
+    fun forceRefreshAccessToken(): String {
+        securePrefs.edit()
+            .remove("access_token")
+            .remove("access_token_exp")
+            .apply()
+        return getValidAccessToken()
+    }
+
     fun setBackendAccountSession(
         serverUrl: String,
         cookie: String,
@@ -385,35 +402,49 @@ class DropDriveService(private val context: Context) {
     }
 
     private fun ensureFolder(name: String, parentId: String?): String {
-        val tok = getValidAccessToken()
+        var tok = getValidAccessToken()
         val q = buildString {
             append("name='").append(name.replace("'", "\\'")).append("'")
             append(" and mimeType='application/vnd.google-apps.folder' and trashed=false")
             if (!parentId.isNullOrBlank()) append(" and '").append(parentId).append("' in parents")
         }
         val listUrl = "https://www.googleapis.com/drive/v3/files?q=${URLEncoder.encode(q, "UTF-8")}&orderBy=createdTime%20asc&fields=files(id,name)&pageSize=1"
-        val listReq = Request.Builder().url(listUrl).header("Authorization", "Bearer $tok").get().build()
-        http.newCall(listReq).execute().use { resp ->
-            if (resp.isSuccessful) {
-                val arr = JSONObject(resp.body?.string() ?: "{}").optJSONArray("files")
-                if (arr != null && arr.length() > 0) return arr.getJSONObject(0).getString("id")
+        for (attempt in 0..1) {
+            val listReq = Request.Builder().url(listUrl).header("Authorization", "Bearer $tok").get().build()
+            var needRefresh = false
+            http.newCall(listReq).execute().use { resp ->
+                if (resp.code == 401 && attempt == 0) {
+                    needRefresh = true
+                } else if (resp.isSuccessful) {
+                    val arr = JSONObject(resp.body?.string() ?: "{}").optJSONArray("files")
+                    if (arr != null && arr.length() > 0) return arr.getJSONObject(0).getString("id")
+                }
+            }
+            if (needRefresh) {
+                tok = forceRefreshAccessToken()
+                continue
+            }
+            val meta = JSONObject().apply {
+                put("name", name)
+                put("mimeType", "application/vnd.google-apps.folder")
+                if (!parentId.isNullOrBlank()) put("parents", JSONArray(listOf(parentId)))
+            }
+            val createReq = Request.Builder()
+                .url("https://www.googleapis.com/drive/v3/files?fields=id")
+                .header("Authorization", "Bearer $tok")
+                .post(meta.toString().toRequestBody("application/json".toMediaType()))
+                .build()
+            http.newCall(createReq).execute().use { resp ->
+                if (resp.code == 401 && attempt == 0) {
+                    tok = forceRefreshAccessToken()
+                    return@use
+                }
+                val raw = resp.body?.string() ?: "{}"
+                if (!resp.isSuccessful) throw IllegalStateException("Create folder '$name' failed (${resp.code})")
+                return JSONObject(raw).getString("id")
             }
         }
-        val meta = JSONObject().apply {
-            put("name", name)
-            put("mimeType", "application/vnd.google-apps.folder")
-            if (!parentId.isNullOrBlank()) put("parents", JSONArray(listOf(parentId)))
-        }
-        val createReq = Request.Builder()
-            .url("https://www.googleapis.com/drive/v3/files?fields=id")
-            .header("Authorization", "Bearer $tok")
-            .post(meta.toString().toRequestBody("application/json".toMediaType()))
-            .build()
-        http.newCall(createReq).execute().use { resp ->
-            val raw = resp.body?.string() ?: "{}"
-            if (!resp.isSuccessful) throw IllegalStateException("Create folder '$name' failed (${resp.code})")
-            return JSONObject(raw).getString("id")
-        }
+        throw IllegalStateException("Create folder '$name' failed (401)")
     }
 
     fun getOrCreateDropAccountPublicKeyB64(folders: DropFolderIds): String {

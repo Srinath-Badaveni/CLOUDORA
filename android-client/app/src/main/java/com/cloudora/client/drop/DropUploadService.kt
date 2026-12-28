@@ -125,6 +125,11 @@ class DropUploadService : Service() {
         uploadJob = serviceScope.launch {
             try {
                 val repo = DropRepository(applicationContext)
+                repo.driveService.ensureBackendCredentials(
+                    batch.serverUrl,
+                    batch.cookie,
+                    batch.selectedAccountId,
+                )
                 val manager = DropTransferManager(applicationContext, repo)
                 val res = manager.sendMediaBatch(batch.items, batch.recipient)
                 res.onSuccess { manifest ->

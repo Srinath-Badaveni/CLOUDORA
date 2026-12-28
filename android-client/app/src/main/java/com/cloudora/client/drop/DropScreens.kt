@@ -67,6 +67,7 @@ fun DropHomeScreen(
     var statusMsg by remember { mutableStateOf("") }
     var errorMsg by remember { mutableStateOf("") }
     var busy by remember { mutableStateOf(false) }
+    var fromGalleryShare by remember { mutableStateOf(false) }
 
     fun activateBackendAccount(account: CloudApiClient.GoogleDriveAccountItem) {
         val ck = cookie?.takeIf { it.isNotBlank() } ?: return
@@ -157,6 +158,7 @@ fun DropHomeScreen(
             DropTransferState.READY -> {
                 if (progress.statusMessage.isNotBlank()) statusMsg = progress.statusMessage
                 selectedMedia = emptyList()
+                fromGalleryShare = false
                 busy = false
             }
             DropTransferState.FAILED -> {
@@ -165,6 +167,7 @@ fun DropHomeScreen(
             }
             DropTransferState.CANCELLED -> {
                 statusMsg = "Transfer cancelled"
+                fromGalleryShare = false
                 busy = false
             }
             DropTransferState.UPLOADING, DropTransferState.PAUSED -> {
@@ -206,8 +209,9 @@ fun DropHomeScreen(
                 initialSharedUris.map { transferManager.resolveMediaMeta(it) }
             }
             selectedMedia = resolved
+            fromGalleryShare = true
             subTab = DropSubTab.SEND
-            statusMsg = "Loaded ${resolved.size} shared item(s) from Gallery"
+            statusMsg = ""
             onConsumeSharedUris()
         }
     }
@@ -219,14 +223,38 @@ fun DropHomeScreen(
         contentPadding = PaddingValues(top = CloudoraSpacing.sm, bottom = bottomInset),
         verticalArrangement = Arrangement.spacedBy(CloudoraSpacing.sm),
     ) {
-        item {
-            Row(
-                modifier = Modifier.fillMaxWidth(),
-                horizontalArrangement = Arrangement.spacedBy(CloudoraSpacing.xs),
-            ) {
-                CloudoraChip("Send Media", selected = subTab == DropSubTab.SEND, onClick = { subTab = DropSubTab.SEND })
-                CloudoraChip("History (${history.size})", selected = subTab == DropSubTab.HISTORY, onClick = { subTab = DropSubTab.HISTORY })
-                CloudoraChip("Settings", selected = subTab == DropSubTab.SETTINGS, onClick = { subTab = DropSubTab.SETTINGS })
+        val minimalGalleryMode = fromGalleryShare && selectedMedia.isNotEmpty() && subTab == DropSubTab.SEND
+        if (!minimalGalleryMode) {
+            item {
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.spacedBy(CloudoraSpacing.xs),
+                ) {
+                    CloudoraChip("Send Media", selected = subTab == DropSubTab.SEND, onClick = { subTab = DropSubTab.SEND })
+                    CloudoraChip("History (${history.size})", selected = subTab == DropSubTab.HISTORY, onClick = { subTab = DropSubTab.HISTORY })
+                    CloudoraChip("Settings", selected = subTab == DropSubTab.SETTINGS, onClick = { subTab = DropSubTab.SETTINGS })
+                }
+            }
+        } else {
+            item {
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                    verticalAlignment = Alignment.CenterVertically,
+                ) {
+                    Text(
+                        "Quick Send · ${selectedMedia.size} item(s) (${formatDropBytes(selectedMedia.sumOf { it.sizeBytes })})",
+                        style = MaterialTheme.typography.titleSmall,
+                        fontWeight = FontWeight.Bold,
+                        color = palette.text,
+                    )
+                    Text(
+                        "All options",
+                        style = MaterialTheme.typography.labelSmall,
+                        color = palette.muted,
+                        modifier = Modifier.clickable { fromGalleryShare = false },
+                    )
+                }
             }
         }
 
@@ -246,12 +274,17 @@ fun DropHomeScreen(
                         })
                     }
                 } else {
-                    item {
-                        DropMediaPickerCard(
-                            selected = selectedMedia,
-                            onPick = { mediaPicker.launch(arrayOf("image/*", "video/*")) },
-                            onClear = { selectedMedia = emptyList() },
-                        )
+                    if (!minimalGalleryMode) {
+                        item {
+                            DropMediaPickerCard(
+                                selected = selectedMedia,
+                                onPick = { mediaPicker.launch(arrayOf("image/*", "video/*")) },
+                                onClear = {
+                                    selectedMedia = emptyList()
+                                    fromGalleryShare = false
+                                },
+                            )
+                        }
                     }
                     if (selectedMedia.isNotEmpty()) {
                         item {

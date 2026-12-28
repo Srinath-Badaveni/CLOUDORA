@@ -26,7 +26,12 @@ class DropNotificationManager(private val context: Context) {
         nm.notify(NOTIF_ID, b.build())
     }
 
+    fun clearProgress() {
+        nm.cancel(NOTIF_ID)
+    }
+
     fun showCompleted(title: String, text: String) {
+        nm.cancel(NOTIF_ID)
         val b = NotificationCompat.Builder(context, CHANNEL_ID)
             .setSmallIcon(android.R.drawable.stat_sys_download_done)
             .setContentTitle(title)
@@ -36,6 +41,7 @@ class DropNotificationManager(private val context: Context) {
     }
 
     fun showError(title: String, text: String) {
+        nm.cancel(NOTIF_ID)
         val b = NotificationCompat.Builder(context, CHANNEL_ID)
             .setSmallIcon(android.R.drawable.stat_notify_error)
             .setContentTitle(title)

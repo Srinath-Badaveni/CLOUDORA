@@ -230,6 +230,7 @@ class DropTransferProcessor(
 
             notifications.showCompleted("Cloudora Drop", "Saved ${savedUris.size} file(s) to ${identity.getDestinationFolder()}")
         } finally {
+            notifications.clearProgress()
             transferKey.fill(0)
         }
     }

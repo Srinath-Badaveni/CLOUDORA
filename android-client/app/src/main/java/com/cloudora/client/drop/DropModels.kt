@@ -194,6 +194,7 @@ data class DropSettingsState(
     val destinationFolder: String = "Pictures/Cloudora-Inbox",
     val backupTarget: DropBackupTarget = DropBackupTarget.GOOGLE_DRIVE,
     val autoCleanupAfterVerifiedBackup: Boolean = false,
+    val allowDuplicates: Boolean = false,
     val dailyLimitBytes: Long = 10L * 1024L * 1024L * 1024L,
     val chunkSizeBytes: Int = 1024 * 1024,
 )

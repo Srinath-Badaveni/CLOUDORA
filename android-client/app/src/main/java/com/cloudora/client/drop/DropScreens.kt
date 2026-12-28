@@ -800,6 +800,17 @@ private fun DropSettingsSection(
         Spacer(Modifier.height(8.dp))
         Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween, verticalAlignment = Alignment.CenterVertically) {
             Column(modifier = Modifier.weight(1f)) {
+                Text("Allow duplicates", style = MaterialTheme.typography.bodySmall, color = palette.text)
+                Text("Off by default. Skips files already sent or saved on Agent.", style = MaterialTheme.typography.labelSmall, color = palette.muted)
+            }
+            Switch(
+                checked = settings.allowDuplicates,
+                onCheckedChange = { v -> onUpdate { it.copy(allowDuplicates = v) } },
+            )
+        }
+        Spacer(Modifier.height(8.dp))
+        Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween, verticalAlignment = Alignment.CenterVertically) {
+            Column(modifier = Modifier.weight(1f)) {
                 Text("Auto-delete receiver copy after verified backup", style = MaterialTheme.typography.bodySmall, color = palette.text)
                 Text("Off by default. Only deletes after Drive backup verification.", style = MaterialTheme.typography.labelSmall, color = palette.muted)
             }

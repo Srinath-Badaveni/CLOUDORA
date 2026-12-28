@@ -71,6 +71,7 @@ class DropRepository(
             .putString("destination_folder", next.destinationFolder)
             .putString("backup_target", next.backupTarget.name)
             .putBoolean("auto_cleanup", next.autoCleanupAfterVerifiedBackup)
+            .putBoolean("allow_duplicates", next.allowDuplicates)
             .putLong("daily_limit_bytes", next.dailyLimitBytes)
             .putInt("chunk_size_bytes", next.chunkSizeBytes)
             .apply()
@@ -92,6 +93,7 @@ class DropRepository(
         destinationFolder = prefs.getString("destination_folder", "Pictures/Cloudora-Inbox") ?: "Pictures/Cloudora-Inbox",
         backupTarget = DropBackupTarget.fromString(prefs.getString("backup_target", "GOOGLE_DRIVE")),
         autoCleanupAfterVerifiedBackup = prefs.getBoolean("auto_cleanup", false),
+        allowDuplicates = prefs.getBoolean("allow_duplicates", false),
         dailyLimitBytes = prefs.getLong("daily_limit_bytes", 10L * 1024L * 1024L * 1024L),
         chunkSizeBytes = prefs.getInt("chunk_size_bytes", 1024 * 1024),
     )

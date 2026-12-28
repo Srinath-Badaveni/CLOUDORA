@@ -245,6 +245,24 @@ class DropTransferProcessor(
             manifest.put("updatedAt", Instant.now().toString())
             manifest.put("revision", manifest.optInt("revision", 1) + 1)
 
+            val deliveredHashes = mutableListOf<String>()
+            val deliveredArr = org.json.JSONArray().apply {
+                for (i in 0 until files.length()) {
+                    val f = files.optJSONObject(i) ?: continue
+                    val sha = f.optString("sha256", "")
+                    if (sha.isNotBlank()) deliveredHashes.add(sha)
+                    put(
+                        JSONObject().apply {
+                            put("sha256", sha)
+                            put("fileName", f.optString("fileName", ""))
+                            put("plainSize", f.optLong("plainSize", 0L))
+                        },
+                    )
+                }
+            }
+            runCatching { driveRepo.appendDeliveredHashesToDrive(identity.getDeviceId(), deliveredHashes) }
+            driveRepo.ackTransferOnBackend(transferId, "RECEIVED", deliveredFiles = deliveredArr)
+
             notifications.showCompleted("Cloudora Drop", "Saved ${savedUris.size} file(s) to ${identity.getDestinationFolder()}")
         } finally {
             notifications.clearProgress()

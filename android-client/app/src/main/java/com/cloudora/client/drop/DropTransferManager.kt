@@ -158,7 +158,7 @@ class DropTransferManager(
         serverUrl: String,
         cookie: String,
     ): Pair<List<DropSelectedMedia>, Int> {
-        if (items.isEmpty()) return items to 0
+        if (items.isEmpty() || repository.settings.value.allowDuplicates) return items to 0
         val itemHashes = items.map { it to runCatching { computeSha256(it.uri) }.getOrDefault("") }
         val nonBlankHashes = itemHashes.mapNotNull { (_, h) -> h.takeIf { it.isNotBlank() } }.distinct()
         val backendHashes = com.cloudora.client.CloudApiClient.checkDropDuplicates(
@@ -171,7 +171,15 @@ class DropTransferManager(
             val folders = repository.driveService.ensureFolderStructure()
             repository.driveService.fetchDeliveredHashesFromDrive(folders, receiverDeviceId)
         }.getOrDefault(emptySet())
-        val remoteExisting = backendHashes + driveHashes
+        val historyHashes = repository.history.value
+            .filter {
+                it.receiverDeviceId == receiverDeviceId &&
+                    (it.uploadStatus == DropTransferState.READY || it.uploadStatus == DropTransferState.COMPLETED)
+            }
+            .flatMap { it.files }
+            .mapNotNull { it.sha256.trim().lowercase().takeIf { s -> s.isNotBlank() } }
+            .toSet()
+        val remoteExisting = backendHashes + driveHashes + historyHashes
         val seenInBatch = HashSet<String>()
         val unique = mutableListOf<DropSelectedMedia>()
         var skipped = 0
@@ -237,9 +245,20 @@ class DropTransferManager(
         val nowIso = Instant.now().toString()
         val envelope = DropEncryptionService.createTransferEnvelope(transferId, targetPubKey)
         val uploadedItems = mutableListOf<DropFileItem>()
-        val knownDeliveredHashes = runCatching {
-            drive.fetchDeliveredHashesFromDrive(folders, recipient.deviceId)
-        }.getOrDefault(emptySet())
+        val knownDeliveredHashes = if (repository.settings.value.allowDuplicates) {
+            emptySet()
+        } else {
+            val driveSet = runCatching { drive.fetchDeliveredHashesFromDrive(folders, recipient.deviceId) }.getOrDefault(emptySet())
+            val histSet = repository.history.value
+                .filter {
+                    it.receiverDeviceId == recipient.deviceId &&
+                        (it.uploadStatus == DropTransferState.READY || it.uploadStatus == DropTransferState.COMPLETED)
+                }
+                .flatMap { it.files }
+                .mapNotNull { it.sha256.trim().lowercase().takeIf { s -> s.isNotBlank() } }
+                .toSet()
+            driveSet + histSet
+        }
         val seenHashesInBatch = HashSet<String>()
         var cumulativeBytes = 0L
 
@@ -285,7 +304,9 @@ class DropTransferManager(
                     } ?: throw IllegalStateException("Cannot read ${media.fileName}")
 
                     val normSha = shaHex.trim().lowercase()
-                    if (normSha in knownDeliveredHashes || !seenHashesInBatch.add(normSha)) {
+                    if (!repository.settings.value.allowDuplicates &&
+                        (normSha in knownDeliveredHashes || !seenHashesInBatch.add(normSha))
+                    ) {
                         cumulativeBytes += media.sizeBytes
                         return@forEachIndexed
                     }

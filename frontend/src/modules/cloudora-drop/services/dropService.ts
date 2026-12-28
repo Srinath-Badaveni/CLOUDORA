@@ -210,9 +210,14 @@ export async function sendDropFilesWeb(
   await upsertDropJsonFile(tok.accessToken, folders.manifestsId, `${transferId}.json`, manifest);
   await upsertDropJsonFile(tok.accessToken, folders.transfersIncomingId, `${recipient.deviceId}_${transferId}.json`, manifest);
   saveDropWebManifest(manifest);
-  apiFetch('/api/devices/drop-notify', {
+  apiFetch('/api/devices/drop-dispatch', {
     method: 'POST',
-    body: JSON.stringify({ accountId: accountId || '' }),
+    body: JSON.stringify({
+      receiverDeviceId: recipient.deviceId,
+      accountId: accountId || '',
+      transferId,
+      manifest,
+    }),
   }).catch(() => {});
   onProgress?.('Transfer ready for recipient', 100);
   return manifest;

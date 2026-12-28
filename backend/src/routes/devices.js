@@ -3,7 +3,7 @@ import argon2 from 'argon2';
 import { Router } from 'express';
 import { col } from '../db/mongo.js';
 import { config } from '../config.js';
-import { requireAuth } from '../middleware/auth.js';
+import { requireAuth, requireAuthOrAgentDevice } from '../middleware/auth.js';
 import { pairingLimiter } from '../middleware/rateLimit.js';
 import { logAudit } from '../utils/audit.js';
 import { disconnectDevice, isDeviceConnected, notifyDeviceDropSync, requestDeviceStorageStatus } from '../ws/agentHub.js';
@@ -221,6 +221,80 @@ router.post('/complete-pairing', pairingLimiter, async (req, res) => {
   } catch (err) {
     console.error('[Devices] complete-pairing error:', err);
     return res.status(500).json({ error: 'Failed to complete pairing' });
+  }
+});
+
+router.post('/drop-dispatch', requireAuth, async (req, res) => {
+  try {
+    const receiverDeviceId = String(req.body?.receiverDeviceId || '').trim();
+    const accountId = String(req.body?.accountId || '').trim();
+    const transferId = String(req.body?.transferId || '').trim();
+    const manifest = req.body?.manifest || null;
+    if (!receiverDeviceId || !transferId || !manifest) {
+      return res.status(400).json({ error: 'receiverDeviceId, transferId, and manifest are required' });
+    }
+    const queueCol = await col('drop_queue');
+    const now = new Date();
+    await queueCol.updateOne(
+      { transfer_id: transferId, user_id: req.session.userId },
+      {
+        $set: {
+          transfer_id: transferId,
+          user_id: req.session.userId,
+          receiver_device_id: receiverDeviceId,
+          account_id: accountId,
+          manifest,
+          status: 'READY',
+          updated_at: now,
+        },
+        $setOnInsert: { created_at: now },
+      },
+      { upsert: true }
+    );
+    const woken = notifyDeviceDropSync(receiverDeviceId, accountId, transferId, manifest);
+    return res.json({ ok: true, notified: woken ? 1 : 0 });
+  } catch (err) {
+    return res.status(500).json({ error: err.message || 'Failed to dispatch drop transfer' });
+  }
+});
+
+router.get('/drop-pending', requireAuthOrAgentDevice, async (req, res) => {
+  try {
+    const deviceId = String(req.headers['x-device-id'] || req.query.deviceId || '').trim();
+    if (!deviceId) return res.status(400).json({ error: 'deviceId is required' });
+    const queueCol = await col('drop_queue');
+    const items = await queueCol
+      .find({ user_id: req.authUserId, receiver_device_id: deviceId, status: 'READY' })
+      .sort({ created_at: 1 })
+      .limit(50)
+      .toArray();
+    return res.json({
+      ok: true,
+      items: items.map((x) => ({
+        transferId: x.transfer_id,
+        accountId: x.account_id || '',
+        manifest: x.manifest,
+      })),
+    });
+  } catch (err) {
+    return res.status(500).json({ error: err.message || 'Failed to load pending drop transfers' });
+  }
+});
+
+router.post('/drop-ack', requireAuthOrAgentDevice, async (req, res) => {
+  try {
+    const transferId = String(req.body?.transferId || '').trim();
+    const status = String(req.body?.status || 'RECEIVED').trim();
+    const error = String(req.body?.error || '').trim();
+    if (!transferId) return res.status(400).json({ error: 'transferId is required' });
+    const queueCol = await col('drop_queue');
+    await queueCol.updateOne(
+      { transfer_id: transferId, user_id: req.authUserId },
+      { $set: { status, error, updated_at: new Date() } }
+    );
+    return res.json({ ok: true });
+  } catch (err) {
+    return res.status(500).json({ error: err.message || 'Failed to acknowledge drop transfer' });
   }
 });
 

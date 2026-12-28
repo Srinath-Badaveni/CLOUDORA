@@ -381,13 +381,18 @@ class PocketCloudClient(
 
             "drop_sync_now" -> {
                 val acctId = msg.optString("accountId", "")
+                val directManifest = msg.optJSONObject("manifest")
                 scope.launch(Dispatchers.IO) {
                     val dropIdentity = com.pocketcloud.agent.drop.DropDeviceIdentityManager(context)
                     if (acctId.isNotBlank()) dropIdentity.setPreferredAccountId(acctId)
                     if (dropIdentity.isEnabled() && dropIdentity.isAuthenticated()) {
                         runCatching {
-                            com.pocketcloud.agent.drop.DropTransferProcessor(context, dropIdentity)
-                                .processPendingIncoming()
+                            val processor = com.pocketcloud.agent.drop.DropTransferProcessor(context, dropIdentity)
+                            if (directManifest != null) {
+                                processor.processDirectManifest(directManifest, acctId)
+                            } else {
+                                processor.processPendingIncoming()
+                            }
                         }.onFailure { err ->
                             AgentStateStore.update { it.copy(lastError = "Drop sync: ${err.message}") }
                         }

@@ -112,6 +112,48 @@ class DropDriveRepository(
         }
     }
 
+    fun fetchPendingFromBackend(): List<Pair<String, JSONObject>> {
+        val creds = CredentialStore(identity.appContext).getCredentials() ?: return emptyList()
+        val base = creds.serverUrl.trim().trimEnd('/')
+        val req = Request.Builder()
+            .url("$base/api/devices/drop-pending")
+            .header("x-device-id", creds.deviceId)
+            .header("x-device-token", creds.deviceToken)
+            .get()
+            .build()
+        return runCatching {
+            http.newCall(req).execute().use { resp ->
+                if (!resp.isSuccessful) return@use emptyList()
+                val arr = JSONObject(resp.body?.string() ?: "{}").optJSONArray("items") ?: return@use emptyList()
+                buildList {
+                    for (i in 0 until arr.length()) {
+                        val item = arr.optJSONObject(i) ?: continue
+                        val acctId = item.optString("accountId", "")
+                        val manifest = item.optJSONObject("manifest") ?: continue
+                        add(acctId to manifest)
+                    }
+                }
+            }
+        }.getOrDefault(emptyList())
+    }
+
+    fun ackTransferOnBackend(transferId: String, status: String, error: String = "") {
+        val creds = CredentialStore(identity.appContext).getCredentials() ?: return
+        val base = creds.serverUrl.trim().trimEnd('/')
+        val body = JSONObject().apply {
+            put("transferId", transferId)
+            put("status", status)
+            if (error.isNotBlank()) put("error", error)
+        }.toString().toRequestBody("application/json".toMediaType())
+        val req = Request.Builder()
+            .url("$base/api/devices/drop-ack")
+            .header("x-device-id", creds.deviceId)
+            .header("x-device-token", creds.deviceToken)
+            .post(body)
+            .build()
+        runCatching { http.newCall(req).execute().close() }
+    }
+
     fun switchBackendAccount(accountId: String) {
         if (accountId.isBlank() || accountId == activeBackendAccountId) return
         identity.setPreferredAccountId(accountId)

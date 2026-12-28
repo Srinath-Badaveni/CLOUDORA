@@ -4,6 +4,7 @@ import android.content.Intent
 import android.net.Uri
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
+import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.lazy.LazyColumn
@@ -17,10 +18,13 @@ import androidx.compose.material3.*
 import androidx.compose.runtime.*
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.clip
+import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
+import coil.compose.AsyncImage
 import com.cloudora.client.CloudApiClient
 import com.cloudora.client.DeviceDto
 import com.cloudora.client.ui.components.*
@@ -148,6 +152,28 @@ fun DropHomeScreen(
         }
     }
 
+    LaunchedEffect(progress.state, progress.statusMessage, progress.error) {
+        when (progress.state) {
+            DropTransferState.READY -> {
+                if (progress.statusMessage.isNotBlank()) statusMsg = progress.statusMessage
+                selectedMedia = emptyList()
+                busy = false
+            }
+            DropTransferState.FAILED -> {
+                if (progress.error.isNotBlank()) errorMsg = progress.error
+                busy = false
+            }
+            DropTransferState.CANCELLED -> {
+                statusMsg = "Transfer cancelled"
+                busy = false
+            }
+            DropTransferState.UPLOADING, DropTransferState.PAUSED -> {
+                busy = true
+            }
+            else -> Unit
+        }
+    }
+
     val mediaPicker = rememberLauncherForActivityResult(
         contract = ActivityResultContracts.OpenMultipleDocuments(),
     ) { uris: List<Uri> ->
@@ -258,40 +284,20 @@ fun DropHomeScreen(
                             canSend = !busy && selectedMedia.isNotEmpty() && selectedRecipient != null && isAuthed,
                             onSend = {
                                 val rec = selectedRecipient ?: return@DropTransferCard
-                                scope.launch {
-                                    busy = true
-                                    errorMsg = ""
-                                    statusMsg = ""
-                                    val res = withContext(Dispatchers.IO) {
-                                        transferManager.sendMediaBatch(selectedMedia, rec)
-                                    }
-                                    busy = false
-                                    res.onSuccess {
-                                        val sentCount = it.files.size
-                                        selectedMedia = emptyList()
-                                        val ck = cookie.orEmpty()
-                                        if (ck.isNotBlank() && serverUrl.startsWith("http")) {
-                                            val notifyRes = withContext(Dispatchers.IO) {
-                                                CloudApiClient.notifyAgentDropSync(serverUrl, ck, settings.selectedAccountId)
-                                            }
-                                            notifyRes.onSuccess { notified ->
-                                                statusMsg = if (notified > 0) {
-                                                    "Sent $sentCount file(s) · Agent woken up ($notified online)"
-                                                } else {
-                                                    "Sent $sentCount file(s) to Drive · Agent offline (will auto-download when online)"
-                                                }
-                                            }.onFailure { nErr ->
-                                                statusMsg = "Sent $sentCount file(s) to Drive (Agent wakeup failed: ${nErr.message})"
-                                            }
-                                        } else {
-                                            statusMsg = "Sent $sentCount file(s) encrypted to ${rec.deviceName}"
-                                        }
-                                    }.onFailure { err ->
-                                        errorMsg = err.message ?: "Send failed"
-                                    }
-                                }
+                                errorMsg = ""
+                                statusMsg = "Starting background upload..."
+                                DropUploadService.startUpload(
+                                    context = context,
+                                    items = selectedMedia,
+                                    recipient = rec,
+                                    serverUrl = serverUrl,
+                                    cookie = cookie,
+                                    selectedAccountId = settings.selectedAccountId,
+                                )
                             },
-                            onCancel = { transferManager.cancelActive() },
+                            onPause = { DropUploadService.pause(context) },
+                            onResume = { DropUploadService.resume(context) },
+                            onCancel = { DropUploadService.cancel(context) },
                         )
                     }
                 }
@@ -386,27 +392,55 @@ private fun DropPreviewCard(
     val palette = CloudoraTheme.palette
     CloudoraCard(contentPadding = PaddingValues(CloudoraSpacing.md)) {
         Text("Preview (${selected.size})", style = MaterialTheme.typography.labelMedium, color = palette.muted)
-        Spacer(Modifier.height(6.dp))
+        Spacer(Modifier.height(8.dp))
         LazyRow(horizontalArrangement = Arrangement.spacedBy(CloudoraSpacing.xs)) {
             items(selected.indices.toList()) { idx ->
                 val item = selected[idx]
                 Surface(
                     shape = MaterialTheme.shapes.small,
                     color = palette.surface2,
-                    modifier = Modifier.width(150.dp),
+                    modifier = Modifier.width(124.dp),
                 ) {
-                    Column(modifier = Modifier.padding(8.dp)) {
-                        Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.SpaceBetween, modifier = Modifier.fillMaxWidth()) {
-                            Icon(
-                                if (item.mediaKind == "video") Icons.Rounded.Videocam else Icons.Rounded.Image,
-                                contentDescription = null,
-                                tint = palette.accent2,
-                                modifier = Modifier.size(18.dp),
+                    Column(modifier = Modifier.padding(6.dp)) {
+                        Box(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .height(86.dp)
+                                .clip(MaterialTheme.shapes.extraSmall)
+                                .background(palette.surface),
+                        ) {
+                            AsyncImage(
+                                model = item.uri,
+                                contentDescription = item.fileName,
+                                contentScale = ContentScale.Crop,
+                                modifier = Modifier.fillMaxSize(),
                             )
-                            IconButton(onClick = { onRemove(idx) }, modifier = Modifier.size(22.dp)) {
-                                Icon(Icons.Rounded.Close, contentDescription = "Remove", tint = palette.muted, modifier = Modifier.size(14.dp))
+                            if (item.mediaKind == "video") {
+                                Surface(
+                                    color = palette.bg.copy(alpha = 0.78f),
+                                    shape = CircleShape,
+                                    modifier = Modifier.align(Alignment.Center).size(28.dp),
+                                ) {
+                                    Box(contentAlignment = Alignment.Center) {
+                                        Icon(Icons.Rounded.PlayArrow, contentDescription = null, tint = palette.text, modifier = Modifier.size(18.dp))
+                                    }
+                                }
+                            }
+                            Surface(
+                                color = palette.bg.copy(alpha = 0.78f),
+                                shape = CircleShape,
+                                modifier = Modifier
+                                    .align(Alignment.TopEnd)
+                                    .padding(4.dp)
+                                    .size(22.dp)
+                                    .clickable { onRemove(idx) },
+                            ) {
+                                Box(contentAlignment = Alignment.Center) {
+                                    Icon(Icons.Rounded.Close, contentDescription = "Remove", tint = palette.text, modifier = Modifier.size(13.dp))
+                                }
                             }
                         }
+                        Spacer(Modifier.height(5.dp))
                         Text(item.fileName, style = MaterialTheme.typography.labelSmall, color = palette.text, maxLines = 1, overflow = TextOverflow.Ellipsis)
                         Text(formatDropBytes(item.sizeBytes), style = MaterialTheme.typography.labelSmall, color = palette.muted)
                     }
@@ -466,20 +500,56 @@ private fun DropTransferCard(
     progress: DropActiveProgress,
     canSend: Boolean,
     onSend: () -> Unit,
+    onPause: () -> Unit,
+    onResume: () -> Unit,
     onCancel: () -> Unit,
 ) {
     val palette = CloudoraTheme.palette
     CloudoraCard(contentPadding = PaddingValues(CloudoraSpacing.md)) {
         val isSending = progress.state == DropTransferState.UPLOADING
-        if (isSending) {
-            Text("Encrypting & Uploading: ${progress.currentFileName}", style = MaterialTheme.typography.labelMedium, color = palette.text)
-            Spacer(Modifier.height(6.dp))
+        val isPaused = progress.state == DropTransferState.PAUSED
+        if (isSending || isPaused) {
             val frac = if (progress.totalBytes > 0L) (progress.bytesTransferred.toFloat() / progress.totalBytes.toFloat()).coerceIn(0f, 1f) else 0f
-            LinearProgressIndicator(progress = { frac }, modifier = Modifier.fillMaxWidth())
-            Spacer(Modifier.height(6.dp))
+            val pct = (frac * 100f).toInt()
             Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween, verticalAlignment = Alignment.CenterVertically) {
-                Text("${progress.completedFiles}/${progress.totalFiles} files · ${formatDropBytes(progress.bytesTransferred)} / ${formatDropBytes(progress.totalBytes)}", style = MaterialTheme.typography.labelSmall, color = palette.muted)
-                CloudoraButton(text = "Cancel", variant = ButtonVariant.Danger, height = 34.dp, onClick = onCancel)
+                Column(modifier = Modifier.weight(1f)) {
+                    Text(
+                        if (isPaused) (progress.statusMessage.ifBlank { "Paused" }) else "Sending ${progress.completedFiles + 1}/${progress.totalFiles}",
+                        style = MaterialTheme.typography.titleSmall,
+                        fontWeight = FontWeight.Bold,
+                        color = palette.text,
+                    )
+                    if (progress.currentFileName.isNotBlank()) {
+                        Text(progress.currentFileName, style = MaterialTheme.typography.labelSmall, color = palette.muted, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                    }
+                }
+                StatusPill(
+                    text = if (isPaused) "PAUSED · $pct%" else "$pct%",
+                    tone = if (isPaused) StatusTone.Warn else StatusTone.Ok,
+                )
+            }
+            Spacer(Modifier.height(8.dp))
+            LinearProgressIndicator(
+                progress = { frac },
+                color = if (isPaused) palette.warn else palette.accent,
+                trackColor = palette.surface2,
+                modifier = Modifier.fillMaxWidth().height(6.dp).clip(CircleShape),
+            )
+            Spacer(Modifier.height(8.dp))
+            Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween, verticalAlignment = Alignment.CenterVertically) {
+                Text(
+                    "${formatDropBytes(progress.bytesTransferred)} / ${formatDropBytes(progress.totalBytes)}",
+                    style = MaterialTheme.typography.labelSmall,
+                    color = palette.muted,
+                )
+                Row(horizontalArrangement = Arrangement.spacedBy(CloudoraSpacing.xs)) {
+                    if (isPaused) {
+                        CloudoraButton(text = "Resume", variant = ButtonVariant.Primary, height = 34.dp, onClick = onResume)
+                    } else {
+                        CloudoraButton(text = "Pause", variant = ButtonVariant.Secondary, height = 34.dp, onClick = onPause)
+                    }
+                    CloudoraButton(text = "Cancel", variant = ButtonVariant.Danger, height = 34.dp, onClick = onCancel)
+                }
             }
         } else {
             CloudoraButton(

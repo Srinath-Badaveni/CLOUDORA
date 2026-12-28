@@ -29,7 +29,94 @@ data class DropActiveProgress(
     val bytesTransferred: Long = 0L,
     val totalBytes: Long = 0L,
     val error: String = "",
+    val statusMessage: String = "",
 )
+
+data class PendingDropBatch(
+    val items: List<DropSelectedMedia>,
+    val recipient: DropDeviceRecord,
+    val serverUrl: String,
+    val cookie: String,
+    val selectedAccountId: String,
+)
+
+object DropUploadStateBus {
+    private val _progress = MutableStateFlow(DropActiveProgress())
+    val progress: StateFlow<DropActiveProgress> = _progress.asStateFlow()
+
+    val paused = AtomicBoolean(false)
+    val cancelled = AtomicBoolean(false)
+    private val autoPausedByNetwork = AtomicBoolean(false)
+    @Volatile
+    private var pendingBatch: PendingDropBatch? = null
+
+    fun enqueueBatch(batch: PendingDropBatch) {
+        pendingBatch = batch
+        paused.set(false)
+        cancelled.set(false)
+        autoPausedByNetwork.set(false)
+        _progress.value = DropActiveProgress(
+            state = DropTransferState.UPLOADING,
+            totalFiles = batch.items.size,
+            totalBytes = batch.items.sumOf { it.sizeBytes },
+        )
+    }
+
+    fun consumePendingBatch(): PendingDropBatch? {
+        val b = pendingBatch
+        pendingBatch = null
+        return b
+    }
+
+    fun update(p: DropActiveProgress) {
+        _progress.value = p
+    }
+
+    fun pause(byNetwork: Boolean) {
+        paused.set(true)
+        autoPausedByNetwork.set(byNetwork)
+        val cur = _progress.value
+        if (cur.state == DropTransferState.UPLOADING) {
+            _progress.value = cur.copy(
+                state = DropTransferState.PAUSED,
+                statusMessage = if (byNetwork) "Paused — waiting for network" else "Paused by user",
+            )
+        }
+    }
+
+    fun resume() {
+        paused.set(false)
+        autoPausedByNetwork.set(false)
+        val cur = _progress.value
+        if (cur.state == DropTransferState.PAUSED) {
+            _progress.value = cur.copy(state = DropTransferState.UPLOADING, statusMessage = "Resuming upload...")
+        }
+    }
+
+    fun cancel() {
+        cancelled.set(true)
+        paused.set(false)
+        autoPausedByNetwork.set(false)
+        _progress.value = _progress.value.copy(state = DropTransferState.CANCELLED, statusMessage = "Cancelled")
+    }
+
+    fun isAutoPausedByNetwork(): Boolean = autoPausedByNetwork.get()
+
+    fun markFinished(message: String) {
+        _progress.value = _progress.value.copy(
+            state = DropTransferState.READY,
+            statusMessage = message,
+            error = "",
+        )
+    }
+
+    fun markFailed(err: String) {
+        _progress.value = _progress.value.copy(
+            state = DropTransferState.FAILED,
+            error = err,
+        )
+    }
+}
 
 /**
  * Coordinates end-to-end Cloudora Drop sends:
@@ -40,12 +127,23 @@ class DropTransferManager(
     private val context: Context,
     private val repository: DropRepository,
 ) {
-    private val cancelled = AtomicBoolean(false)
     private val _progress = MutableStateFlow(DropActiveProgress())
-    val progress: StateFlow<DropActiveProgress> = _progress.asStateFlow()
+    val progress: StateFlow<DropActiveProgress> = DropUploadStateBus.progress
+
+    private fun publishProgress(p: DropActiveProgress) {
+        _progress.value = p
+        DropUploadStateBus.update(p)
+    }
 
     fun cancelActive() {
-        cancelled.set(true)
+        DropUploadStateBus.cancel()
+    }
+
+    private fun waitWhilePaused() {
+        while (DropUploadStateBus.paused.get() && !DropUploadStateBus.cancelled.get()) {
+            Thread.sleep(300L)
+        }
+        if (DropUploadStateBus.cancelled.get()) throw IllegalStateException("Transfer cancelled")
     }
 
     fun resolveMediaMeta(uri: Uri): DropSelectedMedia {
@@ -76,7 +174,8 @@ class DropTransferManager(
         require(items.isNotEmpty()) { "Select at least one photo or video" }
         require(!recipient.revoked && recipient.approved) { "Recipient device is not approved" }
 
-        cancelled.set(false)
+        DropUploadStateBus.cancelled.set(false)
+        waitWhilePaused()
         repository.registerSelfAndFetchDevices()
         val totalPlain = items.sumOf { it.sizeBytes }
         val drive = repository.driveService
@@ -119,18 +218,20 @@ class DropTransferManager(
             val chunkSz = repository.settings.value.chunkSizeBytes
 
             items.forEachIndexed { idx, media ->
-                if (cancelled.get()) throw IllegalStateException("Transfer cancelled")
+                waitWhilePaused()
                 val fileId = UUID.randomUUID().toString().replace("-", "")
                 val tmpCipher = File(tmpDir, "$fileId.cldrop")
                 try {
-                    _progress.value = DropActiveProgress(
-                        transferId = transferId,
-                        state = DropTransferState.UPLOADING,
-                        currentFileName = media.fileName,
-                        completedFiles = idx,
-                        totalFiles = items.size,
-                        bytesTransferred = cumulativeBytes,
-                        totalBytes = totalPlain,
+                    publishProgress(
+                        DropActiveProgress(
+                            transferId = transferId,
+                            state = DropTransferState.UPLOADING,
+                            currentFileName = media.fileName,
+                            completedFiles = idx,
+                            totalFiles = items.size,
+                            bytesTransferred = cumulativeBytes,
+                            totalBytes = totalPlain,
+                        ),
                     )
                     val (shaHex, cipherSize) = context.contentResolver.openInputStream(media.uri)?.use { plainIn ->
                         FileOutputStream(tmpCipher).use { cipherOut ->
@@ -139,24 +240,52 @@ class DropTransferManager(
                     } ?: throw IllegalStateException("Cannot read ${media.fileName}")
 
                     val targetFolder = if (media.mediaKind == "video") folders.mediaVideosId else folders.mediaImagesId
-                    val driveId = drive.uploadFileResumable(
-                        folderId = targetFolder,
-                        fileName = "${transferId}_$fileId.cldrop",
-                        sourceFile = tmpCipher,
-                        chunkSizeBytes = chunkSz,
-                        shouldCancel = { cancelled.get() },
-                        onProgress = { sent, _ ->
-                            _progress.value = DropActiveProgress(
-                                transferId = transferId,
-                                state = DropTransferState.UPLOADING,
-                                currentFileName = media.fileName,
-                                completedFiles = idx,
-                                totalFiles = items.size,
-                                bytesTransferred = cumulativeBytes + minOf(sent, media.sizeBytes),
-                                totalBytes = totalPlain,
+                    var driveId: String? = null
+                    while (driveId == null) {
+                        waitWhilePaused()
+                        try {
+                            driveId = drive.uploadFileResumable(
+                                folderId = targetFolder,
+                                fileName = "${transferId}_$fileId.cldrop",
+                                sourceFile = tmpCipher,
+                                chunkSizeBytes = chunkSz,
+                                shouldCancel = { DropUploadStateBus.cancelled.get() || DropUploadStateBus.paused.get() },
+                                onProgress = { sent, _ ->
+                                    publishProgress(
+                                        DropActiveProgress(
+                                            transferId = transferId,
+                                            state = DropTransferState.UPLOADING,
+                                            currentFileName = media.fileName,
+                                            completedFiles = idx,
+                                            totalFiles = items.size,
+                                            bytesTransferred = cumulativeBytes + minOf(sent, media.sizeBytes),
+                                            totalBytes = totalPlain,
+                                        ),
+                                    )
+                                },
                             )
-                        },
-                    )
+                        } catch (t: Throwable) {
+                            if (DropUploadStateBus.cancelled.get()) throw t
+                            if (DropUploadStateBus.paused.get() || t is java.io.IOException) {
+                                DropUploadStateBus.pause(byNetwork = !DropUploadStateBus.paused.get() || DropUploadStateBus.isAutoPausedByNetwork())
+                                publishProgress(
+                                    DropActiveProgress(
+                                        transferId = transferId,
+                                        state = DropTransferState.PAUSED,
+                                        currentFileName = media.fileName,
+                                        completedFiles = idx,
+                                        totalFiles = items.size,
+                                        bytesTransferred = cumulativeBytes,
+                                        totalBytes = totalPlain,
+                                        statusMessage = "Paused — waiting for network",
+                                    ),
+                                )
+                                waitWhilePaused()
+                            } else {
+                                throw t
+                            }
+                        }
+                    }
                     cumulativeBytes += media.sizeBytes
                     uploadedItems.add(
                         DropFileItem(
@@ -190,17 +319,19 @@ class DropTransferManager(
             drive.upsertJsonFile(folders.manifestsId, "$transferId.json", manifestJson)
             drive.upsertJsonFile(folders.transfersIncomingId, "${recipient.deviceId}_$transferId.json", manifestJson)
             repository.saveManifestToHistory(manifest)
-            _progress.value = DropActiveProgress(
-                transferId = transferId,
-                state = DropTransferState.READY,
-                completedFiles = items.size,
-                totalFiles = items.size,
-                bytesTransferred = totalPlain,
-                totalBytes = totalPlain,
+            publishProgress(
+                DropActiveProgress(
+                    transferId = transferId,
+                    state = DropTransferState.READY,
+                    completedFiles = items.size,
+                    totalFiles = items.size,
+                    bytesTransferred = totalPlain,
+                    totalBytes = totalPlain,
+                ),
             )
             manifest
         } catch (t: Throwable) {
-            val failState = if (cancelled.get()) DropTransferState.CANCELLED else DropTransferState.FAILED
+            val failState = if (DropUploadStateBus.cancelled.get()) DropTransferState.CANCELLED else DropTransferState.FAILED
             val failedManifest = DropTransferManifest(
                 transferId = transferId,
                 senderDeviceId = repository.getOrCreateDeviceId(),
@@ -216,7 +347,7 @@ class DropTransferManager(
                 errorMessage = t.message ?: "Upload failed",
             )
             repository.saveManifestToHistory(failedManifest)
-            _progress.value = _progress.value.copy(state = failState, error = t.message ?: "Upload failed")
+            publishProgress(DropUploadStateBus.progress.value.copy(state = failState, error = t.message ?: "Upload failed"))
             throw t
         } finally {
             envelope.transferKey.fill(0)

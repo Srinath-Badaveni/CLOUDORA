@@ -28,8 +28,39 @@ class DropTransferProcessor(
         private val processLock = Any()
     }
 
+    fun processDirectManifest(manifest: JSONObject, accountId: String = ""): Boolean = synchronized(processLock) {
+        if (!identity.isEnabled() || !identity.isAuthenticated()) return false
+        val transferId = manifest.optString("transferId", "")
+        if (transferId.isBlank()) return false
+        return runCatching {
+            if (accountId.isNotBlank()) driveRepo.switchBackendAccount(accountId)
+            val folders = driveRepo.ensureFolderStructure()
+            if (driveRepo.findFileInFolder(folders.transfersCompletedId, "$transferId.json") != null) {
+                driveRepo.ackTransferOnBackend(transferId, "RECEIVED")
+                return true
+            }
+            processSingleTransfer("", manifest, folders)
+            driveRepo.findFileInFolder(folders.transfersIncomingId, "${identity.getDeviceId()}_$transferId.json")?.let { (incId, _) ->
+                runCatching { driveRepo.deleteDriveFile(incId) }
+            }
+            driveRepo.ackTransferOnBackend(transferId, "RECEIVED")
+            true
+        }.onFailure { err ->
+            val msg = err.message ?: "Receive failed"
+            android.util.Log.e("CloudoraDrop", "Direct drop $transferId failed: $msg", err)
+            notifications.showError("Cloudora Drop Error", msg)
+            com.pocketcloud.agent.network.AgentStateStore.update { it.copy(lastError = "Drop: $msg") }
+            driveRepo.ackTransferOnBackend(transferId, "FAILED", msg)
+        }.getOrDefault(false)
+    }
+
     fun processPendingIncoming(): Int = synchronized(processLock) {
         if (!identity.isEnabled() || !identity.isAuthenticated()) return 0
+        var totalProcessed = 0
+        val backendPending = driveRepo.fetchPendingFromBackend()
+        for ((acctId, manifest) in backendPending) {
+            if (processDirectManifest(manifest, acctId)) totalProcessed++
+        }
         val preferred = identity.getPreferredAccountId()
         val accountIdsToCheck = runCatching {
             if (preferred.isNotBlank()) {

@@ -518,12 +518,16 @@ private fun VolumeRingMiniCard(
 @Composable
 fun StorageScreen(
     volumes: List<VolumeStatus>,
+    hasInternalAccess: Boolean = false,
+    hasMicroSdAccess: Boolean = false,
     backupSourceName: String?,
     backupTargetVolume: String,
     backupEnabled: Boolean,
     backupSummary: String,
     onPickFolder: (volumeKey: String) -> Unit,
+    onRemoveFolder: (volumeKey: String) -> Unit = {},
     onPickBackupSource: () -> Unit,
+    onRemoveBackupSource: () -> Unit = {},
     onToggleBackup: (enabled: Boolean, targetVolume: String) -> Unit,
     onRunBackupNow: () -> Unit,
     onRefresh: () -> Unit,
@@ -559,14 +563,18 @@ fun StorageScreen(
             VolumeCard(
                 title = "Internal Storage",
                 volume = internalVol,
+                hasAccess = hasInternalAccess,
                 onSelectFolder = { onPickFolder("internal") },
+                onRemoveAccess = { onRemoveFolder("internal") },
             )
         }
         item {
             VolumeCard(
                 title = "Portable microSD",
                 volume = microSdVol,
+                hasAccess = hasMicroSdAccess,
                 onSelectFolder = { onPickFolder("microsd") },
+                onRemoveAccess = { onRemoveFolder("microsd") },
             )
         }
         item {
@@ -603,6 +611,16 @@ fun StorageScreen(
                         modifier = Modifier.weight(1f),
                     )
                 }
+                if (backupSourceName != null) {
+                    Spacer(Modifier.height(CloudoraSpacing.xs))
+                    CloudoraButton(
+                        text = "Remove Backup Source Access",
+                        variant = ButtonVariant.Danger,
+                        onClick = onRemoveBackupSource,
+                        height = 40.dp,
+                        modifier = Modifier.fillMaxWidth(),
+                    )
+                }
 
                 Spacer(Modifier.height(CloudoraSpacing.sm))
                 Row(
@@ -636,7 +654,9 @@ fun StorageScreen(
 private fun VolumeCard(
     title: String,
     volume: VolumeStatus?,
+    hasAccess: Boolean = false,
     onSelectFolder: () -> Unit,
+    onRemoveAccess: (() -> Unit)? = null,
 ) {
     val palette = CloudoraTheme.palette
     val pct = if (volume != null && volume.totalBytes > 0) {
@@ -692,13 +712,23 @@ private fun VolumeCard(
             }
         }
         Spacer(Modifier.height(CloudoraSpacing.sm))
-        CloudoraButton(
-            text = "Select $title Folder (SAF)",
-            variant = ButtonVariant.Secondary,
-            onClick = onSelectFolder,
-            modifier = Modifier.fillMaxWidth(),
-            height = 44.dp,
-        )
+        Row(horizontalArrangement = Arrangement.spacedBy(CloudoraSpacing.xs), modifier = Modifier.fillMaxWidth()) {
+            CloudoraButton(
+                text = if (hasAccess) "Change Folder" else "Select $title Folder (SAF)",
+                variant = ButtonVariant.Secondary,
+                onClick = onSelectFolder,
+                modifier = Modifier.weight(1f),
+                height = 44.dp,
+            )
+            if (hasAccess && onRemoveAccess != null) {
+                CloudoraButton(
+                    text = "Remove Access",
+                    variant = ButtonVariant.Danger,
+                    onClick = onRemoveAccess,
+                    height = 44.dp,
+                )
+            }
+        }
     }
 }
 

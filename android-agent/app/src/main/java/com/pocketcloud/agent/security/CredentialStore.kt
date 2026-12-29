@@ -94,6 +94,13 @@ class CredentialStore(context: Context) {
         return runCatching { Uri.parse(raw) }.getOrNull()
     }
 
+    fun clearBackupSourceUri() {
+        prefs.edit()
+            .remove("backup_source_uri")
+            .putBoolean("backup_enabled", false)
+            .apply()
+    }
+
     fun getBackupTargetVolume(): String = prefs.getString("backup_target_volume", "microsd") ?: "microsd"
 
     fun isBackupEnabled(): Boolean = prefs.getBoolean("backup_enabled", false)

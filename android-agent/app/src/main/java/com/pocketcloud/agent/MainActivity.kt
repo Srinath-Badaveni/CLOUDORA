@@ -409,10 +409,15 @@ class MainActivity : ComponentActivity() {
                             1 -> {
                                 var backupEnabled by remember { mutableStateOf(credentialStore.isBackupEnabled()) }
                                 var backupTarget by remember { mutableStateOf(credentialStore.getBackupTargetVolume()) }
-                                val srcUri = credentialStore.getBackupSourceUri()
+                                var backupVersion by remember { mutableIntStateOf(0) }
+                                val srcUri = remember(backupVersion) { credentialStore.getBackupSourceUri() }
                                 val srcName = srcUri?.let { DocumentFile.fromTreeUri(this@MainActivity, it)?.name ?: it.lastPathSegment }
+                                val hasInternalUri = remember(uiState.volumes, backupVersion) { credentialStore.getVolumeUri("internal") != null }
+                                val hasSdUri = remember(uiState.volumes, backupVersion) { credentialStore.getVolumeUri("microsd") != null }
                                 StorageScreen(
                                     volumes = uiState.volumes,
+                                    hasInternalAccess = hasInternalUri,
+                                    hasMicroSdAccess = hasSdUri,
                                     backupSourceName = srcName,
                                     backupTargetVolume = backupTarget,
                                     backupEnabled = backupEnabled,
@@ -421,9 +426,36 @@ class MainActivity : ComponentActivity() {
                                         pendingVolumeKey = volumeKey
                                         folderPickerLauncher.launch(null)
                                     },
+                                    onRemoveFolder = { volumeKey ->
+                                        credentialStore.getVolumeUri(volumeKey)?.let { uri ->
+                                            runCatching {
+                                                contentResolver.releasePersistableUriPermission(
+                                                    uri,
+                                                    Intent.FLAG_GRANT_READ_URI_PERMISSION or Intent.FLAG_GRANT_WRITE_URI_PERMISSION,
+                                                )
+                                            }
+                                        }
+                                        credentialStore.clearVolumeUri(volumeKey)
+                                        backupVersion++
+                                        refreshStorageStatuses()
+                                    },
                                     onPickBackupSource = {
                                         pendingVolumeKey = "backup_source"
                                         folderPickerLauncher.launch(null)
+                                    },
+                                    onRemoveBackupSource = {
+                                        credentialStore.getBackupSourceUri()?.let { uri ->
+                                            runCatching {
+                                                contentResolver.releasePersistableUriPermission(
+                                                    uri,
+                                                    Intent.FLAG_GRANT_READ_URI_PERMISSION or Intent.FLAG_GRANT_WRITE_URI_PERMISSION,
+                                                )
+                                            }
+                                        }
+                                        credentialStore.clearBackupSourceUri()
+                                        backupEnabled = false
+                                        WorkManager.getInstance(this@MainActivity).cancelUniqueWork("cloudora_autobackup")
+                                        backupVersion++
                                     },
                                     onToggleBackup = { enabled, targetVol ->
                                         backupEnabled = enabled

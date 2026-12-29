@@ -1151,7 +1151,7 @@ fun ServiceScreen(
                     checked = reduceMotion,
                     onCheckedChange = onToggleReduceMotion,
                 )
-                HorizontalDivider(color = palette.stroke)
+                HorizontalDivider(color = palette.border)
                 CloudoraSwitchRow(
                     title = "Haptic Feedback",
                     subtitle = "Subtle tactile confirmation on key actions",

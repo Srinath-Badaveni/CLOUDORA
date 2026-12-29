@@ -2546,6 +2546,7 @@ class MainActivity : ComponentActivity() {
             }
 
             item {
+                val ctx = LocalContext.current
                 var cacheClearedMsg by remember { mutableStateOf("") }
                 GlassCard(contentPadding = PaddingValues(14.dp)) {
                     Text("CACHE & STORAGE", style = MaterialTheme.typography.labelSmall, color = palette.muted)
@@ -2560,7 +2561,7 @@ class MainActivity : ComponentActivity() {
                         height = 42.dp,
                         modifier = Modifier.fillMaxWidth(),
                         onClick = {
-                            val dir = File(context.cacheDir, "image_cache")
+                            val dir = File(ctx.cacheDir, "image_cache")
                             val freed = dir.walkTopDown().filter { it.isFile }.sumOf { it.length() }
                             runCatching { dir.deleteRecursively() }
                             cacheClearedMsg = "Cleared ${freed / (1024 * 1024)} MB of cached thumbnails"

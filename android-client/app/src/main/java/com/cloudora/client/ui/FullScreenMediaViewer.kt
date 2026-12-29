@@ -135,7 +135,7 @@ fun FullScreenMediaViewer(
     var actionStatusMsg by remember { mutableStateOf<String?>(null) }
     val videoControlsBottomPad by animateDpAsState(
         targetValue = if (chromeVisible) 70.dp else 0.dp,
-        animationSpec = tween(durationMillis = motion.duration(CloudoraMotion.MediumMs)),
+        animationSpec = tween(durationMillis = motion.duration(CloudoraMotion.NormalMs)),
         label = "videoControlsBottomPad",
     )
 

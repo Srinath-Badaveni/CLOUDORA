@@ -618,7 +618,7 @@ private fun DropTransferCard(
                     verticalAlignment = Alignment.CenterVertically,
                     horizontalArrangement = Arrangement.spacedBy(CloudoraSpacing.xs),
                 ) {
-                    CloudoraAnimatedCheckmark(visible = true, size = 24.dp)
+                    CloudoraAnimatedCheckmark(visible = true)
                     Text(
                         progress.statusMessage.ifBlank { "Transfer uploaded & ready for delivery" },
                         style = MaterialTheme.typography.bodySmall,

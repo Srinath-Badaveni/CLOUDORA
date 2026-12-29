@@ -20,8 +20,11 @@ import androidx.compose.ui.unit.dp
 import com.cloudora.client.CloudApiClient
 import com.cloudora.client.DeviceDto
 import com.cloudora.client.ui.components.ButtonVariant
+import com.cloudora.client.ui.components.CloudoraAccentIconBadge
+import com.cloudora.client.ui.components.CloudoraAnimatedProgressBar
 import com.cloudora.client.ui.components.CloudoraButton
 import com.cloudora.client.ui.components.CloudoraCard
+import com.cloudora.client.ui.components.CloudoraCardEmphasis
 import com.cloudora.client.ui.components.CloudoraChip
 import com.cloudora.client.ui.components.EmptyState
 import com.cloudora.client.ui.components.StatusPill

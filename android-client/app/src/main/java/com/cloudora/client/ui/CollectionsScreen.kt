@@ -36,8 +36,10 @@ import com.cloudora.client.PhotosApi
 import com.cloudora.client.RemoteEntryDto
 import com.cloudora.client.SmartCollectionsDto
 import com.cloudora.client.ui.components.ButtonVariant
+import com.cloudora.client.ui.components.CloudoraAccentIconBadge
 import com.cloudora.client.ui.components.CloudoraButton
 import com.cloudora.client.ui.components.CloudoraCard
+import com.cloudora.client.ui.components.CloudoraCardEmphasis
 import com.cloudora.client.ui.components.SamsungGalleryTopFadeScrim
 import com.cloudora.client.ui.components.SamsungGalleryTopOverlay
 import com.cloudora.client.ui.components.rememberChromeVisibleOnScroll

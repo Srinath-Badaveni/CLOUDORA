@@ -7,8 +7,6 @@ import android.app.PendingIntent
 import android.content.Context
 import android.content.Intent
 import android.content.pm.PackageManager
-import android.graphics.Bitmap
-import android.graphics.BitmapFactory
 import android.os.Build
 import androidx.core.app.NotificationCompat
 import androidx.core.app.NotificationManagerCompat
@@ -268,11 +266,8 @@ object UploadNotificationHelper {
         )
     }
 
-    private fun logoBitmap(context: Context): Bitmap? =
-        runCatching { BitmapFactory.decodeResource(context.resources, R.drawable.ic_cloudora_logo) }.getOrNull()
-
     fun postProgress(context: Context, snapshot: UploadProgressSnapshot) {
-        if (!canNotify(context)) return
+        if (!snapshot.active || !canNotify(context)) return
         ensureChannel(context)
 
         val indeterminate = snapshot.overallTotalBytes <= 0L && snapshot.totalFiles <= 0
@@ -291,7 +286,6 @@ object UploadNotificationHelper {
 
         val notif = NotificationCompat.Builder(context, CHANNEL_ID)
             .setSmallIcon(R.drawable.ic_cloudora_notif)
-            .setLargeIcon(logoBitmap(context))
             .setColor(0xFF151619.toInt())
             .setSubText("Backup & Upload")
             .setContentTitle(title)
@@ -325,8 +319,7 @@ object UploadNotificationHelper {
 
         val notif = NotificationCompat.Builder(context, CHANNEL_ID)
             .setSmallIcon(R.drawable.ic_cloudora_notif)
-            .setLargeIcon(logoBitmap(context))
-            .setColor(if (hasFailure) 0xFFFF4D4F.toInt() else 0xFF24C46D.toInt())
+            .setColor(0xFF7C8CFF.toInt())
             .setSubText("Backup & Upload")
             .setContentTitle(title)
             .setContentText(text)

@@ -7,8 +7,6 @@ import android.app.PendingIntent
 import android.app.Service
 import android.content.Context
 import android.content.Intent
-import android.graphics.Bitmap
-import android.graphics.BitmapFactory
 import android.net.ConnectivityManager
 import android.net.Network
 import android.os.Build
@@ -159,6 +157,9 @@ class DropUploadService : Service() {
         val notifJob = serviceScope.launch {
             var lastPush = 0L
             DropUploadStateBus.progress.collect { p ->
+                if (p.state != DropTransferState.UPLOADING && p.state != DropTransferState.PAUSED) {
+                    return@collect
+                }
                 val now = System.currentTimeMillis()
                 if (now - lastPush >= 400L || p.state == DropTransferState.PAUSED) {
                     lastPush = now
@@ -220,7 +221,8 @@ class DropUploadService : Service() {
                 }
             } finally {
                 notifJob.cancel()
-                stopForeground(STOP_FOREGROUND_DETACH)
+                stopForeground(STOP_FOREGROUND_REMOVE)
+                getSystemService(NotificationManager::class.java)?.cancel(NOTIF_ID)
                 stopSelf()
             }
         }
@@ -277,11 +279,9 @@ class DropUploadService : Service() {
             PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE,
         )
         val nm = getSystemService(NotificationManager::class.java)
-        val logo = runCatching { BitmapFactory.decodeResource(resources, R.drawable.ic_cloudora_logo) }.getOrNull()
         val notif = NotificationCompat.Builder(this, CHANNEL_ID)
             .setSmallIcon(R.drawable.ic_cloudora_notif)
-            .setLargeIcon(logo)
-            .setColor(0xFF24C46D.toInt())
+            .setColor(0xFF7C8CFF.toInt())
             .setSubText("Cloudora Drop")
             .setContentTitle(title)
             .setContentText(text)
@@ -313,11 +313,9 @@ class DropUploadService : Service() {
             if (p.currentFileName.isNotBlank()) append(p.currentFileName).append(" · ")
             append(formatNotifBytes(p.bytesTransferred)).append(" / ").append(formatNotifBytes(p.totalBytes))
         }
-        val logo: Bitmap? = runCatching { BitmapFactory.decodeResource(resources, R.drawable.ic_cloudora_logo) }.getOrNull()
         val builder = NotificationCompat.Builder(this, CHANNEL_ID)
             .setSmallIcon(R.drawable.ic_cloudora_notif)
-            .setLargeIcon(logo)
-            .setColor(if (isPaused) 0xFFF5A623.toInt() else 0xFF151619.toInt())
+            .setColor(0xFF151619.toInt())
             .setSubText("Cloudora Drop")
             .setContentTitle(title)
             .setContentText(text)

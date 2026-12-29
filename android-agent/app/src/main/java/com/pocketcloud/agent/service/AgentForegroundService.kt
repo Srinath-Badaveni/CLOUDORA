@@ -7,8 +7,6 @@ import android.app.PendingIntent
 import android.app.Service
 import android.content.Context
 import android.content.Intent
-import android.graphics.Bitmap
-import android.graphics.BitmapFactory
 import android.net.ConnectivityManager
 import android.net.Network
 import android.os.Build
@@ -208,13 +206,11 @@ class AgentForegroundService : Service() {
             Intent(this, AgentForegroundService::class.java).setAction(ACTION_STOP),
             PendingIntent.FLAG_IMMUTABLE or PendingIntent.FLAG_UPDATE_CURRENT,
         )
-        val logo: Bitmap? = runCatching { BitmapFactory.decodeResource(resources, R.drawable.ic_cloudora_logo) }.getOrNull()
         return NotificationCompat.Builder(this, CHANNEL_ID)
             .setContentTitle("Cloudora Agent")
             .setContentText(text)
             .setSubText("Storage & Drop Agent")
             .setSmallIcon(R.drawable.ic_cloudora_notif)
-            .setLargeIcon(logo)
             .setColor(0xFF151619.toInt())
             .setCategory(NotificationCompat.CATEGORY_SERVICE)
             .setVisibility(NotificationCompat.VISIBILITY_PUBLIC)

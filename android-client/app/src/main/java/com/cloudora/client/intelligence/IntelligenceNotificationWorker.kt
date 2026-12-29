@@ -7,7 +7,6 @@ import android.app.PendingIntent
 import android.content.Context
 import android.content.Intent
 import android.content.pm.PackageManager
-import android.graphics.BitmapFactory
 import android.os.Build
 import androidx.core.app.NotificationCompat
 import androidx.core.app.NotificationManagerCompat
@@ -42,7 +41,6 @@ class IntelligenceNotificationWorker(
 
         val localPrefs = applicationContext.getSharedPreferences("cloudora_intelligence_notifs", Context.MODE_PRIVATE)
         val mgr = NotificationManagerCompat.from(applicationContext)
-        val logo = runCatching { BitmapFactory.decodeResource(applicationContext.resources, R.drawable.ic_cloudora_logo) }.getOrNull()
 
         // 1. Critical & Important notifications (deduplicated locally by id)
         if (dash.prefs.importantAlertsEnabled) {
@@ -51,8 +49,7 @@ class IntelligenceNotificationWorker(
                 if (!localPrefs.getBoolean(seenKey, false)) {
                     val notif = NotificationCompat.Builder(applicationContext, CHANNEL_ALERTS)
                         .setSmallIcon(R.drawable.ic_cloudora_notif)
-                        .setLargeIcon(logo)
-                        .setColor(0xFFF5A623.toInt())
+                        .setColor(0xFF7C8CFF.toInt())
                         .setSubText("Storage & Backup Alert")
                         .setContentTitle(n.title)
                         .setContentText(n.body)
@@ -75,7 +72,6 @@ class IntelligenceNotificationWorker(
                 val summaryBody = briefing.bullets.take(3).joinToString(" · ")
                 val notif = NotificationCompat.Builder(applicationContext, CHANNEL_BRIEFING)
                     .setSmallIcon(R.drawable.ic_cloudora_notif)
-                    .setLargeIcon(logo)
                     .setColor(0xFF151619.toInt())
                     .setSubText("Daily Briefing")
                     .setContentTitle(briefing.headline)

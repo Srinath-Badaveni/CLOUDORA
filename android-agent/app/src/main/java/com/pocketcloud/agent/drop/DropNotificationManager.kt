@@ -5,8 +5,6 @@ import android.app.NotificationManager
 import android.app.PendingIntent
 import android.content.Context
 import android.content.Intent
-import android.graphics.Bitmap
-import android.graphics.BitmapFactory
 import android.os.Build
 import androidx.core.app.NotificationCompat
 import com.pocketcloud.agent.MainActivity
@@ -28,9 +26,6 @@ class DropNotificationManager(private val context: Context) {
         }
     }
 
-    private fun logoBitmap(): Bitmap? =
-        runCatching { BitmapFactory.decodeResource(context.resources, R.drawable.ic_cloudora_logo) }.getOrNull()
-
     private fun openAppIntent(): PendingIntent = PendingIntent.getActivity(
         context,
         NOTIF_ID,
@@ -43,7 +38,6 @@ class DropNotificationManager(private val context: Context) {
     fun showProgress(title: String, text: String, progress: Int = -1) {
         val b = NotificationCompat.Builder(context, CHANNEL_ID)
             .setSmallIcon(R.drawable.ic_cloudora_notif)
-            .setLargeIcon(logoBitmap())
             .setColor(0xFF151619.toInt())
             .setSubText("Cloudora Drop Receiver")
             .setContentTitle(title)
@@ -70,8 +64,7 @@ class DropNotificationManager(private val context: Context) {
         nm.cancel(NOTIF_ID)
         val b = NotificationCompat.Builder(context, CHANNEL_ID)
             .setSmallIcon(R.drawable.ic_cloudora_notif)
-            .setLargeIcon(logoBitmap())
-            .setColor(0xFF24C46D.toInt())
+            .setColor(0xFF7C8CFF.toInt())
             .setSubText("Cloudora Drop Receiver")
             .setContentTitle(title)
             .setContentText(text)
@@ -87,8 +80,7 @@ class DropNotificationManager(private val context: Context) {
         nm.cancel(NOTIF_ID)
         val b = NotificationCompat.Builder(context, CHANNEL_ID)
             .setSmallIcon(R.drawable.ic_cloudora_notif)
-            .setLargeIcon(logoBitmap())
-            .setColor(0xFFFF4D4F.toInt())
+            .setColor(0xFF151619.toInt())
             .setSubText("Cloudora Drop Receiver")
             .setContentTitle(title)
             .setContentText(text)

@@ -268,6 +268,8 @@ fun MemoriesScreen(
                     LazyRow(horizontalArrangement = Arrangement.spacedBy(CloudoraSpacing.sm)) {
                         items(data!!.onThisDay, key = { it.id }) { m ->
                             CloudoraCard(
+                                role = com.cloudora.client.ui.theme.CloudoraSemanticRole.PHOTOS,
+                                emphasis = CloudoraCardEmphasis.HERO,
                                 modifier = Modifier.width(200.dp).clickable { activeGroup = m },
                                 contentPadding = PaddingValues(0.dp),
                             ) {
@@ -275,6 +277,15 @@ fun MemoriesScreen(
                                     m.coverItem?.let { cov ->
                                         CloudoraMediaThumbnail(item = cov, serverUrl = serverUrl, defaultDeviceId = deviceId, imageLoader = imageLoader, modifier = Modifier.fillMaxSize())
                                     }
+                                    Box(
+                                        modifier = Modifier
+                                            .fillMaxSize()
+                                            .background(
+                                                androidx.compose.ui.graphics.Brush.verticalGradient(
+                                                    listOf(Color.Transparent, Color.Black.copy(alpha = 0.85f)),
+                                                )
+                                            ),
+                                    )
                                 }
                                 Column(modifier = Modifier.padding(10.dp)) {
                                     Text(m.title, style = MaterialTheme.typography.titleSmall, color = palette.text)

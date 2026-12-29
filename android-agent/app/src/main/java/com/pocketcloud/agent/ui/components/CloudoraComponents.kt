@@ -94,16 +94,22 @@ fun CloudoraButton(
     onClick: () -> Unit,
     modifier: Modifier = Modifier,
     variant: ButtonVariant = ButtonVariant.Primary,
+    role: CloudoraSemanticRole = CloudoraSemanticRole.NEUTRAL,
     enabled: Boolean = true,
+    isLoading: Boolean = false,
+    isSuccess: Boolean = false,
     leadingIcon: ImageVector? = null,
     height: Dp = 48.dp,
 ) {
     val palette = CloudoraTheme.palette
-    val alpha = if (enabled) 1f else 0.42f
+    val effectiveEnabled = enabled && !isLoading
+    val alpha = if (effectiveEnabled || isLoading) 1f else 0.42f
     val shape = PillShape
     val interactionSource = remember { MutableInteractionSource() }
-    val scale = if (enabled) rememberOneUiPressScale(interactionSource) else 1f
-    val primaryBrush = remember(palette) { palette.accentGradient }
+    val scale = if (effectiveEnabled) rememberOneUiPressScale(interactionSource, pressedScale = 0.97f) else 1f
+    val haptic = rememberCloudoraHaptic()
+    val primaryBrush = remember(palette, role) { palette.roleGradient(role) }
+    val primaryInk = palette.ctaInk
 
     when (variant) {
         ButtonVariant.Primary -> {
@@ -119,9 +125,12 @@ fun CloudoraButton(
                     .clickable(
                         interactionSource = interactionSource,
                         indication = null,
-                        enabled = enabled,
+                        enabled = effectiveEnabled,
                         role = Role.Button,
-                        onClick = onClick,
+                        onClick = {
+                            haptic()
+                            onClick()
+                        },
                     )
                     .padding(horizontal = CloudoraSpacing.lg, vertical = CloudoraSpacing.sm),
                 contentAlignment = Alignment.Center,
@@ -130,13 +139,21 @@ fun CloudoraButton(
                     verticalAlignment = Alignment.CenterVertically,
                     horizontalArrangement = Arrangement.spacedBy(CloudoraSpacing.xs),
                 ) {
-                    if (leadingIcon != null) {
-                        Icon(leadingIcon, contentDescription = null, tint = palette.onAccent, modifier = Modifier.size(18.dp))
+                    if (isLoading) {
+                        CircularProgressIndicator(
+                            modifier = Modifier.size(16.dp),
+                            strokeWidth = 2.dp,
+                            color = primaryInk,
+                        )
+                    } else if (isSuccess) {
+                        Text("✓", color = primaryInk, style = MaterialTheme.typography.labelLarge, fontWeight = FontWeight.Bold)
+                    } else if (leadingIcon != null) {
+                        Icon(leadingIcon, contentDescription = null, tint = primaryInk, modifier = Modifier.size(18.dp))
                     }
                     Text(
                         text = text,
                         style = MaterialTheme.typography.labelLarge,
-                        color = palette.onAccent,
+                        color = primaryInk,
                         maxLines = 1,
                         overflow = TextOverflow.Ellipsis,
                     )
@@ -144,14 +161,19 @@ fun CloudoraButton(
             }
         }
         ButtonVariant.Secondary -> {
+            val secBg = if (role != CloudoraSemanticRole.NEUTRAL) palette.roleAccent(role).copy(alpha = 0.12f) else palette.surface2
+            val secBorder = if (role != CloudoraSemanticRole.NEUTRAL) palette.roleAccent(role).copy(alpha = 0.28f) else palette.border
             OutlinedButton(
-                onClick = onClick,
-                enabled = enabled,
+                onClick = {
+                    haptic()
+                    onClick()
+                },
+                enabled = effectiveEnabled,
                 interactionSource = interactionSource,
                 shape = shape,
-                border = BorderStroke(0.8.dp, palette.border),
+                border = BorderStroke(1.dp, secBorder),
                 colors = ButtonDefaults.outlinedButtonColors(
-                    containerColor = palette.surface2,
+                    containerColor = secBg,
                     contentColor = palette.text,
                 ),
                 contentPadding = PaddingValues(horizontal = CloudoraSpacing.lg, vertical = CloudoraSpacing.sm),
@@ -786,13 +808,13 @@ fun CloudoraBottomNav(
                     val tabInteraction = remember { MutableInteractionSource() }
                     val tabPressScale = rememberOneUiPressScale(tabInteraction, pressedScale = 0.93f)
                     val pillBg by animateColorAsState(
-                        targetValue = if (isSelected) palette.accent else Color.Transparent,
-                        animationSpec = tween(180),
+                        targetValue = if (isSelected) palette.accent.copy(alpha = 0.16f) else Color.Transparent,
+                        animationSpec = tween(CloudoraTheme.motion.duration(180)),
                         label = "agentIslandPillBg",
                     )
                     val iconTint by animateColorAsState(
-                        targetValue = if (isSelected) palette.onAccent else palette.muted,
-                        animationSpec = tween(180),
+                        targetValue = if (isSelected) palette.accent else palette.muted,
+                        animationSpec = tween(CloudoraTheme.motion.duration(180)),
                         label = "agentIslandIconTint",
                     )
 
@@ -1026,11 +1048,7 @@ fun CloudoraAnimatedProgressBar(
         animationSpec = tween(durationMillis = dur, easing = FastOutSlowInEasing),
         label = "agentAuroraProgress",
     )
-    val barColor by animateColorAsState(
-        targetValue = palette.roleAccent(role),
-        animationSpec = tween(durationMillis = dur),
-        label = "agentAuroraProgressColor",
-    )
+    val fillBrush = remember(palette, role) { palette.roleGradient(role) }
     Box(
         modifier = modifier
             .fillMaxWidth()
@@ -1043,7 +1061,7 @@ fun CloudoraAnimatedProgressBar(
                 .fillMaxWidth(animated)
                 .fillMaxHeight()
                 .clip(PillShape)
-                .background(barColor),
+                .background(fillBrush),
         )
     }
 }

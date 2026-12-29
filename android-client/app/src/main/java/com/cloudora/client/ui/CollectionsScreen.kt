@@ -593,17 +593,38 @@ fun CollectionsScreen(
                 verticalAlignment = Alignment.CenterVertically,
             ) {
                 Text("Collections", style = MaterialTheme.typography.headlineSmall, fontWeight = FontWeight.Bold, color = palette.text)
-                CloudoraButton("New Album", leadingIcon = Icons.Rounded.Add, height = 38.dp, onClick = { showCreateDialog = true })
+                CloudoraButton(
+                    text = "New Album",
+                    leadingIcon = Icons.Rounded.Add,
+                    role = com.cloudora.client.ui.theme.CloudoraSemanticRole.STORAGE,
+                    height = 38.dp,
+                    onClick = { showCreateDialog = true },
+                )
             }
         }
 
         items(smartList, key = { it.key }) { bucket ->
+            val bucketRole = when (bucket.key) {
+                "favorites" -> com.cloudora.client.ui.theme.CloudoraSemanticRole.PHOTOS
+                "videos" -> com.cloudora.client.ui.theme.CloudoraSemanticRole.DROP
+                "documents" -> com.cloudora.client.ui.theme.CloudoraSemanticRole.CLOUD
+                "recent" -> com.cloudora.client.ui.theme.CloudoraSemanticRole.STORAGE
+                "screenshots" -> com.cloudora.client.ui.theme.CloudoraSemanticRole.AI
+                "archived" -> com.cloudora.client.ui.theme.CloudoraSemanticRole.WARNING
+                else -> com.cloudora.client.ui.theme.CloudoraSemanticRole.NEUTRAL
+            }
             CloudoraCard(
+                role = bucketRole,
+                emphasis = CloudoraCardEmphasis.COMPACT,
                 modifier = Modifier.fillMaxWidth().clickable { openSmart(bucket.key) },
                 contentPadding = PaddingValues(CloudoraSpacing.sm),
             ) {
                 Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(10.dp)) {
-                    Icon(bucket.icon, contentDescription = null, tint = palette.text, modifier = Modifier.size(20.dp))
+                    CloudoraAccentIconBadge(
+                        icon = bucket.icon,
+                        role = bucketRole,
+                        size = 36.dp,
+                    )
                     Column {
                         Text(bucket.title, style = MaterialTheme.typography.labelLarge, color = palette.text)
                         Text("${bucket.count}", style = MaterialTheme.typography.labelSmall, color = palette.muted)

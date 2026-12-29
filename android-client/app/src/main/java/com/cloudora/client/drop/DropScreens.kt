@@ -424,7 +424,10 @@ private fun DropMediaPickerCard(
 ) {
     val palette = CloudoraTheme.palette
     val totalBytes = selected.sumOf { it.sizeBytes }
-    CloudoraCard(contentPadding = PaddingValues(CloudoraSpacing.md)) {
+    CloudoraCard(
+        role = CloudoraSemanticRole.DROP,
+        contentPadding = PaddingValues(CloudoraSpacing.md),
+    ) {
         Row(
             modifier = Modifier.fillMaxWidth(),
             horizontalArrangement = Arrangement.SpaceBetween,
@@ -441,9 +444,9 @@ private fun DropMediaPickerCard(
             }
             Row(horizontalArrangement = Arrangement.spacedBy(CloudoraSpacing.xs)) {
                 if (selected.isNotEmpty()) {
-                    CloudoraButton(text = "Clear", variant = ButtonVariant.Secondary, height = 36.dp, onClick = onClear)
+                    CloudoraButton(text = "Clear", variant = ButtonVariant.Secondary, role = CloudoraSemanticRole.DROP, height = 36.dp, onClick = onClear)
                 }
-                CloudoraButton(text = "Pick Media", leadingIcon = Icons.Rounded.PhotoLibrary, height = 36.dp, onClick = onPick)
+                CloudoraButton(text = "Pick Media", role = CloudoraSemanticRole.DROP, leadingIcon = Icons.Rounded.PhotoLibrary, height = 38.dp, onClick = onPick)
             }
         }
     }
@@ -646,7 +649,9 @@ private fun DropTransferCard(
             CloudoraButton(
                 text = "Encrypt & Send via Cloudora Drop",
                 leadingIcon = Icons.AutoMirrored.Rounded.Send,
+                role = CloudoraSemanticRole.DROP,
                 enabled = canSend,
+                height = 58.dp,
                 modifier = Modifier.fillMaxWidth(),
                 onClick = onSend,
             )

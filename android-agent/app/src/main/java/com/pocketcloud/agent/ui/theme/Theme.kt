@@ -1,5 +1,6 @@
 package com.pocketcloud.agent.ui.theme
 
+import android.provider.Settings
 import androidx.compose.foundation.isSystemInDarkTheme
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.darkColorScheme
@@ -7,7 +8,9 @@ import androidx.compose.material3.lightColorScheme
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.CompositionLocalProvider
 import androidx.compose.runtime.ReadOnlyComposable
+import androidx.compose.runtime.remember
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.platform.LocalContext
 
 enum class ThemePreference { SYSTEM, DARK, LIGHT }
 
@@ -114,7 +117,16 @@ fun CloudoraTheme(
         onSurfaceVariant = palette.muted,
         outline = palette.border,
     )
-    val motionConfig = CloudoraMotionConfig(reduceMotion = reduceMotion, hapticsEnabled = hapticsEnabled)
+    val context = LocalContext.current
+    val systemReduceMotion = remember(context) {
+        runCatching {
+            Settings.Global.getFloat(context.contentResolver, Settings.Global.ANIMATOR_DURATION_SCALE, 1f) == 0f
+        }.getOrDefault(false)
+    }
+    val motionConfig = CloudoraMotionConfig(
+        reduceMotion = reduceMotion || systemReduceMotion,
+        hapticsEnabled = hapticsEnabled,
+    )
 
     CompositionLocalProvider(
         LocalCloudoraPalette provides palette,

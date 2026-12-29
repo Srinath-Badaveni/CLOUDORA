@@ -477,14 +477,20 @@ fun CloudoraBottomNav(
                                 val isSelected = item.id == selectedId
                                 val tabInteraction = remember { MutableInteractionSource() }
                                 val tabPressScale = rememberOneUiPressScale(tabInteraction, pressedScale = 0.93f)
+                                val sectionAccent = when (item.id) {
+                                    0 -> palette.photosAccent
+                                    1 -> palette.storageAccent
+                                    2 -> palette.aiAccent
+                                    else -> palette.cloudAccent
+                                }
                                 val pillBg by animateColorAsState(
-                                    targetValue = if (isSelected) palette.accent else Color.Transparent,
-                                    animationSpec = tween(180),
+                                    targetValue = if (isSelected) sectionAccent.copy(alpha = 0.16f) else Color.Transparent,
+                                    animationSpec = tween(CloudoraTheme.motion.duration(180)),
                                     label = "islandPillBg",
                                 )
                                 val iconTint by animateColorAsState(
-                                    targetValue = if (isSelected) palette.onAccent else palette.muted,
-                                    animationSpec = tween(180),
+                                    targetValue = if (isSelected) sectionAccent else palette.muted,
+                                    animationSpec = tween(CloudoraTheme.motion.duration(180)),
                                     label = "islandIconTint",
                                 )
 

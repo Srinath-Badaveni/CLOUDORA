@@ -111,6 +111,11 @@ class DropDriveService(private val context: Context) {
         val transfersFailedId: String,
         val mediaImagesId: String,
         val mediaVideosId: String,
+        val mediaDocumentsId: String,
+        val mediaAudioId: String,
+        val mediaArchivesId: String,
+        val mediaApksId: String,
+        val mediaOthersId: String,
         val manifestsId: String,
         val tombstonesId: String,
     )
@@ -435,6 +440,11 @@ class DropDriveService(private val context: Context) {
             transfersFailedId = ensureFolder("Failed", transfers),
             mediaImagesId = ensureFolder("Images", media),
             mediaVideosId = ensureFolder("Videos", media),
+            mediaDocumentsId = ensureFolder("Documents", media),
+            mediaAudioId = ensureFolder("Audio", media),
+            mediaArchivesId = ensureFolder("Archives", media),
+            mediaApksId = ensureFolder("APKs", media),
+            mediaOthersId = ensureFolder("Others", media),
             manifestsId = ensureFolder("Manifests", root),
             tombstonesId = ensureFolder("Tombstones", root),
         )
@@ -555,7 +565,15 @@ class DropDriveService(private val context: Context) {
         val tok = getValidAccessToken()
         val cutoff = System.currentTimeMillis() - maxAgeMs
         var deleted = 0
-        for (folderId in listOf(folders.mediaImagesId, folders.mediaVideosId)) {
+        for (folderId in listOf(
+            folders.mediaImagesId,
+            folders.mediaVideosId,
+            folders.mediaDocumentsId,
+            folders.mediaAudioId,
+            folders.mediaArchivesId,
+            folders.mediaApksId,
+            folders.mediaOthersId,
+        )) {
             val q = "'$folderId' in parents and trashed=false"
             val url = "https://www.googleapis.com/drive/v3/files?q=${URLEncoder.encode(q, "UTF-8")}&fields=files(id,createdTime)&pageSize=100"
             val arr = http.newCall(Request.Builder().url(url).header("Authorization", "Bearer $tok").get().build()).execute().use { resp ->

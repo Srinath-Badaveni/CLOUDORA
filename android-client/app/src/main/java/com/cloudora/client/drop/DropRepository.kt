@@ -112,6 +112,11 @@ class DropRepository(
         _history.value = trimmed
     }
 
+    fun clearHistory() {
+        prefs.edit().putString("drop_history_json", "[]").apply()
+        _history.value = emptyList()
+    }
+
     private fun loadHistory(): List<DropTransferManifest> {
         val raw = prefs.getString("drop_history_json", "[]") ?: "[]"
         return runCatching {

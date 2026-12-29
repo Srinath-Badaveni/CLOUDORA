@@ -361,7 +361,11 @@ fun DropHomeScreen(
                         history = history,
                         onRetry = {
                             subTab = DropSubTab.SEND
-                            statusMsg = "Select media and tap Send to retry"
+                            statusMsg = "Select files and tap Send to retry"
+                        },
+                        onClear = {
+                            repository.clearHistory()
+                            statusMsg = "Transfer history cleared"
                         },
                     )
                 }
@@ -676,18 +680,37 @@ private fun DropTransferCard(
 private fun DropHistorySection(
     history: List<DropTransferManifest>,
     onRetry: () -> Unit,
+    onClear: () -> Unit,
 ) {
     val palette = CloudoraTheme.palette
     if (history.isEmpty()) {
         CloudoraEmptyState(
             icon = Icons.Rounded.SwapHoriz,
             title = "No Cloudora Drop transfers yet",
-            subtitle = "Select photos or videos above to send securely via Google Drive.",
+            subtitle = "Select files above to send securely via Google Drive.",
             role = CloudoraSemanticRole.DROP,
         )
         return
     }
     Column(verticalArrangement = Arrangement.spacedBy(CloudoraSpacing.xs)) {
+        Row(
+            modifier = Modifier.fillMaxWidth(),
+            horizontalArrangement = Arrangement.SpaceBetween,
+            verticalAlignment = Alignment.CenterVertically,
+        ) {
+            Text(
+                "Recent Transfers (${history.size})",
+                style = MaterialTheme.typography.titleSmall,
+                fontWeight = FontWeight.Bold,
+                color = palette.text,
+            )
+            CloudoraButton(
+                text = "Clear",
+                variant = ButtonVariant.Secondary,
+                height = 34.dp,
+                onClick = onClear,
+            )
+        }
         history.forEach { item ->
             CloudoraCard(contentPadding = PaddingValues(CloudoraSpacing.sm)) {
                 Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween, verticalAlignment = Alignment.CenterVertically) {

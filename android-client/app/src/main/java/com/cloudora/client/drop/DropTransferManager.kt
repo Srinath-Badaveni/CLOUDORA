@@ -332,7 +332,15 @@ class DropTransferManager(
                         return@forEachIndexed
                     }
 
-                    val targetFolder = if (media.mediaKind == "video") folders.mediaVideosId else folders.mediaImagesId
+                    val targetFolder = when (media.mediaKind) {
+                        "video" -> folders.mediaVideosId
+                        "image" -> folders.mediaImagesId
+                        "document" -> folders.mediaDocumentsId
+                        "audio" -> folders.mediaAudioId
+                        "archive" -> folders.mediaArchivesId
+                        "apk" -> folders.mediaApksId
+                        else -> folders.mediaOthersId
+                    }
                     val neededBytes = cipherSize + 4L * 1024L * 1024L
                     while (drive.getDriveFreeBytes() < neededBytes) {
                         DropUploadStateBus.pause(byNetwork = false)

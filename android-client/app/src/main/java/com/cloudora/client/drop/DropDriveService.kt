@@ -244,6 +244,10 @@ class DropDriveService(private val context: Context) {
                 sock.use { client ->
                     val reader = BufferedReader(InputStreamReader(client.getInputStream()))
                     val reqLine = reader.readLine() ?: ""
+                    while (true) {
+                        val hdr = reader.readLine() ?: break
+                        if (hdr.isEmpty()) break
+                    }
                     val path = reqLine.split(" ").getOrNull(1) ?: "/"
                     if (path.startsWith("/favicon")) {
                         val out = client.getOutputStream()
@@ -261,14 +265,21 @@ class DropDriveService(private val context: Context) {
                     authCode = params["code"]
                     authError = params["error"]
 
-                    val html = if (!authCode.isNullOrBlank()) {
-                        "<html><body style='background:#09090b;color:#fafafa;font-family:sans-serif;text-align:center;padding:48px'><h2>Cloudora Drop Authorized</h2><p>You can close this tab and return to the Cloudora app.</p></body></html>"
+                    val appDeepLink = if (!authCode.isNullOrBlank()) {
+                        "cloudora://drop/oauth?pkce_done=1"
                     } else {
-                        "<html><body style='background:#09090b;color:#f87171;font-family:sans-serif;text-align:center;padding:48px'><h2>Authorization Failed</h2><p>${authError ?: "Cancelled"}</p></body></html>"
+                        "cloudora://drop/oauth?pkce_error=${URLEncoder.encode(authError ?: "cancelled", "UTF-8")}"
                     }
-                    val resp = "HTTP/1.1 200 OK\r\nContent-Type: text/html; charset=utf-8\r\nContent-Length: ${html.toByteArray().size}\r\nConnection: close\r\n\r\n$html"
+                    val html = if (!authCode.isNullOrBlank()) {
+                        "<html><head><meta http-equiv='refresh' content='0;url=$appDeepLink'></head><body style='background:#09090b;color:#fafafa;font-family:sans-serif;text-align:center;padding:48px'><h2>Cloudora Drop Authorized</h2><p>Returning to Cloudora...</p><p><a href='$appDeepLink' style='color:#60a5fa'>Tap here to return to Cloudora</a></p><script>window.location.href='$appDeepLink';</script></body></html>"
+                    } else {
+                        "<html><head><meta http-equiv='refresh' content='0;url=$appDeepLink'></head><body style='background:#09090b;color:#f87171;font-family:sans-serif;text-align:center;padding:48px'><h2>Authorization Failed</h2><p>${authError ?: "Cancelled"}</p><p><a href='$appDeepLink' style='color:#60a5fa'>Return to Cloudora</a></p></body></html>"
+                    }
+                    val htmlBytes = html.toByteArray(Charsets.UTF_8)
+                    val resp = "HTTP/1.1 302 Found\r\nLocation: $appDeepLink\r\nContent-Type: text/html; charset=utf-8\r\nContent-Length: ${htmlBytes.size}\r\nConnection: close\r\n\r\n"
                     client.getOutputStream().apply {
-                        write(resp.toByteArray())
+                        write(resp.toByteArray(Charsets.UTF_8))
+                        write(htmlBytes)
                         flush()
                     }
                 }

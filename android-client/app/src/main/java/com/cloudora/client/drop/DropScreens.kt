@@ -612,6 +612,21 @@ private fun DropTransferCard(
                 }
             }
         } else {
+            if (progress.state == DropTransferState.READY) {
+                Row(
+                    modifier = Modifier.fillMaxWidth().padding(bottom = CloudoraSpacing.sm),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(CloudoraSpacing.xs),
+                ) {
+                    CloudoraAnimatedCheckmark(visible = true, size = 24.dp)
+                    Text(
+                        progress.statusMessage.ifBlank { "Transfer uploaded & ready for delivery" },
+                        style = MaterialTheme.typography.bodySmall,
+                        color = palette.ok,
+                        modifier = Modifier.weight(1f),
+                    )
+                }
+            }
             CloudoraButton(
                 text = "Encrypt & Send via Cloudora Drop",
                 leadingIcon = Icons.AutoMirrored.Rounded.Send,

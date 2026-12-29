@@ -156,6 +156,18 @@ class CredentialStore(context: Context) {
 
     fun getThemePreference(): String = prefs.getString("theme_preference", "SYSTEM") ?: "SYSTEM"
 
+    fun setReduceMotion(enabled: Boolean) {
+        prefs.edit().putBoolean("reduce_motion", enabled).apply()
+    }
+
+    fun isReduceMotion(): Boolean = prefs.getBoolean("reduce_motion", false)
+
+    fun setHapticsEnabled(enabled: Boolean) {
+        prefs.edit().putBoolean("haptics_enabled", enabled).apply()
+    }
+
+    fun isHapticsEnabled(): Boolean = prefs.getBoolean("haptics_enabled", true)
+
     fun saveOfflineWrappedVrk(saltB64: String, wrappedVrk: String, keyVersion: Int) {
         prefs.edit()
             .putString("offline_vault_salt", saltB64)

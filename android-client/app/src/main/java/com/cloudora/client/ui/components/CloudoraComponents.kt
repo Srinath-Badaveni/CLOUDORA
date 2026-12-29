@@ -68,6 +68,8 @@ fun rememberOneUiPressScale(
     interactionSource: MutableInteractionSource,
     pressedScale: Float = 0.962f,
 ): Float {
+    val reduceMotion = CloudoraTheme.motion.reduceMotion
+    if (reduceMotion) return 1f
     val pressed by interactionSource.collectIsPressedAsState()
     val scale by animateFloatAsState(
         targetValue = if (pressed) pressedScale else 1f,
@@ -718,5 +720,173 @@ fun CloudoraToastBanner(
                 )
             }
         }
+    }
+}
+
+@Composable
+fun rememberCloudoraHaptic(): () -> Unit {
+    val haptics = androidx.compose.ui.platform.LocalHapticFeedback.current
+    val enabled = CloudoraTheme.motion.hapticsEnabled
+    return remember(haptics, enabled) {
+        {
+            if (enabled) {
+                haptics.performHapticFeedback(androidx.compose.ui.hapticfeedback.HapticFeedbackType.TextHandleMove)
+            }
+        }
+    }
+}
+
+@Composable
+fun CloudoraSkeletonBlock(
+    modifier: Modifier = Modifier,
+    height: Dp = 16.dp,
+    shape: androidx.compose.ui.graphics.Shape = ControlShape,
+) {
+    val palette = CloudoraTheme.palette
+    val reduceMotion = CloudoraTheme.motion.reduceMotion
+    val alpha = if (reduceMotion) {
+        0.55f
+    } else {
+        val inf = rememberInfiniteTransition(label = "skeletonPulse")
+        val a by inf.animateFloat(
+            initialValue = 0.35f,
+            targetValue = 0.75f,
+            animationSpec = infiniteRepeatable(
+                animation = tween(900, easing = FastOutSlowInEasing),
+                repeatMode = RepeatMode.Reverse,
+            ),
+            label = "skeletonAlpha",
+        )
+        a
+    }
+    Box(
+        modifier = modifier
+            .height(height)
+            .clip(shape)
+            .background(palette.surface2.copy(alpha = alpha)),
+    )
+}
+
+@Composable
+fun CloudoraSkeletonCard(modifier: Modifier = Modifier) {
+    CloudoraCard(modifier = modifier) {
+        CloudoraSkeletonBlock(modifier = Modifier.fillMaxWidth(0.55f), height = 18.dp)
+        Spacer(Modifier.height(10.dp))
+        CloudoraSkeletonBlock(modifier = Modifier.fillMaxWidth(), height = 12.dp)
+        Spacer(Modifier.height(6.dp))
+        CloudoraSkeletonBlock(modifier = Modifier.fillMaxWidth(0.75f), height = 12.dp)
+    }
+}
+
+@Composable
+fun CloudoraConnectionPulse(
+    connected: Boolean,
+    modifier: Modifier = Modifier,
+) {
+    val palette = CloudoraTheme.palette
+    val reduceMotion = CloudoraTheme.motion.reduceMotion
+    val color = if (connected) palette.ok else palette.warn
+    val pulseScale = if (connected && !reduceMotion) {
+        val inf = rememberInfiniteTransition(label = "connPulse")
+        val s by inf.animateFloat(
+            initialValue = 1f,
+            targetValue = 1.65f,
+            animationSpec = infiniteRepeatable(
+                animation = tween(1300, easing = FastOutSlowInEasing),
+                repeatMode = RepeatMode.Restart,
+            ),
+            label = "connScale",
+        )
+        s
+    } else {
+        1f
+    }
+    Box(modifier = modifier.size(16.dp), contentAlignment = Alignment.Center) {
+        if (connected && !reduceMotion) {
+            Box(
+                modifier = Modifier
+                    .size(8.dp)
+                    .graphicsLayer {
+                        scaleX = pulseScale
+                        scaleY = pulseScale
+                        alpha = (1.65f - pulseScale).coerceIn(0f, 0.45f)
+                    }
+                    .clip(CircleShape)
+                    .background(color),
+            )
+        }
+        Box(
+            modifier = Modifier
+                .size(8.dp)
+                .clip(CircleShape)
+                .background(color),
+        )
+    }
+}
+
+@Composable
+fun CloudoraAnimatedCheckmark(
+    visible: Boolean,
+    modifier: Modifier = Modifier,
+) {
+    val palette = CloudoraTheme.palette
+    val dur = CloudoraTheme.motion.duration(220)
+    AnimatedVisibility(
+        visible = visible,
+        enter = fadeIn(tween(dur)) + androidx.compose.animation.scaleIn(
+            initialScale = 0.65f,
+            animationSpec = if (dur == 0) androidx.compose.animation.core.snap() else spring(dampingRatio = 0.6f, stiffness = 480f),
+        ),
+        exit = fadeOut(tween(dur)),
+        modifier = modifier,
+    ) {
+        Box(
+            modifier = Modifier
+                .size(28.dp)
+                .clip(CircleShape)
+                .background(palette.okSoft)
+                .border(1.dp, palette.ok.copy(alpha = 0.6f), CircleShape),
+            contentAlignment = Alignment.Center,
+        ) {
+            Text("✓", color = palette.ok, style = MaterialTheme.typography.labelMedium, fontWeight = FontWeight.Bold)
+        }
+    }
+}
+
+@Composable
+fun CloudoraSwitchRow(
+    title: String,
+    subtitle: String? = null,
+    checked: Boolean,
+    onCheckedChange: (Boolean) -> Unit,
+    modifier: Modifier = Modifier,
+) {
+    val palette = CloudoraTheme.palette
+    val haptic = rememberCloudoraHaptic()
+    Row(
+        modifier = modifier
+            .fillMaxWidth()
+            .defaultMinSize(minHeight = 48.dp)
+            .clickable {
+                haptic()
+                onCheckedChange(!checked)
+            }
+            .padding(vertical = 4.dp),
+        horizontalArrangement = Arrangement.SpaceBetween,
+        verticalAlignment = Alignment.CenterVertically,
+    ) {
+        Column(modifier = Modifier.weight(1f).padding(end = 12.dp)) {
+            Text(title, style = MaterialTheme.typography.bodyMedium, color = palette.text)
+            if (!subtitle.isNullOrBlank()) {
+                Text(subtitle, style = MaterialTheme.typography.labelSmall, color = palette.muted)
+            }
+        }
+        Switch(
+            checked = checked,
+            onCheckedChange = { v ->
+                haptic()
+                onCheckedChange(v)
+            },
+        )
     }
 }

@@ -65,11 +65,18 @@ private val LightMaterialColors = lightColorScheme(
     onErrorContainer = CloudoraColors.DangerLight,
 )
 
+val LocalCloudoraMotion = androidx.compose.runtime.staticCompositionLocalOf { CloudoraMotionConfig() }
+
 object CloudoraTheme {
     val palette: CloudoraPalette
         @Composable
         @ReadOnlyComposable
         get() = LocalCloudoraPalette.current
+
+    val motion: CloudoraMotionConfig
+        @Composable
+        @ReadOnlyComposable
+        get() = LocalCloudoraMotion.current
 }
 
 /**
@@ -78,6 +85,8 @@ object CloudoraTheme {
 @Composable
 fun CloudoraTheme(
     preference: ThemePreference = ThemePreference.SYSTEM,
+    reduceMotion: Boolean = false,
+    hapticsEnabled: Boolean = true,
     content: @Composable () -> Unit,
 ) {
     val darkTheme = when (preference) {
@@ -87,8 +96,12 @@ fun CloudoraTheme(
     }
     val palette = if (darkTheme) DarkCloudoraPalette else LightCloudoraPalette
     val colorScheme = if (darkTheme) DarkMaterialColors else LightMaterialColors
+    val motionConfig = CloudoraMotionConfig(reduceMotion = reduceMotion, hapticsEnabled = hapticsEnabled)
 
-    CompositionLocalProvider(LocalCloudoraPalette provides palette) {
+    CompositionLocalProvider(
+        LocalCloudoraPalette provides palette,
+        LocalCloudoraMotion provides motionConfig,
+    ) {
         MaterialTheme(
             colorScheme = colorScheme,
             typography = CloudoraTypography,

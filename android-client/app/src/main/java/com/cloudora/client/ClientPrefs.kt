@@ -132,6 +132,30 @@ class ClientPrefs(context: Context) {
 
     fun getThemePreference(): String = prefs.getString("theme_preference", "SYSTEM") ?: "SYSTEM"
 
+    fun setReduceMotion(enabled: Boolean) {
+        prefs.edit().putBoolean("reduce_motion", enabled).apply()
+    }
+
+    fun isReduceMotion(): Boolean = prefs.getBoolean("reduce_motion", false)
+
+    fun setHapticsEnabled(enabled: Boolean) {
+        prefs.edit().putBoolean("haptics_enabled", enabled).apply()
+    }
+
+    fun isHapticsEnabled(): Boolean = prefs.getBoolean("haptics_enabled", true)
+
+    fun setWifiOnlyDrop(enabled: Boolean) {
+        prefs.edit().putBoolean("wifi_only_drop", enabled).apply()
+    }
+
+    fun isWifiOnlyDrop(): Boolean = prefs.getBoolean("wifi_only_drop", false)
+
+    fun setThumbnailQuality(quality: String) {
+        prefs.edit().putString("thumb_quality", quality).apply()
+    }
+
+    fun getThumbnailQuality(): String = prefs.getString("thumb_quality", "balanced") ?: "balanced"
+
     fun buildTransferKey(
         deviceId: String,
         volumeKey: String,

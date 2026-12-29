@@ -4,6 +4,7 @@ import android.graphics.BitmapFactory
 import android.util.Base64
 import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.animation.core.animateDpAsState
+import androidx.compose.animation.core.tween
 import androidx.compose.animation.fadeIn
 import androidx.compose.animation.fadeOut
 import androidx.compose.foundation.ExperimentalFoundationApi
@@ -53,6 +54,7 @@ import com.cloudora.client.RemoteEntryDto
 import com.cloudora.client.crypto.MediaCacheManager
 import com.cloudora.client.ui.components.ButtonVariant
 import com.cloudora.client.ui.components.CloudoraButton
+import com.cloudora.client.ui.theme.CloudoraMotion
 import com.cloudora.client.ui.theme.CloudoraSpacing
 import com.cloudora.client.ui.theme.CloudoraTheme
 import kotlinx.coroutines.Dispatchers
@@ -126,12 +128,14 @@ fun FullScreenMediaViewer(
     }
     val pagerState = rememberPagerState(initialPage = startIdx) { items.size.coerceAtLeast(1) }
 
+    val motion = CloudoraTheme.motion
     var chromeVisible by remember { mutableStateOf(true) }
     var showInfoSheet by remember { mutableStateOf(false) }
     var currentZoom by remember { mutableFloatStateOf(1f) }
     var actionStatusMsg by remember { mutableStateOf<String?>(null) }
     val videoControlsBottomPad by animateDpAsState(
         targetValue = if (chromeVisible) 70.dp else 0.dp,
+        animationSpec = tween(durationMillis = motion.duration(CloudoraMotion.MediumMs)),
         label = "videoControlsBottomPad",
     )
 
@@ -395,8 +399,8 @@ fun FullScreenMediaViewer(
             // Top Chrome
             AnimatedVisibility(
                 visible = chromeVisible,
-                enter = fadeIn(),
-                exit = fadeOut(),
+                enter = fadeIn(tween(durationMillis = motion.duration(CloudoraMotion.FastMs))),
+                exit = fadeOut(tween(durationMillis = motion.duration(CloudoraMotion.FastMs))),
                 modifier = Modifier.align(Alignment.TopCenter),
             ) {
                 Row(
@@ -457,8 +461,8 @@ fun FullScreenMediaViewer(
             // Bottom Action Bar (with clear compact labels)
             AnimatedVisibility(
                 visible = chromeVisible,
-                enter = fadeIn(),
-                exit = fadeOut(),
+                enter = fadeIn(tween(durationMillis = motion.duration(CloudoraMotion.FastMs))),
+                exit = fadeOut(tween(durationMillis = motion.duration(CloudoraMotion.FastMs))),
                 modifier = Modifier.align(Alignment.BottomCenter),
             ) {
                 Row(

@@ -715,6 +715,10 @@ fun ServiceScreen(
     onOpenUpdateDialog: () -> Unit = {},
     themePref: ThemePreference = ThemePreference.SYSTEM,
     onSelectTheme: (ThemePreference) -> Unit = {},
+    reduceMotion: Boolean = false,
+    onToggleReduceMotion: (Boolean) -> Unit = {},
+    hapticsEnabled: Boolean = true,
+    onToggleHaptics: (Boolean) -> Unit = {},
 ) {
     val palette = CloudoraTheme.palette
     val context = LocalContext.current
@@ -754,11 +758,17 @@ fun ServiceScreen(
                             color = palette.muted,
                         )
                     }
-                    StatusPill(
-                        text = if (state.isServiceRunning) "Running" else "Stopped",
-                        tone = if (state.isServiceRunning) StatusTone.Ok else StatusTone.Danger,
-                        showDot = true,
-                    )
+                    Row(
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(CloudoraSpacing.xs),
+                    ) {
+                        CloudoraConnectionPulse(connected = state.isServiceRunning)
+                        StatusPill(
+                            text = if (state.isServiceRunning) "Running" else "Stopped",
+                            tone = if (state.isServiceRunning) StatusTone.Ok else StatusTone.Danger,
+                            showDot = true,
+                        )
+                    }
                 }
 
                 Spacer(Modifier.height(CloudoraSpacing.md))
@@ -1111,10 +1121,12 @@ fun ServiceScreen(
             }
         }
 
-        // Appearance
+        // Appearance & Personalization
         item {
             CloudoraCard {
-                Text("Appearance", style = MaterialTheme.typography.titleMedium, color = palette.text)
+                Text("APPEARANCE & PERSONALIZATION", style = MaterialTheme.typography.labelSmall, color = palette.muted)
+                Spacer(Modifier.height(CloudoraSpacing.xs))
+                Text("Theme", style = MaterialTheme.typography.titleMedium, color = palette.text)
                 Spacer(Modifier.height(CloudoraSpacing.xs))
                 SegmentedControl(
                     selected = themePref,
@@ -1124,6 +1136,27 @@ fun ServiceScreen(
                         SegmentedOption(ThemePreference.LIGHT, "Light"),
                     ),
                     onSelect = onSelectTheme,
+                )
+            }
+        }
+
+        // Animations & Haptics
+        item {
+            CloudoraCard {
+                Text("ANIMATIONS & HAPTICS", style = MaterialTheme.typography.labelSmall, color = palette.muted)
+                Spacer(Modifier.height(CloudoraSpacing.xs))
+                CloudoraSwitchRow(
+                    title = "Reduce Motion",
+                    subtitle = "Minimize spring transitions and pulsing animations",
+                    checked = reduceMotion,
+                    onCheckedChange = onToggleReduceMotion,
+                )
+                HorizontalDivider(color = palette.stroke)
+                CloudoraSwitchRow(
+                    title = "Haptic Feedback",
+                    subtitle = "Subtle tactile confirmation on key actions",
+                    checked = hapticsEnabled,
+                    onCheckedChange = onToggleHaptics,
                 )
             }
         }

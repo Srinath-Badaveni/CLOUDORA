@@ -642,8 +642,16 @@ class MainActivity : ComponentActivity() {
                         .getOrDefault(ThemePreference.SYSTEM)
                 )
             }
+            var reduceMotion by remember { mutableStateOf(prefs.isReduceMotion()) }
+            var hapticsEnabled by remember { mutableStateOf(prefs.isHapticsEnabled()) }
+            var wifiOnlyDrop by remember { mutableStateOf(prefs.isWifiOnlyDrop()) }
+            var thumbQuality by remember { mutableStateOf(prefs.getThumbnailQuality()) }
 
-            CloudoraTheme(preference = themePref) {
+            CloudoraTheme(
+                preference = themePref,
+                reduceMotion = reduceMotion,
+                hapticsEnabled = hapticsEnabled,
+            ) {
                 val palette = CloudoraTheme.palette
                 val haptics = LocalHapticFeedback.current
                 val cloudViewModel: CloudViewModel = viewModel()
@@ -1252,6 +1260,26 @@ class MainActivity : ComponentActivity() {
                                         onSelectTheme = { next ->
                                             themePref = next
                                             prefs.setThemePreference(next.name)
+                                        },
+                                        reduceMotion = reduceMotion,
+                                        onToggleReduceMotion = { v ->
+                                            reduceMotion = v
+                                            prefs.setReduceMotion(v)
+                                        },
+                                        hapticsEnabled = hapticsEnabled,
+                                        onToggleHaptics = { v ->
+                                            hapticsEnabled = v
+                                            prefs.setHapticsEnabled(v)
+                                        },
+                                        wifiOnlyDrop = wifiOnlyDrop,
+                                        onToggleWifiOnlyDrop = { v ->
+                                            wifiOnlyDrop = v
+                                            prefs.setWifiOnlyDrop(v)
+                                        },
+                                        thumbQuality = thumbQuality,
+                                        onSelectThumbQuality = { q ->
+                                            thumbQuality = q
+                                            prefs.setThumbnailQuality(q)
                                         },
                                         onCheckForUpdates = { checkForAppUpdates(manual = true) },
                                         onOpenUpdateDialog = { updateUiState = updateUiState.copy(showDialog = true) },
@@ -2349,6 +2377,14 @@ class MainActivity : ComponentActivity() {
         updateState: UpdateUiState,
         themePref: ThemePreference,
         onSelectTheme: (ThemePreference) -> Unit,
+        reduceMotion: Boolean = false,
+        onToggleReduceMotion: (Boolean) -> Unit = {},
+        hapticsEnabled: Boolean = true,
+        onToggleHaptics: (Boolean) -> Unit = {},
+        wifiOnlyDrop: Boolean = false,
+        onToggleWifiOnlyDrop: (Boolean) -> Unit = {},
+        thumbQuality: String = "balanced",
+        onSelectThumbQuality: (String) -> Unit = {},
         onCheckForUpdates: () -> Unit,
         onOpenUpdateDialog: () -> Unit,
         onSave: (String) -> Unit,
@@ -2451,7 +2487,7 @@ class MainActivity : ComponentActivity() {
 
             item {
                 GlassCard(contentPadding = PaddingValues(14.dp)) {
-                    Text("APPEARANCE", style = MaterialTheme.typography.labelSmall, color = palette.muted)
+                    Text("APPEARANCE & PERSONALIZATION", style = MaterialTheme.typography.labelSmall, color = palette.muted)
                     Spacer(Modifier.height(6.dp))
                     SegmentedControl(
                         selected = themePref,
@@ -2461,6 +2497,74 @@ class MainActivity : ComponentActivity() {
                             SegmentedOption(ThemePreference.LIGHT, "Light"),
                         ),
                         onSelect = onSelectTheme,
+                    )
+                }
+            }
+
+            item {
+                GlassCard(contentPadding = PaddingValues(14.dp)) {
+                    Text("ANIMATIONS & HAPTICS", style = MaterialTheme.typography.labelSmall, color = palette.muted)
+                    Spacer(Modifier.height(4.dp))
+                    CloudoraSwitchRow(
+                        title = "Reduce Motion",
+                        subtitle = "Minimizes springs, pulses, and screen transitions",
+                        checked = reduceMotion,
+                        onCheckedChange = onToggleReduceMotion,
+                    )
+                    CloudoraSwitchRow(
+                        title = "Haptic Feedback",
+                        subtitle = "Subtle tactile confirmation on taps and toggles",
+                        checked = hapticsEnabled,
+                        onCheckedChange = onToggleHaptics,
+                    )
+                }
+            }
+
+            item {
+                GlassCard(contentPadding = PaddingValues(14.dp)) {
+                    Text("NETWORK & TRANSFER", style = MaterialTheme.typography.labelSmall, color = palette.muted)
+                    Spacer(Modifier.height(4.dp))
+                    CloudoraSwitchRow(
+                        title = "Wi-Fi Only Uploads",
+                        subtitle = "Pause Cloudora Drop uploads on mobile data",
+                        checked = wifiOnlyDrop,
+                        onCheckedChange = onToggleWifiOnlyDrop,
+                    )
+                    Spacer(Modifier.height(6.dp))
+                    Text("Thumbnail Quality", style = MaterialTheme.typography.bodySmall, color = palette.muted)
+                    Spacer(Modifier.height(6.dp))
+                    SegmentedControl(
+                        selected = thumbQuality,
+                        options = listOf(
+                            SegmentedOption("saver", "Saver"),
+                            SegmentedOption("balanced", "Balanced"),
+                            SegmentedOption("high", "High"),
+                        ),
+                        onSelect = onSelectThumbQuality,
+                    )
+                }
+            }
+
+            item {
+                var cacheClearedMsg by remember { mutableStateOf("") }
+                GlassCard(contentPadding = PaddingValues(14.dp)) {
+                    Text("CACHE & STORAGE", style = MaterialTheme.typography.labelSmall, color = palette.muted)
+                    Spacer(Modifier.height(6.dp))
+                    if (cacheClearedMsg.isNotBlank()) {
+                        Text(cacheClearedMsg, style = MaterialTheme.typography.labelSmall, color = palette.ok)
+                        Spacer(Modifier.height(4.dp))
+                    }
+                    GlassButton(
+                        text = "Clear Thumbnail & Preview Cache",
+                        variant = ButtonVariant.Secondary,
+                        height = 42.dp,
+                        modifier = Modifier.fillMaxWidth(),
+                        onClick = {
+                            val dir = File(context.cacheDir, "image_cache")
+                            val freed = dir.walkTopDown().filter { it.isFile }.sumOf { it.length() }
+                            runCatching { dir.deleteRecursively() }
+                            cacheClearedMsg = "Cleared ${freed / (1024 * 1024)} MB of cached thumbnails"
+                        },
                     )
                 }
             }

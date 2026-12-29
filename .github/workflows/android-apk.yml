@@ -107,6 +107,14 @@ jobs:
             -PversionCode=${{ steps.ver.outputs.version_code }} \
             -PversionName=${{ steps.ver.outputs.version_name }}
 
+      - name: Verify Release APK applicationId
+        if: steps.signing.outputs.enabled == 'true'
+        run: |
+          AAPT2=$(find "${ANDROID_HOME:-$ANDROID_SDK_ROOT}/build-tools" -name aapt2 2>/dev/null | sort -V | tail -n 1)
+          if [ -n "$AAPT2" ]; then
+            "$AAPT2" dump badging app/build/outputs/apk/release/app-release.apk | grep -q "name='com.pocketcloud.agent'"
+          fi
+
       - name: Prepare release artifacts & SHA-256
         if: steps.signing.outputs.enabled == 'true'
         run: |
@@ -178,6 +186,14 @@ jobs:
       - name: Build Debug APK (fallback when signing secrets not set)
         if: steps.signing.outputs.enabled != 'true'
         run: gradle :app:assembleDebug
+
+      - name: Verify Debug APK applicationId
+        if: steps.signing.outputs.enabled != 'true'
+        run: |
+          AAPT2=$(find "${ANDROID_HOME:-$ANDROID_SDK_ROOT}/build-tools" -name aapt2 2>/dev/null | sort -V | tail -n 1)
+          if [ -n "$AAPT2" ]; then
+            "$AAPT2" dump badging app/build/outputs/apk/debug/app-debug.apk | grep -q "name='com.pocketcloud.agent'"
+          fi
 
       - name: Upload Debug APK Artifact (fallback)
         if: steps.signing.outputs.enabled != 'true'

@@ -35,4 +35,15 @@ object CloudoraSpacing {
 object CloudoraMotion {
     const val FastMs = 130
     const val NormalMs = 210
+    const val SlowMs = 320
+    const val SpringDamping = 0.72f
+    const val SpringStiffness = 560f
+}
+
+@Immutable
+data class CloudoraMotionConfig(
+    val reduceMotion: Boolean = false,
+    val hapticsEnabled: Boolean = true,
+) {
+    fun duration(ms: Int): Int = if (reduceMotion) 0 else ms
 }

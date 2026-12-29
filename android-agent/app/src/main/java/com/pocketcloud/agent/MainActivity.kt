@@ -305,8 +305,14 @@ class MainActivity : ComponentActivity() {
                         .getOrDefault(ThemePreference.SYSTEM)
                 )
             }
+            var reduceMotion by remember { mutableStateOf(credentialStore.isReduceMotion()) }
+            var hapticsEnabled by remember { mutableStateOf(credentialStore.isHapticsEnabled()) }
 
-            CloudoraTheme(preference = themePref) {
+            CloudoraTheme(
+                preference = themePref,
+                reduceMotion = reduceMotion,
+                hapticsEnabled = hapticsEnabled,
+            ) {
                 val palette = CloudoraTheme.palette
                 val haptics = LocalHapticFeedback.current
 
@@ -461,6 +467,16 @@ class MainActivity : ComponentActivity() {
                                         onSelectTheme = { next ->
                                             themePref = next
                                             credentialStore.setThemePreference(next.name)
+                                        },
+                                        reduceMotion = reduceMotion,
+                                        onToggleReduceMotion = { next ->
+                                            reduceMotion = next
+                                            credentialStore.setReduceMotion(next)
+                                        },
+                                        hapticsEnabled = hapticsEnabled,
+                                        onToggleHaptics = { next ->
+                                            hapticsEnabled = next
+                                            credentialStore.setHapticsEnabled(next)
                                         },
                                     )
                                 } else {

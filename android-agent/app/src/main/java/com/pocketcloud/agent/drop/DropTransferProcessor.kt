@@ -296,29 +296,28 @@ class DropTransferProcessor(
         capturedAtMs: Long,
     ): Pair<Uri, Boolean> {
         val vol = identity.getDestinationVolume()
-        val sdUri = CredentialStore(context).getVolumeUri("microsd")
-        val useSd = when (vol) {
+        val credStore = CredentialStore(context)
+        val sdUri = credStore.getVolumeUri("microsd")
+        val internalUri = credStore.getVolumeUri("internal")
+        val chosenSafUri = when (vol) {
             "microsd" -> {
                 if (sdUri == null) throw IllegalStateException("SD Card is not authorized in Agent Storage tab")
-                true
+                sdUri
             }
-            "auto" -> sdUri != null
-            else -> false
+            "internal" -> internalUri
+            else -> sdUri ?: internalUri
         }
-        if (useSd && sdUri != null) {
-            val root = DocumentFile.fromTreeUri(context, sdUri)
+        if (chosenSafUri != null) {
+            val root = DocumentFile.fromTreeUri(context, chosenSafUri)
             if (root != null && root.canWrite()) {
-                val inbox = root.findFile("Cloudora-Inbox")?.takeIf { it.isDirectory }
-                    ?: root.createDirectory("Cloudora-Inbox")
-                    ?: throw IllegalStateException("Cannot create Cloudora-Inbox on SD Card")
                 val categoryDirName = resolveCategoryFolderName(mediaKind, mimeType, rawName)
-                val targetDir = inbox.findFile(categoryDirName)?.takeIf { it.isDirectory }
-                    ?: inbox.createDirectory(categoryDirName)
-                    ?: throw IllegalStateException("Cannot create $categoryDirName on SD Card")
+                val targetDir = root.findFile(categoryDirName)?.takeIf { it.isDirectory }
+                    ?: root.createDirectory(categoryDirName)
+                    ?: throw IllegalStateException("Cannot create $categoryDirName in selected folder")
                 val safeMime = normalizeMime(mimeType, mediaKind)
                 val uniqueName = makeUniqueSafName(targetDir, rawName)
                 val created = targetDir.createFile(safeMime, uniqueName)
-                    ?: throw IllegalStateException("Cannot create $uniqueName on SD Card")
+                    ?: throw IllegalStateException("Cannot create $uniqueName in $categoryDirName")
                 return created.uri to true
             } else if (vol == "microsd") {
                 throw IllegalStateException("SD Card is not writable or mounted")

@@ -1134,8 +1134,8 @@ fun ServiceScreen(
                 Text("Cloudora Drop Save Location", style = MaterialTheme.typography.titleMedium, color = palette.text)
                 Spacer(Modifier.height(4.dp))
                 Text(
-                    if (hasSd) "SD Card authorized (Cloudora-Inbox/). Internal saves to Pictures/Movies/Cloudora-Inbox/."
-                    else "SD Card not authorized yet (authorize in Storage tab to use SD Card).",
+                    if (hasSd) "SD Card authorized. Files save directly inside your chosen folder (Photos-Videos/, Documents/, Audio/, Archives/, APKs/, Others/)."
+                    else "Authorize Internal or SD Card in Storage tab to save directly into your chosen folder, or fallback to DCIM/Download.",
                     style = MaterialTheme.typography.bodySmall,
                     color = palette.muted,
                 )

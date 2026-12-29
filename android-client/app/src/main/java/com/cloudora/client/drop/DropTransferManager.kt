@@ -116,6 +116,21 @@ object DropUploadStateBus {
             error = err,
         )
     }
+
+    private val _pkceResult = MutableStateFlow<Pair<String?, String?>>(null to null)
+    val pkceResult: StateFlow<Pair<String?, String?>> = _pkceResult.asStateFlow()
+
+    fun clearPkceResult() {
+        _pkceResult.value = null to null
+    }
+
+    fun postPkceSuccess(email: String) {
+        _pkceResult.value = email to null
+    }
+
+    fun postPkceError(err: String) {
+        _pkceResult.value = null to err
+    }
 }
 
 /**

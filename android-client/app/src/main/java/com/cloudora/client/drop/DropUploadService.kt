@@ -41,6 +41,16 @@ class DropUploadService : Service() {
         private const val ACTION_PAUSE = "com.cloudora.client.drop.ACTION_PAUSE"
         private const val ACTION_RESUME = "com.cloudora.client.drop.ACTION_RESUME"
         private const val ACTION_CANCEL = "com.cloudora.client.drop.ACTION_CANCEL"
+        private const val ACTION_PKCE_AUTH = "com.cloudora.client.drop.ACTION_PKCE_AUTH"
+        private const val EXTRA_LOGIN_HINT = "login_hint"
+
+        fun startPkceAuth(context: Context, loginHintEmail: String) {
+            DropUploadStateBus.clearPkceResult()
+            val intent = Intent(context, DropUploadService::class.java)
+                .setAction(ACTION_PKCE_AUTH)
+                .putExtra(EXTRA_LOGIN_HINT, loginHintEmail)
+            ContextCompat.startForegroundService(context, intent)
+        }
 
         fun startUpload(
             context: Context,
@@ -104,6 +114,37 @@ class DropUploadService : Service() {
                 uploadJob?.cancel()
                 stopForeground(STOP_FOREGROUND_REMOVE)
                 stopSelf()
+                return START_NOT_STICKY
+            }
+            ACTION_PKCE_AUTH -> {
+                val hint = intent.getStringExtra(EXTRA_LOGIN_HINT).orEmpty()
+                val notif = NotificationCompat.Builder(this, CHANNEL_ID)
+                    .setSmallIcon(android.R.drawable.ic_lock_idle_lock)
+                    .setContentTitle("Cloudora Drop · Authorizing Google")
+                    .setContentText("Waiting for Google sign-in in Chrome...")
+                    .setOngoing(true)
+                    .build()
+                startForeground(NOTIF_ID, notif)
+                uploadJob?.cancel()
+                uploadJob = serviceScope.launch {
+                    try {
+                        val drive = DropDriveService(applicationContext)
+                        val res = drive.runLoopbackPkceAuth(hint) { authUrl ->
+                            val browserIntent = Intent(Intent.ACTION_VIEW, android.net.Uri.parse(authUrl)).apply {
+                                addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+                            }
+                            startActivity(browserIntent)
+                        }
+                        res.onSuccess { email ->
+                            DropUploadStateBus.postPkceSuccess(email)
+                        }.onFailure { err ->
+                            DropUploadStateBus.postPkceError(err.message ?: "PKCE OAuth failed")
+                        }
+                    } finally {
+                        stopForeground(STOP_FOREGROUND_REMOVE)
+                        stopSelf()
+                    }
+                }
                 return START_NOT_STICKY
             }
         }

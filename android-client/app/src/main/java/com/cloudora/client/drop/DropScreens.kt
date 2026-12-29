@@ -56,6 +56,7 @@ fun DropHomeScreen(
     val history by repository.history.collectAsState()
     val devices by repository.devices.collectAsState()
     val progress by transferManager.progress.collectAsState()
+    val pkceResult by DropUploadStateBus.pkceResult.collectAsState()
 
     var subTab by remember { mutableStateOf(DropSubTab.SEND) }
     var selectedMedia by remember { mutableStateOf<List<DropSelectedMedia>>(emptyList()) }
@@ -151,6 +152,23 @@ fun DropHomeScreen(
         if (selectedRecipient == null && devices.isNotEmpty()) {
             selectedRecipient = devices.firstOrNull { it.platform.startsWith("android-agent", ignoreCase = true) && it.approved && !it.revoked }
                 ?: devices.firstOrNull { it.approved && !it.revoked }
+        }
+    }
+
+    LaunchedEffect(pkceResult) {
+        val (email, err) = pkceResult
+        if (!email.isNullOrBlank()) {
+            DropUploadStateBus.clearPkceResult()
+            repository.refreshAuthSettings()
+            isAuthed = repository.driveService.isAuthenticated()
+            hasOfflinePkce = repository.driveService.hasOfflinePkce()
+            authedEmail = repository.driveService.getConnectedEmail().ifBlank { email }
+            statusMsg = "Offline PKCE ready: $authedEmail"
+            busy = false
+        } else if (!err.isNullOrBlank()) {
+            DropUploadStateBus.clearPkceResult()
+            errorMsg = err
+            busy = false
         }
     }
 
@@ -361,28 +379,10 @@ fun DropHomeScreen(
                         onUpdate = { fn -> repository.updateSettings(fn) },
                         onSelectAccount = { acc -> activateBackendAccount(acc) },
                         onAuthorizePkce = {
-                            scope.launch {
-                                errorMsg = ""
-                                statusMsg = "Opening Google PKCE sign-in..."
-                                busy = true
-                                val res = withContext(Dispatchers.IO) {
-                                    repository.driveService.runLoopbackPkceAuth(settings.connectedEmail) { authUrl ->
-                                        scope.launch(Dispatchers.Main) {
-                                            context.startActivity(Intent(Intent.ACTION_VIEW, Uri.parse(authUrl)))
-                                        }
-                                    }
-                                }
-                                busy = false
-                                res.onSuccess { email ->
-                                    repository.refreshAuthSettings()
-                                    isAuthed = repository.driveService.isAuthenticated()
-                                    hasOfflinePkce = repository.driveService.hasOfflinePkce()
-                                    authedEmail = repository.driveService.getConnectedEmail().ifBlank { email }
-                                    statusMsg = "Offline PKCE ready: $authedEmail"
-                                }.onFailure { err ->
-                                    errorMsg = err.message ?: "PKCE OAuth failed"
-                                }
-                            }
+                            errorMsg = ""
+                            statusMsg = "Opening Google PKCE sign-in..."
+                            busy = true
+                            DropUploadService.startPkceAuth(context, settings.connectedEmail)
                         },
                         onDisconnectGoogle = {
                             repository.driveService.disconnect()

@@ -48,11 +48,13 @@ import com.pocketcloud.agent.service.RemoteFileItem
 import com.pocketcloud.agent.storage.VolumeStatus
 import com.pocketcloud.agent.transfer.TransferRecordUi
 import com.pocketcloud.agent.ui.components.*
+import com.pocketcloud.agent.ui.theme.CloudoraSemanticRole
 import com.pocketcloud.agent.ui.theme.CloudoraSpacing
 import com.pocketcloud.agent.ui.theme.CloudoraTheme
 import com.pocketcloud.agent.ui.theme.ControlShape
 import com.pocketcloud.agent.ui.theme.TabularStyle
 import com.pocketcloud.agent.ui.theme.ThemePreference
+import com.pocketcloud.agent.ui.theme.ThemePreset
 import java.util.concurrent.ConcurrentHashMap
 
 fun formatBytes(bytes: Long): String {

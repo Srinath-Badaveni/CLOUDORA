@@ -28,6 +28,7 @@ import coil.compose.AsyncImage
 import com.cloudora.client.CloudApiClient
 import com.cloudora.client.DeviceDto
 import com.cloudora.client.ui.components.*
+import com.cloudora.client.ui.theme.CloudoraSemanticRole
 import com.cloudora.client.ui.theme.CloudoraSpacing
 import com.cloudora.client.ui.theme.CloudoraTheme
 import kotlinx.coroutines.Dispatchers
@@ -402,7 +403,11 @@ fun DropHomeScreen(
 @Composable
 private fun DropDisabledCard(onEnable: () -> Unit) {
     val palette = CloudoraTheme.palette
-    CloudoraCard(contentPadding = PaddingValues(CloudoraSpacing.md)) {
+    CloudoraCard(
+        role = CloudoraSemanticRole.DROP,
+        emphasis = CloudoraCardEmphasis.HERO,
+        contentPadding = PaddingValues(CloudoraSpacing.md),
+    ) {
         Text("Cloudora Drop is Disabled", style = MaterialTheme.typography.titleSmall, fontWeight = FontWeight.Bold, color = palette.text)
         Spacer(Modifier.height(4.dp))
         Text("Enable Cloudora Drop to share encrypted photos and videos via Google Drive.", style = MaterialTheme.typography.bodySmall, color = palette.muted)
@@ -450,7 +455,11 @@ private fun DropPreviewCard(
     onRemove: (Int) -> Unit,
 ) {
     val palette = CloudoraTheme.palette
-    CloudoraCard(contentPadding = PaddingValues(CloudoraSpacing.md)) {
+    CloudoraCard(
+        role = CloudoraSemanticRole.DROP,
+        emphasis = CloudoraCardEmphasis.HERO,
+        contentPadding = PaddingValues(CloudoraSpacing.md),
+    ) {
         Text("Preview (${selected.size})", style = MaterialTheme.typography.labelMedium, color = palette.muted)
         Spacer(Modifier.height(8.dp))
         LazyRow(horizontalArrangement = Arrangement.spacedBy(CloudoraSpacing.xs)) {
@@ -519,7 +528,11 @@ private fun DropDeviceSelectorCard(
     onSelect: (DropDeviceRecord) -> Unit,
 ) {
     val palette = CloudoraTheme.palette
-    CloudoraCard(contentPadding = PaddingValues(CloudoraSpacing.md)) {
+    CloudoraCard(
+        role = CloudoraSemanticRole.DROP,
+        emphasis = CloudoraCardEmphasis.HERO,
+        contentPadding = PaddingValues(CloudoraSpacing.md),
+    ) {
         Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween, verticalAlignment = Alignment.CenterVertically) {
             Text("2. Choose Recipient Device", style = MaterialTheme.typography.titleSmall, fontWeight = FontWeight.Bold, color = palette.text)
             CloudoraButton(text = "Sync", variant = ButtonVariant.Secondary, height = 34.dp, enabled = isAuthenticated, onClick = onRefreshDevices)
@@ -565,7 +578,11 @@ private fun DropTransferCard(
     onCancel: () -> Unit,
 ) {
     val palette = CloudoraTheme.palette
-    CloudoraCard(contentPadding = PaddingValues(CloudoraSpacing.md)) {
+    CloudoraCard(
+        role = CloudoraSemanticRole.DROP,
+        emphasis = CloudoraCardEmphasis.HERO,
+        contentPadding = PaddingValues(CloudoraSpacing.md),
+    ) {
         val isSending = progress.state == DropTransferState.UPLOADING
         val isPaused = progress.state == DropTransferState.PAUSED
         if (isSending || isPaused) {
@@ -589,11 +606,10 @@ private fun DropTransferCard(
                 )
             }
             Spacer(Modifier.height(8.dp))
-            LinearProgressIndicator(
-                progress = { frac },
-                color = if (isPaused) palette.warn else palette.accent,
-                trackColor = palette.surface2,
-                modifier = Modifier.fillMaxWidth().height(6.dp).clip(CircleShape),
+            CloudoraAnimatedProgressBar(
+                progress = frac,
+                role = if (isPaused) CloudoraSemanticRole.WARNING else CloudoraSemanticRole.DROP,
+                height = 6.dp,
             )
             Spacer(Modifier.height(8.dp))
             Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween, verticalAlignment = Alignment.CenterVertically) {
@@ -645,9 +661,12 @@ private fun DropHistorySection(
 ) {
     val palette = CloudoraTheme.palette
     if (history.isEmpty()) {
-        CloudoraCard(contentPadding = PaddingValues(CloudoraSpacing.md)) {
-            Text("No Cloudora Drop transfers yet.", style = MaterialTheme.typography.bodySmall, color = palette.muted)
-        }
+        CloudoraEmptyState(
+            icon = Icons.Rounded.SwapHoriz,
+            title = "No Cloudora Drop transfers yet",
+            subtitle = "Select photos or videos above to send securely via Google Drive.",
+            role = CloudoraSemanticRole.DROP,
+        )
         return
     }
     Column(verticalArrangement = Arrangement.spacedBy(CloudoraSpacing.xs)) {

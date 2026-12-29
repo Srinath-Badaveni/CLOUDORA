@@ -132,6 +132,12 @@ class ClientPrefs(context: Context) {
 
     fun getThemePreference(): String = prefs.getString("theme_preference", "SYSTEM") ?: "SYSTEM"
 
+    fun setThemePreset(preset: String) {
+        prefs.edit().putString("theme_preset", preset).apply()
+    }
+
+    fun getThemePreset(): String = prefs.getString("theme_preset", "AURORA_CLOUD") ?: "AURORA_CLOUD"
+
     fun setReduceMotion(enabled: Boolean) {
         prefs.edit().putBoolean("reduce_motion", enabled).apply()
     }

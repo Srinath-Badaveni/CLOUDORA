@@ -300,26 +300,17 @@ fun DashboardScreen(
 
         // Hero Connection, Metrics & Controlling Actions Card
         item {
-            CloudoraCard(contentPadding = PaddingValues(12.dp)) {
+            CloudoraCard(
+                role = CloudoraSemanticRole.AGENT,
+                emphasis = CloudoraCardEmphasis.HERO,
+                contentPadding = PaddingValues(12.dp),
+            ) {
                 Row(
                     modifier = Modifier.fillMaxWidth(),
                     verticalAlignment = Alignment.CenterVertically,
                     horizontalArrangement = Arrangement.spacedBy(CloudoraSpacing.sm),
                 ) {
-                    Box(
-                        modifier = Modifier
-                            .size(40.dp)
-                            .clip(CircleShape)
-                            .background(if (isConnected) palette.okSoft else palette.dangerSoft),
-                        contentAlignment = Alignment.Center,
-                    ) {
-                        Box(
-                            modifier = Modifier
-                                .size(14.dp)
-                                .clip(CircleShape)
-                                .background(if (isConnected) palette.ok else palette.danger),
-                        )
-                    }
+                    CloudoraConnectionPulse(connected = isConnected)
                     Column(modifier = Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(2.dp)) {
                         Text(state.deviceName, style = MaterialTheme.typography.titleMedium, color = palette.text)
                         Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
@@ -577,7 +568,7 @@ fun StorageScreen(
             )
         }
         item {
-            CloudoraCard {
+            CloudoraCard(role = CloudoraSemanticRole.BACKUP) {
                 Text("Auto-Backup Phone Folder", style = MaterialTheme.typography.titleMedium, color = palette.text)
                 Spacer(Modifier.height(4.dp))
                 Text(
@@ -651,7 +642,7 @@ private fun VolumeCard(
     } else {
         0
     }
-    CloudoraCard {
+    CloudoraCard(role = CloudoraSemanticRole.STORAGE) {
         Row(
             modifier = Modifier.fillMaxWidth(),
             verticalAlignment = Alignment.CenterVertically,
@@ -686,6 +677,12 @@ private fun VolumeCard(
                         style = MaterialTheme.typography.bodySmall.merge(TabularStyle),
                         color = palette.text,
                     )
+                    Spacer(Modifier.height(2.dp))
+                    CloudoraAnimatedProgressBar(
+                        progress = pct / 100f,
+                        role = if (pct >= 90) CloudoraSemanticRole.WARNING else CloudoraSemanticRole.STORAGE,
+                        height = 5.dp,
+                    )
                     volume.message?.let {
                         Text(it, style = MaterialTheme.typography.bodySmall, color = palette.warn)
                     }
@@ -715,6 +712,8 @@ fun ServiceScreen(
     onOpenUpdateDialog: () -> Unit = {},
     themePref: ThemePreference = ThemePreference.SYSTEM,
     onSelectTheme: (ThemePreference) -> Unit = {},
+    themePreset: ThemePreset = ThemePreset.AURORA_CLOUD,
+    onSelectPreset: (ThemePreset) -> Unit = {},
     reduceMotion: Boolean = false,
     onToggleReduceMotion: (Boolean) -> Unit = {},
     hapticsEnabled: Boolean = true,
@@ -740,7 +739,10 @@ fun ServiceScreen(
 
         // Big Start / Stop Toggle Card
         item {
-            CloudoraCard {
+            CloudoraCard(
+                role = CloudoraSemanticRole.AGENT,
+                emphasis = CloudoraCardEmphasis.HERO,
+            ) {
                 Row(
                     modifier = Modifier.fillMaxWidth(),
                     horizontalArrangement = Arrangement.SpaceBetween,
@@ -1136,6 +1138,13 @@ fun ServiceScreen(
                         SegmentedOption(ThemePreference.LIGHT, "Light"),
                     ),
                     onSelect = onSelectTheme,
+                )
+                Spacer(Modifier.height(CloudoraSpacing.sm))
+                Text("Theme Preset", style = MaterialTheme.typography.titleMedium, color = palette.text)
+                Spacer(Modifier.height(CloudoraSpacing.xs))
+                CloudoraThemePresetSelector(
+                    selected = themePreset,
+                    onSelect = onSelectPreset,
                 )
             }
         }

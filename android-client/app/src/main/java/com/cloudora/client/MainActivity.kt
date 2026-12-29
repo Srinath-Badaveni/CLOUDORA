@@ -77,6 +77,7 @@ import com.cloudora.client.ui.theme.CloudoraTheme
 import com.cloudora.client.ui.theme.ControlShape
 import com.cloudora.client.ui.theme.TabularStyle
 import com.cloudora.client.ui.theme.ThemePreference
+import com.cloudora.client.ui.theme.ThemePreset
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.delay
@@ -643,6 +644,12 @@ class MainActivity : ComponentActivity() {
                         .getOrDefault(ThemePreference.SYSTEM)
                 )
             }
+            var themePreset by remember {
+                mutableStateOf(
+                    runCatching { ThemePreset.valueOf(prefs.getThemePreset()) }
+                        .getOrDefault(ThemePreset.AURORA_CLOUD)
+                )
+            }
             var reduceMotion by remember { mutableStateOf(prefs.isReduceMotion()) }
             var hapticsEnabled by remember { mutableStateOf(prefs.isHapticsEnabled()) }
             var wifiOnlyDrop by remember { mutableStateOf(prefs.isWifiOnlyDrop()) }
@@ -650,6 +657,7 @@ class MainActivity : ComponentActivity() {
 
             CloudoraTheme(
                 preference = themePref,
+                preset = themePreset,
                 reduceMotion = reduceMotion,
                 hapticsEnabled = hapticsEnabled,
             ) {
@@ -1261,6 +1269,11 @@ class MainActivity : ComponentActivity() {
                                         onSelectTheme = { next ->
                                             themePref = next
                                             prefs.setThemePreference(next.name)
+                                        },
+                                        themePreset = themePreset,
+                                        onSelectPreset = { next ->
+                                            themePreset = next
+                                            prefs.setThemePreset(next.name)
                                         },
                                         reduceMotion = reduceMotion,
                                         onToggleReduceMotion = { v ->
@@ -2378,6 +2391,8 @@ class MainActivity : ComponentActivity() {
         updateState: UpdateUiState,
         themePref: ThemePreference,
         onSelectTheme: (ThemePreference) -> Unit,
+        themePreset: ThemePreset = ThemePreset.AURORA_CLOUD,
+        onSelectPreset: (ThemePreset) -> Unit = {},
         reduceMotion: Boolean = false,
         onToggleReduceMotion: (Boolean) -> Unit = {},
         hapticsEnabled: Boolean = true,
@@ -2498,6 +2513,13 @@ class MainActivity : ComponentActivity() {
                             SegmentedOption(ThemePreference.LIGHT, "Light"),
                         ),
                         onSelect = onSelectTheme,
+                    )
+                    Spacer(Modifier.height(10.dp))
+                    Text("Theme Preset", style = MaterialTheme.typography.labelMedium, color = palette.text)
+                    Spacer(Modifier.height(6.dp))
+                    CloudoraThemePresetSelector(
+                        selected = themePreset,
+                        onSelect = onSelectPreset,
                     )
                 }
             }

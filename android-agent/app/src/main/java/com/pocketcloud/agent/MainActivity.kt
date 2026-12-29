@@ -72,6 +72,7 @@ import com.pocketcloud.agent.ui.components.SegmentedControl
 import com.pocketcloud.agent.ui.components.SegmentedOption
 import com.pocketcloud.agent.ui.theme.CloudoraTheme
 import com.pocketcloud.agent.ui.theme.ThemePreference
+import com.pocketcloud.agent.ui.theme.ThemePreset
 import com.pocketcloud.agent.update.AppUpdateDialog
 import com.pocketcloud.agent.update.AppUpdateEngine
 import com.pocketcloud.agent.update.AppUpdateInstaller
@@ -305,11 +306,18 @@ class MainActivity : ComponentActivity() {
                         .getOrDefault(ThemePreference.SYSTEM)
                 )
             }
+            var themePreset by remember {
+                mutableStateOf(
+                    runCatching { ThemePreset.valueOf(credentialStore.getThemePreset()) }
+                        .getOrDefault(ThemePreset.AURORA_CLOUD)
+                )
+            }
             var reduceMotion by remember { mutableStateOf(credentialStore.isReduceMotion()) }
             var hapticsEnabled by remember { mutableStateOf(credentialStore.isHapticsEnabled()) }
 
             CloudoraTheme(
                 preference = themePref,
+                preset = themePreset,
                 reduceMotion = reduceMotion,
                 hapticsEnabled = hapticsEnabled,
             ) {
@@ -467,6 +475,11 @@ class MainActivity : ComponentActivity() {
                                         onSelectTheme = { next ->
                                             themePref = next
                                             credentialStore.setThemePreference(next.name)
+                                        },
+                                        themePreset = themePreset,
+                                        onSelectPreset = { next ->
+                                            themePreset = next
+                                            credentialStore.setThemePreset(next.name)
                                         },
                                         reduceMotion = reduceMotion,
                                         onToggleReduceMotion = { next ->

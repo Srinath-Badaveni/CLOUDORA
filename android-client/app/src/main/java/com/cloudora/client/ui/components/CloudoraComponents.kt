@@ -253,17 +253,34 @@ fun CloudoraIconButton(
     }
 }
 
+enum class CloudoraCardEmphasis { HERO, STANDARD, COMPACT }
+
 @Composable
 fun CloudoraCard(
     modifier: Modifier = Modifier,
     elevated: Boolean = false,
-    contentPadding: PaddingValues = PaddingValues(CloudoraSpacing.md),
+    role: CloudoraSemanticRole = CloudoraSemanticRole.NEUTRAL,
+    emphasis: CloudoraCardEmphasis = CloudoraCardEmphasis.STANDARD,
+    contentPadding: PaddingValues = PaddingValues(
+        if (emphasis == CloudoraCardEmphasis.COMPACT) CloudoraSpacing.sm else CloudoraSpacing.md,
+    ),
     onClick: (() -> Unit)? = null,
     content: @Composable ColumnScope.() -> Unit,
 ) {
     val palette = CloudoraTheme.palette
-    val borderColor = if (elevated) palette.highlightBorder else palette.border
-    val bgColor = if (elevated) palette.glassElevated else palette.surface
+    val dur = CloudoraTheme.motion.duration(CloudoraMotion.NormalMs)
+    val targetBorder = when {
+        role != CloudoraSemanticRole.NEUTRAL -> palette.roleBorder(role)
+        elevated -> palette.highlightBorder
+        else -> palette.border
+    }
+    val targetBg = when {
+        role != CloudoraSemanticRole.NEUTRAL -> palette.cardSurface(role)
+        elevated -> palette.glassElevated
+        else -> palette.surface
+    }
+    val borderColor by animateColorAsState(targetBorder, tween(dur), label = "cardBorder")
+    val bgColor by animateColorAsState(targetBg, tween(dur), label = "cardBg")
     val interactionSource = remember { MutableInteractionSource() }
     val scale = if (onClick != null) rememberOneUiPressScale(interactionSource, pressedScale = 0.978f) else 1f
     Surface(
@@ -278,12 +295,17 @@ fun CloudoraCard(
             ),
         shape = CardShape,
         color = bgColor,
-        border = BorderStroke(0.8.dp, borderColor),
+        border = BorderStroke(if (emphasis == CloudoraCardEmphasis.HERO) 1.dp else 0.8.dp, borderColor),
         tonalElevation = 0.dp,
         shadowElevation = 0.dp,
     ) {
+        val innerMod = if (emphasis == CloudoraCardEmphasis.HERO) {
+            Modifier.background(palette.roleHeroBrush(role)).padding(contentPadding)
+        } else {
+            Modifier.padding(contentPadding)
+        }
         Column(
-            modifier = Modifier.padding(contentPadding),
+            modifier = innerMod,
             content = content,
         )
     }
@@ -888,5 +910,169 @@ fun CloudoraSwitchRow(
                 onCheckedChange(v)
             },
         )
+    }
+}
+
+@Composable
+fun CloudoraAccentIconBadge(
+    icon: ImageVector,
+    role: CloudoraSemanticRole,
+    modifier: Modifier = Modifier,
+    size: Dp = 40.dp,
+) {
+    val palette = CloudoraTheme.palette
+    val accent = palette.roleAccent(role)
+    Box(
+        modifier = modifier
+            .size(size)
+            .clip(RoundedCornerShape(14.dp))
+            .background(accent.copy(alpha = if (palette.isDark) 0.16f else 0.12f))
+            .border(0.8.dp, accent.copy(alpha = 0.28f), RoundedCornerShape(14.dp)),
+        contentAlignment = Alignment.Center,
+    ) {
+        Icon(icon, contentDescription = null, tint = accent, modifier = Modifier.size(size * 0.52f))
+    }
+}
+
+@Composable
+fun CloudoraAnimatedProgressBar(
+    progress: Float,
+    role: CloudoraSemanticRole = CloudoraSemanticRole.NEUTRAL,
+    modifier: Modifier = Modifier,
+    height: Dp = 6.dp,
+) {
+    val palette = CloudoraTheme.palette
+    val dur = CloudoraTheme.motion.duration(CloudoraMotion.SlowMs)
+    val animated by animateFloatAsState(
+        targetValue = progress.coerceIn(0f, 1f),
+        animationSpec = tween(durationMillis = dur, easing = FastOutSlowInEasing),
+        label = "auroraProgress",
+    )
+    val barColor by animateColorAsState(
+        targetValue = palette.roleAccent(role),
+        animationSpec = tween(durationMillis = dur),
+        label = "auroraProgressColor",
+    )
+    Box(
+        modifier = modifier
+            .fillMaxWidth()
+            .height(height)
+            .clip(PillShape)
+            .background(palette.surface2),
+    ) {
+        Box(
+            modifier = Modifier
+                .fillMaxWidth(animated)
+                .fillMaxHeight()
+                .clip(PillShape)
+                .background(barColor),
+        )
+    }
+}
+
+@Composable
+fun CloudoraEmptyState(
+    icon: ImageVector,
+    title: String,
+    subtitle: String,
+    role: CloudoraSemanticRole = CloudoraSemanticRole.NEUTRAL,
+    actionText: String? = null,
+    onAction: (() -> Unit)? = null,
+    modifier: Modifier = Modifier,
+) {
+    val palette = CloudoraTheme.palette
+    CloudoraCard(
+        modifier = modifier.fillMaxWidth(),
+        role = role,
+        emphasis = CloudoraCardEmphasis.STANDARD,
+    ) {
+        Column(
+            modifier = Modifier.fillMaxWidth().padding(vertical = CloudoraSpacing.sm),
+            horizontalAlignment = Alignment.CenterHorizontally,
+            verticalArrangement = Arrangement.spacedBy(CloudoraSpacing.xs),
+        ) {
+            CloudoraAccentIconBadge(icon = icon, role = role, size = 48.dp)
+            Text(title, style = MaterialTheme.typography.titleMedium, color = palette.text)
+            Text(
+                subtitle,
+                style = MaterialTheme.typography.bodySmall,
+                color = palette.muted,
+                textAlign = androidx.compose.ui.text.style.TextAlign.Center,
+            )
+            if (!actionText.isNullOrBlank() && onAction != null) {
+                Spacer(Modifier.height(4.dp))
+                CloudoraButton(text = actionText, variant = ButtonVariant.Secondary, height = 40.dp, onClick = onAction)
+            }
+        }
+    }
+}
+
+@Composable
+fun CloudoraThemePresetSelector(
+    selected: ThemePreset,
+    onSelect: (ThemePreset) -> Unit,
+    modifier: Modifier = Modifier,
+) {
+    val palette = CloudoraTheme.palette
+    val haptic = rememberCloudoraHaptic()
+    Row(
+        modifier = modifier.fillMaxWidth(),
+        horizontalArrangement = Arrangement.spacedBy(CloudoraSpacing.xs),
+    ) {
+        ThemePreset.entries.forEach { preset ->
+            val isSelected = preset == selected
+            val darkPreview = remember(preset) { resolveCloudoraPalette(isDark = true, preset = preset) }
+            val lightPreview = remember(preset) { resolveCloudoraPalette(isDark = false, preset = preset) }
+            Surface(
+                modifier = Modifier
+                    .weight(1f)
+                    .clip(ControlShape)
+                    .clickable {
+                        haptic()
+                        onSelect(preset)
+                    },
+                shape = ControlShape,
+                color = if (isSelected) palette.surface2 else palette.surface,
+                border = BorderStroke(
+                    width = if (isSelected) 1.5.dp else 0.8.dp,
+                    color = if (isSelected) palette.accent else palette.border,
+                ),
+            ) {
+                Column(
+                    modifier = Modifier.padding(10.dp),
+                    verticalArrangement = Arrangement.spacedBy(6.dp),
+                ) {
+                    Row(
+                        modifier = Modifier.fillMaxWidth().height(22.dp).clip(RoundedCornerShape(8.dp)),
+                    ) {
+                        Box(
+                            modifier = Modifier.weight(1f).fillMaxHeight().background(lightPreview.bg),
+                            contentAlignment = Alignment.Center,
+                        ) {
+                            Box(Modifier.size(8.dp).clip(CircleShape).background(lightPreview.cloudAccent))
+                        }
+                        Box(
+                            modifier = Modifier.weight(1f).fillMaxHeight().background(darkPreview.bg),
+                            contentAlignment = Alignment.Center,
+                        ) {
+                            Box(Modifier.size(8.dp).clip(CircleShape).background(darkPreview.dropAccent))
+                        }
+                    }
+                    Row(horizontalArrangement = Arrangement.spacedBy(4.dp)) {
+                        Box(Modifier.size(6.dp).clip(CircleShape).background(darkPreview.cloudAccent))
+                        Box(Modifier.size(6.dp).clip(CircleShape).background(darkPreview.dropAccent))
+                        Box(Modifier.size(6.dp).clip(CircleShape).background(darkPreview.backupAccent))
+                    }
+                    Text(
+                        text = preset.label,
+                        style = MaterialTheme.typography.labelSmall,
+                        fontWeight = if (isSelected) FontWeight.Bold else FontWeight.Medium,
+                        color = if (isSelected) palette.text else palette.muted,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis,
+                    )
+                }
+            }
+        }
     }
 }

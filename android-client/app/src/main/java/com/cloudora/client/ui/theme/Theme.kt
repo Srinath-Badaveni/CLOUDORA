@@ -66,6 +66,7 @@ private val LightMaterialColors = lightColorScheme(
 )
 
 val LocalCloudoraMotion = androidx.compose.runtime.staticCompositionLocalOf { CloudoraMotionConfig() }
+val LocalCloudoraThemePreset = androidx.compose.runtime.staticCompositionLocalOf { ThemePreset.AURORA_CLOUD }
 
 object CloudoraTheme {
     val palette: CloudoraPalette
@@ -77,14 +78,20 @@ object CloudoraTheme {
         @Composable
         @ReadOnlyComposable
         get() = LocalCloudoraMotion.current
+
+    val preset: ThemePreset
+        @Composable
+        @ReadOnlyComposable
+        get() = LocalCloudoraThemePreset.current
 }
 
 /**
- * Dynamic color is OFF to guarantee monochrome gallery consistency across Android and Web.
+ * Dynamic color is OFF to guarantee Cloudora Aurora / One UI consistency across Android and Web.
  */
 @Composable
 fun CloudoraTheme(
     preference: ThemePreference = ThemePreference.SYSTEM,
+    preset: ThemePreset = ThemePreset.AURORA_CLOUD,
     reduceMotion: Boolean = false,
     hapticsEnabled: Boolean = true,
     content: @Composable () -> Unit,
@@ -94,13 +101,25 @@ fun CloudoraTheme(
         ThemePreference.DARK -> true
         ThemePreference.LIGHT -> false
     }
-    val palette = if (darkTheme) DarkCloudoraPalette else LightCloudoraPalette
-    val colorScheme = if (darkTheme) DarkMaterialColors else LightMaterialColors
+    val palette = resolveCloudoraPalette(isDark = darkTheme, preset = preset)
+    val baseScheme = if (darkTheme) DarkMaterialColors else LightMaterialColors
+    val colorScheme = baseScheme.copy(
+        primary = palette.accent,
+        onPrimary = palette.onAccent,
+        background = palette.bg,
+        onBackground = palette.text,
+        surface = palette.surface,
+        onSurface = palette.text,
+        surfaceVariant = palette.surface2,
+        onSurfaceVariant = palette.muted,
+        outline = palette.border,
+    )
     val motionConfig = CloudoraMotionConfig(reduceMotion = reduceMotion, hapticsEnabled = hapticsEnabled)
 
     CompositionLocalProvider(
         LocalCloudoraPalette provides palette,
         LocalCloudoraMotion provides motionConfig,
+        LocalCloudoraThemePreset provides preset,
     ) {
         MaterialTheme(
             colorScheme = colorScheme,

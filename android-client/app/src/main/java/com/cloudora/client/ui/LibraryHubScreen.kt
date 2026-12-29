@@ -20,8 +20,11 @@ import androidx.compose.ui.unit.dp
 import com.cloudora.client.CloudApiClient
 import com.cloudora.client.DeviceDto
 import com.cloudora.client.ui.components.ButtonVariant
+import com.cloudora.client.ui.components.CloudoraAccentIconBadge
+import com.cloudora.client.ui.components.CloudoraAnimatedProgressBar
 import com.cloudora.client.ui.components.CloudoraButton
 import com.cloudora.client.ui.components.CloudoraCard
+import com.cloudora.client.ui.components.CloudoraCardEmphasis
 import com.cloudora.client.ui.components.CloudoraChip
 import com.cloudora.client.ui.components.EmptyState
 import com.cloudora.client.ui.components.StatusPill
@@ -165,6 +168,7 @@ fun LibraryHubScreen(
                     CloudoraButton(
                         text = "Upload",
                         leadingIcon = Icons.Rounded.Upload,
+                        role = com.cloudora.client.ui.theme.CloudoraSemanticRole.BACKUP,
                         onClick = onUploadClick,
                         height = 38.dp,
                     )
@@ -189,23 +193,42 @@ fun LibraryHubScreen(
 
         cloudSnap?.let { snap ->
             item {
-                CloudoraCard(contentPadding = PaddingValues(CloudoraSpacing.md)) {
+                val activeProviders = snap.providers.count { it.enabled && it.configured }
+                val totalProviders = snap.providers.size.coerceAtLeast(1)
+                CloudoraCard(
+                    role = com.cloudora.client.ui.theme.CloudoraSemanticRole.STORAGE,
+                    emphasis = CloudoraCardEmphasis.HERO,
+                    contentPadding = PaddingValues(CloudoraSpacing.md),
+                ) {
                     Text("Storage & Backup Status", style = MaterialTheme.typography.titleSmall, fontWeight = FontWeight.Bold, color = palette.text)
                     val failedJobs = snap.jobs.count { it.status.contains("FAILED", ignoreCase = true) }
                     Spacer(Modifier.height(4.dp))
                     Text(
-                        "${snap.totalIndexedFiles} files · ${snap.providers.count { it.enabled && it.configured }} active cloud(s) · ${snap.jobs.size} queued · $failedJobs failed",
+                        "${snap.totalIndexedFiles} files · $activeProviders active cloud(s) · ${snap.jobs.size} queued · $failedJobs failed",
                         style = MaterialTheme.typography.bodySmall,
                         color = if (failedJobs > 0) palette.danger else palette.muted,
                         maxLines = 1,
                         overflow = TextOverflow.Ellipsis,
+                    )
+                    Spacer(Modifier.height(8.dp))
+                    CloudoraAnimatedProgressBar(
+                        progress = (activeProviders.toFloat() / totalProviders.toFloat()).coerceIn(0.15f, 1f),
+                        role = if (failedJobs > 0) com.cloudora.client.ui.theme.CloudoraSemanticRole.WARNING else com.cloudora.client.ui.theme.CloudoraSemanticRole.BACKUP,
+                        height = 6.dp,
                     )
                 }
             }
         }
 
         items(groups, key = { it.title }) { group ->
+            val groupRole = when {
+                group.title.contains("Files", ignoreCase = true) -> com.cloudora.client.ui.theme.CloudoraSemanticRole.STORAGE
+                group.title.contains("Backup", ignoreCase = true) -> com.cloudora.client.ui.theme.CloudoraSemanticRole.BACKUP
+                group.title.contains("Intelligence", ignoreCase = true) -> com.cloudora.client.ui.theme.CloudoraSemanticRole.AI
+                else -> com.cloudora.client.ui.theme.CloudoraSemanticRole.NEUTRAL
+            }
             CloudoraCard(
+                role = groupRole,
                 modifier = Modifier.fillMaxWidth(),
                 contentPadding = PaddingValues(horizontal = CloudoraSpacing.md, vertical = CloudoraSpacing.sm),
             ) {
@@ -225,15 +248,11 @@ fun LibraryHubScreen(
                         verticalAlignment = Alignment.CenterVertically,
                         horizontalArrangement = Arrangement.spacedBy(CloudoraSpacing.sm),
                     ) {
-                        Surface(
-                            shape = CircleShape,
-                            color = palette.accentSoft,
-                            modifier = Modifier.size(34.dp),
-                        ) {
-                            Box(contentAlignment = Alignment.Center) {
-                                Icon(dest.icon, contentDescription = null, tint = palette.accent, modifier = Modifier.size(18.dp))
-                            }
-                        }
+                        CloudoraAccentIconBadge(
+                            icon = dest.icon,
+                            role = groupRole,
+                            size = 34.dp,
+                        )
                         Column(modifier = Modifier.weight(1f)) {
                             Text(
                                 text = dest.title,

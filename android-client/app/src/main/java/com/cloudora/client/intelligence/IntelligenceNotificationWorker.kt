@@ -7,6 +7,7 @@ import android.app.PendingIntent
 import android.content.Context
 import android.content.Intent
 import android.content.pm.PackageManager
+import android.graphics.BitmapFactory
 import android.os.Build
 import androidx.core.app.NotificationCompat
 import androidx.core.app.NotificationManagerCompat
@@ -15,6 +16,7 @@ import androidx.work.CoroutineWorker
 import androidx.work.WorkerParameters
 import com.cloudora.client.ClientPrefs
 import com.cloudora.client.MainActivity
+import com.cloudora.client.R
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
 
@@ -40,6 +42,7 @@ class IntelligenceNotificationWorker(
 
         val localPrefs = applicationContext.getSharedPreferences("cloudora_intelligence_notifs", Context.MODE_PRIVATE)
         val mgr = NotificationManagerCompat.from(applicationContext)
+        val logo = runCatching { BitmapFactory.decodeResource(applicationContext.resources, R.drawable.ic_cloudora_logo) }.getOrNull()
 
         // 1. Critical & Important notifications (deduplicated locally by id)
         if (dash.prefs.importantAlertsEnabled) {
@@ -47,10 +50,14 @@ class IntelligenceNotificationWorker(
                 val seenKey = "alert_${n.id}"
                 if (!localPrefs.getBoolean(seenKey, false)) {
                     val notif = NotificationCompat.Builder(applicationContext, CHANNEL_ALERTS)
-                        .setSmallIcon(android.R.drawable.stat_notify_error)
+                        .setSmallIcon(R.drawable.ic_cloudora_notif)
+                        .setLargeIcon(logo)
+                        .setColor(0xFFF5A623.toInt())
+                        .setSubText("Storage & Backup Alert")
                         .setContentTitle(n.title)
                         .setContentText(n.body)
                         .setStyle(NotificationCompat.BigTextStyle().bigText(n.body))
+                        .setCategory(NotificationCompat.CATEGORY_STATUS)
                         .setAutoCancel(true)
                         .setContentIntent(deepLinkIntent(applicationContext, n.actionRoute, 5100 + idx))
                         .build()
@@ -67,10 +74,14 @@ class IntelligenceNotificationWorker(
             if (sentDate != briefing.dateKey) {
                 val summaryBody = briefing.bullets.take(3).joinToString(" · ")
                 val notif = NotificationCompat.Builder(applicationContext, CHANNEL_BRIEFING)
-                    .setSmallIcon(android.R.drawable.ic_dialog_info)
+                    .setSmallIcon(R.drawable.ic_cloudora_notif)
+                    .setLargeIcon(logo)
+                    .setColor(0xFF151619.toInt())
+                    .setSubText("Daily Briefing")
                     .setContentTitle(briefing.headline)
                     .setContentText(summaryBody)
                     .setStyle(NotificationCompat.BigTextStyle().bigText(briefing.bullets.joinToString("\n")))
+                    .setCategory(NotificationCompat.CATEGORY_RECOMMENDATION)
                     .setAutoCancel(true)
                     .setContentIntent(deepLinkIntent(applicationContext, "intelligence", 5200))
                     .build()

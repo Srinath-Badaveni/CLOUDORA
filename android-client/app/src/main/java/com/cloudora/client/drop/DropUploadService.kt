@@ -7,6 +7,8 @@ import android.app.PendingIntent
 import android.app.Service
 import android.content.Context
 import android.content.Intent
+import android.graphics.Bitmap
+import android.graphics.BitmapFactory
 import android.net.ConnectivityManager
 import android.net.Network
 import android.os.Build
@@ -15,6 +17,7 @@ import androidx.core.app.NotificationCompat
 import androidx.core.content.ContextCompat
 import com.cloudora.client.CloudApiClient
 import com.cloudora.client.MainActivity
+import com.cloudora.client.R
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
@@ -274,11 +277,17 @@ class DropUploadService : Service() {
             PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE,
         )
         val nm = getSystemService(NotificationManager::class.java)
+        val logo = runCatching { BitmapFactory.decodeResource(resources, R.drawable.ic_cloudora_logo) }.getOrNull()
         val notif = NotificationCompat.Builder(this, CHANNEL_ID)
-            .setSmallIcon(android.R.drawable.stat_sys_upload_done)
+            .setSmallIcon(R.drawable.ic_cloudora_notif)
+            .setLargeIcon(logo)
+            .setColor(0xFF24C46D.toInt())
+            .setSubText("Cloudora Drop")
             .setContentTitle(title)
             .setContentText(text)
             .setStyle(NotificationCompat.BigTextStyle().bigText(text))
+            .setCategory(NotificationCompat.CATEGORY_STATUS)
+            .setVisibility(NotificationCompat.VISIBILITY_PUBLIC)
             .setContentIntent(openIntent)
             .setAutoCancel(true)
             .build()
@@ -304,10 +313,18 @@ class DropUploadService : Service() {
             if (p.currentFileName.isNotBlank()) append(p.currentFileName).append(" · ")
             append(formatNotifBytes(p.bytesTransferred)).append(" / ").append(formatNotifBytes(p.totalBytes))
         }
+        val logo: Bitmap? = runCatching { BitmapFactory.decodeResource(resources, R.drawable.ic_cloudora_logo) }.getOrNull()
         val builder = NotificationCompat.Builder(this, CHANNEL_ID)
-            .setSmallIcon(if (isPaused) android.R.drawable.ic_media_pause else android.R.drawable.stat_sys_upload)
+            .setSmallIcon(R.drawable.ic_cloudora_notif)
+            .setLargeIcon(logo)
+            .setColor(if (isPaused) 0xFFF5A623.toInt() else 0xFF151619.toInt())
+            .setSubText("Cloudora Drop")
             .setContentTitle(title)
             .setContentText(text)
+            .setStyle(NotificationCompat.BigTextStyle().bigText(text))
+            .setCategory(NotificationCompat.CATEGORY_PROGRESS)
+            .setVisibility(NotificationCompat.VISIBILITY_PUBLIC)
+            .setForegroundServiceBehavior(NotificationCompat.FOREGROUND_SERVICE_IMMEDIATE)
             .setContentIntent(openIntent)
             .setOngoing(true)
             .setOnlyAlertOnce(true)

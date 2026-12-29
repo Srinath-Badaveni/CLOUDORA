@@ -7,6 +7,8 @@ import android.app.PendingIntent
 import android.content.Context
 import android.content.Intent
 import android.content.pm.PackageManager
+import android.graphics.Bitmap
+import android.graphics.BitmapFactory
 import android.os.Build
 import androidx.core.app.NotificationCompat
 import androidx.core.app.NotificationManagerCompat
@@ -266,6 +268,9 @@ object UploadNotificationHelper {
         )
     }
 
+    private fun logoBitmap(context: Context): Bitmap? =
+        runCatching { BitmapFactory.decodeResource(context.resources, R.drawable.ic_cloudora_logo) }.getOrNull()
+
     fun postProgress(context: Context, snapshot: UploadProgressSnapshot) {
         if (!canNotify(context)) return
         ensureChannel(context)
@@ -285,11 +290,17 @@ object UploadNotificationHelper {
         }
 
         val notif = NotificationCompat.Builder(context, CHANNEL_ID)
-            .setSmallIcon(android.R.drawable.stat_sys_upload)
+            .setSmallIcon(R.drawable.ic_cloudora_notif)
+            .setLargeIcon(logoBitmap(context))
+            .setColor(0xFF151619.toInt())
+            .setSubText("Backup & Upload")
             .setContentTitle(title)
             .setContentText(body)
             .setStyle(NotificationCompat.BigTextStyle().bigText(body))
             .setProgress(100, pct, indeterminate)
+            .setCategory(NotificationCompat.CATEGORY_PROGRESS)
+            .setVisibility(NotificationCompat.VISIBILITY_PUBLIC)
+            .setForegroundServiceBehavior(NotificationCompat.FOREGROUND_SERVICE_IMMEDIATE)
             .setOngoing(true)
             .setOnlyAlertOnce(true)
             .setContentIntent(contentIntent(context))
@@ -313,10 +324,15 @@ object UploadNotificationHelper {
         val text = snapshot.statusMessage
 
         val notif = NotificationCompat.Builder(context, CHANNEL_ID)
-            .setSmallIcon(if (hasFailure) android.R.drawable.stat_notify_error else android.R.drawable.stat_sys_upload_done)
+            .setSmallIcon(R.drawable.ic_cloudora_notif)
+            .setLargeIcon(logoBitmap(context))
+            .setColor(if (hasFailure) 0xFFFF4D4F.toInt() else 0xFF24C46D.toInt())
+            .setSubText("Backup & Upload")
             .setContentTitle(title)
             .setContentText(text)
             .setStyle(NotificationCompat.BigTextStyle().bigText(text))
+            .setCategory(NotificationCompat.CATEGORY_STATUS)
+            .setVisibility(NotificationCompat.VISIBILITY_PUBLIC)
             .setProgress(0, 0, false)
             .setOngoing(false)
             .setAutoCancel(true)

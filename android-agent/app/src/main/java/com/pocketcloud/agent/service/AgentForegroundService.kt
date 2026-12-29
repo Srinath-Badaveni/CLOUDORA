@@ -7,6 +7,8 @@ import android.app.PendingIntent
 import android.app.Service
 import android.content.Context
 import android.content.Intent
+import android.graphics.Bitmap
+import android.graphics.BitmapFactory
 import android.net.ConnectivityManager
 import android.net.Network
 import android.os.Build
@@ -16,6 +18,7 @@ import androidx.work.ExistingPeriodicWorkPolicy
 import androidx.work.PeriodicWorkRequestBuilder
 import androidx.work.WorkManager
 import com.pocketcloud.agent.MainActivity
+import com.pocketcloud.agent.R
 import com.pocketcloud.agent.network.AgentStateStore
 import com.pocketcloud.agent.network.LanDirectServer
 import com.pocketcloud.agent.network.LanMulticastBeacon
@@ -183,9 +186,11 @@ class AgentForegroundService : Service() {
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
             val channel = NotificationChannel(
                 CHANNEL_ID,
-                "PocketCloud Storage Agent",
+                "Cloudora Storage & Drop Agent",
                 NotificationManager.IMPORTANCE_LOW,
-            )
+            ).apply {
+                description = "Keeps Cloudora Agent connected for storage sync, LAN transfers, and Drop"
+            }
             getSystemService(NotificationManager::class.java).createNotificationChannel(channel)
         }
     }
@@ -197,11 +202,26 @@ class AgentForegroundService : Service() {
             Intent(this, MainActivity::class.java),
             PendingIntent.FLAG_IMMUTABLE or PendingIntent.FLAG_UPDATE_CURRENT,
         )
+        val stopIntent = PendingIntent.getService(
+            this,
+            1,
+            Intent(this, AgentForegroundService::class.java).setAction(ACTION_STOP),
+            PendingIntent.FLAG_IMMUTABLE or PendingIntent.FLAG_UPDATE_CURRENT,
+        )
+        val logo: Bitmap? = runCatching { BitmapFactory.decodeResource(resources, R.drawable.ic_cloudora_logo) }.getOrNull()
         return NotificationCompat.Builder(this, CHANNEL_ID)
             .setContentTitle("Cloudora Agent")
             .setContentText(text)
-            .setSmallIcon(android.R.drawable.stat_sys_upload_done)
+            .setSubText("Storage & Drop Agent")
+            .setSmallIcon(R.drawable.ic_cloudora_notif)
+            .setLargeIcon(logo)
+            .setColor(0xFF151619.toInt())
+            .setCategory(NotificationCompat.CATEGORY_SERVICE)
+            .setVisibility(NotificationCompat.VISIBILITY_PUBLIC)
+            .setForegroundServiceBehavior(NotificationCompat.FOREGROUND_SERVICE_IMMEDIATE)
             .setContentIntent(pendingIntent)
+            .addAction(android.R.drawable.ic_menu_close_clear_cancel, "Stop", stopIntent)
+            .setOnlyAlertOnce(true)
             .setOngoing(true)
             .build()
     }

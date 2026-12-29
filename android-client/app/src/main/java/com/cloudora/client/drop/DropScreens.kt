@@ -298,7 +298,7 @@ fun DropHomeScreen(
                         item {
                             DropMediaPickerCard(
                                 selected = selectedMedia,
-                                onPick = { mediaPicker.launch(arrayOf("image/*", "video/*")) },
+                                onPick = { mediaPicker.launch(arrayOf("*/*")) },
                                 onClear = {
                                     selectedMedia = emptyList()
                                     fromGalleryShare = false
@@ -434,9 +434,9 @@ private fun DropMediaPickerCard(
             verticalAlignment = Alignment.CenterVertically,
         ) {
             Column(modifier = Modifier.weight(1f)) {
-                Text("1. Select Photos & Videos", style = MaterialTheme.typography.titleSmall, fontWeight = FontWeight.Bold, color = palette.text)
+                Text("1. Select Files", style = MaterialTheme.typography.titleSmall, fontWeight = FontWeight.Bold, color = palette.text)
                 Text(
-                    if (selected.isEmpty()) "Pick single or multiple photos/videos"
+                    if (selected.isEmpty()) "Pick photos, videos, documents, or any file"
                     else "${selected.size} selected · ${formatDropBytes(totalBytes)}",
                     style = MaterialTheme.typography.bodySmall,
                     color = palette.muted,
@@ -446,7 +446,7 @@ private fun DropMediaPickerCard(
                 if (selected.isNotEmpty()) {
                     CloudoraButton(text = "Clear", variant = ButtonVariant.Secondary, role = CloudoraSemanticRole.DROP, height = 36.dp, onClick = onClear)
                 }
-                CloudoraButton(text = "Pick Media", role = CloudoraSemanticRole.DROP, leadingIcon = Icons.Rounded.PhotoLibrary, height = 38.dp, onClick = onPick)
+                CloudoraButton(text = "Pick Files", role = CloudoraSemanticRole.DROP, leadingIcon = Icons.Rounded.AttachFile, height = 38.dp, onClick = onPick)
             }
         }
     }
@@ -481,12 +481,25 @@ private fun DropPreviewCard(
                                 .clip(MaterialTheme.shapes.extraSmall)
                                 .background(palette.surface),
                         ) {
-                            AsyncImage(
-                                model = item.uri,
-                                contentDescription = item.fileName,
-                                contentScale = ContentScale.Crop,
-                                modifier = Modifier.fillMaxSize(),
-                            )
+                            if (item.mediaKind == "image" || item.mediaKind == "video") {
+                                AsyncImage(
+                                    model = item.uri,
+                                    contentDescription = item.fileName,
+                                    contentScale = ContentScale.Crop,
+                                    modifier = Modifier.fillMaxSize(),
+                                )
+                            } else {
+                                val fileIcon = when (item.mediaKind) {
+                                    "audio" -> Icons.Rounded.AudioFile
+                                    "document" -> Icons.Rounded.Description
+                                    "archive" -> Icons.Rounded.FolderZip
+                                    "apk" -> Icons.Rounded.Android
+                                    else -> Icons.Rounded.InsertDriveFile
+                                }
+                                Box(modifier = Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
+                                    Icon(fileIcon, contentDescription = item.mediaKind, tint = palette.accent2, modifier = Modifier.size(34.dp))
+                                }
+                            }
                             if (item.mediaKind == "video") {
                                 Surface(
                                     color = palette.bg.copy(alpha = 0.78f),

@@ -227,10 +227,16 @@ class DropTransferManager(
             }
         }
         val mime = context.contentResolver.getType(uri) ?: "application/octet-stream"
-        val kind = if (mime.startsWith("video/") || name.lowercase().endsWith(".mp4") || name.lowercase().endsWith(".mkv")) {
-            "video"
-        } else {
-            "image"
+        val ext = name.substringAfterLast('.', "").lowercase()
+        val kind = when {
+            mime.startsWith("video/") || ext in setOf("mp4", "mkv", "mov", "webm", "avi", "m4v", "3gp") -> "video"
+            mime.startsWith("image/") || ext in setOf("jpg", "jpeg", "png", "webp", "gif", "heic", "heif", "bmp", "dng", "raw") -> "image"
+            mime.startsWith("audio/") || ext in setOf("mp3", "wav", "m4a", "aac", "flac", "ogg", "opus") -> "audio"
+            mime == "application/vnd.android.package-archive" || ext == "apk" -> "apk"
+            ext in setOf("zip", "rar", "7z", "tar", "gz", "bz2", "xz") || mime.contains("zip") || mime.contains("compressed") -> "archive"
+            mime.startsWith("text/") || mime == "application/pdf" || mime.contains("document") || mime.contains("msword") ||
+                ext in setOf("pdf", "doc", "docx", "xls", "xlsx", "ppt", "pptx", "txt", "csv", "md", "rtf", "json", "xml") -> "document"
+            else -> "other"
         }
         return DropSelectedMedia(uri, name, mime, size, kind)
     }
@@ -240,7 +246,7 @@ class DropTransferManager(
         recipient: DropDeviceRecord,
     ): Result<DropTransferManifest> = runCatching {
         require(repository.settings.value.enabled) { "Cloudora Drop is disabled in Settings" }
-        require(items.isNotEmpty()) { "Select at least one photo or video" }
+        require(items.isNotEmpty()) { "Select at least one file" }
         require(!recipient.revoked && recipient.approved) { "Recipient device is not approved" }
 
         DropUploadStateBus.cancelled.set(false)

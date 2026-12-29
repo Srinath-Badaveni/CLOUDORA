@@ -311,9 +311,13 @@ class DropTransferProcessor(
                 val inbox = root.findFile("Cloudora-Inbox")?.takeIf { it.isDirectory }
                     ?: root.createDirectory("Cloudora-Inbox")
                     ?: throw IllegalStateException("Cannot create Cloudora-Inbox on SD Card")
+                val categoryDirName = resolveCategoryFolderName(mediaKind, mimeType, rawName)
+                val targetDir = inbox.findFile(categoryDirName)?.takeIf { it.isDirectory }
+                    ?: inbox.createDirectory(categoryDirName)
+                    ?: throw IllegalStateException("Cannot create $categoryDirName on SD Card")
                 val safeMime = normalizeMime(mimeType, mediaKind)
-                val uniqueName = makeUniqueSafName(inbox, rawName)
-                val created = inbox.createFile(safeMime, uniqueName)
+                val uniqueName = makeUniqueSafName(targetDir, rawName)
+                val created = targetDir.createFile(safeMime, uniqueName)
                     ?: throw IllegalStateException("Cannot create $uniqueName on SD Card")
                 return created.uri to true
             } else if (vol == "microsd") {
@@ -321,6 +325,22 @@ class DropTransferProcessor(
             }
         }
         return insertMediaStoreEntry(rawName, mimeType, mediaKind, capturedAtMs) to false
+    }
+
+    private fun resolveCategoryFolderName(mediaKind: String, mimeType: String, rawName: String): String {
+        val ext = rawName.substringAfterLast('.', "").lowercase()
+        return when {
+            mediaKind == "image" || mediaKind == "video" ||
+                mimeType.startsWith("image/") || mimeType.startsWith("video/") -> "Photos-Videos"
+            mediaKind == "audio" || mimeType.startsWith("audio/") ||
+                ext in setOf("mp3", "wav", "m4a", "aac", "flac", "ogg", "opus") -> "Audio"
+            mediaKind == "apk" || mimeType == "application/vnd.android.package-archive" || ext == "apk" -> "APKs"
+            mediaKind == "archive" || ext in setOf("zip", "rar", "7z", "tar", "gz", "bz2", "xz") -> "Archives"
+            mediaKind == "document" || mimeType.startsWith("text/") || mimeType == "application/pdf" ||
+                mimeType.contains("document") || mimeType.contains("msword") ||
+                ext in setOf("pdf", "doc", "docx", "xls", "xlsx", "ppt", "pptx", "txt", "csv", "md", "rtf", "json", "xml") -> "Documents"
+            else -> "Others"
+        }
     }
 
     private fun makeUniqueSafName(dir: DocumentFile, rawName: String): String {
@@ -347,10 +367,12 @@ class DropTransferProcessor(
 
     private fun normalizeMime(mimeType: String, mediaKind: String): String {
         val isVideo = mediaKind == "video" || mimeType.startsWith("video/")
+        val isImage = mediaKind == "image" || mimeType.startsWith("image/")
         return when {
             mimeType.isNotBlank() && mimeType != "application/octet-stream" && !mimeType.endsWith("/*") -> mimeType
             isVideo -> "video/mp4"
-            else -> "image/jpeg"
+            isImage -> "image/jpeg"
+            else -> "application/octet-stream"
         }
     }
 
@@ -360,29 +382,28 @@ class DropTransferProcessor(
         mediaKind: String,
         capturedAtMs: Long,
     ): Uri {
-        val destFolder = identity.getDestinationFolder()
+        val category = resolveCategoryFolderName(mediaKind, mimeType, rawName)
         val isVideo = mediaKind == "video" || mimeType.startsWith("video/")
-        val safeMime = when {
-            mimeType.isNotBlank() && mimeType != "application/octet-stream" && !mimeType.endsWith("/*") -> mimeType
-            isVideo -> "video/mp4"
-            else -> "image/jpeg"
+        val isImage = mediaKind == "image" || mimeType.startsWith("image/")
+        val isMedia = isVideo || isImage
+        val safeMime = normalizeMime(mimeType, mediaKind)
+        val collection = when {
+            isVideo -> MediaStore.Video.Media.getContentUri(MediaStore.VOLUME_EXTERNAL_PRIMARY)
+            isImage -> MediaStore.Images.Media.getContentUri(MediaStore.VOLUME_EXTERNAL_PRIMARY)
+            else -> MediaStore.Downloads.getContentUri(MediaStore.VOLUME_EXTERNAL_PRIMARY)
         }
-        val collection = if (isVideo) {
-            MediaStore.Video.Media.getContentUri(MediaStore.VOLUME_EXTERNAL_PRIMARY)
+        // Photos & Videos are combined into DCIM/Cloudora-Inbox; all other file types go into Download/Cloudora-Inbox/<Category>
+        val relPath = if (isMedia) {
+            "DCIM/Cloudora-Inbox"
         } else {
-            MediaStore.Images.Media.getContentUri(MediaStore.VOLUME_EXTERNAL_PRIMARY)
-        }
-        val relPath = if (isVideo && destFolder.startsWith("Pictures/")) {
-            destFolder.replaceFirst("Pictures/", "Movies/")
-        } else {
-            destFolder
+            "Download/Cloudora-Inbox/$category"
         }
         val values = ContentValues().apply {
             put(MediaStore.MediaColumns.DISPLAY_NAME, rawName)
             put(MediaStore.MediaColumns.MIME_TYPE, safeMime)
             if (android.os.Build.VERSION.SDK_INT >= android.os.Build.VERSION_CODES.Q) {
                 put(MediaStore.MediaColumns.RELATIVE_PATH, relPath)
-                put(MediaStore.MediaColumns.DATE_TAKEN, capturedAtMs)
+                if (isMedia) put(MediaStore.MediaColumns.DATE_TAKEN, capturedAtMs)
                 put(MediaStore.MediaColumns.IS_PENDING, 1)
             }
         }

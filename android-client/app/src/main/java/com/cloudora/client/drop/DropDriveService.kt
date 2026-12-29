@@ -125,11 +125,16 @@ class DropDriveService(private val context: Context) {
             .trimEnd('/')
             .trim()
 
-    fun saveOAuthConfig(clientId: String) {
-        securePrefs.edit().putString("oauth_client_id", sanitizeClientId(clientId)).apply()
+    fun saveOAuthConfig(clientId: String, clientSecret: String = getOAuthClientSecret()) {
+        securePrefs.edit()
+            .putString("oauth_client_id", sanitizeClientId(clientId))
+            .putString("oauth_client_secret", clientSecret.trim())
+            .apply()
     }
 
     fun getOAuthClientId(): String = sanitizeClientId(securePrefs.getString("oauth_client_id", "") ?: "")
+
+    fun getOAuthClientSecret(): String = securePrefs.getString("oauth_client_secret", "") ?: ""
 
     fun getConnectedEmail(): String = securePrefs.getString("connected_email", "") ?: ""
 
@@ -294,16 +299,22 @@ class DropDriveService(private val context: Context) {
 
     fun exchangeAuthCode(code: String): Result<String> = runCatching {
         val clientId = getOAuthClientId()
+        val clientSecret = getOAuthClientSecret()
         val verifier = securePrefs.getString("pkce_verifier", "") ?: ""
         val redirectUri = securePrefs.getString("pkce_redirect", "") ?: ""
         require(clientId.isNotBlank() && verifier.isNotBlank() && redirectUri.isNotBlank()) {
             "Missing PKCE OAuth state"
         }
-        val bodyStr = "code=${URLEncoder.encode(code, "UTF-8")}" +
-            "&client_id=${URLEncoder.encode(clientId, "UTF-8")}" +
-            "&code_verifier=${URLEncoder.encode(verifier, "UTF-8")}" +
-            "&redirect_uri=${URLEncoder.encode(redirectUri, "UTF-8")}" +
-            "&grant_type=authorization_code"
+        val bodyStr = buildString {
+            append("code=").append(URLEncoder.encode(code, "UTF-8"))
+            append("&client_id=").append(URLEncoder.encode(clientId, "UTF-8"))
+            if (clientSecret.isNotBlank()) {
+                append("&client_secret=").append(URLEncoder.encode(clientSecret, "UTF-8"))
+            }
+            append("&code_verifier=").append(URLEncoder.encode(verifier, "UTF-8"))
+            append("&redirect_uri=").append(URLEncoder.encode(redirectUri, "UTF-8"))
+            append("&grant_type=authorization_code")
+        }
         val req = Request.Builder()
             .url("https://oauth2.googleapis.com/token")
             .post(bodyStr.toRequestBody("application/x-www-form-urlencoded".toMediaType()))
@@ -379,9 +390,15 @@ class DropDriveService(private val context: Context) {
         if (refresh.isBlank() || clientId.isBlank()) {
             throw IllegalStateException("Render unreachable and Offline PKCE not configured in Drop Settings")
         }
-        val bodyStr = "client_id=${URLEncoder.encode(clientId, "UTF-8")}" +
-            "&refresh_token=${URLEncoder.encode(refresh, "UTF-8")}" +
-            "&grant_type=refresh_token"
+        val bodyStr = buildString {
+            append("client_id=").append(URLEncoder.encode(clientId, "UTF-8"))
+            val cs = getOAuthClientSecret()
+            if (cs.isNotBlank()) {
+                append("&client_secret=").append(URLEncoder.encode(cs, "UTF-8"))
+            }
+            append("&refresh_token=").append(URLEncoder.encode(refresh, "UTF-8"))
+            append("&grant_type=refresh_token")
+        }
         val req = Request.Builder()
             .url("https://oauth2.googleapis.com/token")
             .post(bodyStr.toRequestBody("application/x-www-form-urlencoded".toMediaType()))

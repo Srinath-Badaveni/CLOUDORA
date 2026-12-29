@@ -779,6 +779,7 @@ private fun DropSettingsSection(
         )
         Spacer(Modifier.height(6.dp))
         var pkceClientId by remember(settings.oauthClientId) { mutableStateOf(settings.oauthClientId) }
+        var pkceClientSecret by remember(settings.oauthClientSecret) { mutableStateOf(settings.oauthClientSecret) }
         OutlinedTextField(
             value = pkceClientId,
             onValueChange = {
@@ -786,6 +787,18 @@ private fun DropSettingsSection(
                 onUpdate { s -> s.copy(oauthClientId = it.trim()) }
             },
             label = { Text("Desktop OAuth Client ID (for PKCE fallback)") },
+            singleLine = true,
+            modifier = Modifier.fillMaxWidth(),
+        )
+        Spacer(Modifier.height(6.dp))
+        OutlinedTextField(
+            value = pkceClientSecret,
+            onValueChange = {
+                pkceClientSecret = it
+                onUpdate { s -> s.copy(oauthClientSecret = it.trim()) }
+            },
+            label = { Text("Desktop OAuth Client Secret (from Google Console)") },
+            visualTransformation = androidx.compose.ui.text.input.PasswordVisualTransformation(),
             singleLine = true,
             modifier = Modifier.fillMaxWidth(),
         )

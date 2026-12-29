@@ -63,8 +63,8 @@ class DropRepository(
     fun updateSettings(transform: (DropSettingsState) -> DropSettingsState) {
         val raw = transform(_settings.value)
         val cleanCid = raw.oauthClientId.trim().removePrefix("https://").removePrefix("http://").trimEnd('/').trim()
-        val next = raw.copy(oauthClientId = cleanCid)
-        driveService.saveOAuthConfig(next.oauthClientId)
+        val next = raw.copy(oauthClientId = cleanCid, oauthClientSecret = raw.oauthClientSecret.trim())
+        driveService.saveOAuthConfig(next.oauthClientId, next.oauthClientSecret)
         prefs.edit()
             .putBoolean("enabled", next.enabled)
             .putString("oauth_client_id", next.oauthClientId)
@@ -83,6 +83,7 @@ class DropRepository(
     fun refreshAuthSettings() {
         _settings.value = _settings.value.copy(
             oauthClientId = driveService.getOAuthClientId().ifBlank { _settings.value.oauthClientId },
+            oauthClientSecret = driveService.getOAuthClientSecret().ifBlank { _settings.value.oauthClientSecret },
             connectedEmail = driveService.getConnectedEmail(),
         )
     }
@@ -90,6 +91,7 @@ class DropRepository(
     private fun loadSettings(): DropSettingsState = DropSettingsState(
         enabled = prefs.getBoolean("enabled", true),
         oauthClientId = prefs.getString("oauth_client_id", "") ?: driveService.getOAuthClientId(),
+        oauthClientSecret = driveService.getOAuthClientSecret(),
         selectedAccountId = prefs.getString("selected_account_id", "") ?: "",
         connectedEmail = driveService.getConnectedEmail().ifBlank { prefs.getString("selected_email", "") ?: "" },
         destinationFolder = prefs.getString("destination_folder", "Pictures/Cloudora-Inbox") ?: "Pictures/Cloudora-Inbox",

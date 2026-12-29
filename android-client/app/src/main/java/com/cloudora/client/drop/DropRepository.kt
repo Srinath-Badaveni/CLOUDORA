@@ -61,7 +61,9 @@ class DropRepository(
     }
 
     fun updateSettings(transform: (DropSettingsState) -> DropSettingsState) {
-        val next = transform(_settings.value)
+        val raw = transform(_settings.value)
+        val cleanCid = raw.oauthClientId.trim().removePrefix("https://").removePrefix("http://").trimEnd('/').trim()
+        val next = raw.copy(oauthClientId = cleanCid)
         driveService.saveOAuthConfig(next.oauthClientId)
         prefs.edit()
             .putBoolean("enabled", next.enabled)

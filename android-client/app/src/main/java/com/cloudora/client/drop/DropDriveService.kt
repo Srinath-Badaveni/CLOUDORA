@@ -118,11 +118,18 @@ class DropDriveService(private val context: Context) {
     @Volatile
     private var cachedFolders: DropFolderIds? = null
 
+    private fun sanitizeClientId(raw: String): String =
+        raw.trim()
+            .removePrefix("https://")
+            .removePrefix("http://")
+            .trimEnd('/')
+            .trim()
+
     fun saveOAuthConfig(clientId: String) {
-        securePrefs.edit().putString("oauth_client_id", clientId.trim()).apply()
+        securePrefs.edit().putString("oauth_client_id", sanitizeClientId(clientId)).apply()
     }
 
-    fun getOAuthClientId(): String = securePrefs.getString("oauth_client_id", "") ?: ""
+    fun getOAuthClientId(): String = sanitizeClientId(securePrefs.getString("oauth_client_id", "") ?: "")
 
     fun getConnectedEmail(): String = securePrefs.getString("connected_email", "") ?: ""
 

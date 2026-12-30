@@ -1404,11 +1404,13 @@ class TransferEngine(
             PathSanitizer.normalizeRelativePath(derived).joinToString("/")
         } else ""
         val explicitParent = normalizedParent.ifBlank { derivedParent }
-        val genericParents = setOf("", "root", "uploads", "upload", "photos", "videos", "media", "dcim", "camera", "cloudora")
-        if (explicitParent.isNotBlank()) {
-            if (!isMedia || explicitParent.lowercase() !in genericParents) {
-                return explicitParent
-            }
+        val genericParents = setOf(
+            "", "root", "uploads", "upload", "files", "file",
+            "photos", "videos", "media", "dcim", "camera",
+            "cloudora", "downloads", "download",
+        )
+        if (explicitParent.isNotBlank() && explicitParent.lowercase() !in genericParents) {
+            return explicitParent
         }
         return when {
             isMedia -> "photos_Videos_$devTag"

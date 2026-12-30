@@ -939,6 +939,29 @@ class PocketCloudClient(
         }
     }
 
+    private fun reportDeliveryFailure(
+        cleanUrl: String,
+        creds: PairedCredentials,
+        jobId: String,
+        error: String,
+        permanent: Boolean,
+    ) {
+        runCatching {
+            val failBody = JSONObject().apply {
+                put("error", error.take(500))
+                put("permanent", permanent)
+            }.toString().toRequestBody("application/json".toMediaType())
+            httpClient.newCall(
+                Request.Builder()
+                    .url("$cleanUrl/api/delivery/jobs/$jobId/fail")
+                    .header("x-device-id", creds.deviceId)
+                    .header("x-device-token", creds.deviceToken)
+                    .post(failBody)
+                    .build()
+            ).execute().close()
+        }
+    }
+
     private fun executeDeliveryJob(
         creds: PairedCredentials,
         jobId: String,
@@ -982,20 +1005,10 @@ class PocketCloudClient(
                 bearerAccessToken = metaJson.optString("accessToken", ""),
             )
         } catch (err: TransferEngine.PermanentStagingMissingException) {
-            runCatching {
-                val failBody = JSONObject().apply {
-                    put("error", err.message ?: "Staging object missing (${err.code})")
-                    put("permanent", true)
-                }.toString().toRequestBody("application/json".toMediaType())
-                httpClient.newCall(
-                    Request.Builder()
-                        .url("$cleanUrl/api/delivery/jobs/$jobId/fail")
-                        .header("x-device-id", creds.deviceId)
-                        .header("x-device-token", creds.deviceToken)
-                        .post(failBody)
-                        .build()
-                ).execute().close()
-            }
+            reportDeliveryFailure(cleanUrl, creds, jobId, err.message ?: "Staging object missing (${err.code})", permanent = true)
+            throw err
+        } catch (err: Throwable) {
+            reportDeliveryFailure(cleanUrl, creds, jobId, err.message ?: "Delivery download failed", permanent = false)
             throw err
         }
         val ackBody = JSONObject().apply {

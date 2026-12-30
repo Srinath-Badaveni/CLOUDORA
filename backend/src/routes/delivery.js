@@ -189,6 +189,21 @@ router.get('/jobs/pending', requireAuthOrAgentDevice, async (req, res) => {
     await assertUserOwnsDevice(req.authUserId, deviceId);
 
     const jobsCol = await col('delivery_jobs');
+    const twoMinAgo = new Date(Date.now() - 2 * 60 * 1000);
+    await jobsCol.updateMany(
+      {
+        user_id: req.authUserId,
+        dest_device_id: deviceId,
+        status: 'DELIVERING',
+        updated_at: { $lt: twoMinAgo },
+      },
+      {
+        $set: {
+          status: 'AGENT_CONNECTED',
+          updated_at: new Date(),
+        },
+      }
+    );
     const jobs = await jobsCol
       .find({
         user_id: req.authUserId,

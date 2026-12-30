@@ -341,6 +341,7 @@ class DropTransferManager(
         var manifest = DropTransferManifest(
             transferId = transferId,
             senderDeviceId = repository.getOrCreateDeviceId(),
+            senderDeviceName = android.os.Build.MODEL ?: "Device",
             receiverDeviceId = recipient.deviceId,
             createdAt = nowIso,
             updatedAt = nowIso,
@@ -381,6 +382,7 @@ class DropTransferManager(
             manifest = DropTransferManifest(
                 transferId = transferId,
                 senderDeviceId = repository.getOrCreateDeviceId(),
+                senderDeviceName = android.os.Build.MODEL ?: "Device",
                 receiverDeviceId = recipient.deviceId,
                 createdAt = nowIso,
                 updatedAt = nowIso,

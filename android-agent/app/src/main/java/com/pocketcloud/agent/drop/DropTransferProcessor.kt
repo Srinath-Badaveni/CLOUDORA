@@ -181,6 +181,11 @@ class DropTransferProcessor(
         }
         val tmpDir = File(context.cacheDir, "drop_rx").apply { mkdirs() }
         val savedUris = mutableListOf<Uri>()
+        val rawDevName = manifest.optString("senderDeviceName", "")
+            .ifBlank { manifest.optString("senderDeviceId", "") }
+            .ifBlank { identity.getDeviceName() }
+        val deviceTag = rawDevName.trim().replace(Regex("[^A-Za-z0-9._-]+"), "_").trim('_').ifBlank { "Device" }
+        var missingCount = 0
 
         try {
             val files = manifest.getJSONArray("files")
@@ -197,8 +202,18 @@ class DropTransferProcessor(
 
                 val tmpCipher = File(tmpDir, "$fileId.cldrop")
                 try {
-                    driveRepo.downloadDriveFile(driveFileId, tmpCipher)
-                    val (destUri, isSaf) = createDestinationEntry(fileName, mimeType, mediaKind, capturedAtMs)
+                    try {
+                        driveRepo.downloadDriveFile(driveFileId, tmpCipher)
+                    } catch (dlErr: Throwable) {
+                        val is404 = dlErr.message?.contains("(404)") == true
+                        if (is404) {
+                            android.util.Log.w("CloudoraDrop", "Drive file $driveFileId already deleted (404), skipping $fileName")
+                            missingCount++
+                            continue
+                        }
+                        throw dlErr
+                    }
+                    val (destUri, isSaf) = createDestinationEntry(fileName, mimeType, mediaKind, capturedAtMs, deviceTag)
                     try {
                         val actualSha = FileInputStream(tmpCipher).use { cin ->
                             context.contentResolver.openOutputStream(destUri)?.use { pout ->
@@ -239,6 +254,10 @@ class DropTransferProcessor(
             runCatching { driveRepo.deleteDriveFile(incomingDriveFileId) }
             driveRepo.findFileInFolder(folders.manifestsId, "$transferId.json")?.let { (mId, _) ->
                 runCatching { driveRepo.deleteDriveFile(mId) }
+            }
+            if (savedUris.isEmpty() && missingCount > 0) {
+                notifications.clearProgress()
+                return
             }
 
             manifest.put("downloadStatus", "RECEIVED")
@@ -296,6 +315,7 @@ class DropTransferProcessor(
         mimeType: String,
         mediaKind: String,
         capturedAtMs: Long,
+        deviceTag: String = "Device",
     ): Pair<Uri, Boolean> {
         val vol = identity.getDestinationVolume()
         val credStore = CredentialStore(context)
@@ -312,7 +332,7 @@ class DropTransferProcessor(
         if (chosenSafUri != null) {
             val root = DocumentFile.fromTreeUri(context, chosenSafUri)
             if (root != null && root.canWrite()) {
-                val categoryDirName = resolveCategoryFolderName(mediaKind, mimeType, rawName)
+                val categoryDirName = resolveCategoryFolderName(mediaKind, mimeType, rawName, deviceTag)
                 val targetDir = root.listFiles().firstOrNull {
                     it.isDirectory && it.name.equals(categoryDirName, ignoreCase = true)
                 }
@@ -331,14 +351,14 @@ class DropTransferProcessor(
                 throw IllegalStateException("SD Card is not writable or mounted")
             }
         }
-        return insertMediaStoreEntry(rawName, mimeType, mediaKind, capturedAtMs) to false
+        return insertMediaStoreEntry(rawName, mimeType, mediaKind, capturedAtMs, deviceTag) to false
     }
 
-    private fun resolveCategoryFolderName(mediaKind: String, mimeType: String, rawName: String): String {
+    private fun resolveCategoryFolderName(mediaKind: String, mimeType: String, rawName: String, deviceTag: String = "Device"): String {
         val ext = rawName.substringAfterLast('.', "").lowercase()
         return when {
             mediaKind == "image" || mediaKind == "video" ||
-                mimeType.startsWith("image/") || mimeType.startsWith("video/") -> "Photos-Videos"
+                mimeType.startsWith("image/") || mimeType.startsWith("video/") -> "photos_Videos_$deviceTag"
             mediaKind == "audio" || mimeType.startsWith("audio/") ||
                 ext in setOf("mp3", "wav", "m4a", "aac", "flac", "ogg", "opus") -> "Audio"
             mediaKind == "apk" || mimeType == "application/vnd.android.package-archive" || ext == "apk" -> "APKs"
@@ -388,8 +408,9 @@ class DropTransferProcessor(
         mimeType: String,
         mediaKind: String,
         capturedAtMs: Long,
+        deviceTag: String = "Device",
     ): Uri {
-        val category = resolveCategoryFolderName(mediaKind, mimeType, rawName)
+        val category = resolveCategoryFolderName(mediaKind, mimeType, rawName, deviceTag)
         val isVideo = mediaKind == "video" || mimeType.startsWith("video/")
         val isImage = mediaKind == "image" || mimeType.startsWith("image/")
         val isMedia = isVideo || isImage
@@ -399,9 +420,9 @@ class DropTransferProcessor(
             isImage -> MediaStore.Images.Media.getContentUri(MediaStore.VOLUME_EXTERNAL_PRIMARY)
             else -> MediaStore.Downloads.getContentUri(MediaStore.VOLUME_EXTERNAL_PRIMARY)
         }
-        // Photos & Videos are combined into DCIM/Cloudora-Inbox; all other file types go into Download/Cloudora-Inbox/<Category>
+        // Photos & Videos are combined into DCIM/photos_Videos_<Device>; all other file types go into Download/Cloudora-Inbox/<Category>
         val relPath = if (isMedia) {
-            "DCIM/Cloudora-Inbox"
+            "DCIM/photos_Videos_$deviceTag"
         } else {
             "Download/Cloudora-Inbox/$category"
         }

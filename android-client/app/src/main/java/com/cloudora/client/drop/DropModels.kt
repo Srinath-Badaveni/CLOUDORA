@@ -110,6 +110,7 @@ data class DropFileItem(
 data class DropTransferManifest(
     val transferId: String,
     val senderDeviceId: String,
+    val senderDeviceName: String = "",
     val receiverDeviceId: String,
     val createdAt: String,
     val updatedAt: String,
@@ -132,6 +133,7 @@ data class DropTransferManifest(
     fun toJson(): JSONObject = JSONObject().apply {
         put("transferId", transferId)
         put("senderDeviceId", senderDeviceId)
+        if (senderDeviceName.isNotBlank()) put("senderDeviceName", senderDeviceName)
         put("receiverDeviceId", receiverDeviceId)
         put("createdAt", createdAt)
         put("updatedAt", updatedAt)
@@ -163,6 +165,7 @@ data class DropTransferManifest(
             return DropTransferManifest(
                 transferId = j.optString("transferId", ""),
                 senderDeviceId = j.optString("senderDeviceId", ""),
+                senderDeviceName = j.optString("senderDeviceName", ""),
                 receiverDeviceId = j.optString("receiverDeviceId", ""),
                 createdAt = j.optString("createdAt", ""),
                 updatedAt = j.optString("updatedAt", ""),

@@ -1935,7 +1935,7 @@ class MainActivity : ComponentActivity() {
                     StepperHeader(step = "1", title = "Destination on Redmi")
                     Spacer(Modifier.height(CloudoraSpacing.xs))
 
-                    devices.forEach { d ->
+                    devices.filter { it.status != "revoked" }.forEach { d ->
                         Row(
                             verticalAlignment = Alignment.CenterVertically,
                             horizontalArrangement = Arrangement.spacedBy(8.dp),
@@ -2498,6 +2498,109 @@ class MainActivity : ComponentActivity() {
                         modifier = Modifier.fillMaxWidth(),
                         height = 44.dp,
                     )
+                }
+            }
+
+            if (isSignedIn) {
+                item {
+                    val scope = rememberCoroutineScope()
+                    var devMsg by remember { mutableStateOf("") }
+                    var confirmDelete by remember { mutableStateOf<DeviceDto?>(null) }
+                    val ck = prefs.getCookie().orEmpty()
+
+                    confirmDelete?.let { target ->
+                        AlertDialog(
+                            onDismissRequest = { confirmDelete = null },
+                            containerColor = palette.surface,
+                            titleContentColor = palette.text,
+                            textContentColor = palette.text,
+                            title = { Text("Delete ${target.deviceName}?") },
+                            text = { Text("Permanently remove this device and its cached metadata from Cloudora?") },
+                            confirmButton = {
+                                GlassButton(
+                                    text = "Delete",
+                                    variant = ButtonVariant.Danger,
+                                    onClick = {
+                                        val delTarget = target
+                                        confirmDelete = null
+                                        scope.launch {
+                                            val r = withContext(Dispatchers.IO) {
+                                                CloudApiClient.deleteDevice(currentUrl, ck, delTarget.id)
+                                            }
+                                            devMsg = if (r.isSuccess) "Deleted ${delTarget.deviceName}" else (r.exceptionOrNull()?.message ?: "Delete failed")
+                                            onRefreshStatus()
+                                        }
+                                    },
+                                )
+                            },
+                            dismissButton = {
+                                TextButton(onClick = { confirmDelete = null }) { Text("Cancel") }
+                            },
+                        )
+                    }
+
+                    GlassCard(contentPadding = PaddingValues(14.dp)) {
+                        Text("CONNECTED DEVICES", style = MaterialTheme.typography.labelSmall, color = palette.muted)
+                        if (devMsg.isNotBlank()) {
+                            Spacer(Modifier.height(4.dp))
+                            Text(devMsg, style = MaterialTheme.typography.labelSmall, color = palette.accent2)
+                        }
+                        Spacer(Modifier.height(6.dp))
+                        if (devices.isEmpty()) {
+                            Text("No paired devices yet.", style = MaterialTheme.typography.bodySmall, color = palette.muted)
+                        } else {
+                            Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                                devices.forEach { d ->
+                                    val isRevoked = d.status.equals("revoked", ignoreCase = true)
+                                    val isOnline = d.status.equals("online", ignoreCase = true)
+                                    Row(
+                                        modifier = Modifier.fillMaxWidth(),
+                                        verticalAlignment = Alignment.CenterVertically,
+                                        horizontalArrangement = Arrangement.SpaceBetween,
+                                    ) {
+                                        Column(modifier = Modifier.weight(1f)) {
+                                            Text(d.deviceName, style = MaterialTheme.typography.bodyMedium, color = palette.text, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                                            StatusPill(
+                                                text = d.status,
+                                                tone = when {
+                                                    isOnline -> StatusTone.Ok
+                                                    isRevoked -> StatusTone.Danger
+                                                    else -> StatusTone.Muted
+                                                },
+                                            )
+                                        }
+                                        Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                                            GlassButton(
+                                                text = if (isRevoked) "Approve" else "Revoke",
+                                                variant = if (isRevoked) ButtonVariant.Primary else ButtonVariant.Secondary,
+                                                height = 34.dp,
+                                                onClick = {
+                                                    scope.launch {
+                                                        val r = withContext(Dispatchers.IO) {
+                                                            if (isRevoked) CloudApiClient.approveDevice(currentUrl, ck, d.id)
+                                                            else CloudApiClient.revokeDevice(currentUrl, ck, d.id)
+                                                        }
+                                                        devMsg = if (r.isSuccess) {
+                                                            if (isRevoked) "Approved ${d.deviceName}" else "Revoked ${d.deviceName}"
+                                                        } else {
+                                                            r.exceptionOrNull()?.message ?: "Action failed"
+                                                        }
+                                                        onRefreshStatus()
+                                                    }
+                                                },
+                                            )
+                                            GlassButton(
+                                                text = "Delete",
+                                                variant = ButtonVariant.Danger,
+                                                height = 34.dp,
+                                                onClick = { confirmDelete = d },
+                                            )
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
                 }
             }
 

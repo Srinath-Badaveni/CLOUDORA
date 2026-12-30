@@ -376,6 +376,32 @@ router.post('/:id/refresh-storage', requireAuth, async (req, res) => {
   }
 });
 
+router.post('/:id/approve', requireAuth, async (req, res) => {
+  try {
+    const { id } = req.params;
+    const devicesCol = await col('devices');
+    const result = await devicesCol.updateOne(
+      { id, user_id: req.session.userId },
+      { $set: { status: 'offline', revoked_at: null } }
+    );
+    if (result.matchedCount === 0) {
+      return res.status(404).json({ error: 'Device not found' });
+    }
+
+    await logAudit({
+      userId: req.session.userId,
+      deviceId: id,
+      eventType: 'DEVICE_APPROVED',
+      ipAddress: req.ip,
+    });
+
+    return res.json({ ok: true, id, status: 'offline' });
+  } catch (err) {
+    console.error('[Devices] approve error:', err);
+    return res.status(500).json({ error: 'Failed to approve device' });
+  }
+});
+
 router.post('/:id/revoke', requireAuth, async (req, res) => {
   try {
     const { id } = req.params;

@@ -432,7 +432,6 @@ object CloudApiClient {
                 val out = mutableListOf<DeviceDto>()
                 for (i in 0 until arr.length()) {
                     val d = arr.getJSONObject(i)
-                    if (d.optString("status") == "revoked") continue
                     val vols = mutableListOf<VolumeDto>()
                     val vArr = d.optJSONArray("volumes")
                     if (vArr != null) {
@@ -453,6 +452,47 @@ object CloudApiClient {
                     out.add(DeviceDto(d.getString("id"), d.getString("deviceName"), d.getString("status"), vols))
                 }
                 out
+            }
+        }
+    }
+
+    fun approveDevice(serverUrl: String, cookie: String, deviceId: String): Result<Unit> {
+        val base = serverUrl.trim().trimEnd('/')
+        return runCatching {
+            val empty = "{}".toRequestBody("application/json".toMediaType())
+            val req = Request.Builder().url("$base/api/devices/${enc(deviceId)}/approve").header("Cookie", cookie).post(empty).build()
+            http.newCall(req).execute().use { resp ->
+                if (!resp.isSuccessful) {
+                    val body = JSONObject(resp.body?.string() ?: "{}")
+                    throw IllegalStateException(body.optString("error", "Approve failed (${resp.code})"))
+                }
+            }
+        }
+    }
+
+    fun revokeDevice(serverUrl: String, cookie: String, deviceId: String): Result<Unit> {
+        val base = serverUrl.trim().trimEnd('/')
+        return runCatching {
+            val empty = "{}".toRequestBody("application/json".toMediaType())
+            val req = Request.Builder().url("$base/api/devices/${enc(deviceId)}/revoke").header("Cookie", cookie).post(empty).build()
+            http.newCall(req).execute().use { resp ->
+                if (!resp.isSuccessful) {
+                    val body = JSONObject(resp.body?.string() ?: "{}")
+                    throw IllegalStateException(body.optString("error", "Revoke failed (${resp.code})"))
+                }
+            }
+        }
+    }
+
+    fun deleteDevice(serverUrl: String, cookie: String, deviceId: String): Result<Unit> {
+        val base = serverUrl.trim().trimEnd('/')
+        return runCatching {
+            val req = Request.Builder().url("$base/api/devices/${enc(deviceId)}").header("Cookie", cookie).delete().build()
+            http.newCall(req).execute().use { resp ->
+                if (!resp.isSuccessful) {
+                    val body = JSONObject(resp.body?.string() ?: "{}")
+                    throw IllegalStateException(body.optString("error", "Delete failed (${resp.code})"))
+                }
             }
         }
     }

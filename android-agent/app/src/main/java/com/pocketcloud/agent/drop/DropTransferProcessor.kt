@@ -313,13 +313,19 @@ class DropTransferProcessor(
             val root = DocumentFile.fromTreeUri(context, chosenSafUri)
             if (root != null && root.canWrite()) {
                 val categoryDirName = resolveCategoryFolderName(mediaKind, mimeType, rawName)
-                val targetDir = root.findFile(categoryDirName)?.takeIf { it.isDirectory }
+                val targetDir = root.listFiles().firstOrNull {
+                    it.isDirectory && it.name.equals(categoryDirName, ignoreCase = true)
+                }
                     ?: root.createDirectory(categoryDirName)
-                    ?: throw IllegalStateException("Cannot create $categoryDirName in selected folder")
+                    ?: root.listFiles().firstOrNull {
+                        it.isDirectory && it.name.equals(categoryDirName, ignoreCase = true)
+                    }
+                    ?: root
                 val safeMime = normalizeMime(mimeType, mediaKind)
                 val uniqueName = makeUniqueSafName(targetDir, rawName)
                 val created = targetDir.createFile(safeMime, uniqueName)
-                    ?: throw IllegalStateException("Cannot create $uniqueName in $categoryDirName")
+                    ?: root.createFile(safeMime, makeUniqueSafName(root, rawName))
+                    ?: throw IllegalStateException("Cannot create $uniqueName in selected folder")
                 return created.uri to true
             } else if (vol == "microsd") {
                 throw IllegalStateException("SD Card is not writable or mounted")

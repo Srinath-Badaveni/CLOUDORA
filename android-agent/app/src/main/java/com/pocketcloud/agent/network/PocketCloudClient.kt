@@ -719,7 +719,7 @@ class PocketCloudClient(
             Protocol.DELIVERY_AVAILABLE -> {
                 val jobId = msg.optString("jobId", "")
                 val rawVol = msg.optString("volumeKey", "")
-                val volumeKey = if (rawVol.isNotBlank() && adapters.containsKey(rawVol)) rawVol else (adapters.keys.firstOrNull() ?: "internal")
+                val volumeKey = resolveWritableVolumeKey(rawVol)
                 val fileId = msg.optString("fileId", "")
                 if (jobId.isNotBlank() && !activeDeliveryJobs.add(jobId)) {
                     return
@@ -973,6 +973,15 @@ class PocketCloudClient(
         return localPath
     }
 
+    private fun resolveWritableVolumeKey(requestedKey: String): String {
+        val clean = requestedKey.trim()
+        if (clean.isNotBlank() && adapters[clean]?.probeStatus()?.writable == true) {
+            return clean
+        }
+        val fallback = adapters.entries.firstOrNull { it.value.probeStatus().writable }?.key
+        return fallback ?: clean.ifBlank { adapters.keys.firstOrNull() ?: "internal" }
+    }
+
     fun triggerPendingDeliveryPoll() {
         val creds = credentialStore.getCredentials() ?: return
         pollPendingDeliveries(webSocket, creds)
@@ -997,7 +1006,7 @@ class PocketCloudClient(
                     val job = jobs.optJSONObject(i) ?: continue
                     val jobId = job.optString("id", "")
                     val rawVol = job.optString("volume_key", "")
-                    val volKey = if (rawVol.isNotBlank() && adapters.containsKey(rawVol)) rawVol else (adapters.keys.firstOrNull() ?: "internal")
+                    val volKey = resolveWritableVolumeKey(rawVol)
                     val fileId = job.optString("file_id", "")
                     if (jobId.isBlank() || fileId.isBlank()) continue
                     if (!activeDeliveryJobs.add(jobId)) continue

@@ -554,7 +554,7 @@ class SafStorageAdapter(
                 }
                 return DocumentFile.fromFile(dir)
             }
-            var current = safVault
+            var current: DocumentFile = safVault
             for (i in 1 until segments.size) {
                 val seg = segments[i]
                 val existing = current.findFile(seg)

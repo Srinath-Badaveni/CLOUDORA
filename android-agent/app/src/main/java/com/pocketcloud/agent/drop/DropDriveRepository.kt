@@ -517,7 +517,11 @@ class DropDriveRepository(
         }
     }
 
-    fun downloadDriveFile(driveFileId: String, dest: File) {
+    fun downloadDriveFile(
+        driveFileId: String,
+        dest: File,
+        onProgress: (downloadedBytes: Long, totalBytes: Long) -> Unit = { _, _ -> },
+    ) {
         val tok = getValidAccessToken()
         val req = Request.Builder()
             .url("https://www.googleapis.com/drive/v3/files/$driveFileId?alt=media")
@@ -527,6 +531,8 @@ class DropDriveRepository(
         http.newCall(req).execute().use { resp ->
             if (!resp.isSuccessful) throw IllegalStateException("Drive download failed (${resp.code})")
             val body = resp.body ?: throw IllegalStateException("Empty Drive response")
+            val totalBytes = body.contentLength()
+            var downloaded = 0L
             body.byteStream().use { ins ->
                 FileOutputStream(dest).use { fos ->
                     val buf = ByteArray(256 * 1024)
@@ -534,6 +540,8 @@ class DropDriveRepository(
                         val n = ins.read(buf)
                         if (n <= 0) break
                         fos.write(buf, 0, n)
+                        downloaded += n
+                        onProgress(downloaded, totalBytes)
                     }
                     fos.flush()
                 }

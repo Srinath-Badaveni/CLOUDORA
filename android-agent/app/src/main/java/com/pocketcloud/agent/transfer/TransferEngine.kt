@@ -1465,6 +1465,9 @@ class TransferEngine(
             .retryOnConnectionFailure(true)
             .build()
 
+        val notifications = com.pocketcloud.agent.drop.DropNotificationManager(context)
+        val notifId = com.pocketcloud.agent.drop.DropNotificationManager.NOTIF_ID + 10
+        val notifSub = "Cloudora Delivery"
         var received = 0L
         upsertRecord(
             TransferRecordUi(
@@ -1476,6 +1479,13 @@ class TransferEngine(
                 totalSize = expectedCipherSize,
                 status = "transferring",
             )
+        )
+        notifications.showProgress(
+            title = "Downloading file",
+            text = "Starting download...",
+            progress = if (expectedCipherSize > 0L) 0 else -1,
+            notifId = notifId,
+            subText = notifSub,
         )
 
         try {
@@ -1502,7 +1512,9 @@ class TransferEngine(
                             throw java.io.IOException(msg)
                         }
                         val body = resp.body ?: throw java.io.IOException("Empty staging response")
-                        val buf = ByteArray(64 * 1024)
+                        val totalBytes = if (expectedCipherSize > 0L) expectedCipherSize else body.contentLength()
+                        val buf = ByteArray(128 * 1024)
+                        var lastNotifMs = 0L
                         adapter.openOutputStream(tempCipherDoc, append = false).use { out ->
                             body.byteStream().use { input ->
                                 while (true) {
@@ -1510,6 +1522,38 @@ class TransferEngine(
                                     if (n < 0) break
                                     out.write(buf, 0, n)
                                     received += n
+                                    val now = System.currentTimeMillis()
+                                    if (now - lastNotifMs >= 450L) {
+                                        lastNotifMs = now
+                                        val pct = if (totalBytes > 0L) {
+                                            ((received * 100L) / totalBytes).toInt().coerceIn(0, 100)
+                                        } else -1
+                                        val mbDone = received / (1024 * 1024)
+                                        val msgText = if (totalBytes > 0L) {
+                                            val mbTotal = (totalBytes / (1024 * 1024)).coerceAtLeast(1L)
+                                            "$mbDone / $mbTotal MB · $pct%"
+                                        } else {
+                                            "$mbDone MB downloaded"
+                                        }
+                                        notifications.showProgress(
+                                            title = "Downloading file",
+                                            text = msgText,
+                                            progress = pct,
+                                            notifId = notifId,
+                                            subText = notifSub,
+                                        )
+                                        upsertRecord(
+                                            TransferRecordUi(
+                                                transferId = jobId,
+                                                direction = "download",
+                                                fileName = fileId,
+                                                volumeKey = volumeKey,
+                                                bytesTransferred = received,
+                                                totalSize = totalBytes.coerceAtLeast(received),
+                                                status = "transferring",
+                                            )
+                                        )
+                                    }
                                 }
                                 out.flush()
                             }
@@ -1632,6 +1676,7 @@ class TransferEngine(
                             sha256 = actualPlainSha,
                         )
                     )
+                    notifications.clearProgress(notifId)
                     finalRelPath
                 }.getOrElse { err ->
                     android.util.Log.w("TransferEngine", "Delivery local plaintext save failed for $fileId: ${err.message}", err)
@@ -1660,8 +1705,10 @@ class TransferEngine(
                     status = "completed",
                 )
             )
+            notifications.clearProgress(notifId)
             return ".cloudora-vault/$vaultName"
         } catch (t: Throwable) {
+            notifications.clearProgress(notifId)
             runCatching { tempCipherDoc.delete() }
             upsertRecord(
                 TransferRecordUi(

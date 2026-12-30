@@ -203,7 +203,24 @@ class DropTransferProcessor(
                 val tmpCipher = File(tmpDir, "$fileId.cldrop")
                 try {
                     try {
-                        driveRepo.downloadDriveFile(driveFileId, tmpCipher)
+                        var lastNotifMs = 0L
+                        driveRepo.downloadDriveFile(driveFileId, tmpCipher) { dlBytes, totalBytes ->
+                            val now = System.currentTimeMillis()
+                            if (now - lastNotifMs >= 450L) {
+                                lastNotifMs = now
+                                val pct = if (totalBytes > 0L) {
+                                    ((dlBytes * 100L) / totalBytes).toInt().coerceIn(0, 100)
+                                } else -1
+                                val mbDone = dlBytes / (1024 * 1024)
+                                val label = if (totalBytes > 0L) {
+                                    val mbTotal = (totalBytes / (1024 * 1024)).coerceAtLeast(1L)
+                                    "Downloading $fileName ($mbDone/$mbTotal MB · $pct%)"
+                                } else {
+                                    "Downloading $fileName ($mbDone MB)"
+                                }
+                                notifications.showProgress("Cloudora Drop (${i + 1}/${files.length()})", label, pct)
+                            }
+                        }
                     } catch (dlErr: Throwable) {
                         val is404 = dlErr.message?.contains("(404)") == true
                         if (is404) {

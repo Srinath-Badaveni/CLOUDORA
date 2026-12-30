@@ -35,11 +35,17 @@ class DropNotificationManager(private val context: Context) {
         PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE,
     )
 
-    fun showProgress(title: String, text: String, progress: Int = -1) {
+    fun showProgress(
+        title: String,
+        text: String,
+        progress: Int = -1,
+        notifId: Int = NOTIF_ID,
+        subText: String = "Cloudora Drop Receiver",
+    ) {
         val b = NotificationCompat.Builder(context, CHANNEL_ID)
             .setSmallIcon(R.drawable.ic_cloudora_notif)
             .setColor(0xFF151619.toInt())
-            .setSubText("Cloudora Drop Receiver")
+            .setSubText(subText)
             .setContentTitle(title)
             .setContentText(text)
             .setStyle(NotificationCompat.BigTextStyle().bigText(text))
@@ -53,19 +59,24 @@ class DropNotificationManager(private val context: Context) {
         } else {
             b.setProgress(0, 0, true)
         }
-        nm.notify(NOTIF_ID, b.build())
+        nm.notify(notifId, b.build())
     }
 
-    fun clearProgress() {
-        nm.cancel(NOTIF_ID)
+    fun clearProgress(notifId: Int = NOTIF_ID) {
+        nm.cancel(notifId)
     }
 
-    fun showCompleted(title: String, text: String) {
-        nm.cancel(NOTIF_ID)
+    fun showCompleted(
+        title: String,
+        text: String,
+        notifId: Int = NOTIF_ID,
+        subText: String = "Cloudora Drop Receiver",
+    ) {
+        nm.cancel(notifId)
         val b = NotificationCompat.Builder(context, CHANNEL_ID)
             .setSmallIcon(R.drawable.ic_cloudora_notif)
             .setColor(0xFF7C8CFF.toInt())
-            .setSubText("Cloudora Drop Receiver")
+            .setSubText(subText)
             .setContentTitle(title)
             .setContentText(text)
             .setStyle(NotificationCompat.BigTextStyle().bigText(text))
@@ -73,15 +84,20 @@ class DropNotificationManager(private val context: Context) {
             .setVisibility(NotificationCompat.VISIBILITY_PUBLIC)
             .setContentIntent(openAppIntent())
             .setAutoCancel(true)
-        nm.notify(NOTIF_ID + 1, b.build())
+        nm.notify(notifId + 1, b.build())
     }
 
-    fun showError(title: String, text: String) {
-        nm.cancel(NOTIF_ID)
+    fun showError(
+        title: String,
+        text: String,
+        notifId: Int = NOTIF_ID,
+        subText: String = "Cloudora Drop Receiver",
+    ) {
+        nm.cancel(notifId)
         val b = NotificationCompat.Builder(context, CHANNEL_ID)
             .setSmallIcon(R.drawable.ic_cloudora_notif)
             .setColor(0xFF151619.toInt())
-            .setSubText("Cloudora Drop Receiver")
+            .setSubText(subText)
             .setContentTitle(title)
             .setContentText(text)
             .setStyle(NotificationCompat.BigTextStyle().bigText(text))
@@ -89,7 +105,7 @@ class DropNotificationManager(private val context: Context) {
             .setVisibility(NotificationCompat.VISIBILITY_PUBLIC)
             .setContentIntent(openAppIntent())
             .setAutoCancel(true)
-        nm.notify(NOTIF_ID + 2, b.build())
+        nm.notify(notifId + 2, b.build())
     }
 
     companion object {

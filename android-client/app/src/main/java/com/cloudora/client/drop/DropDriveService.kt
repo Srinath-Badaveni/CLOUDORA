@@ -444,6 +444,36 @@ class DropDriveService(private val context: Context) {
 
     fun ensureFolderStructure(): DropFolderIds {
         cachedFolders?.let { return it }
+        val acctKey = (securePrefs.getString("backend_account_id", "")?.ifBlank { getConnectedEmail() } ?: "default").ifBlank { "default" }
+        val cachedJson = securePrefs.getString("cached_folders_$acctKey", null)
+        if (!cachedJson.isNullOrBlank()) {
+            val loaded = runCatching {
+                val j = JSONObject(cachedJson)
+                DropFolderIds(
+                    rootId = j.getString("rootId"),
+                    deviceRegistryId = j.getString("deviceRegistryId"),
+                    devicePublicKeysId = j.getString("devicePublicKeysId"),
+                    transfersIncomingId = j.getString("transfersIncomingId"),
+                    transfersOutgoingId = j.getString("transfersOutgoingId"),
+                    transfersActiveId = j.getString("transfersActiveId"),
+                    transfersCompletedId = j.getString("transfersCompletedId"),
+                    transfersFailedId = j.getString("transfersFailedId"),
+                    mediaImagesId = j.getString("mediaImagesId"),
+                    mediaVideosId = j.getString("mediaVideosId"),
+                    mediaDocumentsId = j.getString("mediaDocumentsId"),
+                    mediaAudioId = j.getString("mediaAudioId"),
+                    mediaArchivesId = j.getString("mediaArchivesId"),
+                    mediaApksId = j.getString("mediaApksId"),
+                    mediaOthersId = j.getString("mediaOthersId"),
+                    manifestsId = j.getString("manifestsId"),
+                    tombstonesId = j.getString("tombstonesId"),
+                )
+            }.getOrNull()
+            if (loaded != null && loaded.rootId.isNotBlank()) {
+                cachedFolders = loaded
+                return loaded
+            }
+        }
         val root = ensureFolder("Cloudora-Drop", null)
         val devices = ensureFolder("Devices", root)
         val transfers = ensureFolder("Transfers", root)
@@ -467,6 +497,28 @@ class DropDriveService(private val context: Context) {
             manifestsId = ensureFolder("Manifests", root),
             tombstonesId = ensureFolder("Tombstones", root),
         )
+        runCatching {
+            val j = JSONObject().apply {
+                put("rootId", ids.rootId)
+                put("deviceRegistryId", ids.deviceRegistryId)
+                put("devicePublicKeysId", ids.devicePublicKeysId)
+                put("transfersIncomingId", ids.transfersIncomingId)
+                put("transfersOutgoingId", ids.transfersOutgoingId)
+                put("transfersActiveId", ids.transfersActiveId)
+                put("transfersCompletedId", ids.transfersCompletedId)
+                put("transfersFailedId", ids.transfersFailedId)
+                put("mediaImagesId", ids.mediaImagesId)
+                put("mediaVideosId", ids.mediaVideosId)
+                put("mediaDocumentsId", ids.mediaDocumentsId)
+                put("mediaAudioId", ids.mediaAudioId)
+                put("mediaArchivesId", ids.mediaArchivesId)
+                put("mediaApksId", ids.mediaApksId)
+                put("mediaOthersId", ids.mediaOthersId)
+                put("manifestsId", ids.manifestsId)
+                put("tombstonesId", ids.tombstonesId)
+            }
+            securePrefs.edit().putString("cached_folders_$acctKey", j.toString()).apply()
+        }
         cachedFolders = ids
         return ids
     }
@@ -550,7 +602,19 @@ class DropDriveService(private val context: Context) {
         }.getOrDefault(emptySet())
     }
 
+    @Volatile
+    private var cachedFreeBytes: Long = -1L
+    @Volatile
+    private var cachedFreeAtMs: Long = 0L
+    @Volatile
+    private var cachedFreeAcctKey: String = ""
+
     fun getDriveFreeBytes(): Long {
+        val acctKey = (securePrefs.getString("backend_account_id", "")?.ifBlank { getConnectedEmail() } ?: "default").ifBlank { "default" }
+        val now = System.currentTimeMillis()
+        if (cachedFreeBytes >= 0L && cachedFreeAcctKey == acctKey && now - cachedFreeAtMs < 20_000L) {
+            return cachedFreeBytes
+        }
         val tok = getValidAccessToken()
         val req = Request.Builder()
             .url("https://www.googleapis.com/drive/v3/about?fields=storageQuota")
@@ -562,7 +626,11 @@ class DropDriveService(private val context: Context) {
             val q = JSONObject(resp.body?.string() ?: "{}").optJSONObject("storageQuota") ?: return@use Long.MAX_VALUE
             val limit = q.optString("limit", "0").toLongOrNull() ?: 0L
             val usage = q.optString("usage", "0").toLongOrNull() ?: 0L
-            if (limit <= 0L) Long.MAX_VALUE else (limit - usage).coerceAtLeast(0L)
+            val free = if (limit <= 0L) Long.MAX_VALUE else (limit - usage).coerceAtLeast(0L)
+            cachedFreeBytes = free
+            cachedFreeAtMs = System.currentTimeMillis()
+            cachedFreeAcctKey = acctKey
+            free
         }
     }
 
@@ -726,12 +794,19 @@ class DropDriveService(private val context: Context) {
         folderId: String,
         fileName: String,
         sourceFile: File,
-        chunkSizeBytes: Int = 1024 * 1024,
+        chunkSizeBytes: Int = 4 * 1024 * 1024,
         shouldCancel: () -> Boolean = { false },
         onProgress: (Long, Long) -> Unit = { _, _ -> },
     ): String {
         val tok = getValidAccessToken()
         val total = sourceFile.length()
+        if (total in 1L..(5L * 1024L * 1024L)) {
+            val fastId = runCatching { uploadFileMultipart(tok, folderId, fileName, sourceFile, onProgress) }.getOrNull()
+            if (!fastId.isNullOrBlank()) {
+                if (cachedFreeBytes > total) cachedFreeBytes -= total
+                return fastId
+            }
+        }
         val initMeta = JSONObject().apply {
             put("name", fileName)
             put("parents", JSONArray(listOf(folderId)))
@@ -792,11 +867,59 @@ class DropDriveService(private val context: Context) {
                 }
                 offset += readTotal
                 onProgress(offset, total)
-                if (uploadedId.isNotBlank()) return uploadedId
+                if (uploadedId.isNotBlank()) {
+                    if (cachedFreeBytes > total) cachedFreeBytes -= total
+                    return uploadedId
+                }
             }
         }
         if (shouldCancel()) throw IllegalStateException("Upload cancelled")
         throw IllegalStateException("Upload finished without Drive file ID")
+    }
+
+    private fun uploadFileMultipart(
+        tok: String,
+        folderId: String,
+        fileName: String,
+        sourceFile: File,
+        onProgress: (Long, Long) -> Unit,
+    ): String {
+        val boundary = "cloudora_${System.nanoTime()}"
+        val meta = JSONObject().apply {
+            put("name", fileName)
+            put("parents", JSONArray(listOf(folderId)))
+        }.toString()
+        val prefix = "--$boundary\r\nContent-Type: application/json; charset=UTF-8\r\n\r\n$meta\r\n--$boundary\r\nContent-Type: application/octet-stream\r\n\r\n"
+            .toByteArray(Charsets.UTF_8)
+        val suffix = "\r\n--$boundary--".toByteArray(Charsets.UTF_8)
+        val fileLen = sourceFile.length()
+        val body = object : RequestBody() {
+            override fun contentType() = "multipart/related; boundary=$boundary".toMediaType()
+            override fun contentLength() = prefix.size + fileLen + suffix.size
+            override fun writeTo(sink: BufferedSink) {
+                sink.write(prefix)
+                FileInputStream(sourceFile).use { fis ->
+                    val buf = ByteArray(256 * 1024)
+                    while (true) {
+                        val n = fis.read(buf)
+                        if (n <= 0) break
+                        sink.write(buf, 0, n)
+                    }
+                }
+                sink.write(suffix)
+            }
+        }
+        val req = Request.Builder()
+            .url("https://www.googleapis.com/upload/drive/v3/files?uploadType=multipart&fields=id")
+            .header("Authorization", "Bearer $tok")
+            .post(body)
+            .build()
+        val id = http.newCall(req).execute().use { resp ->
+            if (!resp.isSuccessful) throw IllegalStateException("Multipart upload failed (${resp.code})")
+            JSONObject(resp.body?.string() ?: "{}").getString("id")
+        }
+        onProgress(fileLen, fileLen)
+        return id
     }
 
     fun downloadFileToTemp(

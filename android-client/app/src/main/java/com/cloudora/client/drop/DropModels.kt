@@ -201,5 +201,5 @@ data class DropSettingsState(
     val autoCleanupAfterVerifiedBackup: Boolean = false,
     val allowDuplicates: Boolean = false,
     val dailyLimitBytes: Long = 10L * 1024L * 1024L * 1024L,
-    val chunkSizeBytes: Int = 1024 * 1024,
+    val chunkSizeBytes: Int = 4 * 1024 * 1024,
 )

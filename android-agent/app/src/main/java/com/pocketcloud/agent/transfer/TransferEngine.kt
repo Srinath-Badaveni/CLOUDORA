@@ -1358,7 +1358,7 @@ class TransferEngine(
         return finalDoc.name ?: finalName
     }
 
-    private fun resolveTargetFolderFromMeta(meta: JSONObject): String {
+    private fun resolveTargetFolderFromMeta(meta: JSONObject, fileName: String = ""): String {
         val rawParent = meta.optString("parentPath", "").trim().trim('/')
         if (rawParent.isNotBlank()) {
             return PathSanitizer.normalizeRelativePath(rawParent).joinToString("/")
@@ -1366,9 +1366,27 @@ class TransferEngine(
         val relPath = meta.optString("relativePath", "").trim().trim('/')
         if (relPath.contains('/')) {
             val derived = relPath.substringBeforeLast('/', "").trim('/')
-            return PathSanitizer.normalizeRelativePath(derived).joinToString("/")
+            val normalized = PathSanitizer.normalizeRelativePath(derived).joinToString("/")
+            if (normalized.isNotBlank()) return normalized
         }
-        return ""
+        val name = fileName.ifBlank { meta.optString("name", "") }
+        val ext = name.substringAfterLast('.', "").lowercase()
+        val mime = meta.optString("mimeType", "").lowercase()
+        val devTag = meta.optString("sourceDeviceName", android.os.Build.MODEL ?: "Device")
+            .trim()
+            .replace(Regex("[^A-Za-z0-9._-]+"), "_")
+            .trim('_')
+            .ifBlank { "Device" }
+        return when {
+            mime.startsWith("image/") || mime.startsWith("video/") ||
+                ext in setOf("jpg", "jpeg", "png", "webp", "gif", "heic", "heif", "bmp", "dng", "raw", "mp4", "mkv", "mov", "webm", "avi", "m4v", "3gp") -> "photos_Videos_$devTag"
+            mime.startsWith("audio/") || ext in setOf("mp3", "wav", "m4a", "aac", "flac", "ogg", "opus") -> "Audio"
+            ext == "apk" || mime == "application/vnd.android.package-archive" -> "APKs"
+            ext in setOf("zip", "rar", "7z", "tar", "gz", "bz2", "xz") || mime.contains("zip") || mime.contains("compressed") -> "Archives"
+            mime.startsWith("text/") || mime == "application/pdf" || mime.contains("document") || mime.contains("msword") ||
+                ext in setOf("pdf", "doc", "docx", "xls", "xlsx", "ppt", "pptx", "txt", "csv", "md", "rtf", "json", "xml") -> "Documents"
+            else -> "Others"
+        }
     }
 
     /**
@@ -1493,7 +1511,7 @@ class TransferEngine(
                 val decryptedRelPath = runCatching {
                     val meta = LocalVaultCrypto.decryptMetadata(vrk, encryptedMeta, fileId)
                     val originalName = PathSanitizer.sanitizeName(meta.optString("name", fileId), fileId)
-                    val targetFolder = resolveTargetFolderFromMeta(meta)
+                    val targetFolder = resolveTargetFolderFromMeta(meta, originalName)
                     context.contentResolver.openInputStream(tempCipherDoc.uri)?.use { cIn ->
                         adapter.openOutputStream(tempPlainDoc, append = false).use { pOut ->
                             val isSecretStream = streamHeader.isNotBlank() && encryptionVersion != "e2ee-v2"

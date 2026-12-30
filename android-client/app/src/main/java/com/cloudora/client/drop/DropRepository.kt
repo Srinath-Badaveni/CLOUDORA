@@ -110,7 +110,7 @@ class DropRepository(
         autoCleanupAfterVerifiedBackup = prefs.getBoolean("auto_cleanup", false),
         allowDuplicates = prefs.getBoolean("allow_duplicates", false),
         dailyLimitBytes = prefs.getLong("daily_limit_bytes", 10L * 1024L * 1024L * 1024L),
-        chunkSizeBytes = prefs.getInt("chunk_size_bytes", 1024 * 1024),
+        chunkSizeBytes = prefs.getInt("chunk_size_bytes", 4 * 1024 * 1024).coerceAtLeast(4 * 1024 * 1024),
     )
 
     fun saveManifestToHistory(manifest: DropTransferManifest) {

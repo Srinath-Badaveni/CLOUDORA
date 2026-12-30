@@ -313,6 +313,26 @@ class DropDriveRepository(
 
     fun ensureFolderStructure(): FolderIds {
         cachedFolders?.let { return it }
+        val acctKey = activeBackendAccountId.ifBlank { identity.getPreferredAccountId() }.ifBlank { "default" }
+        val cachedJson = identity.securePrefs.getString("cached_folders_$acctKey", null)
+        if (!cachedJson.isNullOrBlank()) {
+            val loaded = runCatching {
+                val j = JSONObject(cachedJson)
+                FolderIds(
+                    rootId = j.getString("rootId"),
+                    deviceRegistryId = j.getString("deviceRegistryId"),
+                    devicePublicKeysId = j.getString("devicePublicKeysId"),
+                    transfersIncomingId = j.getString("transfersIncomingId"),
+                    transfersCompletedId = j.getString("transfersCompletedId"),
+                    transfersFailedId = j.getString("transfersFailedId"),
+                    manifestsId = j.getString("manifestsId"),
+                )
+            }.getOrNull()
+            if (loaded != null && loaded.rootId.isNotBlank()) {
+                cachedFolders = loaded
+                return loaded
+            }
+        }
         val root = ensureFolder("Cloudora-Drop", null)
         val devices = ensureFolder("Devices", root)
         val transfers = ensureFolder("Transfers", root)
@@ -325,6 +345,18 @@ class DropDriveRepository(
             transfersFailedId = ensureFolder("Failed", transfers),
             manifestsId = ensureFolder("Manifests", root),
         )
+        runCatching {
+            val j = JSONObject().apply {
+                put("rootId", ids.rootId)
+                put("deviceRegistryId", ids.deviceRegistryId)
+                put("devicePublicKeysId", ids.devicePublicKeysId)
+                put("transfersIncomingId", ids.transfersIncomingId)
+                put("transfersCompletedId", ids.transfersCompletedId)
+                put("transfersFailedId", ids.transfersFailedId)
+                put("manifestsId", ids.manifestsId)
+            }
+            identity.securePrefs.edit().putString("cached_folders_$acctKey", j.toString()).apply()
+        }
         cachedFolders = ids
         return ids
     }

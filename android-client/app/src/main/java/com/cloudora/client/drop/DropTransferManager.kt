@@ -282,7 +282,9 @@ class DropTransferManager(
 
         DropUploadStateBus.cancelled.set(false)
         waitWhilePaused()
-        repository.registerSelfAndFetchDevices()
+        if (recipient.publicKeyX25519B64.isBlank()) {
+            runCatching { repository.registerSelfAndFetchDevices() }
+        }
         val totalPlain = items.sumOf { it.sizeBytes }
         val drive = repository.driveService
         val settings = repository.settings.value

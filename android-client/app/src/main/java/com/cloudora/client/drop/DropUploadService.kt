@@ -188,29 +188,38 @@ class DropUploadService : Service() {
                     postFinalNotification("Cloudora Drop · Already Saved", msg)
                     return@launch
                 }
-                val res = manager.sendMediaBatch(filteredItems, batch.recipient)
+                var totalFilesSent = 0
+                var dispatchActiveCount = 0
+                var accountsUsed = 0
+                val res = manager.sendMediaBatchWithFailover(
+                    items = filteredItems,
+                    recipient = batch.recipient,
+                    serverUrl = batch.serverUrl,
+                    cookie = batch.cookie,
+                    onAccountBatchReady = { acctId, manifest ->
+                        accountsUsed++
+                        totalFilesSent += manifest.files.size
+                        if (batch.cookie.isNotBlank() && batch.serverUrl.startsWith("http")) {
+                            CloudApiClient.dispatchDropTransfer(
+                                serverUrl = batch.serverUrl,
+                                cookie = batch.cookie,
+                                receiverDeviceId = batch.recipient.deviceId,
+                                accountId = acctId.ifBlank { batch.selectedAccountId },
+                                transferId = manifest.transferId,
+                                manifestJson = manifest.toJson(),
+                            ).onSuccess { n -> if (n > 0) dispatchActiveCount += n }
+                        }
+                    },
+                )
                 res.onSuccess { manifest ->
                     val dupeSuffix = if (skippedDupes > 0) " (skipped $skippedDupes duplicate(s))" else ""
+                    val count = if (totalFilesSent > 0) totalFilesSent else manifest.files.size
+                    val splitNote = if (accountsUsed > 1) " across $accountsUsed Drive accounts" else ""
                     val msg = if (batch.cookie.isNotBlank() && batch.serverUrl.startsWith("http")) {
-                        val dispatchRes = CloudApiClient.dispatchDropTransfer(
-                            serverUrl = batch.serverUrl,
-                            cookie = batch.cookie,
-                            receiverDeviceId = batch.recipient.deviceId,
-                            accountId = batch.selectedAccountId,
-                            transferId = manifest.transferId,
-                            manifestJson = manifest.toJson(),
-                        )
-                        dispatchRes.fold(
-                            onSuccess = { n ->
-                                if (n > 0) "Sent ${manifest.files.size} file(s)$dupeSuffix · Agent downloading now"
-                                else "Sent ${manifest.files.size} file(s) to Drive$dupeSuffix · Queued for Agent"
-                            },
-                            onFailure = { e ->
-                                "Sent ${manifest.files.size} file(s) to Drive$dupeSuffix (Dispatch note: ${e.message})"
-                            },
-                        )
+                        if (dispatchActiveCount > 0) "Sent $count file(s)$splitNote$dupeSuffix · Agent downloading now"
+                        else "Sent $count file(s) to Drive$splitNote$dupeSuffix · Queued for Agent"
                     } else {
-                        "Sent ${manifest.files.size} file(s)$dupeSuffix encrypted to ${batch.recipient.deviceName}"
+                        "Sent $count file(s)$dupeSuffix encrypted to ${batch.recipient.deviceName}"
                     }
                     DropUploadStateBus.markFinished(msg)
                     postFinalNotification("Cloudora Drop Sent", msg)

@@ -191,6 +191,7 @@ data class DropSettingsState(
     val oauthClientId: String = "",
     val oauthClientSecret: String = "",
     val selectedAccountId: String = "",
+    val rankedAccountIds: List<String> = emptyList(),
     val connectedEmail: String = "",
     val destinationFolder: String = "Pictures/Cloudora-Inbox",
     val backupTarget: DropBackupTarget = DropBackupTarget.GOOGLE_DRIVE,

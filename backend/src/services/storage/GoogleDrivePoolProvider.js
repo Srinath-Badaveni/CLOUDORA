@@ -672,16 +672,17 @@ async function analyzeDrivePoolForWrite(
     });
 
   const roleByPurpose = {
-    important: 'important_only',
-    agent_retrieve: 'agent_retrieve',
-    cache: 'lru_cache',
-    video_cache: 'video_cache',
-    staging: 'staging',
-    thumbnails: 'lru_cache',
-    scratch: 'staging',
+    important: ['important_only'],
+    agent_retrieve: ['agent_retrieve'],
+    cache: ['lru_cache'],
+    video_cache: ['video_cache', 'lru_cache'],
+    staging: ['staging'],
+    thumbnails: ['lru_cache'],
+    scratch: ['staging'],
+    drop: ['drop'],
   };
-  const requiredMode = roleByPurpose[purpose];
-  const eligible = requiredMode ? filterForModeList([requiredMode]) : [];
+  const allowedModes = roleByPurpose[purpose];
+  const eligible = allowedModes ? filterForModeList(allowedModes) : [];
 
   if (eligible.length === 0) {
     return {
@@ -689,7 +690,7 @@ async function analyzeDrivePoolForWrite(
       ordered: [],
       lruOrdered: [],
       size,
-      reason: `No enabled Google Drive account is assigned the ${requiredMode || 'required'} role`,
+      reason: `No enabled Google Drive account is assigned the ${allowedModes?.[0] || 'required'} role`,
     };
   }
 

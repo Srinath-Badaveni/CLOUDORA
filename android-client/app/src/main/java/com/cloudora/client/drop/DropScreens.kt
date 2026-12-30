@@ -785,8 +785,26 @@ private fun DropSettingsSection(
                 color = palette.muted,
             )
         } else {
+            val dropOnly = connectedAccounts.filter { it.mode.equals("drop", ignoreCase = true) }
+            val poolAccounts = if (dropOnly.isNotEmpty()) dropOnly else connectedAccounts
+            val rankIndex = settings.rankedAccountIds.withIndex().associate { it.value to it.index }
+            val orderedAccounts = poolAccounts.sortedWith(
+                compareBy<CloudApiClient.GoogleDriveAccountItem>(
+                    { rankIndex[it.id] ?: Int.MAX_VALUE },
+                    { if (it.id == settings.selectedAccountId) 0 else 1 },
+                    { -it.freeUsableBytes },
+                ),
+            )
+            if (dropOnly.isEmpty()) {
+                Text(
+                    "Tip: Assign the 'Cloudora Drop' role in Cloud Services to isolate Drop from thumbnails & cache.",
+                    style = MaterialTheme.typography.labelSmall,
+                    color = palette.warn,
+                )
+                Spacer(Modifier.height(4.dp))
+            }
             Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
-                connectedAccounts.forEach { acc ->
+                orderedAccounts.forEachIndexed { idx, acc ->
                     val isSelected = selectedAccount?.id == acc.id
                     val isActiveSession = isSelected && sessionMatchesSelected
                     Surface(
@@ -802,21 +820,56 @@ private fun DropSettingsSection(
                             verticalAlignment = Alignment.CenterVertically,
                         ) {
                             Column(modifier = Modifier.weight(1f)) {
-                                Text(acc.email.ifBlank { acc.label.ifBlank { acc.id } }, style = MaterialTheme.typography.bodySmall, fontWeight = FontWeight.SemiBold, color = palette.text, maxLines = 1, overflow = TextOverflow.Ellipsis)
                                 Text(
-                                    "${if (acc.label.isNotBlank()) "${acc.label} · " else ""}${acc.status} · Free ${formatDropBytes(acc.freeUsableBytes)}",
+                                    "#${idx + 1} · ${acc.email.ifBlank { acc.label.ifBlank { acc.id } }}",
+                                    style = MaterialTheme.typography.bodySmall,
+                                    fontWeight = FontWeight.SemiBold,
+                                    color = palette.text,
+                                    maxLines = 1,
+                                    overflow = TextOverflow.Ellipsis,
+                                )
+                                Text(
+                                    "${acc.mode} · ${acc.status} · Free ${formatDropBytes(acc.freeUsableBytes)}",
                                     style = MaterialTheme.typography.labelSmall,
                                     color = palette.muted,
                                 )
                             }
-                            StatusPill(
-                                text = when {
-                                    isActiveSession -> "Active"
-                                    isSelected -> "Selected"
-                                    else -> "Use"
-                                },
-                                tone = if (isActiveSession) StatusTone.Ok else StatusTone.Muted,
-                            )
+                            Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(2.dp)) {
+                                if (idx > 0) {
+                                    IconButton(
+                                        modifier = Modifier.size(28.dp),
+                                        onClick = {
+                                            val ids = orderedAccounts.map { it.id }.toMutableList()
+                                            val moved = ids.removeAt(idx)
+                                            ids.add(idx - 1, moved)
+                                            onUpdate { it.copy(rankedAccountIds = ids) }
+                                        },
+                                    ) {
+                                        Icon(Icons.Rounded.KeyboardArrowUp, contentDescription = "Move up", tint = palette.text, modifier = Modifier.size(18.dp))
+                                    }
+                                }
+                                if (idx < orderedAccounts.lastIndex) {
+                                    IconButton(
+                                        modifier = Modifier.size(28.dp),
+                                        onClick = {
+                                            val ids = orderedAccounts.map { it.id }.toMutableList()
+                                            val moved = ids.removeAt(idx)
+                                            ids.add(idx + 1, moved)
+                                            onUpdate { it.copy(rankedAccountIds = ids) }
+                                        },
+                                    ) {
+                                        Icon(Icons.Rounded.KeyboardArrowDown, contentDescription = "Move down", tint = palette.text, modifier = Modifier.size(18.dp))
+                                    }
+                                }
+                                StatusPill(
+                                    text = when {
+                                        isActiveSession -> "Active"
+                                        isSelected -> "Selected"
+                                        else -> "Use"
+                                    },
+                                    tone = if (isActiveSession) StatusTone.Ok else StatusTone.Muted,
+                                )
+                            }
                         }
                     }
                 }

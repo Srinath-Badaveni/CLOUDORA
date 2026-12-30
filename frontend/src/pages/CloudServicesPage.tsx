@@ -36,7 +36,7 @@ interface GoogleDriveAccountDto {
   email: string;
   label: string;
   enabled: boolean;
-  mode: 'staging' | 'lru_cache' | 'important_only' | 'video_cache' | 'agent_retrieve' | 'emergency' | 'disabled';
+  mode: 'staging' | 'lru_cache' | 'important_only' | 'video_cache' | 'agent_retrieve' | 'drop' | 'emergency' | 'disabled';
   priority: number;
   status: string;
   limitBytes: number;
@@ -60,7 +60,7 @@ interface ProviderControlDto {
   hasCustomCredentials: boolean;
   disconnected: boolean;
   enabled: boolean;
-  mode: 'staging' | 'lru_cache' | 'important_only' | 'video_cache' | 'agent_retrieve' | 'emergency' | 'disabled';
+  mode: 'staging' | 'lru_cache' | 'important_only' | 'video_cache' | 'agent_retrieve' | 'drop' | 'emergency' | 'disabled';
   priority: number;
   budgetBytes: number;
   autoDeleteAfterAck: boolean;
@@ -176,20 +176,22 @@ const PROVIDER_LABELS: Record<string, string> = {
 
 const MODE_LABELS: Record<string, string> = {
   staging: 'Staging Only (Delete After Delivery)',
-  lru_cache: 'Keep in Cloud + Auto LRU (Pinned Safe)',
+  lru_cache: 'Cache & Thumbnails (Auto LRU)',
   important_only: 'Save Important / Pinned Only (Permanent)',
   video_cache: 'Video Cache (Fast-Start & Streaming)',
   agent_retrieve: 'Retrieve from Mobile Agent (Auto LRU)',
+  drop: 'Cloudora Drop Only (Direct Sharing)',
   emergency: 'Emergency Fallback Only',
   disabled: 'Blocked / Disabled (Never Use)',
 };
 
 const MODE_SHORT: Record<string, string> = {
   staging: 'Staging',
-  lru_cache: 'Cloud Cache',
+  lru_cache: 'Cache & Thumbs',
   important_only: 'Pinned Safe',
   video_cache: 'Video Cache',
   agent_retrieve: 'Agent Retrieve',
+  drop: 'Cloudora Drop',
   emergency: 'Emergency',
   disabled: 'Blocked',
 };
@@ -1600,6 +1602,7 @@ export const CloudServicesPage: React.FC<Props> = ({ devices, onReload }) => {
                 value={managingDriveAcc.mode}
                 onChange={(e) => handleUpdateDriveAccount(managingDriveAcc.id, { mode: e.target.value })}
               >
+                <option value="drop">{MODE_LABELS.drop}</option>
                 <option value="lru_cache">{MODE_LABELS.lru_cache}</option>
                 <option value="staging">{MODE_LABELS.staging}</option>
                 <option value="important_only">{MODE_LABELS.important_only}</option>
@@ -1753,6 +1756,7 @@ export const CloudServicesPage: React.FC<Props> = ({ devices, onReload }) => {
                 value={driveTokenForm.mode}
                 onChange={(e) => setDriveTokenForm((f) => ({ ...f, mode: e.target.value }))}
               >
+                <option value="drop">{MODE_LABELS.drop}</option>
                 <option value="lru_cache">{MODE_LABELS.lru_cache}</option>
                 <option value="staging">{MODE_LABELS.staging}</option>
                 <option value="important_only">{MODE_LABELS.important_only}</option>

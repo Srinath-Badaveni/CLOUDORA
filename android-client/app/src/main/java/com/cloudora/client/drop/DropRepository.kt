@@ -65,10 +65,12 @@ class DropRepository(
         val cleanCid = raw.oauthClientId.trim().removePrefix("https://").removePrefix("http://").trimEnd('/').trim()
         val next = raw.copy(oauthClientId = cleanCid, oauthClientSecret = raw.oauthClientSecret.trim())
         driveService.saveOAuthConfig(next.oauthClientId, next.oauthClientSecret)
+        val rankedArr = JSONArray().apply { next.rankedAccountIds.forEach { put(it) } }
         prefs.edit()
             .putBoolean("enabled", next.enabled)
             .putString("oauth_client_id", next.oauthClientId)
             .putString("selected_account_id", next.selectedAccountId)
+            .putString("ranked_account_ids_json", rankedArr.toString())
             .putString("selected_email", next.connectedEmail)
             .putString("destination_folder", next.destinationFolder)
             .putString("backup_target", next.backupTarget.name)
@@ -93,6 +95,15 @@ class DropRepository(
         oauthClientId = prefs.getString("oauth_client_id", "") ?: driveService.getOAuthClientId(),
         oauthClientSecret = driveService.getOAuthClientSecret(),
         selectedAccountId = prefs.getString("selected_account_id", "") ?: "",
+        rankedAccountIds = runCatching {
+            val arr = JSONArray(prefs.getString("ranked_account_ids_json", "[]") ?: "[]")
+            buildList {
+                for (i in 0 until arr.length()) {
+                    val s = arr.optString(i, "").trim()
+                    if (s.isNotBlank() && s !in this) add(s)
+                }
+            }
+        }.getOrDefault(emptyList()),
         connectedEmail = driveService.getConnectedEmail().ifBlank { prefs.getString("selected_email", "") ?: "" },
         destinationFolder = prefs.getString("destination_folder", "Pictures/Cloudora-Inbox") ?: "Pictures/Cloudora-Inbox",
         backupTarget = DropBackupTarget.fromString(prefs.getString("backup_target", "GOOGLE_DRIVE")),

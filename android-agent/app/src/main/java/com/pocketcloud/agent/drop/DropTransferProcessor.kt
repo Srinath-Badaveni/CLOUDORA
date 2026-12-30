@@ -82,10 +82,12 @@ class DropTransferProcessor(
         }
         val preferred = identity.getPreferredAccountId()
         val accountIdsToCheck = runCatching {
-            if (preferred.isNotBlank()) {
-                listOf(preferred)
-            } else {
-                driveRepo.listBackendAccountIds().ifEmpty { listOf("") }
+            val all = driveRepo.listBackendAccountIds()
+            when {
+                all.isNotEmpty() && preferred.isNotBlank() -> (listOf(preferred) + all).distinct()
+                all.isNotEmpty() -> all
+                preferred.isNotBlank() -> listOf(preferred)
+                else -> listOf("")
             }
         }.onFailure { err ->
             val msg = err.message ?: "Account lookup failed"

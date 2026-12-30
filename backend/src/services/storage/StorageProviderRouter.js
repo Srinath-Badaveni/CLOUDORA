@@ -25,7 +25,7 @@ const ACTIVE_STAGING_STATUSES = [
   'FAILED_RETRYABLE',
 ];
 
-export const VALID_PROVIDER_MODES = ['staging', 'lru_cache', 'important_only', 'video_cache', 'agent_retrieve', 'emergency', 'disabled'];
+export const VALID_PROVIDER_MODES = ['staging', 'lru_cache', 'important_only', 'video_cache', 'agent_retrieve', 'drop', 'emergency', 'disabled'];
 
 function getCloudCacheRole(doc) {
   if (doc?.cloud_cache_role) return doc.cloud_cache_role;

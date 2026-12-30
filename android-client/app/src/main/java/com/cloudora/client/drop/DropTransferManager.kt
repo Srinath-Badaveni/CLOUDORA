@@ -244,6 +244,20 @@ class DropTransferManager(
     fun sendMediaBatch(
         items: List<DropSelectedMedia>,
         recipient: DropDeviceRecord,
+    ): Result<DropTransferManifest> = sendMediaBatchWithFailover(
+        items = items,
+        recipient = recipient,
+        serverUrl = "",
+        cookie = null,
+        onAccountBatchReady = { _, _ -> },
+    )
+
+    fun sendMediaBatchWithFailover(
+        items: List<DropSelectedMedia>,
+        recipient: DropDeviceRecord,
+        serverUrl: String,
+        cookie: String?,
+        onAccountBatchReady: (accountId: String, manifest: DropTransferManifest) -> Unit,
     ): Result<DropTransferManifest> = runCatching {
         require(repository.settings.value.enabled) { "Cloudora Drop is disabled in Settings" }
         require(items.isNotEmpty()) { "Select at least one file" }
@@ -254,22 +268,35 @@ class DropTransferManager(
         repository.registerSelfAndFetchDevices()
         val totalPlain = items.sumOf { it.sizeBytes }
         val drive = repository.driveService
-        val folders = drive.ensureFolderStructure()
-        val usesAccountFallbackKey = recipient.publicKeyX25519B64.isBlank()
-        val targetPubKey = if (usesAccountFallbackKey) {
-            drive.getOrCreateDropAccountPublicKeyB64(folders)
-        } else {
-            recipient.publicKeyX25519B64
+        val settings = repository.settings.value
+
+        val rankedAccounts = run {
+            val overviewAccounts = if (serverUrl.startsWith("http") && !cookie.isNullOrBlank()) {
+                com.cloudora.client.CloudApiClient.fetchCloudOverview(serverUrl, cookie)
+                    .getOrNull()?.gdrive?.accounts.orEmpty()
+                    .filter { it.enabled && !it.status.equals("reauth_required", ignoreCase = true) }
+            } else {
+                emptyList()
+            }
+            if (overviewAccounts.isEmpty()) {
+                listOf(settings.selectedAccountId)
+            } else {
+                val dropOnly = overviewAccounts.filter { it.mode.equals("drop", ignoreCase = true) }
+                val pool = if (dropOnly.isNotEmpty()) dropOnly else overviewAccounts
+                val rankIdx = settings.rankedAccountIds.withIndex().associate { it.value to it.index }
+                pool.sortedWith(
+                    compareBy(
+                        { rankIdx[it.id] ?: Int.MAX_VALUE },
+                        { if (it.id == settings.selectedAccountId) 0 else 1 },
+                        { -it.freeUsableBytes },
+                    ),
+                ).map { it.id }
+            }
         }
 
-        val transferId = "drop_${UUID.randomUUID()}"
-        val nowIso = Instant.now().toString()
-        val envelope = DropEncryptionService.createTransferEnvelope(transferId, targetPubKey)
-        val uploadedItems = mutableListOf<DropFileItem>()
-        val knownDeliveredHashes = if (repository.settings.value.allowDuplicates) {
+        val knownDeliveredHashes = if (settings.allowDuplicates) {
             emptySet()
         } else {
-            val driveSet = runCatching { drive.fetchDeliveredHashesFromDrive(folders, recipient.deviceId) }.getOrDefault(emptySet())
             val histSet = repository.history.value
                 .filter {
                     it.receiverDeviceId == recipient.deviceId &&
@@ -278,13 +305,56 @@ class DropTransferManager(
                 .flatMap { it.files }
                 .mapNotNull { it.sha256.trim().lowercase().takeIf { s -> s.isNotBlank() } }
                 .toSet()
-            driveSet + histSet
+            histSet
         }
         val seenHashesInBatch = HashSet<String>()
         var cumulativeBytes = 0L
+        val tmpDir = File(context.cacheDir, "drop_tx").apply { mkdirs() }
+        val chunkSz = settings.chunkSizeBytes
 
-        try {
-            var manifest = DropTransferManifest(
+        var acctIdx = 0
+        var currentAccountId = rankedAccounts[acctIdx]
+        var folders: DropDriveService.DropFolderIds? = null
+        var usesAccountFallbackKey = recipient.publicKeyX25519B64.isBlank()
+        var targetPubKey = recipient.publicKeyX25519B64
+        var transferId = "drop_${UUID.randomUUID()}"
+        var nowIso = Instant.now().toString()
+        var envelope = DropEncryptionService.createTransferEnvelope(transferId, targetPubKey.ifBlank { "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=" })
+        var uploadedItems = mutableListOf<DropFileItem>()
+        var manifest = DropTransferManifest(
+            transferId = transferId,
+            senderDeviceId = repository.getOrCreateDeviceId(),
+            receiverDeviceId = recipient.deviceId,
+            createdAt = nowIso,
+            updatedAt = nowIso,
+            files = emptyList(),
+            totalSize = totalPlain,
+        )
+        var driveDeliveredHashes = emptySet<String>()
+        var lastSealedManifest: DropTransferManifest? = null
+
+        fun openAccountSession(acctId: String) {
+            if (acctId.isNotBlank() && serverUrl.startsWith("http") && !cookie.isNullOrBlank()) {
+                drive.switchToBackendAccount(serverUrl, cookie, acctId).getOrThrow()
+            }
+            val nextFolders = drive.ensureFolderStructure()
+            folders = nextFolders
+            usesAccountFallbackKey = recipient.publicKeyX25519B64.isBlank()
+            targetPubKey = if (usesAccountFallbackKey) {
+                drive.getOrCreateDropAccountPublicKeyB64(nextFolders)
+            } else {
+                recipient.publicKeyX25519B64
+            }
+            if (!settings.allowDuplicates) {
+                driveDeliveredHashes = runCatching {
+                    drive.fetchDeliveredHashesFromDrive(nextFolders, recipient.deviceId)
+                }.getOrDefault(emptySet())
+            }
+            transferId = "drop_${UUID.randomUUID()}"
+            nowIso = Instant.now().toString()
+            envelope = DropEncryptionService.createTransferEnvelope(transferId, targetPubKey)
+            uploadedItems = mutableListOf()
+            manifest = DropTransferManifest(
                 transferId = transferId,
                 senderDeviceId = repository.getOrCreateDeviceId(),
                 receiverDeviceId = recipient.deviceId,
@@ -298,14 +368,53 @@ class DropTransferManager(
                 revision = 1,
             )
             repository.saveManifestToHistory(manifest)
+        }
 
-            val tmpDir = File(context.cacheDir, "drop_tx").apply { mkdirs() }
-            val chunkSz = repository.settings.value.chunkSizeBytes
+        fun sealCurrentBatch(): DropTransferManifest? {
+            if (uploadedItems.isEmpty()) return null
+            val activeFolders = folders ?: return null
+            val batchChecksum = uploadedItems.joinToString(":") { it.sha256 }
+            val sealed = manifest.copy(
+                updatedAt = Instant.now().toString(),
+                files = uploadedItems.toList(),
+                totalSize = uploadedItems.sumOf { it.plainSize },
+                checksum = batchChecksum,
+                uploadStatus = DropTransferState.READY,
+                revision = 2,
+                keyScope = if (usesAccountFallbackKey) "account" else "device",
+            )
+            val manifestJson = sealed.toJson()
+            drive.upsertJsonFile(activeFolders.manifestsId, "$transferId.json", manifestJson)
+            drive.upsertJsonFile(activeFolders.transfersIncomingId, "${recipient.deviceId}_$transferId.json", manifestJson)
+            repository.saveManifestToHistory(sealed)
+            onAccountBatchReady(currentAccountId, sealed)
+            lastSealedManifest = sealed
+            return sealed
+        }
 
-            items.forEachIndexed { idx, media ->
+        // Initialize first reachable ranked account
+        while (true) {
+            try {
+                openAccountSession(currentAccountId)
+                break
+            } catch (t: Throwable) {
+                if (acctIdx + 1 < rankedAccounts.size) {
+                    acctIdx++
+                    currentAccountId = rankedAccounts[acctIdx]
+                } else {
+                    throw t
+                }
+            }
+        }
+
+        try {
+            var idx = 0
+            while (idx < items.size) {
+                val media = items[idx]
                 waitWhilePaused()
                 val fileId = UUID.randomUUID().toString().replace("-", "")
                 val tmpCipher = File(tmpDir, "$fileId.cldrop")
+                var switchedAccount = false
                 try {
                     publishProgress(
                         DropActiveProgress(
@@ -325,23 +434,25 @@ class DropTransferManager(
                     } ?: throw IllegalStateException("Cannot read ${media.fileName}")
 
                     val normSha = shaHex.trim().lowercase()
-                    if (!repository.settings.value.allowDuplicates &&
-                        (normSha in knownDeliveredHashes || !seenHashesInBatch.add(normSha))
+                    if (!settings.allowDuplicates &&
+                        (normSha in knownDeliveredHashes || normSha in driveDeliveredHashes || !seenHashesInBatch.add(normSha))
                     ) {
                         cumulativeBytes += media.sizeBytes
-                        return@forEachIndexed
+                        idx++
+                        continue
                     }
 
-                    val targetFolder = when (media.mediaKind) {
-                        "video" -> folders.mediaVideosId
-                        "image" -> folders.mediaImagesId
-                        "document" -> folders.mediaDocumentsId
-                        "audio" -> folders.mediaAudioId
-                        "archive" -> folders.mediaArchivesId
-                        "apk" -> folders.mediaApksId
-                        else -> folders.mediaOthersId
-                    }
                     val neededBytes = cipherSize + 4L * 1024L * 1024L
+                    if (drive.getDriveFreeBytes() < neededBytes) {
+                        if (acctIdx + 1 < rankedAccounts.size) {
+                            runCatching { sealCurrentBatch() }
+                            acctIdx++
+                            currentAccountId = rankedAccounts[acctIdx]
+                            openAccountSession(currentAccountId)
+                            switchedAccount = true
+                            continue
+                        }
+                    }
                     while (drive.getDriveFreeBytes() < neededBytes) {
                         DropUploadStateBus.pause(byNetwork = false)
                         publishProgress(
@@ -353,7 +464,7 @@ class DropTransferManager(
                                 totalFiles = items.size,
                                 bytesTransferred = cumulativeBytes,
                                 totalBytes = totalPlain,
-                                statusMessage = "Paused — Drive full (waiting for Agent to receive & free space)",
+                                statusMessage = "Paused — All Drive accounts full (waiting for Agent)",
                             ),
                         )
                         Thread.sleep(5_000L)
@@ -364,6 +475,18 @@ class DropTransferManager(
                         }
                         waitWhilePaused()
                     }
+
+                    val activeFolders = folders ?: throw IllegalStateException("Drive folders not initialized")
+                    val targetFolder = when (media.mediaKind) {
+                        "video" -> activeFolders.mediaVideosId
+                        "image" -> activeFolders.mediaImagesId
+                        "document" -> activeFolders.mediaDocumentsId
+                        "audio" -> activeFolders.mediaAudioId
+                        "archive" -> activeFolders.mediaArchivesId
+                        "apk" -> activeFolders.mediaApksId
+                        else -> activeFolders.mediaOthersId
+                    }
+
                     var driveId: String? = null
                     while (driveId == null) {
                         waitWhilePaused()
@@ -405,11 +528,20 @@ class DropTransferManager(
                                     ),
                                 )
                                 waitWhilePaused()
+                            } else if (acctIdx + 1 < rankedAccounts.size) {
+                                runCatching { sealCurrentBatch() }
+                                acctIdx++
+                                currentAccountId = rankedAccounts[acctIdx]
+                                openAccountSession(currentAccountId)
+                                switchedAccount = true
+                                break
                             } else {
                                 throw t
                             }
                         }
                     }
+                    if (switchedAccount) continue
+
                     cumulativeBytes += media.sizeBytes
                     uploadedItems.add(
                         DropFileItem(
@@ -419,32 +551,26 @@ class DropTransferManager(
                             plainSize = media.sizeBytes,
                             cipherSize = cipherSize,
                             sha256 = shaHex,
-                            driveFileId = driveId,
+                            driveFileId = driveId!!,
                             capturedAtMs = System.currentTimeMillis(),
                             mediaKind = media.mediaKind,
                         )
                     )
+                    idx++
                 } finally {
                     runCatching { tmpCipher.delete() }
                 }
             }
 
-            val batchChecksum = uploadedItems.joinToString(":") { it.sha256 }
-            manifest = manifest.copy(
+            sealCurrentBatch()
+            val finalManifest = lastSealedManifest ?: manifest.copy(
                 updatedAt = Instant.now().toString(),
-                files = uploadedItems,
-                checksum = batchChecksum,
                 uploadStatus = DropTransferState.READY,
                 revision = 2,
-                keyScope = if (usesAccountFallbackKey) "account" else "device",
             )
-            val manifestJson = manifest.toJson()
-            drive.upsertJsonFile(folders.manifestsId, "$transferId.json", manifestJson)
-            drive.upsertJsonFile(folders.transfersIncomingId, "${recipient.deviceId}_$transferId.json", manifestJson)
-            repository.saveManifestToHistory(manifest)
             publishProgress(
                 DropActiveProgress(
-                    transferId = transferId,
+                    transferId = finalManifest.transferId,
                     state = DropTransferState.READY,
                     completedFiles = items.size,
                     totalFiles = items.size,
@@ -452,7 +578,7 @@ class DropTransferManager(
                     totalBytes = totalPlain,
                 ),
             )
-            manifest
+            finalManifest
         } catch (t: Throwable) {
             if (DropUploadStateBus.cancelled.get()) {
                 for (uploaded in uploadedItems) {

@@ -166,6 +166,24 @@ class DropDriveService(private val context: Context) {
             .apply()
     }
 
+    fun switchToBackendAccount(serverUrl: String, cookie: String, accountId: String): Result<String> {
+        if (!serverUrl.startsWith("http") || cookie.isBlank() || accountId.isBlank()) {
+            return Result.failure(IllegalStateException("Missing backend credentials for account switch"))
+        }
+        val res = CloudApiClient.mintGoogleDriveAccountToken(serverUrl, cookie, accountId)
+        return res.map { minted ->
+            setBackendAccountSession(
+                serverUrl = serverUrl,
+                cookie = cookie,
+                accountId = minted.accountId.ifBlank { accountId },
+                email = minted.email,
+                accessToken = minted.accessToken,
+                expiresInSec = minted.expiresInSec,
+            )
+            minted.accountId.ifBlank { accountId }
+        }
+    }
+
     fun forceRefreshAccessToken(): String {
         securePrefs.edit()
             .remove("access_token")

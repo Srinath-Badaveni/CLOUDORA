@@ -36,8 +36,10 @@ class BackupWorker(
             return Result.success()
         }
 
-        val backupDir = targetRoot.findFile("AutoBackup")
+        val backupDir = targetRoot.findFile("AutoBackup")?.takeIf { it.isDirectory }
+            ?: targetRoot.listFiles().firstOrNull { it.isDirectory && it.name.equals("AutoBackup", ignoreCase = true) }
             ?: targetRoot.createDirectory("AutoBackup")
+            ?: targetRoot.findFile("AutoBackup")?.takeIf { it.isDirectory }
             ?: run {
                 creds.saveBackupSummary("Cannot create AutoBackup folder")
                 return Result.failure()

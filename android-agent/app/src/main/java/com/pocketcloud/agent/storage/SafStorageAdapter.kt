@@ -237,12 +237,35 @@ class SafStorageAdapter(
         }.getOrDefault(Triple(0L, 0L, 0L))
     }
 
+    private fun resolveLocalVaultFallbackDir(): File =
+        File(context.filesDir, "cloudora-vault/$volumeKey").apply { mkdirs() }
+
     private fun resolvePath(relPath: String): DocumentFile {
         val segments = PathSanitizer.normalizeRelativePath(relPath)
         val cacheKey = segments.joinToString("/")
         pathDocCache[cacheKey]?.let { return it }
         val root = resolveRootDoc() ?: throw IllegalStateException("$label is not mounted or accessible")
         var current = root
+        if (segments.firstOrNull() == ".cloudora-vault") {
+            val safVault = runCatching { root.findFile(".cloudora-vault") }.getOrNull()
+            if (safVault != null && safVault.isDirectory) {
+                current = safVault
+            } else {
+                var f = resolveLocalVaultFallbackDir()
+                for (i in 1 until segments.size) {
+                    f = File(f, segments[i])
+                }
+                if (!f.exists()) throw NoSuchElementException("Path not found: $relPath")
+                val doc = DocumentFile.fromFile(f)
+                pathDocCache[cacheKey] = doc
+                return doc
+            }
+            for (i in 1 until segments.size) {
+                current = current.findFile(segments[i]) ?: throw NoSuchElementException("Path not found: $relPath")
+            }
+            pathDocCache[cacheKey] = current
+            return current
+        }
         for (seg in segments) {
             current = current.findFile(seg) ?: throw NoSuchElementException("Path not found: $relPath")
         }
@@ -342,11 +365,15 @@ class SafStorageAdapter(
         if (!parent.isDirectory) throw IllegalArgumentException("Parent is not a directory")
         val existing = parent.listFiles().mapNotNull { it.name }.toSet()
         val finalName = PathSanitizer.uniqueName(existing, PathSanitizer.sanitizeName(rawName, "New Folder"))
-        parent.createDirectory(finalName) ?: throw IllegalStateException("Failed to create folder $finalName")
+        val created = parent.createDirectory(finalName)
+            ?: parent.findFile(finalName)?.takeIf { it.isDirectory }
+            ?: throw IllegalStateException("Failed to create folder $finalName")
+        invalidateCache()
         val prefix = PathSanitizer.normalizeRelativePath(parentRelPath).joinToString("/")
+        val createdName = created.name ?: finalName
         return JSONObject().apply {
-            put("name", finalName)
-            put("relativePath", if (prefix.isEmpty()) finalName else "$prefix/$finalName")
+            put("name", createdName)
+            put("relativePath", if (prefix.isEmpty()) createdName else "$prefix/$createdName")
             put("volumeKey", volumeKey)
         }
     }
@@ -488,17 +515,23 @@ class SafStorageAdapter(
             vaultDocCache.remove(fileId)
         }
         val root = resolveRootDoc() ?: return null
-        val vaultDir = root.findFile(".cloudora-vault") ?: return null
-        if (!vaultDir.isDirectory) return null
+        val safVault = runCatching { root.findFile(".cloudora-vault") }.getOrNull()
+        val vaultDirs = buildList {
+            if (safVault != null && safVault.isDirectory) add(safVault)
+            add(DocumentFile.fromFile(resolveLocalVaultFallbackDir()))
+        }
         var match: DocumentFile? = null
-        for (f in vaultDir.listFiles()) {
-            val n = f.name ?: continue
-            if (f.isDirectory) continue
-            val fid = n.substringBefore('.').substringBefore(' ')
-            if (fid.isNotBlank()) vaultDocCache[fid] = f
-            if (n == "$fileId.clde" || n.startsWith("$fileId.") || n.startsWith("$fileId ")) {
-                match = f
+        for (vaultDir in vaultDirs) {
+            for (f in vaultDir.listFiles()) {
+                val n = f.name ?: continue
+                if (f.isDirectory) continue
+                val fid = n.substringBefore('.').substringBefore(' ')
+                if (fid.isNotBlank()) vaultDocCache[fid] = f
+                if (n == "$fileId.clde" || n.startsWith("$fileId.") || n.startsWith("$fileId ")) {
+                    match = f
+                }
             }
+            if (match != null) break
         }
         val resolved = match ?: return null
         val stream = context.contentResolver.openInputStream(resolved.uri) ?: return null
@@ -508,14 +541,46 @@ class SafStorageAdapter(
     fun resolveDirectory(relPath: String): DocumentFile {
         val root = resolveRootDoc() ?: throw IllegalStateException("$label is not mounted or accessible")
         val segments = PathSanitizer.normalizeRelativePath(relPath)
+        if (segments.firstOrNull() == ".cloudora-vault") {
+            val safVault = runCatching {
+                root.findFile(".cloudora-vault")?.takeIf { it.isDirectory }
+                    ?: root.createDirectory(".cloudora-vault")
+                    ?: root.findFile(".cloudora-vault")?.takeIf { it.isDirectory }
+            }.getOrNull()
+            if (safVault == null || !safVault.isDirectory) {
+                var dir = resolveLocalVaultFallbackDir()
+                for (i in 1 until segments.size) {
+                    dir = File(dir, segments[i]).apply { mkdirs() }
+                }
+                return DocumentFile.fromFile(dir)
+            }
+            var current = safVault
+            for (i in 1 until segments.size) {
+                val seg = segments[i]
+                val existing = current.findFile(seg)
+                current = if (existing != null) {
+                    if (!existing.isDirectory) throw IllegalArgumentException("Target is not a directory: $seg")
+                    existing
+                } else {
+                    current.createDirectory(seg)
+                        ?: current.findFile(seg)?.takeIf { it.isDirectory }
+                        ?: throw IllegalStateException("Cannot create directory: $seg")
+                }
+            }
+            return current
+        }
         var current = root
-        for (seg in segments) {
+        for (rawSeg in segments) {
+            val seg = PathSanitizer.sanitizeName(rawSeg, "Folder")
             val existing = current.findFile(seg)
+                ?: current.listFiles().firstOrNull { it.isDirectory && it.name.equals(seg, ignoreCase = true) }
             current = if (existing != null) {
                 if (!existing.isDirectory) throw IllegalArgumentException("Target is not a directory: $seg")
                 existing
             } else {
                 current.createDirectory(seg)
+                    ?: current.findFile(seg)?.takeIf { it.isDirectory }
+                    ?: current.listFiles().firstOrNull { it.isDirectory && it.name.equals(seg, ignoreCase = true) }
                     ?: throw IllegalStateException("Cannot create directory: $seg")
             }
         }

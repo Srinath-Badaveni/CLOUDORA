@@ -619,8 +619,8 @@ class DropTransferManager(
                 updatedAt = Instant.now().toString(),
                 files = uploadedItems,
                 totalSize = totalPlain,
-                senderEphemeralPubB64 = envelope.senderEphemeralPubB64,
-                wrappedTransferKeyB64 = envelope.wrappedTransferKeyB64,
+                senderEphemeralPubB64 = envelope?.senderEphemeralPubB64 ?: "",
+                wrappedTransferKeyB64 = envelope?.wrappedTransferKeyB64 ?: "",
                 uploadStatus = failState,
                 revision = 2,
                 errorMessage = t.message ?: "Upload failed",
@@ -629,7 +629,7 @@ class DropTransferManager(
             publishProgress(DropUploadStateBus.progress.value.copy(state = failState, error = t.message ?: "Upload failed"))
             throw t
         } finally {
-            envelope.transferKey.fill(0)
+            envelope?.transferKey?.fill(0)
         }
     }
 }

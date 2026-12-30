@@ -2299,8 +2299,9 @@ fun NativeCloudServicesScreen(
     var flowLogs by remember { mutableStateOf<List<CloudApiClient.FlowLogItem>>(emptyList()) }
 
     fun modeLabel(mode: String): String = when (mode) {
+        "drop" -> "Cloudora Drop Only (Direct Sharing)"
         "staging" -> "Staging Only (Delete After Sync)"
-        "lru_cache" -> "Keep in Cloud + Auto LRU (Pinned Safe)"
+        "lru_cache" -> "Cache & Thumbnails (Auto LRU)"
         "important_only" -> "Save Important / Pinned Only"
         "video_cache" -> "Video Cache (Fast-Start & Streaming)"
         "agent_retrieve" -> "Retrieve from Mobile Agent (Auto LRU)"
@@ -2310,8 +2311,9 @@ fun NativeCloudServicesScreen(
     }
 
     fun modeShort(mode: String): String = when (mode) {
+        "drop" -> "Cloudora Drop"
         "staging" -> "Staging"
-        "lru_cache" -> "Cloud Cache"
+        "lru_cache" -> "Cache & Thumbs"
         "important_only" -> "Pinned Safe"
         "video_cache" -> "Video Cache"
         "agent_retrieve" -> "Agent Retrieve"
@@ -2364,7 +2366,7 @@ fun NativeCloudServicesScreen(
                         )
                         Spacer(Modifier.height(4.dp))
                         Text("Behavior Role", style = MaterialTheme.typography.labelMedium, color = palette.text)
-                        listOf("staging", "lru_cache", "important_only", "video_cache", "agent_retrieve", "emergency", "disabled").forEach { m ->
+                        listOf("staging", "lru_cache", "agent_retrieve", "important_only", "disabled").forEach { m ->
                             val selected = p.mode == m
                             Row(
                                 modifier = Modifier
@@ -2457,7 +2459,7 @@ fun NativeCloudServicesScreen(
                             color = palette.muted,
                         )
                         Text("Account Role", style = MaterialTheme.typography.labelMedium, color = palette.text)
-                        listOf("lru_cache", "staging", "important_only", "video_cache", "agent_retrieve", "emergency", "disabled").forEach { m ->
+                        listOf("drop", "lru_cache", "staging", "agent_retrieve", "important_only", "disabled").forEach { m ->
                             val selected = acc.mode == m
                             Row(
                                 modifier = Modifier

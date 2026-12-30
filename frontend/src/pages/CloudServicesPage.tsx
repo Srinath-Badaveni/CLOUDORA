@@ -1458,10 +1458,8 @@ export const CloudServicesPage: React.FC<Props> = ({ devices, onReload }) => {
               >
                 <option value="staging">{MODE_LABELS.staging}</option>
                 <option value="lru_cache">{MODE_LABELS.lru_cache}</option>
-                <option value="important_only">{MODE_LABELS.important_only}</option>
-                <option value="video_cache">{MODE_LABELS.video_cache}</option>
                 <option value="agent_retrieve">{MODE_LABELS.agent_retrieve}</option>
-                <option value="emergency">{MODE_LABELS.emergency}</option>
+                <option value="important_only">{MODE_LABELS.important_only}</option>
                 <option value="disabled">{MODE_LABELS.disabled}</option>
               </select>
             </div>
@@ -1605,10 +1603,8 @@ export const CloudServicesPage: React.FC<Props> = ({ devices, onReload }) => {
                 <option value="drop">{MODE_LABELS.drop}</option>
                 <option value="lru_cache">{MODE_LABELS.lru_cache}</option>
                 <option value="staging">{MODE_LABELS.staging}</option>
-                <option value="important_only">{MODE_LABELS.important_only}</option>
-                <option value="video_cache">{MODE_LABELS.video_cache}</option>
                 <option value="agent_retrieve">{MODE_LABELS.agent_retrieve}</option>
-                <option value="emergency">{MODE_LABELS.emergency}</option>
+                <option value="important_only">{MODE_LABELS.important_only}</option>
                 <option value="disabled">{MODE_LABELS.disabled}</option>
               </select>
             </div>
@@ -1759,9 +1755,8 @@ export const CloudServicesPage: React.FC<Props> = ({ devices, onReload }) => {
                 <option value="drop">{MODE_LABELS.drop}</option>
                 <option value="lru_cache">{MODE_LABELS.lru_cache}</option>
                 <option value="staging">{MODE_LABELS.staging}</option>
-                <option value="important_only">{MODE_LABELS.important_only}</option>
-                <option value="video_cache">{MODE_LABELS.video_cache}</option>
                 <option value="agent_retrieve">{MODE_LABELS.agent_retrieve}</option>
+                <option value="important_only">{MODE_LABELS.important_only}</option>
               </select>
               <input
                 className="c-input"

@@ -517,9 +517,18 @@ class SafStorageAdapter(
     }
 
     fun openOutputStream(doc: DocumentFile, append: Boolean = false): OutputStream {
-        val mode = if (append) "wa" else "w"
-        return context.contentResolver.openOutputStream(doc.uri, mode)
-            ?: throw IllegalStateException("Cannot open output stream")
+        if (append) {
+            return context.contentResolver.openOutputStream(doc.uri, "wa")
+                ?: throw IllegalStateException("Cannot open output stream")
+        }
+        return try {
+            context.contentResolver.openOutputStream(doc.uri, "wt")
+                ?: context.contentResolver.openOutputStream(doc.uri, "w")
+                ?: throw IllegalStateException("Cannot open output stream")
+        } catch (_: IllegalArgumentException) {
+            context.contentResolver.openOutputStream(doc.uri, "w")
+                ?: throw IllegalStateException("Cannot open output stream")
+        }
     }
 
     fun scanAllEntries(maxDirs: Int = 300, maxFiles: Int = 10_000): List<FileEntryDto> {

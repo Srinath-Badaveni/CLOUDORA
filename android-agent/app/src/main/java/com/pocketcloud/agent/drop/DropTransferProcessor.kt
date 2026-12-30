@@ -216,9 +216,17 @@ class DropTransferProcessor(
                     val (destUri, isSaf) = createDestinationEntry(fileName, mimeType, mediaKind, capturedAtMs, deviceTag)
                     try {
                         val actualSha = FileInputStream(tmpCipher).use { cin ->
-                            context.contentResolver.openOutputStream(destUri)?.use { pout ->
-                                decryptDropStream(transferKey, fileId, cin, pout)
+                            val outStream = try {
+                                context.contentResolver.openOutputStream(destUri, if (isSaf) "wt" else "w")
+                                    ?: context.contentResolver.openOutputStream(destUri)
+                            } catch (_: IllegalArgumentException) {
+                                context.contentResolver.openOutputStream(destUri)
                             } ?: throw IllegalStateException("Cannot write $fileName")
+                            outStream.use { pout ->
+                                val sha = decryptDropStream(transferKey, fileId, cin, pout)
+                                pout.flush()
+                                sha
+                            }
                         }
                         if (!actualSha.equals(expectedSha, ignoreCase = true)) {
                             deleteDestinationEntry(destUri, isSaf)
@@ -333,19 +341,17 @@ class DropTransferProcessor(
             val root = DocumentFile.fromTreeUri(context, chosenSafUri)
             if (root != null && root.canWrite()) {
                 val categoryDirName = resolveCategoryFolderName(mediaKind, mimeType, rawName, deviceTag)
-                val targetDir = root.listFiles().firstOrNull {
-                    it.isDirectory && it.name.equals(categoryDirName, ignoreCase = true)
-                }
-                    ?: root.createDirectory(categoryDirName)
+                val targetDir = root.findFile(categoryDirName)?.takeIf { it.isDirectory }
                     ?: root.listFiles().firstOrNull {
                         it.isDirectory && it.name.equals(categoryDirName, ignoreCase = true)
                     }
-                    ?: root
+                    ?: root.createDirectory(categoryDirName)
+                    ?: root.findFile(categoryDirName)?.takeIf { it.isDirectory }
+                    ?: throw IllegalStateException("Cannot create folder $categoryDirName on selected storage")
                 val safeMime = normalizeMime(mimeType, mediaKind)
                 val uniqueName = makeUniqueSafName(targetDir, rawName)
                 val created = targetDir.createFile(safeMime, uniqueName)
-                    ?: root.createFile(safeMime, makeUniqueSafName(root, rawName))
-                    ?: throw IllegalStateException("Cannot create $uniqueName in selected folder")
+                    ?: throw IllegalStateException("Cannot create $uniqueName in $categoryDirName")
                 return created.uri to true
             } else if (vol == "microsd") {
                 throw IllegalStateException("SD Card is not writable or mounted")

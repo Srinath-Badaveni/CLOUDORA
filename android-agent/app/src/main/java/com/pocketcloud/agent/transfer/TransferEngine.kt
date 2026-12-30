@@ -397,6 +397,18 @@ class TransferEngine(
         if (decryptedName != null && decryptedRel != null) {
             finalName = decryptedName
             finalRel = decryptedRel
+        } else if (state.encryptionVersion in setOf("e2ee-v1", "e2ee-v2", "e2ee-v3")) {
+            val encExt = when (state.encryptionVersion) {
+                "e2ee-v3" -> "clde3"
+                "e2ee-v2" -> "clde2"
+                else -> "clde"
+            }
+            val safeId = PathSanitizer.sanitizeName(state.fileId.ifBlank { transferId })
+            finalName = "$safeId.$encExt"
+            val vaultDir = adapter.resolveDirectory(".cloudora-vault")
+            vaultDir.findFile(finalName)?.delete()
+            moveTempDocToTarget(adapter, state.tempDoc, vaultDir, finalName, "application/octet-stream")
+            finalRel = ".cloudora-vault/$finalName"
         } else {
             val targetDir = adapter.resolveDirectory(state.targetDirRel)
             val existing = targetDir.listFiles().mapNotNull { it.name }.toSet()
@@ -410,6 +422,7 @@ class TransferEngine(
             context.contentResolver.openInputStream(state.tempDoc.uri)?.use { input ->
                 adapter.openOutputStream(finalDoc, append = false).use { output ->
                     input.copyTo(output, bufferSize = 64 * 1024)
+                    output.flush()
                 }
             } ?: throw IllegalStateException("Failed to finalize upload from temp file")
 
@@ -1347,39 +1360,58 @@ class TransferEngine(
         finalName: String,
         mimeType: String,
     ): String {
+        val expectedLen = tempDoc.length()
         val finalDoc = targetDir.createFile(mimeType, finalName)
             ?: throw IllegalStateException("Cannot create final file $finalName")
-        context.contentResolver.openInputStream(tempDoc.uri)?.use { input ->
-            adapter.openOutputStream(finalDoc, append = false).use { output ->
-                input.copyTo(output, bufferSize = 64 * 1024)
+        try {
+            context.contentResolver.openInputStream(tempDoc.uri)?.use { input ->
+                adapter.openOutputStream(finalDoc, append = false).use { output ->
+                    input.copyTo(output, bufferSize = 64 * 1024)
+                    output.flush()
+                }
+            } ?: throw IllegalStateException("Failed to finalize file from temp document")
+            val writtenLen = finalDoc.length()
+            if (expectedLen > 0L && writtenLen > 0L && writtenLen != expectedLen) {
+                throw IllegalStateException("Incomplete copy to $finalName ($writtenLen/$expectedLen bytes)")
             }
-        } ?: throw IllegalStateException("Failed to finalize file from temp document")
+        } catch (t: Throwable) {
+            runCatching { finalDoc.delete() }
+            throw t
+        }
         runCatching { tempDoc.delete() }
         return finalDoc.name ?: finalName
     }
 
     private fun resolveTargetFolderFromMeta(meta: JSONObject, fileName: String = ""): String {
-        val rawParent = meta.optString("parentPath", "").trim().trim('/')
-        if (rawParent.isNotBlank()) {
-            return PathSanitizer.normalizeRelativePath(rawParent).joinToString("/")
-        }
-        val relPath = meta.optString("relativePath", "").trim().trim('/')
-        if (relPath.contains('/')) {
-            val derived = relPath.substringBeforeLast('/', "").trim('/')
-            val normalized = PathSanitizer.normalizeRelativePath(derived).joinToString("/")
-            if (normalized.isNotBlank()) return normalized
-        }
         val name = fileName.ifBlank { meta.optString("name", "") }
         val ext = name.substringAfterLast('.', "").lowercase()
         val mime = meta.optString("mimeType", "").lowercase()
+        val isMedia = mime.startsWith("image/") || mime.startsWith("video/") ||
+            ext in setOf("jpg", "jpeg", "png", "webp", "gif", "heic", "heif", "bmp", "dng", "raw", "mp4", "mkv", "mov", "webm", "avi", "m4v", "3gp")
         val devTag = meta.optString("sourceDeviceName", android.os.Build.MODEL ?: "Device")
             .trim()
             .replace(Regex("[^A-Za-z0-9._-]+"), "_")
             .trim('_')
             .ifBlank { "Device" }
+
+        val rawParent = meta.optString("parentPath", "").trim().trim('/')
+        val normalizedParent = if (rawParent.isNotBlank()) {
+            PathSanitizer.normalizeRelativePath(rawParent).joinToString("/")
+        } else ""
+        val relPath = meta.optString("relativePath", "").trim().trim('/')
+        val derivedParent = if (relPath.contains('/')) {
+            val derived = relPath.substringBeforeLast('/', "").trim('/')
+            PathSanitizer.normalizeRelativePath(derived).joinToString("/")
+        } else ""
+        val explicitParent = normalizedParent.ifBlank { derivedParent }
+        val genericParents = setOf("", "root", "uploads", "upload", "photos", "videos", "media", "dcim", "camera", "cloudora")
+        if (explicitParent.isNotBlank()) {
+            if (!isMedia || explicitParent.lowercase() !in genericParents) {
+                return explicitParent
+            }
+        }
         return when {
-            mime.startsWith("image/") || mime.startsWith("video/") ||
-                ext in setOf("jpg", "jpeg", "png", "webp", "gif", "heic", "heif", "bmp", "dng", "raw", "mp4", "mkv", "mov", "webm", "avi", "m4v", "3gp") -> "photos_Videos_$devTag"
+            isMedia -> "photos_Videos_$devTag"
             mime.startsWith("audio/") || ext in setOf("mp3", "wav", "m4a", "aac", "flac", "ogg", "opus") -> "Audio"
             ext == "apk" || mime == "application/vnd.android.package-archive" -> "APKs"
             ext in setOf("zip", "rar", "7z", "tar", "gz", "bz2", "xz") || mime.contains("zip") || mime.contains("compressed") -> "Archives"
@@ -1480,6 +1512,9 @@ class TransferEngine(
                                 out.flush()
                             }
                         }
+                    }
+                    if (expectedCipherSize > 0L && received != expectedCipherSize) {
+                        throw java.io.IOException("Truncated staging download ($received/$expectedCipherSize bytes)")
                     }
                     downloaded = true
                     break

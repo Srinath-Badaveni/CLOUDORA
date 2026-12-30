@@ -515,7 +515,7 @@ class PocketCloudClient(
                     }.distinct()
 
                     var deletedResult: JSONObject? = null
-                    var deletedAdapter: StorageAdapter? = null
+                    var deletedAdapter: SafStorageAdapter? = null
                     outer@ for (vKey in candidateVols) {
                         val adp = adapters[vKey] ?: continue
                         if (!adp.probeStatus().writable) continue

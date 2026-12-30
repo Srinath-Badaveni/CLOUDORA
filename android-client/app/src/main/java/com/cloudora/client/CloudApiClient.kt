@@ -4428,4 +4428,147 @@ object CloudApiClient {
         listEtagCache.clear()
         return Triple(uploaded, skipped, failed)
     }
+
+    data class E2eeDeviceInfo(
+        val deviceId: String,
+        val deviceName: String,
+        val platform: String,
+        val boxPublicKey: String,
+        val signPublicKey: String,
+        val rsaPublicKey: String,
+        val keyWrapAlgorithm: String,
+        val fingerprint: String,
+        val hardwareSecurityLevel: String,
+        val enrollmentStatus: String,
+        val hasEnvelope: Boolean,
+        val arkVersion: Int,
+        val isCurrentDevice: Boolean,
+    )
+
+    fun fetchE2eeDevices(
+        prefs: ClientPrefs,
+        serverUrl: String,
+        cookie: String,
+    ): Result<List<E2eeDeviceInfo>> = runCatching {
+        val base = serverUrl.trim().trimEnd('/')
+        val myDevId = prefs.getOrCreateClientV3DeviceIdentity().also { it.boxSecretKey.fill(0) }.deviceId
+        val req = Request.Builder()
+            .url("$base/api/encryption/devices")
+            .header("Cookie", cookie)
+            .get()
+            .build()
+        http.newCall(req).execute().use { resp ->
+            val raw = resp.body?.string() ?: "{}"
+            val j = JSONObject(raw)
+            if (!resp.isSuccessful) throw IllegalStateException(j.optString("error", "Failed to load E2EE devices (${resp.code})"))
+            val arr = j.optJSONArray("devices") ?: org.json.JSONArray()
+            buildList {
+                for (i in 0 until arr.length()) {
+                    val d = arr.optJSONObject(i) ?: continue
+                    val id = d.optString("deviceId", "")
+                    if (id.isBlank()) continue
+                    add(
+                        E2eeDeviceInfo(
+                            deviceId = id,
+                            deviceName = d.optString("deviceName", id),
+                            platform = d.optString("platform", "unknown"),
+                            boxPublicKey = d.optString("boxPublicKey", ""),
+                            signPublicKey = d.optString("signPublicKey", ""),
+                            rsaPublicKey = d.optString("rsaPublicKey", "").let { if (it == "null") "" else it },
+                            keyWrapAlgorithm = d.optString("keyWrapAlgorithm", "x25519"),
+                            fingerprint = d.optString("fingerprint", ""),
+                            hardwareSecurityLevel = d.optString("hardwareSecurityLevel", ""),
+                            enrollmentStatus = d.optString("enrollmentStatus", "pending_approval"),
+                            hasEnvelope = d.optBoolean("hasEnvelope", false),
+                            arkVersion = d.optInt("arkVersion", 1),
+                            isCurrentDevice = id == myDevId,
+                        )
+                    )
+                }
+            }
+        }
+    }
+
+    fun approveE2eeDevice(
+        prefs: ClientPrefs,
+        serverUrl: String,
+        cookie: String,
+        target: E2eeDeviceInfo,
+    ): Result<Unit> = runCatching {
+        val base = serverUrl.trim().trimEnd('/')
+        val (vrk, vrkVer) = prefs.getVaultKey()
+            ?: throw IllegalStateException("Unlock E2EE vault before approving devices")
+        val ark = com.cloudora.client.crypto.E2eeCrypto.activeArk
+            ?: throw IllegalStateException("ARK is not unlocked on this device")
+        val arkVer = com.cloudora.client.crypto.E2eeCrypto.activeArkVersion
+        val userId = com.cloudora.client.crypto.E2eeCrypto.activeUserId
+        val myDev = prefs.getOrCreateClientV3DeviceIdentity()
+        val myBoxPub = com.cloudora.client.crypto.E2eeCrypto.fromB64Url(myDev.boxPublicKey)
+        try {
+            val payload = JSONObject().apply {
+                put("vrkB64", com.cloudora.client.crypto.E2eeCrypto.toB64Url(vrk))
+                put("vrkVersion", vrkVer)
+                put("arkB64", com.cloudora.client.crypto.E2eeCrypto.toB64Url(ark))
+                put("arkVersion", arkVer)
+                if (userId.isNotBlank()) put("userId", userId)
+            }
+            val envelopeJson = com.cloudora.client.crypto.E2eeCrypto.encryptDeviceSyncPayload(
+                payload = payload,
+                myBoxPriv = myDev.boxSecretKey,
+                myBoxPub = myBoxPub,
+                myDeviceId = myDev.deviceId,
+                targetDeviceId = target.deviceId,
+                targetBoxPubB64 = target.boxPublicKey,
+                targetRsaPubB64 = target.rsaPublicKey,
+                arkVersion = arkVer,
+            )
+            val body = JSONObject().apply {
+                put("deviceId", target.deviceId)
+                put("deviceName", target.deviceName)
+                put("platform", target.platform)
+                put("publicKeyBox", target.boxPublicKey)
+                put("publicKeySign", target.signPublicKey)
+                if (target.rsaPublicKey.isNotBlank()) put("publicKeyRsa", target.rsaPublicKey)
+                put("keyWrapAlgorithm", target.keyWrapAlgorithm)
+                put("fingerprint", target.fingerprint)
+                put("hardwareSecurityLevel", target.hardwareSecurityLevel)
+                put("encryptedKeyEnvelope", envelopeJson.toString())
+                put("arkVersion", arkVer)
+                put("markEnrolled", true)
+            }
+            val req = Request.Builder()
+                .url("$base/api/encryption/device/enroll")
+                .header("Cookie", cookie)
+                .post(body.toString().toRequestBody("application/json".toMediaType()))
+                .build()
+            http.newCall(req).execute().use { resp ->
+                val raw = resp.body?.string() ?: "{}"
+                if (!resp.isSuccessful) {
+                    throw IllegalStateException(JSONObject(raw).optString("error", "Approve failed (${resp.code})"))
+                }
+            }
+        } finally {
+            myDev.boxSecretKey.fill(0)
+        }
+    }
+
+    fun revokeE2eeDevice(
+        serverUrl: String,
+        cookie: String,
+        deviceId: String,
+    ): Result<Unit> = runCatching {
+        val base = serverUrl.trim().trimEnd('/')
+        val body = JSONObject().apply { put("deviceId", deviceId) }
+        val req = Request.Builder()
+            .url("$base/api/encryption/device/revoke")
+            .header("Cookie", cookie)
+            .post(body.toString().toRequestBody("application/json".toMediaType()))
+            .build()
+        http.newCall(req).execute().use { resp ->
+            val raw = resp.body?.string() ?: "{}"
+            if (!resp.isSuccessful) {
+                throw IllegalStateException(JSONObject(raw).optString("error", "Revoke failed (${resp.code})"))
+            }
+        }
+    }
 }

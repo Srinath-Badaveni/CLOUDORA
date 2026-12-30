@@ -1852,6 +1852,156 @@ class MainActivity : ComponentActivity() {
 
                 Spacer(Modifier.height(10.dp))
 
+                // Unified E2EE Devices (matches Web UI: Approve & Send Encrypted Packet + Revoke)
+                var e2eeDevices by remember { mutableStateOf<List<CloudApiClient.E2eeDeviceInfo>>(emptyList()) }
+                var e2eeDevsLoading by remember { mutableStateOf(false) }
+                var e2eeDevsErr by remember { mutableStateOf("") }
+                var e2eeActionBusyId by remember { mutableStateOf<String?>(null) }
+                var e2eeRefreshTick by remember { mutableIntStateOf(0) }
+
+                LaunchedEffect(vaultUnlocked, e2eeRefreshTick) {
+                    val ck = prefs.getCookie().orEmpty()
+                    val srv = prefs.getServerUrl()
+                    if (ck.isNotBlank() && srv.isNotBlank()) {
+                        e2eeDevsLoading = true
+                        e2eeDevsErr = ""
+                        val res = withContext(Dispatchers.IO) {
+                            CloudApiClient.fetchE2eeDevices(prefs, srv, ck)
+                        }
+                        e2eeDevsLoading = false
+                        res.onSuccess { e2eeDevices = it }
+                            .onFailure { e2eeDevsErr = it.message ?: "Failed to load E2EE devices" }
+                    }
+                }
+
+                GlassCard(contentPadding = PaddingValues(14.dp)) {
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                        verticalAlignment = Alignment.CenterVertically,
+                    ) {
+                        Column(modifier = Modifier.weight(1f)) {
+                            Text("Unified E2EE Devices", style = MaterialTheme.typography.titleSmall, color = palette.text)
+                            if (deviceFp.isNotBlank()) {
+                                Text(
+                                    "This Device FP: $deviceFp",
+                                    style = MaterialTheme.typography.labelSmall,
+                                    color = palette.muted,
+                                )
+                            }
+                        }
+                        TextButton(
+                            enabled = !e2eeDevsLoading,
+                            onClick = { e2eeRefreshTick++ },
+                        ) {
+                            Text(if (e2eeDevsLoading) "Loading..." else "Refresh")
+                        }
+                    }
+                    if (e2eeDevsErr.isNotBlank()) {
+                        Spacer(Modifier.height(4.dp))
+                        Text(e2eeDevsErr, style = MaterialTheme.typography.bodySmall, color = palette.danger)
+                    }
+                    if (e2eeDevices.isEmpty() && !e2eeDevsLoading) {
+                        Spacer(Modifier.height(6.dp))
+                        Text("No enrolled E2EE devices found.", style = MaterialTheme.typography.bodySmall, color = palette.muted)
+                    }
+                    e2eeDevices.forEach { dev ->
+                        Spacer(Modifier.height(8.dp))
+                        Surface(
+                            shape = RoundedCornerShape(12.dp),
+                            color = palette.surface.copy(alpha = 0.65f),
+                            modifier = Modifier.fillMaxWidth(),
+                        ) {
+                            Column(modifier = Modifier.padding(10.dp)) {
+                                Row(
+                                    modifier = Modifier.fillMaxWidth(),
+                                    horizontalArrangement = Arrangement.SpaceBetween,
+                                    verticalAlignment = Alignment.CenterVertically,
+                                ) {
+                                    Text(
+                                        "${dev.deviceName} (${dev.platform})",
+                                        style = MaterialTheme.typography.labelLarge,
+                                        color = palette.text,
+                                        modifier = Modifier.weight(1f),
+                                    )
+                                    StatusPill(
+                                        text = if (dev.isCurrentDevice) "This Device" else dev.enrollmentStatus,
+                                        tone = when (dev.enrollmentStatus) {
+                                            "enrolled" -> StatusTone.Ok
+                                            "revoked" -> StatusTone.Danger
+                                            else -> StatusTone.Warn
+                                        },
+                                    )
+                                }
+                                Spacer(Modifier.height(2.dp))
+                                Text(
+                                    "${dev.keyWrapAlgorithm} · ARK v${dev.arkVersion}" +
+                                        (if (dev.hardwareSecurityLevel.isNotBlank()) " · ${dev.hardwareSecurityLevel}" else ""),
+                                    style = MaterialTheme.typography.labelSmall,
+                                    color = palette.muted,
+                                )
+                                if (dev.fingerprint.isNotBlank()) {
+                                    Text(
+                                        "FP: ${dev.fingerprint}",
+                                        style = MaterialTheme.typography.labelSmall,
+                                        color = palette.muted,
+                                    )
+                                }
+                                val isBusy = e2eeActionBusyId == dev.deviceId
+                                if (dev.enrollmentStatus != "revoked") {
+                                    Spacer(Modifier.height(6.dp))
+                                    Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                                        if (dev.enrollmentStatus == "pending_approval" && vaultUnlocked) {
+                                            Button(
+                                                enabled = !isBusy,
+                                                onClick = {
+                                                    val ck = prefs.getCookie().orEmpty()
+                                                    val srv = prefs.getServerUrl()
+                                                    e2eeActionBusyId = dev.deviceId
+                                                    e2eeDevsErr = ""
+                                                    scope.launch(Dispatchers.IO) {
+                                                        val res = CloudApiClient.approveE2eeDevice(prefs, srv, ck, dev)
+                                                        withContext(Dispatchers.Main) {
+                                                            e2eeActionBusyId = null
+                                                            res.onSuccess { e2eeRefreshTick++ }
+                                                                .onFailure { e2eeDevsErr = it.message ?: "Approve failed" }
+                                                        }
+                                                    }
+                                                },
+                                            ) {
+                                                Text(if (isBusy) "Approving..." else "Approve & Send Packet")
+                                            }
+                                        }
+                                        if (!dev.isCurrentDevice) {
+                                            OutlinedButton(
+                                                enabled = !isBusy,
+                                                onClick = {
+                                                    val ck = prefs.getCookie().orEmpty()
+                                                    val srv = prefs.getServerUrl()
+                                                    e2eeActionBusyId = dev.deviceId
+                                                    e2eeDevsErr = ""
+                                                    scope.launch(Dispatchers.IO) {
+                                                        val res = CloudApiClient.revokeE2eeDevice(srv, ck, dev.deviceId)
+                                                        withContext(Dispatchers.Main) {
+                                                            e2eeActionBusyId = null
+                                                            res.onSuccess { e2eeRefreshTick++ }
+                                                                .onFailure { e2eeDevsErr = it.message ?: "Revoke failed" }
+                                                        }
+                                                    }
+                                                },
+                                            ) {
+                                                Text("Revoke")
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+
+                Spacer(Modifier.height(10.dp))
+
                 GlassCard(contentPadding = PaddingValues(14.dp)) {
                     Text("Link Storage Device", style = MaterialTheme.typography.titleSmall, color = palette.text)
                     Spacer(Modifier.height(4.dp))

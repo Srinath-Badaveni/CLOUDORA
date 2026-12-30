@@ -15,6 +15,7 @@ import java.security.KeyPairGenerator
 import java.security.SecureRandom
 import java.security.spec.MGF1ParameterSpec
 import java.security.spec.PKCS8EncodedKeySpec
+import java.security.spec.X509EncodedKeySpec
 import java.util.concurrent.ConcurrentHashMap
 import javax.crypto.Cipher
 import javax.crypto.spec.GCMParameterSpec
@@ -855,6 +856,66 @@ object E2eeCrypto {
             pt.fill(0)
             json
         } finally {
+            syncKey.fill(0)
+        }
+    }
+
+    /**
+     * Wraps a device sync packet with X25519 + Blake2b + XChaCha20-Poly1305 and, when
+     * the target device has an RSA-2048 SPKI public key, also includes `rsaEnvelope`
+     * so both WebCrypto browsers and Android TEE devices can unwrap it.
+     */
+    fun encryptDeviceSyncPayload(
+        payload: JSONObject,
+        myBoxPriv: ByteArray,
+        myBoxPub: ByteArray,
+        myDeviceId: String,
+        targetDeviceId: String,
+        targetBoxPubB64: String,
+        targetRsaPubB64: String = "",
+        arkVersion: Int = 1,
+    ): JSONObject {
+        val myBoxPubB64 = toB64Url(myBoxPub)
+        val aad = "v3-dev-env:$targetDeviceId:$myDeviceId:$arkVersion:$targetBoxPubB64:$myBoxPubB64"
+        val syncKey = deriveSyncEnvelopeKey(myBoxPriv, myBoxPub, targetBoxPubB64)
+        val plainBytes = payload.toString().toByteArray(Charsets.UTF_8)
+        return try {
+            val cipherB64 = aeadEncrypt(syncKey, plainBytes, aad)
+            val root = JSONObject().apply {
+                put("senderDeviceId", myDeviceId)
+                put("senderBoxPublicKey", myBoxPubB64)
+                put("arkVersion", arkVersion)
+                put("ciphertext", cipherB64)
+            }
+            if (targetRsaPubB64.isNotBlank()) {
+                runCatching {
+                    val spkiBytes = Base64.decode(targetRsaPubB64, Base64.DEFAULT)
+                    val pubKey = KeyFactory.getInstance("RSA").generatePublic(X509EncodedKeySpec(spkiBytes))
+                    val ewkRaw = randomBytes(32)
+                    val iv = randomBytes(12)
+                    try {
+                        val rsaCipher = Cipher.getInstance("RSA/ECB/OAEPPadding")
+                        val oaepParams = OAEPParameterSpec("SHA-256", "MGF1", MGF1ParameterSpec.SHA256, PSource.PSpecified.DEFAULT)
+                        rsaCipher.init(Cipher.ENCRYPT_MODE, pubKey, oaepParams)
+                        val rsaWrapped = rsaCipher.doFinal(ewkRaw)
+
+                        val aesCipher = Cipher.getInstance("AES/GCM/NoPadding")
+                        aesCipher.init(Cipher.ENCRYPT_MODE, SecretKeySpec(ewkRaw, "AES"), GCMParameterSpec(128, iv))
+                        val ct = aesCipher.doFinal(plainBytes)
+
+                        root.put("rsaEnvelope", JSONObject().apply {
+                            put("rsaWrappedKeyB64", Base64.encodeToString(rsaWrapped, Base64.NO_WRAP))
+                            put("payloadIvB64", Base64.encodeToString(iv, Base64.NO_WRAP))
+                            put("payloadCipherB64", Base64.encodeToString(ct, Base64.NO_WRAP))
+                        })
+                    } finally {
+                        ewkRaw.fill(0)
+                    }
+                }
+            }
+            root
+        } finally {
+            plainBytes.fill(0)
             syncKey.fill(0)
         }
     }

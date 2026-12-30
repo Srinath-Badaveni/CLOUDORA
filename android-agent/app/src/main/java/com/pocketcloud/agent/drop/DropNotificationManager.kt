@@ -110,6 +110,6 @@ class DropNotificationManager(private val context: Context) {
 
     companion object {
         private const val CHANNEL_ID = "cloudora_drop_channel"
-        private const val NOTIF_ID = 3021
+        const val NOTIF_ID = 3021
     }
 }

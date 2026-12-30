@@ -2113,6 +2113,7 @@ object CloudApiClient {
         val extraJson = JSONObject().apply {
             exifMeta.takenAt?.let { put("takenAt", it) }
             put("uploadedAt", java.time.Instant.now().toString())
+            put("sourceDeviceName", android.os.Build.MODEL ?: "Device")
             if (exifMeta.width > 0) put("width", exifMeta.width)
             if (exifMeta.height > 0) put("height", exifMeta.height)
             if (exifMeta.cameraMake.isNotBlank()) put("cameraMake", exifMeta.cameraMake)

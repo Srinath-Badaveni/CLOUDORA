@@ -2420,9 +2420,13 @@ class MainActivity : ComponentActivity() {
             verticalArrangement = Arrangement.spacedBy(CloudoraSpacing.sm),
         ) {
             item {
-                val activeDevice = devices.firstOrNull { it.id == selectedDeviceId } ?: devices.firstOrNull()
+                val activeDevice = devices.firstOrNull { it.id == selectedDeviceId }
+                    ?: devices.firstOrNull { !it.status.equals("revoked", ignoreCase = true) }
+                    ?: devices.firstOrNull()
                 val isOnline = activeDevice?.status == "online"
-                val activeVol = activeDevice?.volumes?.firstOrNull { it.volumeKey == volumeKey }
+                val activeVol = activeDevice?.volumes?.firstOrNull { it.volumeKey == volumeKey && it.totalBytes > 0L }
+                    ?: activeDevice?.volumes?.firstOrNull { it.totalBytes > 0L }
+                    ?: activeDevice?.volumes?.firstOrNull { it.volumeKey == volumeKey }
                 val usedPct = if (activeVol != null && activeVol.totalBytes > 0) {
                     ((activeVol.usedBytes * 100) / activeVol.totalBytes).toInt().coerceIn(0, 100)
                 } else 0

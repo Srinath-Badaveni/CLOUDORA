@@ -252,9 +252,15 @@ class SafStorageAdapter(
 
     fun getOrCreateTempDir(): DocumentFile {
         val root = resolveRootDoc() ?: throw IllegalStateException("$label is not mounted")
-        return root.findFile(TMP_DIR_NAME)
-            ?: root.createDirectory(TMP_DIR_NAME)
-            ?: throw IllegalStateException("Cannot create $TMP_DIR_NAME")
+        val safTmp = runCatching {
+            root.findFile(TMP_DIR_NAME)?.takeIf { it.isDirectory }
+                ?: root.createDirectory(TMP_DIR_NAME)
+        }.getOrNull()
+        if (safTmp != null && safTmp.isDirectory) return safTmp
+        val localCache = File(context.externalCacheDir ?: context.cacheDir, "pocketcloud-tmp/$volumeKey").apply {
+            mkdirs()
+        }
+        return DocumentFile.fromFile(localCache)
     }
 
     fun listFiles(

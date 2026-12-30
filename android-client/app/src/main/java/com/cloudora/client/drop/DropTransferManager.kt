@@ -272,7 +272,7 @@ class DropTransferManager(
 
         val rankedAccounts = run {
             val overviewAccounts = if (serverUrl.startsWith("http") && !cookie.isNullOrBlank()) {
-                com.cloudora.client.CloudApiClient.fetchCloudOverview(serverUrl, cookie)
+                com.cloudora.client.CloudApiClient.fetchCloudServicesState(serverUrl, cookie)
                     .getOrNull()?.gdrive?.accounts.orEmpty()
                     .filter { it.enabled && !it.status.equals("reauth_required", ignoreCase = true) }
             } else {

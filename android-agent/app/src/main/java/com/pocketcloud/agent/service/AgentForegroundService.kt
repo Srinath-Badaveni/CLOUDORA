@@ -102,6 +102,7 @@ class AgentForegroundService : Service() {
         val cb = object : ConnectivityManager.NetworkCallback() {
             override fun onAvailable(network: Network) {
                 sharedClient?.reconnectNow()
+                sharedClient?.triggerPendingDeliveryPoll()
                 val p = lanDirectServer?.port ?: 0
                 if (p > 0) {
                     lanNsdAdvertiser?.start(p, credStore.getCredentials()?.deviceId.orEmpty())

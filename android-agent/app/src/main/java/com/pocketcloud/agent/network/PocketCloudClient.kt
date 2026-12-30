@@ -718,7 +718,8 @@ class PocketCloudClient(
 
             Protocol.DELIVERY_AVAILABLE -> {
                 val jobId = msg.optString("jobId", "")
-                val volumeKey = msg.optString("volumeKey", "").ifBlank { adapters.keys.firstOrNull() ?: "primary" }
+                val rawVol = msg.optString("volumeKey", "")
+                val volumeKey = if (rawVol.isNotBlank() && adapters.containsKey(rawVol)) rawVol else (adapters.keys.firstOrNull() ?: "internal")
                 val fileId = msg.optString("fileId", "")
                 if (jobId.isNotBlank() && !activeDeliveryJobs.add(jobId)) {
                     return
@@ -735,6 +736,7 @@ class PocketCloudClient(
                             put("status", "delivered")
                         }
                     } catch (err: Throwable) {
+                        AgentStateStore.update { s -> s.copy(lastError = "Delivery: ${err.message}") }
                         errorReply(Protocol.DELIVERY_ACK, requestId, err)
                     } finally {
                         if (jobId.isNotBlank()) activeDeliveryJobs.remove(jobId)
@@ -971,7 +973,12 @@ class PocketCloudClient(
         return localPath
     }
 
-    private fun pollPendingDeliveries(ws: WebSocket, creds: PairedCredentials) {
+    fun triggerPendingDeliveryPoll() {
+        val creds = credentialStore.getCredentials() ?: return
+        pollPendingDeliveries(webSocket, creds)
+    }
+
+    private fun pollPendingDeliveries(ws: WebSocket?, creds: PairedCredentials) {
         scope.launch(Dispatchers.IO) {
             runCatching {
                 val cleanUrl = creds.serverUrl.trim().trimEnd('/')
@@ -989,13 +996,14 @@ class PocketCloudClient(
                 for (i in 0 until jobs.length()) {
                     val job = jobs.optJSONObject(i) ?: continue
                     val jobId = job.optString("id", "")
-                    val volKey = job.optString("volume_key", "").ifBlank { adapters.keys.firstOrNull() ?: "internal" }
+                    val rawVol = job.optString("volume_key", "")
+                    val volKey = if (rawVol.isNotBlank() && adapters.containsKey(rawVol)) rawVol else (adapters.keys.firstOrNull() ?: "internal")
                     val fileId = job.optString("file_id", "")
                     if (jobId.isBlank() || fileId.isBlank()) continue
                     if (!activeDeliveryJobs.add(jobId)) continue
                     try {
                         val localPath = executeDeliveryJob(creds, jobId, volKey, fileId)
-                        ws.send(
+                        ws?.send(
                             JSONObject().apply {
                                 put("protocolVersion", Protocol.VERSION)
                                 put("type", Protocol.DELIVERY_ACK)
@@ -1006,7 +1014,7 @@ class PocketCloudClient(
                             }.toString()
                         )
                     } catch (err: Throwable) {
-                        AgentStateStore.update { s -> s.copy(lastError = err.message) }
+                        AgentStateStore.update { s -> s.copy(lastError = "Delivery: ${err.message}") }
                     } finally {
                         activeDeliveryJobs.remove(jobId)
                     }

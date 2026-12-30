@@ -336,7 +336,7 @@ class DropTransferManager(
         var targetPubKey = recipient.publicKeyX25519B64
         var transferId = "drop_${UUID.randomUUID()}"
         var nowIso = Instant.now().toString()
-        var envelope = DropEncryptionService.createTransferEnvelope(transferId, targetPubKey.ifBlank { "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=" })
+        var envelope: DropEncryptionService.WrappedTransferEnvelope? = null
         var uploadedItems = mutableListOf<DropFileItem>()
         var manifest = DropTransferManifest(
             transferId = transferId,
@@ -369,8 +369,15 @@ class DropTransferManager(
             }
             transferId = "drop_${UUID.randomUUID()}"
             nowIso = Instant.now().toString()
-            envelope = DropEncryptionService.createTransferEnvelope(transferId, targetPubKey)
+            envelope = try {
+                DropEncryptionService.createTransferEnvelope(transferId, targetPubKey)
+            } catch (_: Throwable) {
+                usesAccountFallbackKey = true
+                targetPubKey = drive.getOrCreateDropAccountPublicKeyB64(nextFolders)
+                DropEncryptionService.createTransferEnvelope(transferId, targetPubKey)
+            }
             uploadedItems = mutableListOf()
+            val activeEnv = envelope!!
             manifest = DropTransferManifest(
                 transferId = transferId,
                 senderDeviceId = repository.getOrCreateDeviceId(),
@@ -379,8 +386,8 @@ class DropTransferManager(
                 updatedAt = nowIso,
                 files = emptyList(),
                 totalSize = totalPlain,
-                senderEphemeralPubB64 = envelope.senderEphemeralPubB64,
-                wrappedTransferKeyB64 = envelope.wrappedTransferKeyB64,
+                senderEphemeralPubB64 = activeEnv.senderEphemeralPubB64,
+                wrappedTransferKeyB64 = activeEnv.wrappedTransferKeyB64,
                 uploadStatus = DropTransferState.UPLOADING,
                 revision = 1,
             )
@@ -444,9 +451,10 @@ class DropTransferManager(
                             totalBytes = totalPlain,
                         ),
                     )
+                    val activeEnv = envelope ?: throw IllegalStateException("Transfer envelope not initialized")
                     val (shaHex, cipherSize) = context.contentResolver.openInputStream(media.uri)?.use { plainIn ->
                         FileOutputStream(tmpCipher).use { cipherOut ->
-                            DropEncryptionService.encryptStream(envelope.transferKey, fileId, plainIn, cipherOut)
+                            DropEncryptionService.encryptStream(activeEnv.transferKey, fileId, plainIn, cipherOut)
                         }
                     } ?: throw IllegalStateException("Cannot read ${media.fileName}")
 

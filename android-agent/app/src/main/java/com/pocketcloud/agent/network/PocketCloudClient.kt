@@ -488,33 +488,60 @@ class PocketCloudClient(
 
             Protocol.DELETE_FILE -> {
                 val reply = runCatching {
-                    val volKey = msg.optString("volumeKey")
-                    val reqPath = msg.optString("path")
-                    val adapter = adapters[volKey]!!
-                    val directDelete = runCatching { adapter.deleteEntry(reqPath) }
+                    val volKey = msg.optString("volumeKey", "internal")
+                    val reqPath = msg.optString("path", "")
                     val fileIdCandidate = msg.optString("fileId", "").ifBlank {
                         reqPath.substringAfterLast('/').substringBeforeLast('.', "")
                     }
                     val plainEntry = if (fileIdCandidate.isNotBlank()) {
                         com.pocketcloud.agent.security.PlainIndexStore.lookup(context, fileIdCandidate)
                     } else null
-                    val resultJson = if (directDelete.isSuccess) {
-                        if (plainEntry != null) {
-                            com.pocketcloud.agent.security.PlainIndexStore.remove(context, fileIdCandidate)
+                    val plainVol = plainEntry?.optString("volumeKey", "").orEmpty()
+                    val plainRel = plainEntry?.optString("plainRelPath", "").orEmpty()
+                    val fallbackVol = resolveWritableVolumeKey(volKey)
+
+                    val candidateVols = buildList {
+                        if (plainVol.isNotBlank()) add(plainVol)
+                        if (volKey.isNotBlank()) add(volKey)
+                        if (fallbackVol.isNotBlank()) add(fallbackVol)
+                        adapters.forEach { (k, adp) ->
+                            if (adp.probeStatus().writable) add(k)
                         }
-                        directDelete.getOrThrow()
-                    } else if (plainEntry != null) {
-                        val plainRel = plainEntry.optString("plainRelPath", "")
-                        if (plainRel.isNotBlank()) {
-                            runCatching { adapter.deleteEntry(plainRel) }
+                    }.distinct()
+
+                    val candidatePaths = buildList {
+                        if (plainRel.isNotBlank()) add(plainRel)
+                        if (reqPath.isNotBlank()) add(reqPath)
+                    }.distinct()
+
+                    var deletedResult: JSONObject? = null
+                    var deletedAdapter: StorageAdapter? = null
+                    outer@ for (vKey in candidateVols) {
+                        val adp = adapters[vKey] ?: continue
+                        if (!adp.probeStatus().writable) continue
+                        for (pathToTry in candidatePaths) {
+                            val res = runCatching { adp.deleteEntry(pathToTry) }.getOrNull()
+                            if (res != null) {
+                                deletedResult = res
+                                deletedAdapter = adp
+                                break@outer
+                            }
                         }
+                    }
+
+                    if (plainEntry != null && fileIdCandidate.isNotBlank()) {
                         com.pocketcloud.agent.security.PlainIndexStore.remove(context, fileIdCandidate)
-                        JSONObject().put("deletedPath", plainRel.ifBlank { reqPath })
-                    } else {
-                        JSONObject().put("deletedPath", reqPath)
+                    }
+
+                    val resultJson = deletedResult ?: JSONObject().put(
+                        "deletedPath",
+                        plainRel.ifBlank { reqPath }
+                    )
+                    deletedAdapter?.invalidateCache()
+                    if (deletedAdapter == null) {
+                        adapters.values.forEach { runCatching { it.invalidateCache() } }
                     }
                     resultJson.apply {
-                        adapter.invalidateCache()
                         put("protocolVersion", Protocol.VERSION)
                         put("type", Protocol.DELETE_FILE_RESULT)
                         put("requestId", requestId)
@@ -541,20 +568,38 @@ class PocketCloudClient(
                             requestedPaths.add(Triple(volKey, reqPath, fId))
                         }
                         val plainMap = com.pocketcloud.agent.security.PlainIndexStore.lookupMany(context, fileIds)
-                        val pathsByVol = HashMap<String, MutableList<String>>()
+                        val pathsByVol = HashMap<String, LinkedHashSet<String>>()
                         val toRemoveIds = HashSet<String>(fileIds.size)
+                        val writableVols = adapters.filterValues { it.probeStatus().writable }.keys
 
                         for ((volKey, reqPath, fId) in requestedPaths) {
-                            val list = pathsByVol.getOrPut(volKey) { ArrayList() }
-                            if (reqPath.isNotBlank()) list.add(reqPath)
-                            val plainRel = plainMap[fId]?.optString("plainRelPath", "").orEmpty()
-                            if (plainRel.isNotBlank() && plainRel != reqPath) list.add(plainRel)
+                            val plainEntry = plainMap[fId]
+                            val plainVol = plainEntry?.optString("volumeKey", "").orEmpty()
+                            val plainRel = plainEntry?.optString("plainRelPath", "").orEmpty()
+                            val fallbackVol = resolveWritableVolumeKey(volKey)
+
+                            val targetVols = buildList {
+                                if (plainVol.isNotBlank()) add(plainVol)
+                                if (volKey.isNotBlank()) add(volKey)
+                                if (fallbackVol.isNotBlank()) add(fallbackVol)
+                            }.distinct().filter { adapters[it]?.probeStatus()?.writable == true }
+                                .ifEmpty { writableVols.toList() }
+
+                            for (targetVol in targetVols) {
+                                val set = pathsByVol.getOrPut(targetVol) { LinkedHashSet() }
+                                if (plainRel.isNotBlank()) set.add(plainRel)
+                                if (reqPath.isNotBlank()) set.add(reqPath)
+                            }
                             if (fId.isNotBlank()) toRemoveIds.add(fId)
                         }
                         var totalDeleted = 0
                         for ((volKey, paths) in pathsByVol) {
                             val adapter = adapters[volKey] ?: continue
-                            totalDeleted += adapter.deleteEntriesBatch(paths)
+                            if (!adapter.probeStatus().writable) continue
+                            totalDeleted += runCatching {
+                                adapter.deleteEntriesBatch(paths.toList())
+                            }.getOrDefault(0)
+                            runCatching { adapter.invalidateCache() }
                         }
                         com.pocketcloud.agent.security.PlainIndexStore.removeBatch(context, toRemoveIds)
                         JSONObject().apply {

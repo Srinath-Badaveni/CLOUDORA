@@ -95,14 +95,14 @@ class DropDriveRepository(
             .header("x-device-token", creds.deviceToken)
             .get()
             .build()
-        val ids = runCatching {
+        val ids: List<String>? = runCatching {
             val ovJson = http.newCall(ovReq).execute().use { resp ->
                 val raw = resp.body?.string() ?: "{}"
                 if (!resp.isSuccessful) return@runCatching null
                 JSONObject(raw)
             } ?: return@runCatching null
-            val accounts = ovJson.optJSONObject("gdrive")?.optJSONArray("accounts") ?: return@runCatching emptyList()
-            buildList {
+            val accounts = ovJson.optJSONObject("gdrive")?.optJSONArray("accounts") ?: return@runCatching emptyList<String>()
+            buildList<String> {
                 for (i in 0 until accounts.length()) {
                     val a = accounts.optJSONObject(i) ?: continue
                     if (a.optBoolean("enabled", true)) {

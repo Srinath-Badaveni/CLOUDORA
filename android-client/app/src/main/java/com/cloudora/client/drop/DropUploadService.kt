@@ -200,14 +200,16 @@ class DropUploadService : Service() {
                         accountsUsed++
                         totalFilesSent += manifest.files.size
                         if (batch.cookie.isNotBlank() && batch.serverUrl.startsWith("http")) {
-                            CloudApiClient.dispatchDropTransfer(
-                                serverUrl = batch.serverUrl,
-                                cookie = batch.cookie,
-                                receiverDeviceId = batch.recipient.deviceId,
-                                accountId = acctId.ifBlank { batch.selectedAccountId },
-                                transferId = manifest.transferId,
-                                manifestJson = manifest.toJson(),
-                            ).onSuccess { n -> if (n > 0) dispatchActiveCount += n }
+                            runCatching {
+                                CloudApiClient.dispatchDropTransfer(
+                                    serverUrl = batch.serverUrl,
+                                    cookie = batch.cookie,
+                                    receiverDeviceId = batch.recipient.deviceId,
+                                    accountId = acctId.ifBlank { batch.selectedAccountId },
+                                    transferId = manifest.transferId,
+                                    manifestJson = manifest.toJson(),
+                                ).onSuccess { n -> if (n > 0) dispatchActiveCount += n }
+                            }
                         }
                     },
                 )

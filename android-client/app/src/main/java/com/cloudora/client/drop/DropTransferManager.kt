@@ -148,6 +148,23 @@ class DropTransferManager(
     private fun publishProgress(p: DropActiveProgress) {
         _progress.value = p
         DropUploadStateBus.update(p)
+        com.cloudora.client.transfer.UnifiedUploadBus.publish(
+            com.cloudora.client.transfer.UnifiedTransferSnapshot(
+                active = p.state == DropTransferState.UPLOADING || p.state == DropTransferState.PAUSED,
+                policy = com.cloudora.client.transfer.UploadPolicy.QUICK_DROP,
+                transport = com.cloudora.client.transfer.UploadTransport.DRIVE_DROP,
+                transferId = p.transferId,
+                title = "Cloudora Drop",
+                currentFile = p.currentFileName,
+                completedFiles = p.completedFiles,
+                totalFiles = p.totalFiles,
+                bytesTransferred = p.bytesTransferred,
+                totalBytes = p.totalBytes,
+                paused = p.state == DropTransferState.PAUSED,
+                statusMessage = p.statusMessage,
+                errorMessage = p.error,
+            ),
+        )
     }
 
     fun cancelActive() {

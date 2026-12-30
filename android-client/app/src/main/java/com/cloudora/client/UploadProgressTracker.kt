@@ -110,6 +110,21 @@ object UploadProgressTracker {
                 updatedAtMs = System.currentTimeMillis(),
             )
         }
+        val cur = _state.value
+        com.cloudora.client.transfer.UnifiedUploadBus.publish(
+            com.cloudora.client.transfer.UnifiedTransferSnapshot(
+                active = cur.active,
+                policy = com.cloudora.client.transfer.UploadPolicy.VAULT_BACKUP,
+                transport = com.cloudora.client.transfer.UploadTransport.AUTO,
+                title = cur.mode,
+                currentFile = cur.currentFile,
+                completedFiles = cur.uploadedCount,
+                totalFiles = cur.totalFiles,
+                bytesTransferred = cur.overallBytesUploaded,
+                totalBytes = cur.overallTotalBytes,
+                statusMessage = cur.statusMessage,
+            ),
+        )
     }
 
     fun updateFileProgress(
@@ -220,6 +235,20 @@ object UploadProgressTracker {
                 statusMessage = summaryMessage,
                 lastError = lastError ?: cur.lastError,
                 updatedAtMs = System.currentTimeMillis(),
+            )
+        }
+        val snap = _state.value
+        if (lastError != null) {
+            com.cloudora.client.transfer.UnifiedUploadBus.fail(
+                com.cloudora.client.transfer.UploadPolicy.VAULT_BACKUP,
+                lastError,
+            )
+        } else {
+            com.cloudora.client.transfer.UnifiedUploadBus.finish(
+                policy = com.cloudora.client.transfer.UploadPolicy.VAULT_BACKUP,
+                summaryMessage = summaryMessage,
+                totalFiles = snap.totalFiles,
+                totalBytes = snap.overallTotalBytes,
             )
         }
     }

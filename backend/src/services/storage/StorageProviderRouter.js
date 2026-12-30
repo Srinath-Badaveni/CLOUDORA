@@ -930,14 +930,16 @@ export async function selectStagingProvider({
   // Strict permission filtering: each task can only use providers assigned its matching role.
   const s3CandidatesAll = ['tigris', 'dbbyte', 'filebase', 'b2_emergency'];
   const roleByPurpose = {
-    staging: 'staging',
-    important: 'important_only',
-    agent_retrieve: 'agent_retrieve',
-    cache: 'lru_cache',
-    video_cache: 'video_cache',
+    staging: ['staging'],
+    important: ['important_only'],
+    agent_retrieve: ['agent_retrieve'],
+    cache: ['lru_cache'],
+    thumbnails: ['lru_cache'],
+    video_cache: ['video_cache', 'lru_cache'],
+    drop: ['drop'],
   };
-  const requiredMode = roleByPurpose[purpose];
-  if (!requiredMode) {
+  const allowedModes = roleByPurpose[purpose];
+  if (!allowedModes) {
     return {
       ok: false,
       providerName: null,
@@ -946,11 +948,12 @@ export async function selectStagingProvider({
       reason: `Unsupported storage task purpose: ${purpose}`,
     };
   }
+  const requiredMode = allowedModes[0];
 
   const s3Names = s3CandidatesAll.filter((name) => {
     const ctrl = controls[name];
     if (!ctrl || !ctrl.enabled || !ctrl.configured || ctrl.disconnected) return false;
-    return ctrl.mode === requiredMode;
+    return allowedModes.includes(ctrl.mode);
   });
 
   s3Names.sort((a, b) => {
@@ -984,7 +987,7 @@ export async function selectStagingProvider({
   // Dedicated 'important_only' & 'cache' pools strictly enforce role isolation and unified priority across S3 + Drive.
   if (purpose !== 'staging') {
     const gdriveRoleAccounts = (summary.gdrive?.accounts || []).filter((a) => {
-      return a.enabled && a.status !== 'reauth_required' && a.mode === requiredMode;
+      return a.enabled && a.status !== 'reauth_required' && allowedModes.includes(a.mode);
     });
     const s3PriorityPoolNames = s3Names;
 

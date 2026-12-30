@@ -162,6 +162,12 @@ class ClientPrefs(context: Context) {
 
     fun getThumbnailQuality(): String = prefs.getString("thumb_quality", "balanced") ?: "balanced"
 
+    fun saveCachedDevicesJson(json: String) {
+        prefs.edit().putString("cached_devices_json", json).apply()
+    }
+
+    fun getCachedDevicesJson(): String = prefs.getString("cached_devices_json", "[]") ?: "[]"
+
     fun buildTransferKey(
         deviceId: String,
         volumeKey: String,

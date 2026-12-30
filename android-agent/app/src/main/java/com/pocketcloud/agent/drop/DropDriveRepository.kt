@@ -87,7 +87,7 @@ class DropDriveRepository(
     private var activeBackendAccountId: String = ""
 
     fun listBackendAccountIds(): List<String> {
-        val creds = CredentialStore(identity.appContext).getCredentials() ?: return emptyList()
+        val creds = CredentialStore(identity.appContext).getCredentials() ?: return loadCachedAccountIds()
         val base = creds.serverUrl.trim().trimEnd('/')
         val ovReq = Request.Builder()
             .url("$base/api/cloud/overview")
@@ -95,21 +95,46 @@ class DropDriveRepository(
             .header("x-device-token", creds.deviceToken)
             .get()
             .build()
-        val ovJson = http.newCall(ovReq).execute().use { resp ->
-            val raw = resp.body?.string() ?: "{}"
-            if (!resp.isSuccessful) return emptyList()
-            JSONObject(raw)
-        }
-        val accounts = ovJson.optJSONObject("gdrive")?.optJSONArray("accounts") ?: return emptyList()
-        return buildList {
-            for (i in 0 until accounts.length()) {
-                val a = accounts.optJSONObject(i) ?: continue
-                if (a.optBoolean("enabled", true)) {
-                    val id = a.optString("id", "")
-                    if (id.isNotBlank()) add(id)
+        val ids = runCatching {
+            val ovJson = http.newCall(ovReq).execute().use { resp ->
+                val raw = resp.body?.string() ?: "{}"
+                if (!resp.isSuccessful) return@runCatching null
+                JSONObject(raw)
+            } ?: return@runCatching null
+            val accounts = ovJson.optJSONObject("gdrive")?.optJSONArray("accounts") ?: return@runCatching emptyList()
+            buildList {
+                for (i in 0 until accounts.length()) {
+                    val a = accounts.optJSONObject(i) ?: continue
+                    if (a.optBoolean("enabled", true)) {
+                        val id = a.optString("id", "")
+                        if (id.isNotBlank()) add(id)
+                    }
                 }
             }
+        }.getOrNull()
+        if (!ids.isNullOrEmpty()) {
+            saveCachedAccountIds(ids)
+            return ids
         }
+        return loadCachedAccountIds()
+    }
+
+    private fun saveCachedAccountIds(ids: List<String>) {
+        val arr = JSONArray().apply { ids.forEach { put(it) } }
+        identity.securePrefs.edit().putString("last_known_account_ids", arr.toString()).apply()
+    }
+
+    private fun loadCachedAccountIds(): List<String> {
+        val raw = identity.securePrefs.getString("last_known_account_ids", "[]") ?: "[]"
+        return runCatching {
+            val arr = JSONArray(raw)
+            buildList {
+                for (i in 0 until arr.length()) {
+                    val s = arr.optString(i, "").trim()
+                    if (s.isNotBlank()) add(s)
+                }
+            }
+        }.getOrDefault(emptyList())
     }
 
     fun fetchPendingFromBackend(): List<Pair<String, JSONObject>> {
@@ -218,6 +243,9 @@ class DropDriveRepository(
                 if (candidates.isEmpty()) throw err
             }
 
+            if (candidates.isEmpty()) {
+                candidates.addAll(loadCachedAccountIds())
+            }
             if (candidates.isEmpty()) {
                 throw IllegalStateException("No connected Google Drive account found in Cloudora Cloud Services")
             }

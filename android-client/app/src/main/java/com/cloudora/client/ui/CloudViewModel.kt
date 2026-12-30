@@ -94,7 +94,43 @@ class CloudViewModel : ViewModel() {
         _uiState.update { it.copy(loading = true, error = null) }
 
         viewModelScope.launch(Dispatchers.IO) {
-            val devs = CloudApiClient.getDevices(serverUrl, ck).getOrElse { emptyList() }
+            val devsRes = CloudApiClient.getDevices(serverUrl, ck)
+            val devs = if (devsRes.isSuccess) {
+                val live = devsRes.getOrDefault(emptyList())
+                runCatching {
+                    val arr = org.json.JSONArray()
+                    live.forEach { d ->
+                        arr.put(
+                            org.json.JSONObject().apply {
+                                put("id", d.id)
+                                put("deviceName", d.deviceName)
+                                put("status", d.status)
+                            },
+                        )
+                    }
+                    prefs.saveCachedDevicesJson(arr.toString())
+                }
+                live
+            } else {
+                runCatching {
+                    val arr = org.json.JSONArray(prefs.getCachedDevicesJson())
+                    buildList {
+                        for (i in 0 until arr.length()) {
+                            val o = arr.optJSONObject(i) ?: continue
+                            val id = o.optString("id", "")
+                            if (id.isBlank()) continue
+                            add(
+                                DeviceDto(
+                                    id = id,
+                                    deviceName = o.optString("deviceName", "Cloudora Agent"),
+                                    status = o.optString("status", "offline").let { if (it == "revoked") "revoked" else "offline" },
+                                    volumes = emptyList(),
+                                ),
+                            )
+                        }
+                    }
+                }.getOrDefault(snap.devices)
+            }
             val devId = if (devs.any { it.id == snap.activeDeviceId }) {
                 snap.activeDeviceId
             } else {

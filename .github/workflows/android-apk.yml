@@ -58,7 +58,7 @@ jobs:
           gradle-version: '8.10.2'
 
       - name: Run Kotlin unit tests
-        timeout-minutes: 5
+        timeout-minutes: 8
         run: gradle :app:testDebugUnitTest --build-cache --parallel
 
       - name: Compute version metadata

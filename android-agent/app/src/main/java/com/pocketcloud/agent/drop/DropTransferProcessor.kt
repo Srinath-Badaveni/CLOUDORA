@@ -197,7 +197,7 @@ class DropTransferProcessor(
             val pool = java.util.concurrent.Executors.newFixedThreadPool(parallelism)
             try {
                 val futures = (0 until files.length()).map { i ->
-                    pool.submit(java.util.concurrent.Callable {
+                    pool.submit(Runnable {
                         val f = files.getJSONObject(i)
                         val fileId = f.getString("fileId")
                         val driveFileId = f.getString("driveFileId")
@@ -233,7 +233,7 @@ class DropTransferProcessor(
                                 if (is404) {
                                     android.util.Log.w("CloudoraDrop", "Drive file $driveFileId already deleted (404), skipping $fileName")
                                     missingCount.incrementAndGet()
-                                    return@Callable
+                                    return@Runnable
                                 }
                                 throw dlErr
                             }

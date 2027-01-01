@@ -328,7 +328,13 @@ class DropDriveRepository(
                     manifestsId = j.getString("manifestsId"),
                 )
             }.getOrNull()
-            if (loaded != null && loaded.rootId.isNotBlank() && isFolderAlive(loaded.rootId) && isFolderAlive(loaded.deviceRegistryId)) {
+            if (loaded != null &&
+                loaded.rootId.isNotBlank() &&
+                isFolderAlive(loaded.rootId) &&
+                isFolderAlive(loaded.deviceRegistryId) &&
+                isFolderAlive(loaded.transfersIncomingId) &&
+                isFolderAlive(loaded.transfersCompletedId)
+            ) {
                 cachedFolders = loaded
                 return loaded
             }
@@ -610,7 +616,35 @@ class DropDriveRepository(
         }
     }
 
+    fun invalidateFolderCache() {
+        val acctKey = activeBackendAccountId.ifBlank { identity.getPreferredAccountId() }.ifBlank { "default" }
+        cachedFolders = null
+        identity.securePrefs.edit().remove("cached_folders_$acctKey").apply()
+    }
+
     fun upsertJsonFile(folderId: String, name: String, json: JSONObject): String {
+        return try {
+            upsertJsonFileInternal(folderId, name, json)
+        } catch (err: IllegalStateException) {
+            if (err.message?.contains("(404)") != true) throw err
+            val prev = cachedFolders
+            invalidateFolderCache()
+            val refreshed = ensureFolderStructure()
+            val remapped = when (folderId) {
+                prev?.rootId -> refreshed.rootId
+                prev?.deviceRegistryId -> refreshed.deviceRegistryId
+                prev?.devicePublicKeysId -> refreshed.devicePublicKeysId
+                prev?.transfersIncomingId -> refreshed.transfersIncomingId
+                prev?.transfersCompletedId -> refreshed.transfersCompletedId
+                prev?.transfersFailedId -> refreshed.transfersFailedId
+                prev?.manifestsId -> refreshed.manifestsId
+                else -> folderId
+            }
+            upsertJsonFileInternal(remapped, name, json)
+        }
+    }
+
+    private fun upsertJsonFileInternal(folderId: String, name: String, json: JSONObject): String {
         val tok = getValidAccessToken()
         val existing = findFileInFolder(folderId, name)
         val bytes = json.toString().toByteArray(Charsets.UTF_8)

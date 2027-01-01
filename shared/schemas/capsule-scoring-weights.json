@@ -1,0 +1,24 @@
+{
+  "schemaVersion": 1,
+  "weights": {
+    "eventSignificance": 0.25,
+    "temporalClustering": 0.20,
+    "locationClustering": 0.15,
+    "userImportance": 0.20,
+    "mediaQuality": 0.10,
+    "relationshipConfidence": 0.10
+  },
+  "thresholds": {
+    "dailyMinScore": 0.58,
+    "dailyMinItems": 4,
+    "eventMinScore": 0.52,
+    "eventMinItems": 3,
+    "travelMinItems": 5,
+    "monthlyMinItems": 6,
+    "yearlyMinItems": 12
+  },
+  "clustering": {
+    "temporalGapHours": 4,
+    "locationRadiusMeters": 500
+  }
+}

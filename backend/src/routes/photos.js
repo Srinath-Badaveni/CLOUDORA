@@ -122,9 +122,19 @@ router.get('/timeline', requireAuth, async (req, res) => {
         ? { uploaded_at: -1, cached_at: -1, modified_at: -1, id: -1 }
         : { taken_at: -1, modified_at: -1, id: -1 };
 
+    // Push media_kind into MongoDB filter when exact so 100k+ item galleries use the compound index
+    if (kind && kind !== 'all' && !includeUnclassified) {
+      const k = String(kind).toLowerCase();
+      if (k === 'photo' || k === 'video') {
+        filter.media_kind = k;
+      } else if (k === 'media') {
+        filter.media_kind = { $in: ['photo', 'video'] };
+      }
+    }
+
     const cursorOffset = parsedCursor && typeof parsedCursor.offset === 'number' ? Math.max(0, parsedCursor.offset) : 0;
-    const rawLimit = Math.min(4000, Math.max(limitNum * 4, cursorOffset + limitNum * 3 + 120));
-    const rawRows = await cacheCol.find(filter).sort(dbSort).limit(rawLimit).toArray();
+    const windowLimit = Math.min(2000, Math.max(limitNum * 3, limitNum + 120));
+    const rawRows = await cacheCol.find(filter).sort(dbSort).skip(cursorOffset).limit(windowLimit).toArray();
 
     let items = rawRows.map(normalizeAssetForTimeline);
 
@@ -172,20 +182,15 @@ router.get('/timeline', requireAuth, async (req, res) => {
       return diff !== 0 ? diff : String(b.id).localeCompare(String(a.id));
     });
 
-    const total = items.length;
-    if (parsedCursor && typeof parsedCursor.offset === 'number') {
-      items = items.slice(Math.max(0, parsedCursor.offset));
-    }
-
     const slice = items.slice(0, limitNum);
-    const nextOffset = (parsedCursor?.offset || 0) + slice.length;
-    const hasMore = slice.length < items.length;
+    const nextOffset = cursorOffset + rawRows.length;
+    const hasMore = rawRows.length >= windowLimit || slice.length < items.length;
 
     return res.json({
       items: slice.map((d) => mapDocWithDeviceMap(d, deviceOnlineMap)),
       nextCursor: hasMore ? encodeCursor({ offset: nextOffset }) : null,
       hasMore,
-      total,
+      total: cursorOffset + items.length,
     });
   } catch (err) {
     return res.status(err.status || 500).json({ error: err.message || 'Failed to load photo timeline' });

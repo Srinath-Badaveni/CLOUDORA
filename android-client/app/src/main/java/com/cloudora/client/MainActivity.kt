@@ -695,6 +695,7 @@ class MainActivity : ComponentActivity() {
                             "devices" -> LibraryRoute.Profile
                             "intelligence_settings" -> LibraryRoute.IntelligenceSettings
                             "intelligence" -> LibraryRoute.Intelligence
+                            "agent" -> LibraryRoute.PersonalAgent
                             else -> if (initialDeepLinkRoute.isNotBlank()) LibraryRoute.Intelligence else LibraryRoute.Hub
                         }
                     )
@@ -1008,6 +1009,8 @@ class MainActivity : ComponentActivity() {
                                             LibraryRoute.Profile -> "Account & Updates"
                                             LibraryRoute.Highlights -> "Yearly Highlights"
                                             LibraryRoute.Intelligence -> "Personal Intelligence"
+                                            LibraryRoute.PersonalAgent -> "Personal Agent"
+                                            LibraryRoute.TimeCapsule -> "Time Capsule"
                                             LibraryRoute.IntelligenceSettings -> "Intelligence & Privacy"
                                             LibraryRoute.Hub -> "Library"
                                         },
@@ -1251,6 +1254,18 @@ class MainActivity : ComponentActivity() {
                                         onConsumeOAuthCode = { pendingDropOAuthCodeState = null },
                                         initialSharedUris = pendingDropSharedUrisState,
                                         onConsumeSharedUris = { pendingDropSharedUrisState = emptyList() },
+                                    )
+                                    LibraryRoute.TimeCapsule -> com.cloudora.client.features.capsule.TimeCapsuleScreen(
+                                        prefs = prefs,
+                                        serverUrl = serverUrl,
+                                        cookie = cookie ?: "",
+                                        onBack = { libraryRoute = LibraryRoute.Hub },
+                                    )
+                                    LibraryRoute.PersonalAgent -> com.cloudora.client.features.agent.PersonalAgentScreen(
+                                        prefs = prefs,
+                                        serverUrl = serverUrl,
+                                        cookie = cookie ?: "",
+                                        onBack = { libraryRoute = LibraryRoute.Hub },
                                     )
                                     LibraryRoute.Profile -> ServerSetupTab(
                                         currentUrl = serverUrl,

@@ -1,0 +1,41 @@
+{
+  "schemaVersion": 2,
+  "lifecycleStates": [
+    "DISCOVERED",
+    "GROUPED",
+    "GENERATED",
+    "DRAFT",
+    "SEALED",
+    "ELIGIBLE",
+    "OPENED",
+    "PROCESSING",
+    "SYNC_PENDING",
+    "SYNCED",
+    "FAILED",
+    "REVOKED",
+    "EXPIRED"
+  ],
+  "categories": [
+    "DAILY",
+    "MONTHLY",
+    "YEARLY",
+    "EVENT",
+    "TRAVEL",
+    "PEOPLE",
+    "FUTURE",
+    "LIFE_ARCHIVE",
+    "PERSONAL",
+    "FUTURE_SELF",
+    "FAMILY",
+    "FRIENDS",
+    "COLLABORATIVE"
+  ],
+  "releasePolicies": [
+    "EXACT_DATE",
+    "BIRTHDAY",
+    "ANNIVERSARY",
+    "GRADUATION",
+    "MILESTONE",
+    "RECURRING_YEARLY"
+  ]
+}

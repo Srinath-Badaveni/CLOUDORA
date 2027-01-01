@@ -244,6 +244,7 @@ class SafStorageAdapter(
         val segments = PathSanitizer.normalizeRelativePath(relPath)
         val cacheKey = segments.joinToString("/")
         pathDocCache[cacheKey]?.let { return it }
+        if (pathDocCache.size > 4096) pathDocCache.clear()
         val root = resolveRootDoc() ?: throw IllegalStateException("$label is not mounted or accessible")
         var current = root
         if (segments.firstOrNull() == ".cloudora-vault") {

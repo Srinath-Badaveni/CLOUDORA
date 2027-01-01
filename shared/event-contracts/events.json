@@ -1,0 +1,35 @@
+{
+  "schemaVersion": 1,
+  "entityIdFormat": "<module>:<uuidv4>",
+  "conflictResolution": "last_write_wins_with_monotonic_version_and_tombstone",
+  "eventTypes": [
+    "CAPSULE_CREATED",
+    "CAPSULE_SEALED",
+    "CAPSULE_ELIGIBLE",
+    "CAPSULE_OPENED",
+    "CAPSULE_MEMBER_INVITED",
+    "CAPSULE_MEMBER_REVOKED",
+    "LIFE_PLACE_DISCOVERED",
+    "LIFE_TRIP_SUGGESTED",
+    "LIFE_TRIP_CONFIRMED",
+    "LIFE_JOURNAL_ADDED",
+    "AGENT_ACTION_PROPOSED",
+    "AGENT_ACTION_APPROVED",
+    "AGENT_ACTION_EXECUTED",
+    "KNOWLEDGE_EDGE_UPSERTED"
+  ],
+  "envelopeFields": [
+    "eventId",
+    "userId",
+    "entityId",
+    "entityType",
+    "module",
+    "eventType",
+    "occurredAtMs",
+    "version",
+    "isDeleted",
+    "idempotencyKey",
+    "encryptedPayload",
+    "publicSummary"
+  ]
+}

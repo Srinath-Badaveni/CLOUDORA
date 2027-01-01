@@ -42,7 +42,7 @@ class LanDirectServer(
     private val adapters: Map<String, SafStorageAdapter> = emptyMap(),
 ) {
     private val running = AtomicBoolean(false)
-    private val executor = Executors.newCachedThreadPool()
+    private val executor = Executors.newFixedThreadPool(16)
     private var serverSocket: ServerSocket? = null
     private val secureRandom = SecureRandom()
 
@@ -91,8 +91,20 @@ class LanDirectServer(
             port = ss.localPort
             running.set(true)
             executor.submit {
+                runCatching {
+                    val tmpDir = File(context?.cacheDir ?: File(System.getProperty("java.io.tmpdir", "/tmp")), "lan_uploads")
+                    if (tmpDir.isDirectory) {
+                        val cutoff = System.currentTimeMillis() - 7L * 24L * 60L * 60L * 1000L
+                        tmpDir.listFiles()?.forEach { f ->
+                            if (f.isFile && f.lastModified() < cutoff) f.delete()
+                        }
+                    }
+                }
+            }
+            executor.submit {
                 while (running.get() && !ss.isClosed) {
                     val client = runCatching { ss.accept() }.getOrNull() ?: break
+                    runCatching { client.soTimeout = 60_000 }
                     executor.submit { handleClient(client) }
                 }
             }
@@ -132,7 +144,6 @@ class LanDirectServer(
         runCatching { serverSocket?.close() }
         serverSocket = null
         port = 0
-        uploadSessions.values.forEach { runCatching { it.tempFile.delete() } }
         uploadSessions.clear()
     }
 

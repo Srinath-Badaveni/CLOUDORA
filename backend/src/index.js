@@ -23,6 +23,10 @@ import healthRoutes from './routes/health.js';
 import keyRoutes from './routes/keys.js';
 import photosRoutes from './routes/photos.js';
 import intelligenceRoutes from './routes/intelligence.js';
+import timelineV1Routes from './modules/timeline/timelineRouter.js';
+import capsuleV1Routes from './modules/capsule/capsuleRouter.js';
+import agentV1Routes from './modules/agent/agentRouter.js';
+import automationV1Routes from './modules/automation/automationRouter.js';
 import transferRoutes, { streamFileFromDevice, streamFromAnyCloudCache } from './routes/transfers.js';
 import { runGlobalIntelligenceSweep } from './services/intelligence/scheduler.js';
 import { logAudit } from './utils/audit.js';
@@ -127,6 +131,10 @@ export async function createAppServer() {
   app.use('/api/files', fileRoutes);
   app.use('/api/photos', photosRoutes);
   app.use('/api/intelligence', intelligenceRoutes);
+  app.use('/api/v1/timeline', timelineV1Routes);
+  app.use('/api/v1/capsules', capsuleV1Routes);
+  app.use('/api/v1/agent', agentV1Routes);
+  app.use('/api/v1/automations', automationV1Routes);
   app.use('/api/transfers', transferRoutes);
 
   // Zero-knowledge E2EE share endpoints: server NEVER decrypts filenames or file contents

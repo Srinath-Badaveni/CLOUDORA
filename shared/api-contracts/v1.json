@@ -1,0 +1,46 @@
+{
+  "version": "1.0.0",
+  "basePaths": {
+    "capsules": "/api/v1/capsules",
+    "lifemap": "/api/v1/lifemap",
+    "agent": "/api/v1/agent",
+    "timeline": "/api/v1/timeline",
+    "automations": "/api/v1/automations"
+  },
+  "commonHeaders": {
+    "idempotencyKey": "X-Idempotency-Key",
+    "clientVersion": "X-Cloudora-Client-Version"
+  },
+  "endpoints": {
+    "timeline": {
+      "GET /api/v1/timeline": { "query": ["cursor", "limit", "module", "sinceMs"], "response": ["events", "nextCursor", "hasMore"] },
+      "POST /api/v1/timeline/sync": { "body": ["outboxEvents", "sinceMs"], "response": ["ackedIds", "inboxEvents", "serverTimeMs"] }
+    },
+    "capsules": {
+      "GET /api/v1/capsules": { "query": ["scope", "state"], "response": ["capsules"] },
+      "POST /api/v1/capsules": { "body": ["id", "title", "capsuleType", "unlockConditions", "encryptedPayload", "keyEnvelopes"], "response": ["capsule"] },
+      "POST /api/v1/capsules/:id/seal": { "body": ["unlockConditions", "keyEnvelopes"], "response": ["capsule"] },
+      "POST /api/v1/capsules/:id/invite": { "body": ["recipientEmail", "recipientDeviceId", "wrappedCapsuleKey"], "response": ["member"] },
+      "POST /api/v1/capsules/:id/open": { "body": ["unlockProof"], "response": ["capsule", "keyEnvelope"] },
+      "POST /api/v1/capsules/:id/revoke": { "body": ["targetUserId", "reason"], "response": ["ok"] }
+    },
+    "lifemap": {
+      "GET /api/v1/lifemap/places": { "query": ["bbox", "zoom"], "response": ["places", "clusters"] },
+      "POST /api/v1/lifemap/index": { "body": ["mediaLocations"], "response": ["indexedCount", "suggestedTrips"] },
+      "GET /api/v1/lifemap/trips": { "response": ["trips"] },
+      "POST /api/v1/lifemap/trips": { "body": ["title", "startMs", "endMs", "placeIds", "confirmed"], "response": ["trip"] },
+      "POST /api/v1/lifemap/journals": { "body": ["placeId", "encryptedContent", "moodTag"], "response": ["journal"] }
+    },
+    "agent": {
+      "POST /api/v1/agent/sessions": { "body": ["title"], "response": ["session"] },
+      "POST /api/v1/agent/chat": { "body": ["sessionId", "message", "contextRefs"], "response": ["reply", "proposedActions"] },
+      "POST /api/v1/agent/actions/:id/approve": { "body": ["approved"], "response": ["action", "executionResult"] },
+      "GET /api/v1/agent/permissions": { "response": ["permissions"] },
+      "PUT /api/v1/agent/permissions/:namespace": { "body": ["allowed", "requireApproval"], "response": ["permission"] }
+    },
+    "automations": {
+      "GET /api/v1/automations": { "response": ["automations"] },
+      "POST /api/v1/automations": { "body": ["name", "triggerType", "triggerConfig", "actionNamespace", "actionName", "requiresApproval"], "response": ["automation"] }
+    }
+  }
+}

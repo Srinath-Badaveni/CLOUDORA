@@ -37,6 +37,7 @@ import kotlinx.coroutines.withContext
 
 enum class LibraryRoute {
     Hub,
+    PersonalAgent,
     Intelligence,
     IntelligenceSettings,
     Files,
@@ -45,6 +46,7 @@ enum class LibraryRoute {
     Progress,
     Diagnostics,
     Drop,
+    TimeCapsule,
     Overview,
     Profile,
     Highlights,
@@ -119,7 +121,9 @@ fun LibraryHubScreen(
             "intelligence" to LibraryGroup(
                 "Personal Intelligence",
                 listOf(
+                    LibraryDest(LibraryRoute.PersonalAgent, "Personal Agent", "Ask anything, voice assistant & automations", Icons.Rounded.AutoAwesome),
                     LibraryDest(LibraryRoute.Intelligence, "Personal Intelligence", "Briefings and activity", Icons.Rounded.Insights),
+                    LibraryDest(LibraryRoute.TimeCapsule, "Time Capsule", "Automatic memory preservation & future unlocks", Icons.Rounded.HourglassBottom),
                     LibraryDest(LibraryRoute.Highlights, "Yearly Highlights", "Your annual photo and video recap", Icons.Rounded.AutoAwesome),
                     LibraryDest(LibraryRoute.IntelligenceSettings, "Intelligence & Privacy", "Briefing and privacy controls", Icons.Rounded.Tune),
                 ),

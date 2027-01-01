@@ -2185,6 +2185,7 @@ object CloudApiClient {
                 requireCipherFile = true,
             )
             val stageDir = File(context.filesDir, "upload_stage").apply { mkdirs() }
+            runCatching { com.cloudora.client.transfer.UploadCheckpointStore.pruneOrphanedStageFiles(context) }
             val cipherFile = if (existingStageCkpt != null) {
                 File(existingStageCkpt.cipherFilePath)
             } else {

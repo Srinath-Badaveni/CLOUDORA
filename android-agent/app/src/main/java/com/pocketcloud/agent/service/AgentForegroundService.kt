@@ -96,7 +96,10 @@ class AgentForegroundService : Service() {
         mediaStoreWatcher = MediaStoreContentWatcher(this) {
             adapters.values.forEach { it.invalidateCache() }
             sharedClient?.triggerUsbVaultSync(force = true)
+            com.pocketcloud.agent.capsule.CapsuleWorkerScheduler.enqueueIncrementalPipeline(this)
         }.also { it.start() }
+        com.pocketcloud.agent.capsule.CapsuleWorkerScheduler.schedulePeriodicMaintenance(this)
+        com.pocketcloud.agent.agent.AgentWorkerScheduler.schedulePeriodic(this)
 
         connectivityManager = getSystemService(ConnectivityManager::class.java)
         val cb = object : ConnectivityManager.NetworkCallback() {

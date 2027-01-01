@@ -335,6 +335,7 @@ export async function initSchema() {
   await db.collection('delivery_jobs').createIndex({ id: 1 }, { unique: true });
   await db.collection('delivery_jobs').createIndex({ user_id: 1, idempotency_key: 1 }, { unique: true });
   await db.collection('delivery_jobs').createIndex({ dest_device_id: 1, status: 1, created_at: 1 });
+  await db.collection('delivery_jobs').createIndex({ dest_device_id: 1, status: 1, updated_at: 1 });
   await db.collection('delivery_jobs').createIndex({ provider: 1, status: 1, expires_at: 1 });
 
   await db.collection('storage_provider_usage').createIndex({ id: 1 }, { unique: true });
@@ -369,6 +370,61 @@ export async function initSchema() {
   await db.collection('daily_briefings').createIndex({ id: 1 }, { unique: true });
   await db.collection('daily_briefings').createIndex({ user_id: 1, date_key: 1 }, { unique: true });
   await db.collection('preference_scores').createIndex({ user_id: 1 }, { unique: true });
+
+  // Cloudora 3.0 — Time Capsule, Life Map, Personal Agent, Timeline & Automations
+  await db.collection('capsules').createIndex({ id: 1 }, { unique: true });
+  await db.collection('capsules').createIndex({ owner_user_id: 1, state: 1, updated_at: -1 });
+  await db.collection('capsules').createIndex({ owner_user_id: 1, dedup_key: 1 }, { unique: true, sparse: true });
+  await db.collection('capsules').createIndex({ owner_user_id: 1, capsule_type: 1, period_key: 1 });
+  await db.collection('capsule_members').createIndex({ id: 1 }, { unique: true });
+  await db.collection('capsule_members').createIndex({ capsule_id: 1, user_id: 1 }, { unique: true });
+  await db.collection('capsule_members').createIndex({ user_id: 1, status: 1 });
+  await db.collection('capsule_events').createIndex({ id: 1 }, { unique: true });
+  await db.collection('capsule_events').createIndex({ capsule_id: 1, created_at: -1 });
+  await db.collection('capsule_release_jobs').createIndex({ id: 1 }, { unique: true });
+  await db.collection('capsule_release_jobs').createIndex({ capsule_id: 1 }, { unique: true });
+  await db.collection('capsule_release_jobs').createIndex({ status: 1, unlock_at_ms: 1 });
+  await db.collection('capsule_generation_jobs').createIndex({ id: 1 }, { unique: true });
+  await db.collection('capsule_generation_jobs').createIndex({ user_id: 1, idempotency_key: 1 }, { unique: true });
+  await db.collection('capsule_generation_jobs').createIndex({ user_id: 1, status: 1, updated_at: -1 });
+  await db.collection('capsule_key_envelopes').createIndex({ id: 1 }, { unique: true });
+  await db.collection('capsule_key_envelopes').createIndex({ capsule_id: 1, user_id: 1, device_id: 1 }, { unique: true });
+  await db.collection('capsule_user_preferences').createIndex({ user_id: 1 }, { unique: true });
+
+  await db.collection('life_places').createIndex({ id: 1 }, { unique: true });
+  await db.collection('life_places').createIndex({ user_id: 1, updated_at: -1 });
+  await db.collection('life_trips').createIndex({ id: 1 }, { unique: true });
+  await db.collection('life_trips').createIndex({ user_id: 1, start_ms: -1 });
+  await db.collection('life_media_locations').createIndex({ id: 1 }, { unique: true });
+  await db.collection('life_media_locations').createIndex({ user_id: 1, media_id: 1 }, { unique: true });
+  await db.collection('life_media_locations').createIndex({ user_id: 1, place_id: 1 });
+  await db.collection('life_journals').createIndex({ id: 1 }, { unique: true });
+  await db.collection('life_journals').createIndex({ user_id: 1, place_id: 1, updated_at: -1 });
+
+  await db.collection('personal_timeline_events').createIndex({ id: 1 }, { unique: true });
+  await db.collection('personal_timeline_events').createIndex({ user_id: 1, idempotency_key: 1 }, { unique: true });
+  await db.collection('personal_timeline_events').createIndex({ user_id: 1, occurred_at_ms: -1 });
+
+  await db.collection('agent_sessions').createIndex({ id: 1 }, { unique: true });
+  await db.collection('agent_sessions').createIndex({ user_id: 1, updated_at: -1 });
+  await db.collection('agent_messages').createIndex({ id: 1 }, { unique: true });
+  await db.collection('agent_messages').createIndex({ session_id: 1, created_at: 1 });
+  await db.collection('agent_actions').createIndex({ id: 1 }, { unique: true });
+  await db.collection('agent_actions').createIndex({ user_id: 1, idempotency_key: 1 }, { unique: true });
+  await db.collection('agent_actions').createIndex({ user_id: 1, status: 1, created_at: -1 });
+  await db.collection('agent_memories').createIndex({ id: 1 }, { unique: true });
+  await db.collection('agent_memories').createIndex({ user_id: 1, relation_key: 1 }, { unique: true });
+  await db.collection('agent_memories').createIndex({ user_id: 1, entity_id: 1 });
+  await db.collection('agent_tool_permissions').createIndex({ id: 1 }, { unique: true });
+  await db.collection('agent_tool_permissions').createIndex({ user_id: 1, namespace: 1 }, { unique: true });
+  await db.collection('agent_automations').createIndex({ id: 1 }, { unique: true });
+  await db.collection('agent_automations').createIndex({ user_id: 1, status: 1, updated_at: -1 });
+  await db.collection('agent_automation_runs').createIndex({ id: 1 }, { unique: true });
+  await db.collection('agent_automation_runs').createIndex({ automation_id: 1, started_at: -1 });
+  await db.collection('agent_knowledge_index').createIndex({ id: 1 }, { unique: true });
+  await db.collection('agent_knowledge_index').createIndex({ user_id: 1, entity_id: 1 }, { unique: true });
+  await db.collection('agent_audit_logs').createIndex({ id: 1 }, { unique: true });
+  await db.collection('agent_audit_logs').createIndex({ user_id: 1, created_at: -1 });
 
   // Reset any stale online devices to offline on server boot
   await db.collection('devices').updateMany({ status: 'online' }, { $set: { status: 'offline' } });

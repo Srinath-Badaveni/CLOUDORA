@@ -3,6 +3,9 @@ import { getIntelligencePrefs } from './prefsService.js';
 import { evaluateStorageGuardian } from './storageGuardianService.js';
 import { emitNotification, PRIORITIES } from './notificationService.js';
 import { getOrGenerateDailyBriefing, resolveLocalDateInfo } from './briefingService.js';
+import { runCapsuleReleaseSweep } from '../../modules/capsule/capsuleReleaseScheduler.js';
+import { runAutomaticCapsuleDiscovery } from '../../modules/capsule/capsuleIntelligenceService.js';
+import { runDueAutomationsSweep } from '../../modules/automation/automationService.js';
 
 /**
  * Periodic bounded background sweep (runs safely via setInterval in index.js):
@@ -60,11 +63,14 @@ export async function runIntelligenceSweepForUser(userId) {
 
 export async function runGlobalIntelligenceSweep() {
   try {
+    await runCapsuleReleaseSweep().catch(() => {});
+    await runDueAutomationsSweep().catch(() => {});
     const usersCol = await col('users');
     const users = await usersCol.find({}).project({ id: 1 }).limit(100).toArray();
     for (const u of users) {
       if (!u?.id) continue;
       await runIntelligenceSweepForUser(u.id).catch(() => {});
+      await runAutomaticCapsuleDiscovery(u.id, { maxScan: 500 }).catch(() => {});
     }
   } catch {
     // Non-fatal background sweep

@@ -288,4 +288,17 @@ object UploadCheckpointStore {
             }
         }
     }
+
+    @Synchronized
+    fun pruneOrphanedStageFiles(context: Context) {
+        val stageDir = File(context.filesDir, "upload_stage")
+        if (!stageDir.isDirectory) return
+        val activePaths = listPending(context).mapNotNull { it.cipherFilePath.takeIf(String::isNotBlank) }.toSet()
+        val cutoff = System.currentTimeMillis() - MAX_AGE_MS
+        stageDir.listFiles()?.forEach { f ->
+            if (f.isFile && f.absolutePath !in activePaths && f.lastModified() < cutoff) {
+                runCatching { f.delete() }
+            }
+        }
+    }
 }

@@ -1,0 +1,19 @@
+{
+  "schemaVersion": 3,
+  "collections": [
+    "capsules",
+    "capsule_members",
+    "capsule_events",
+    "capsule_release_jobs",
+    "life_places",
+    "life_trips",
+    "life_media_locations",
+    "life_journals",
+    "personal_timeline_events",
+    "agent_sessions",
+    "agent_messages",
+    "agent_actions",
+    "agent_memories",
+    "agent_tool_permissions"
+  ]
+}

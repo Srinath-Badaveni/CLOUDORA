@@ -10,6 +10,8 @@ android {
 
     val ciVersionCode = (project.findProperty("versionCode") as? String)?.toIntOrNull() ?: 1
     val ciVersionName = (project.findProperty("versionName") as? String)?.takeIf { it.isNotBlank() } ?: "1.0.0"
+    val ciTagPrefix = (project.findProperty("releaseTagPrefix") as? String)?.takeIf { it.isNotBlank() } ?: "agent-v"
+    val ciAssetPrefix = (project.findProperty("apkAssetPrefix") as? String)?.takeIf { it.isNotBlank() } ?: "cloudora-agent"
 
     defaultConfig {
         applicationId = "com.pocketcloud.agent"
@@ -22,8 +24,8 @@ android {
 
         buildConfigField("String", "GITHUB_OWNER", "\"Srinath-Badaveni\"")
         buildConfigField("String", "GITHUB_REPO", "\"CLOUDORA\"")
-        buildConfigField("String", "RELEASE_TAG_PREFIX", "\"v3-agent-v\"")
-        buildConfigField("String", "APK_ASSET_PREFIX", "\"cloudora-v3-agent\"")
+        buildConfigField("String", "RELEASE_TAG_PREFIX", "\"$ciTagPrefix\"")
+        buildConfigField("String", "APK_ASSET_PREFIX", "\"$ciAssetPrefix\"")
     }
 
     val keystorePath = System.getenv("ANDROID_KEYSTORE_PATH")

@@ -68,10 +68,19 @@ jobs:
           PATCH=$(( OFFSET % 10 ))
           VC=$(( 1000 + RUN ))
           VN="${MAJOR}.${MINOR}.${PATCH}"
-          TAG="v3-client-v${VN}"
+          if [ "${{ github.ref_name }}" = "main" ]; then
+            TAG_PREFIX="client-v"
+            ASSET_PREFIX="cloudora-client"
+          else
+            TAG_PREFIX="v3-client-v"
+            ASSET_PREFIX="cloudora-v3-client"
+          fi
+          TAG="${TAG_PREFIX}${VN}"
           echo "version_code=${VC}" >> "$GITHUB_OUTPUT"
           echo "version_name=${VN}" >> "$GITHUB_OUTPUT"
           echo "tag=${TAG}" >> "$GITHUB_OUTPUT"
+          echo "tag_prefix=${TAG_PREFIX}" >> "$GITHUB_OUTPUT"
+          echo "asset_prefix=${ASSET_PREFIX}" >> "$GITHUB_OUTPUT"
 
       - name: Decode signing keystore
         id: signing
@@ -98,7 +107,9 @@ jobs:
         run: |
           gradle :app:assembleRelease \
             -PversionCode=${{ steps.ver.outputs.version_code }} \
-            -PversionName=${{ steps.ver.outputs.version_name }}
+            -PversionName=${{ steps.ver.outputs.version_name }} \
+            -PreleaseTagPrefix=${{ steps.ver.outputs.tag_prefix }} \
+            -PapkAssetPrefix=${{ steps.ver.outputs.asset_prefix }}
 
       - name: Verify Release APK applicationId
         if: steps.signing.outputs.configured == 'true'
@@ -114,10 +125,11 @@ jobs:
         run: |
           mkdir -p release-out
           APK_SRC="app/build/outputs/apk/release/app-release.apk"
-          APK_DST="release-out/cloudora-v3-client-release.apk"
+          APK_NAME="${{ steps.ver.outputs.asset_prefix }}-release.apk"
+          APK_DST="release-out/${APK_NAME}"
           cp "$APK_SRC" "$APK_DST"
           SHA=$(sha256sum "$APK_DST" | awk '{print $1}')
-          echo "${SHA}  cloudora-v3-client-release.apk" > "${APK_DST}.sha256"
+          echo "${SHA}  ${APK_NAME}" > "${APK_DST}.sha256"
 
           COMMIT_MSG=$(git log -1 --pretty=%B | head -n 5 | tr '\r' ' ')
           CUSTOM_NOTES="${{ inputs.release_notes }}"
@@ -136,7 +148,7 @@ jobs:
               "versionCode": vc,
               "versionName": vn,
               "mandatory": os.environ["MANDATORY"] == "true",
-              "apkFileName": "cloudora-v3-client-release.apk",
+              "apkFileName": os.environ["APK_NAME"],
               "sha256": sha,
               "releaseNotes": notes,
           }
@@ -151,6 +163,7 @@ jobs:
           TAG: ${{ steps.ver.outputs.tag }}
           VC: ${{ steps.ver.outputs.version_code }}
           VN: ${{ steps.ver.outputs.version_name }}
+          APK_NAME: ${{ steps.ver.outputs.asset_prefix }}-release.apk
           MANDATORY: ${{ inputs.mandatory == 'true' && 'true' || 'false' }}
 
       - name: Clean keystore
@@ -165,8 +178,8 @@ jobs:
           name: Cloudora Client v${{ steps.ver.outputs.version_name }}
           body_path: android-client/release-out/release-notes.md
           files: |
-            android-client/release-out/cloudora-v3-client-release.apk
-            android-client/release-out/cloudora-v3-client-release.apk.sha256
+            android-client/release-out/${{ steps.ver.outputs.asset_prefix }}-release.apk
+            android-client/release-out/${{ steps.ver.outputs.asset_prefix }}-release.apk.sha256
             android-client/release-out/update-metadata.json
 
       - name: Upload Cloudora Client Release APK Artifact
@@ -174,7 +187,7 @@ jobs:
         if: steps.signing.outputs.configured == 'true'
         with:
           name: cloudora-client-release-apk
-          path: android-client/release-out/cloudora-v3-client-release.apk
+          path: android-client/release-out/${{ steps.ver.outputs.asset_prefix }}-release.apk
           if-no-files-found: error
 
       - name: Build Debug APK (fallback when signing secrets not set)

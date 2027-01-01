@@ -604,7 +604,7 @@ class DropTransferManager(
                     )
                     uploadedItems.add(item)
                     pendingBatchItems.add(item)
-                    if (pendingBatchItems.size >= 5) {
+                    if (pendingBatchItems.size >= 50) {
                         runCatching { sealCurrentBatch() }
                     }
                     idx++

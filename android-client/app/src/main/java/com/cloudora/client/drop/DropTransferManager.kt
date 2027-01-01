@@ -340,6 +340,8 @@ class DropTransferManager(
         var nowIso = Instant.now().toString()
         var envelope: DropEncryptionService.WrappedTransferEnvelope? = null
         var uploadedItems = mutableListOf<DropFileItem>()
+        var pendingBatchItems = mutableListOf<DropFileItem>()
+        var batchSeq = 0
         var manifest = DropTransferManifest(
             transferId = transferId,
             senderDeviceId = repository.getOrCreateDeviceId(),
@@ -380,6 +382,8 @@ class DropTransferManager(
                 DropEncryptionService.createTransferEnvelope(transferId, targetPubKey)
             }
             uploadedItems = mutableListOf()
+            pendingBatchItems = mutableListOf()
+            batchSeq = 0
             val activeEnv = envelope!!
             manifest = DropTransferManifest(
                 transferId = transferId,
@@ -399,21 +403,33 @@ class DropTransferManager(
         }
 
         fun sealCurrentBatch(): DropTransferManifest? {
-            if (uploadedItems.isEmpty()) return null
+            if (pendingBatchItems.isEmpty()) return null
             val activeFolders = folders ?: return null
-            val batchChecksum = uploadedItems.joinToString(":") { it.sha256 }
+            val activeEnv = envelope ?: return null
+            val batchItems = pendingBatchItems.toList()
+            pendingBatchItems.clear()
+            val batchTransferId = "${transferId}_b${batchSeq++}"
+            val batchChecksum = batchItems.joinToString(":") { it.sha256 }
+            val (batchEphPub, batchWrappedKey) = DropEncryptionService.wrapExistingTransferKey(
+                transferId = batchTransferId,
+                transferKey = activeEnv.transferKey,
+                receiverPublicKeyX25519B64 = targetPubKey,
+            )
             val sealed = manifest.copy(
+                transferId = batchTransferId,
                 updatedAt = Instant.now().toString(),
-                files = uploadedItems.toList(),
-                totalSize = uploadedItems.sumOf { it.plainSize },
+                files = batchItems,
+                totalSize = batchItems.sumOf { it.plainSize },
                 checksum = batchChecksum,
+                senderEphemeralPubB64 = batchEphPub,
+                wrappedTransferKeyB64 = batchWrappedKey,
                 uploadStatus = DropTransferState.READY,
                 revision = 2,
                 keyScope = if (usesAccountFallbackKey) "account" else "device",
             )
             val manifestJson = sealed.toJson()
-            drive.upsertJsonFile(activeFolders.manifestsId, "$transferId.json", manifestJson)
-            drive.upsertJsonFile(activeFolders.transfersIncomingId, "${recipient.deviceId}_$transferId.json", manifestJson)
+            drive.upsertJsonFile(activeFolders.manifestsId, "$batchTransferId.json", manifestJson)
+            drive.upsertJsonFile(activeFolders.transfersIncomingId, "${recipient.deviceId}_$batchTransferId.json", manifestJson)
             repository.saveManifestToHistory(sealed)
             onAccountBatchReady(currentAccountId, sealed)
             lastSealedManifest = sealed
@@ -587,42 +603,17 @@ class DropTransferManager(
                         mediaKind = media.mediaKind,
                     )
                     uploadedItems.add(item)
-
-                    // Stream per-file manifest immediately so Agent downloads in parallel without waiting for whole batch
-                    val itemTransferId = "${transferId}_$idx"
-                    val (itemEphPub, itemWrappedKey) = DropEncryptionService.wrapExistingTransferKey(
-                        transferId = itemTransferId,
-                        transferKey = activeEnv.transferKey,
-                        receiverPublicKeyX25519B64 = targetPubKey,
-                    )
-                    val itemManifest = manifest.copy(
-                        transferId = itemTransferId,
-                        updatedAt = Instant.now().toString(),
-                        files = listOf(item),
-                        totalSize = item.plainSize,
-                        checksum = item.sha256,
-                        senderEphemeralPubB64 = itemEphPub,
-                        wrappedTransferKeyB64 = itemWrappedKey,
-                        uploadStatus = DropTransferState.READY,
-                        revision = 2,
-                        keyScope = if (usesAccountFallbackKey) "account" else "device",
-                    )
-                    val itemJson = itemManifest.toJson()
-                    runCatching {
-                        drive.upsertJsonFile(activeFolders.manifestsId, "$itemTransferId.json", itemJson)
-                        drive.upsertJsonFile(activeFolders.transfersIncomingId, "${recipient.deviceId}_$itemTransferId.json", itemJson)
-                        onAccountBatchReady(currentAccountId, itemManifest)
+                    pendingBatchItems.add(item)
+                    if (pendingBatchItems.size >= 5) {
+                        runCatching { sealCurrentBatch() }
                     }
-                    lastSealedManifest = itemManifest
                     idx++
                 } finally {
                     runCatching { tmpCipher.delete() }
                 }
             }
 
-            if (lastSealedManifest == null && uploadedItems.isNotEmpty()) {
-                sealCurrentBatch()
-            }
+            sealCurrentBatch()
             val finalManifest = lastSealedManifest ?: manifest.copy(
                 updatedAt = Instant.now().toString(),
                 uploadStatus = DropTransferState.READY,

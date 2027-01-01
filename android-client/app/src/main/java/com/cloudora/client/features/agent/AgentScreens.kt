@@ -183,12 +183,12 @@ fun PersonalAgentScreen(
                 Text(
                     if (cloudAiConsent) "Hybrid Mode (Local-First + Cloud Opt-In)" else "Local-First Mode (Private)",
                     style = MaterialTheme.typography.bodySmall,
-                    color = palette.textMuted,
+                    color = palette.muted,
                 )
             }
             StatusPill(
                 text = if (isListening) "Listening..." else if (busy) "Thinking..." else "Ready",
-                tone = if (isListening) StatusTone.INFO else if (busy) StatusTone.WARNING else StatusTone.SUCCESS,
+                tone = if (isListening) StatusTone.Accent else if (busy) StatusTone.Warn else StatusTone.Ok,
             )
         }
 
@@ -233,7 +233,7 @@ fun PersonalAgentScreen(
                                     Text(
                                         "Try: \"Find all my photos from Tirupati\", \"Find duplicate videos\", \"Check my phone backup\", or \"Create a future memory capsule\".",
                                         style = MaterialTheme.typography.bodySmall,
-                                        color = palette.textMuted,
+                                        color = palette.muted,
                                     )
                                 }
                             }
@@ -274,7 +274,7 @@ fun PersonalAgentScreen(
                                             Column(Modifier.padding(8.dp)) {
                                                 Text("[${r.sourceType}] ${r.title}", style = MaterialTheme.typography.bodySmall, fontWeight = FontWeight.Medium)
                                                 if (r.subtitle.isNotBlank()) {
-                                                    Text(r.subtitle, style = MaterialTheme.typography.labelSmall, color = palette.textMuted)
+                                                    Text(r.subtitle, style = MaterialTheme.typography.labelSmall, color = palette.muted)
                                                 }
                                             }
                                         }
@@ -402,7 +402,7 @@ fun PersonalAgentScreen(
                             GlassCard(modifier = Modifier.fillMaxWidth()) {
                                 Column(Modifier.padding(10.dp)) {
                                     Text("[${k.sourceType}] ${k.title}", fontWeight = FontWeight.SemiBold)
-                                    if (k.subtitle.isNotBlank()) Text(k.subtitle, style = MaterialTheme.typography.bodySmall, color = palette.textMuted)
+                                    if (k.subtitle.isNotBlank()) Text(k.subtitle, style = MaterialTheme.typography.bodySmall, color = palette.muted)
                                 }
                             }
                         }
@@ -414,7 +414,7 @@ fun PersonalAgentScreen(
                                     verticalAlignment = Alignment.CenterVertically,
                                 ) {
                                     Column(Modifier.weight(1f)) {
-                                        Text("${m.category} · Score ${String.format("%.2f", m.importance)}", style = MaterialTheme.typography.labelSmall, color = palette.textMuted)
+                                        Text("${m.category} · Score ${String.format("%.2f", m.importance)}", style = MaterialTheme.typography.labelSmall, color = palette.muted)
                                         Text(m.summary)
                                     }
                                     TextButton(onClick = {
@@ -441,10 +441,10 @@ fun PersonalAgentScreen(
                                     StatusPill(
                                         text = a.status,
                                         tone = when (a.status) {
-                                            "COMPLETED" -> StatusTone.SUCCESS
-                                            "WAITING_FOR_APPROVAL" -> StatusTone.WARNING
-                                            "FAILED" -> StatusTone.ERROR
-                                            else -> StatusTone.INFO
+                                            "COMPLETED" -> StatusTone.Ok
+                                            "WAITING_FOR_APPROVAL" -> StatusTone.Warn
+                                            "FAILED" -> StatusTone.Danger
+                                            else -> StatusTone.Accent
                                         },
                                     )
                                 }
@@ -507,7 +507,7 @@ fun PersonalAgentScreen(
                                 ) {
                                     Column(Modifier.weight(1f)) {
                                         Text(auto.name, fontWeight = FontWeight.SemiBold)
-                                        Text("${auto.triggerType} -> ${auto.actionName}", style = MaterialTheme.typography.bodySmall, color = palette.textMuted)
+                                        Text("${auto.triggerType} -> ${auto.actionName}", style = MaterialTheme.typography.bodySmall, color = palette.muted)
                                     }
                                     val isPaused = auto.status == "PAUSED"
                                     OutlinedButton(onClick = {
@@ -555,7 +555,7 @@ fun PersonalAgentScreen(
                                     Text(
                                         if (p.requireApproval) "Requires Approval" else "Auto-permitted",
                                         style = MaterialTheme.typography.bodySmall,
-                                        color = palette.textMuted,
+                                        color = palette.muted,
                                     )
                                 }
                                 Switch(
@@ -577,7 +577,7 @@ fun PersonalAgentScreen(
                         GlassCard(modifier = Modifier.fillMaxWidth()) {
                             Column(Modifier.padding(10.dp)) {
                                 Text(log.eventType, fontWeight = FontWeight.Medium)
-                                Text(log.details, style = MaterialTheme.typography.labelSmall, color = palette.textMuted)
+                                Text(log.details, style = MaterialTheme.typography.labelSmall, color = palette.muted)
                             }
                         }
                     }

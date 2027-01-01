@@ -126,7 +126,8 @@ object IntelligenceSyncEngine {
             val now = System.currentTimeMillis()
             for (i in 0 until inbox.length()) {
                 val o = inbox.optJSONObject(i) ?: continue
-                val id = o.optString("id", "").ifBlank { continue }
+                val id = o.optString("id", "")
+                if (id.isBlank()) continue
                 val tl = TimelineEventEntity(
                     eventId = id,
                     entityId = o.optString("entity_id", ""),

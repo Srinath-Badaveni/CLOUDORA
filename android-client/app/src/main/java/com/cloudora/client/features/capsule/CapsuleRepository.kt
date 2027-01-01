@@ -78,7 +78,8 @@ object CapsuleRepository {
             val now = System.currentTimeMillis()
             for (i in 0 until remote.length()) {
                 val o = remote.optJSONObject(i) ?: continue
-                val id = o.optString("id", "").ifBlank { continue }
+                val id = o.optString("id", "")
+                if (id.isBlank()) continue
                 val conds = o.optJSONArray("unlock_conditions") ?: JSONArray()
                 val summary = buildString {
                     for (cIdx in 0 until conds.length()) {

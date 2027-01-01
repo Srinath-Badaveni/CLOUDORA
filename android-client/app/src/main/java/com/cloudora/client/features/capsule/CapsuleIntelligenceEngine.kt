@@ -1,6 +1,6 @@
 package com.cloudora.client.features.capsule
 
-import com.cloudora.client.PhotoTimelineItem
+import com.cloudora.client.RemoteEntryDto
 import kotlin.math.atan2
 import kotlin.math.cos
 import kotlin.math.sin
@@ -19,7 +19,7 @@ data class AutoMemoryCluster(
     val periodKey: String,
     val suggestedTitle: String,
     val capsuleType: String,
-    val items: List<PhotoTimelineItem>,
+    val items: List<RemoteEntryDto>,
     val score: Double,
 )
 
@@ -33,7 +33,7 @@ object CapsuleIntelligenceEngine {
     private const val LOCATION_RADIUS_METERS = 500.0
 
     fun scoreCluster(
-        items: List<PhotoTimelineItem>,
+        items: List<RemoteEntryDto>,
         weights: CapsuleScoringWeights = CapsuleScoringWeights(),
     ): Double {
         if (items.isEmpty()) return 0.0
@@ -57,12 +57,12 @@ object CapsuleIntelligenceEngine {
             relationshipConfidence * weights.relationshipConfidence
     }
 
-    fun clusterTimelineItems(items: List<PhotoTimelineItem>): List<AutoMemoryCluster> {
+    fun clusterTimelineItems(items: List<RemoteEntryDto>): List<AutoMemoryCluster> {
         val clean = items.filter { !it.isScreenshot && !it.isDeleted }
             .sortedBy { it.takenAt }
         if (clean.isEmpty()) return emptyList()
 
-        val groups = mutableListOf<MutableList<PhotoTimelineItem>>()
+        val groups = mutableListOf<MutableList<RemoteEntryDto>>()
         for (item in clean) {
             val prevGroup = groups.lastOrNull()
             if (prevGroup == null) {

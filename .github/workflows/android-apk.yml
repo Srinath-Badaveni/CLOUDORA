@@ -68,7 +68,7 @@ jobs:
           PATCH=$(( OFFSET % 10 ))
           VC=$(( 1000 + RUN ))
           VN="${MAJOR}.${MINOR}.${PATCH}"
-          TAG="agent-v${VN}"
+          TAG="v3-agent-v${VN}"
           echo "version_code=${VC}" >> "$GITHUB_OUTPUT"
           echo "version_name=${VN}" >> "$GITHUB_OUTPUT"
           echo "tag=${TAG}" >> "$GITHUB_OUTPUT"
@@ -120,10 +120,10 @@ jobs:
         run: |
           mkdir -p release-out
           APK_SRC="app/build/outputs/apk/release/app-release.apk"
-          APK_DST="release-out/cloudora-agent-release.apk"
+          APK_DST="release-out/cloudora-v3-agent-release.apk"
           cp "$APK_SRC" "$APK_DST"
           SHA=$(sha256sum "$APK_DST" | awk '{print $1}')
-          echo "${SHA}  cloudora-agent-release.apk" > "${APK_DST}.sha256"
+          echo "${SHA}  cloudora-v3-agent-release.apk" > "${APK_DST}.sha256"
 
           COMMIT_MSG=$(git log -1 --pretty=%B | head -n 5 | tr '\r' ' ')
           CUSTOM_NOTES="${{ inputs.release_notes }}"
@@ -142,7 +142,7 @@ jobs:
               "versionCode": vc,
               "versionName": vn,
               "mandatory": os.environ["MANDATORY"] == "true",
-              "apkFileName": "cloudora-agent-release.apk",
+              "apkFileName": "cloudora-v3-agent-release.apk",
               "sha256": sha,
               "releaseNotes": notes,
           }
@@ -171,8 +171,8 @@ jobs:
           name: Cloudora Agent v${{ steps.ver.outputs.version_name }}
           body_path: android-agent/release-out/release-notes.md
           files: |
-            android-agent/release-out/cloudora-agent-release.apk
-            android-agent/release-out/cloudora-agent-release.apk.sha256
+            android-agent/release-out/cloudora-v3-agent-release.apk
+            android-agent/release-out/cloudora-v3-agent-release.apk.sha256
             android-agent/release-out/update-metadata.json
 
       - name: Upload Agent Release APK Artifact
@@ -180,7 +180,7 @@ jobs:
         uses: actions/upload-artifact@v4
         with:
           name: pocketcloud-agent-release-apk
-          path: android-agent/release-out/cloudora-agent-release.apk
+          path: android-agent/release-out/cloudora-v3-agent-release.apk
           if-no-files-found: error
 
       - name: Build Debug APK (fallback when signing secrets not set)

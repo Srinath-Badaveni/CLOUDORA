@@ -68,7 +68,7 @@ jobs:
           PATCH=$(( OFFSET % 10 ))
           VC=$(( 1000 + RUN ))
           VN="${MAJOR}.${MINOR}.${PATCH}"
-          TAG="client-v${VN}"
+          TAG="v3-client-v${VN}"
           echo "version_code=${VC}" >> "$GITHUB_OUTPUT"
           echo "version_name=${VN}" >> "$GITHUB_OUTPUT"
           echo "tag=${TAG}" >> "$GITHUB_OUTPUT"
@@ -114,10 +114,10 @@ jobs:
         run: |
           mkdir -p release-out
           APK_SRC="app/build/outputs/apk/release/app-release.apk"
-          APK_DST="release-out/cloudora-client-release.apk"
+          APK_DST="release-out/cloudora-v3-client-release.apk"
           cp "$APK_SRC" "$APK_DST"
           SHA=$(sha256sum "$APK_DST" | awk '{print $1}')
-          echo "${SHA}  cloudora-client-release.apk" > "${APK_DST}.sha256"
+          echo "${SHA}  cloudora-v3-client-release.apk" > "${APK_DST}.sha256"
 
           COMMIT_MSG=$(git log -1 --pretty=%B | head -n 5 | tr '\r' ' ')
           CUSTOM_NOTES="${{ inputs.release_notes }}"
@@ -136,7 +136,7 @@ jobs:
               "versionCode": vc,
               "versionName": vn,
               "mandatory": os.environ["MANDATORY"] == "true",
-              "apkFileName": "cloudora-client-release.apk",
+              "apkFileName": "cloudora-v3-client-release.apk",
               "sha256": sha,
               "releaseNotes": notes,
           }
@@ -165,8 +165,8 @@ jobs:
           name: Cloudora Client v${{ steps.ver.outputs.version_name }}
           body_path: android-client/release-out/release-notes.md
           files: |
-            android-client/release-out/cloudora-client-release.apk
-            android-client/release-out/cloudora-client-release.apk.sha256
+            android-client/release-out/cloudora-v3-client-release.apk
+            android-client/release-out/cloudora-v3-client-release.apk.sha256
             android-client/release-out/update-metadata.json
 
       - name: Upload Cloudora Client Release APK Artifact
@@ -174,7 +174,7 @@ jobs:
         if: steps.signing.outputs.configured == 'true'
         with:
           name: cloudora-client-release-apk
-          path: android-client/release-out/cloudora-client-release.apk
+          path: android-client/release-out/cloudora-v3-client-release.apk
           if-no-files-found: error
 
       - name: Build Debug APK (fallback when signing secrets not set)

@@ -22,8 +22,8 @@ android {
 
         buildConfigField("String", "GITHUB_OWNER", "\"Srinath-Badaveni\"")
         buildConfigField("String", "GITHUB_REPO", "\"CLOUDORA\"")
-        buildConfigField("String", "RELEASE_TAG_PREFIX", "\"agent-v\"")
-        buildConfigField("String", "APK_ASSET_PREFIX", "\"cloudora-agent\"")
+        buildConfigField("String", "RELEASE_TAG_PREFIX", "\"v3-agent-v\"")
+        buildConfigField("String", "APK_ASSET_PREFIX", "\"cloudora-v3-agent\"")
     }
 
     val keystorePath = System.getenv("ANDROID_KEYSTORE_PATH")

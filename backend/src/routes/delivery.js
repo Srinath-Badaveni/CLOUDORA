@@ -189,13 +189,13 @@ router.get('/jobs/pending', requireAuthOrAgentDevice, async (req, res) => {
     await assertUserOwnsDevice(req.authUserId, deviceId);
 
     const jobsCol = await col('delivery_jobs');
-    const twoMinAgo = new Date(Date.now() - 2 * 60 * 1000);
+    const fifteenMinAgo = new Date(Date.now() - 15 * 60 * 1000);
     await jobsCol.updateMany(
       {
         user_id: req.authUserId,
         dest_device_id: deviceId,
         status: 'DELIVERING',
-        updated_at: { $lt: twoMinAgo },
+        updated_at: { $lt: fifteenMinAgo },
       },
       {
         $set: {
@@ -469,7 +469,11 @@ router.post('/jobs', requireAuth, async (req, res) => {
       driveAccountId = gSession.accountId;
       driveAccessToken = gSession.accessToken;
       driveFileId = gSession.driveFileId;
-    } else if (Number(multipartParts) > 1 && selection.providerName === 'tigris') {
+    } else if (
+      Number(multipartParts) > 1 &&
+      typeof selection.provider?.initMultipart === 'function' &&
+      typeof selection.provider?.presignPart === 'function'
+    ) {
       const mp = await selection.provider.initMultipart({ objectKey });
       multipartUploadId = mp.uploadId;
       const partCount = Math.min(1000, Math.max(2, Number(multipartParts)));
@@ -511,6 +515,8 @@ router.post('/jobs', requireAuth, async (req, res) => {
       ...(driveFileId ? { drive_file_id: driveFileId } : {}),
       pinned_important: Boolean(pinnedImportant),
       multipart_upload_id: multipartUploadId,
+      multipart_part_count: partUrls.length || 1,
+      completed_parts: [],
       encryption_version: String(encryptionVersion),
       key_version: Number(keyVersion || 1),
       ...(vaultKeyVersion ? { vault_key_version: Number(vaultKeyVersion) } : {}),
@@ -638,6 +644,77 @@ router.post('/jobs/:id/multipart-complete', requireAuth, async (req, res) => {
     return res.json({ ok: true });
   } catch (err) {
     return res.status(500).json({ error: err.message || 'Multipart complete failed' });
+  }
+});
+
+// Idempotently record a completed S3/Tigris/B2 multipart part ETag for resumable staging
+router.post('/jobs/:id/multipart-part-ack', requireAuth, async (req, res) => {
+  try {
+    const partNumber = Number(req.body?.partNumber || 0);
+    const etag = String(req.body?.etag || '').trim();
+    if (!Number.isInteger(partNumber) || partNumber < 1 || !etag) {
+      return res.status(400).json({ error: 'partNumber (>=1) and etag are required' });
+    }
+    const jobsCol = await col('delivery_jobs');
+    const job = await jobsCol.findOne({ id: req.params.id, user_id: req.session.userId });
+    if (!job) return res.status(404).json({ error: 'Delivery job not found' });
+
+    const existingParts = Array.isArray(job.completed_parts) ? job.completed_parts : [];
+    const filtered = existingParts.filter((p) => Number(p.partNumber) !== partNumber);
+    filtered.push({ partNumber, etag });
+    filtered.sort((a, b) => Number(a.partNumber) - Number(b.partNumber));
+
+    await jobsCol.updateOne(
+      { id: job.id },
+      { $set: { completed_parts: filtered, updated_at: new Date() } }
+    );
+    return res.json({ ok: true, completedParts: filtered });
+  } catch (err) {
+    return res.status(500).json({ error: err.message || 'Failed to acknowledge part' });
+  }
+});
+
+// Query authoritative server-side staging resume state & refresh presigned part URLs
+router.get('/jobs/:id/resume-state', requireAuth, async (req, res) => {
+  try {
+    const jobsCol = await col('delivery_jobs');
+    const job = await jobsCol.findOne({ id: req.params.id, user_id: req.session.userId });
+    if (!job) return res.status(404).json({ error: 'Delivery job not found' });
+
+    let partUrls = [];
+    const completedParts = Array.isArray(job.completed_parts) ? job.completed_parts : [];
+    const completedSet = new Set(completedParts.map((p) => Number(p.partNumber)));
+    if (job.multipart_upload_id && job.provider && job.provider !== 'gdrive' && job.object_key) {
+      const provider = await getEnabledProviderForUser(req.session.userId, job.provider, [
+        getDeliveryProviderRole(job),
+      ]);
+      if (provider && typeof provider.presignPart === 'function') {
+        const totalParts = Math.min(1000, Math.max(1, Number(job.multipart_part_count || 1)));
+        for (let p = 1; p <= totalParts; p += 1) {
+          if (completedSet.has(p)) continue;
+          const pUrl = await provider.presignPart({
+            objectKey: job.object_key,
+            uploadId: job.multipart_upload_id,
+            partNumber: p,
+            expiresSec: 1800,
+          });
+          partUrls.push({ partNumber: p, uploadUrl: pUrl });
+        }
+      }
+    }
+    return res.json({
+      ok: true,
+      jobId: job.id,
+      status: job.status,
+      provider: job.provider,
+      objectKey: job.object_key || '',
+      multipartUploadId: job.multipart_upload_id || '',
+      multipartPartCount: Number(job.multipart_part_count || 1),
+      completedParts,
+      partUrls,
+    });
+  } catch (err) {
+    return res.status(500).json({ error: err.message || 'Failed to load resume state' });
   }
 });
 

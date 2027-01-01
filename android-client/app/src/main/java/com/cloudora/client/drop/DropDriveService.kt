@@ -795,38 +795,89 @@ class DropDriveService(private val context: Context) {
         fileName: String,
         sourceFile: File,
         chunkSizeBytes: Int = 4 * 1024 * 1024,
+        existingSessionUri: String = "",
+        onSessionCreated: (String) -> Unit = {},
         shouldCancel: () -> Boolean = { false },
         onProgress: (Long, Long) -> Unit = { _, _ -> },
     ): String {
         val tok = getValidAccessToken()
         val total = sourceFile.length()
-        if (total in 1L..(5L * 1024L * 1024L)) {
+        if (total in 1L..(5L * 1024L * 1024L) && existingSessionUri.isBlank()) {
             val fastId = runCatching { uploadFileMultipart(tok, folderId, fileName, sourceFile, onProgress) }.getOrNull()
             if (!fastId.isNullOrBlank()) {
                 if (cachedFreeBytes > total) cachedFreeBytes -= total
                 return fastId
             }
         }
-        val initMeta = JSONObject().apply {
-            put("name", fileName)
-            put("parents", JSONArray(listOf(folderId)))
+
+        var sessionUri = existingSessionUri
+        var offset = 0L
+        if (sessionUri.isNotBlank()) {
+            val probeReq = Request.Builder()
+                .url(sessionUri)
+                .header("Content-Range", "bytes */$total")
+                .header("Content-Length", "0")
+                .put(ByteArray(0).toRequestBody(null))
+                .build()
+            val probeResult = runCatching {
+                http.newCall(probeReq).execute().use { resp ->
+                    when {
+                        resp.code == 308 -> {
+                            val rangeHdr = resp.header("Range").orEmpty()
+                            val m = Regex("bytes=0-(\\d+)").find(rangeHdr)
+                            val nextOff = if (m != null) (m.groupValues[1].toLong() + 1L) else 0L
+                            nextOff.coerceIn(0L, total) to ""
+                        }
+                        resp.isSuccessful -> {
+                            val raw = resp.body?.string() ?: "{}"
+                            total to JSONObject(raw).optString("id", "")
+                        }
+                        else -> -1L to ""
+                    }
+                }
+            }.getOrElse { -1L to "" }
+            if (probeResult.second.isNotBlank()) {
+                if (cachedFreeBytes > total) cachedFreeBytes -= total
+                onProgress(total, total)
+                return probeResult.second
+            }
+            if (probeResult.first >= 0L) {
+                offset = probeResult.first
+            } else {
+                sessionUri = ""
+            }
         }
-        val initReq = Request.Builder()
-            .url("https://www.googleapis.com/upload/drive/v3/files?uploadType=resumable&fields=id")
-            .header("Authorization", "Bearer $tok")
-            .header("X-Upload-Content-Type", "application/octet-stream")
-            .header("X-Upload-Content-Length", total.toString())
-            .post(initMeta.toString().toRequestBody("application/json".toMediaType()))
-            .build()
-        val sessionUri = http.newCall(initReq).execute().use { resp ->
-            if (!resp.isSuccessful) throw IllegalStateException("Resumable init failed (${resp.code})")
-            resp.header("Location") ?: throw IllegalStateException("Missing resumable upload Location")
+
+        if (sessionUri.isBlank()) {
+            val initMeta = JSONObject().apply {
+                put("name", fileName)
+                put("parents", JSONArray(listOf(folderId)))
+            }
+            val initReq = Request.Builder()
+                .url("https://www.googleapis.com/upload/drive/v3/files?uploadType=resumable&fields=id")
+                .header("Authorization", "Bearer $tok")
+                .header("X-Upload-Content-Type", "application/octet-stream")
+                .header("X-Upload-Content-Length", total.toString())
+                .post(initMeta.toString().toRequestBody("application/json".toMediaType()))
+                .build()
+            sessionUri = http.newCall(initReq).execute().use { resp ->
+                if (!resp.isSuccessful) throw IllegalStateException("Resumable init failed (${resp.code})")
+                resp.header("Location") ?: throw IllegalStateException("Missing resumable upload Location")
+            }
+            onSessionCreated(sessionUri)
         }
+        if (offset > 0L) onProgress(offset, total)
 
         val alignedChunk = ((chunkSizeBytes.coerceAtLeast(256 * 1024)) / (256 * 1024)) * (256 * 1024)
         val buf = ByteArray(alignedChunk)
-        var offset = 0L
         FileInputStream(sourceFile).use { fis ->
+            var skipRem = offset
+            val skipBuf = ByteArray(64 * 1024)
+            while (skipRem > 0L) {
+                val n = fis.read(skipBuf, 0, minOf(skipBuf.size.toLong(), skipRem).toInt())
+                if (n < 0) break
+                skipRem -= n
+            }
             while (offset < total && !shouldCancel()) {
                 var readTotal = 0
                 while (readTotal < buf.size) {

@@ -517,6 +517,7 @@ class DropTransferManager(
                     }
 
                     var driveId: String? = null
+                    var fileSessionUri = ""
                     while (driveId == null) {
                         waitWhilePaused()
                         try {
@@ -525,6 +526,8 @@ class DropTransferManager(
                                 fileName = "${transferId}_$fileId.cldrop",
                                 sourceFile = tmpCipher,
                                 chunkSizeBytes = chunkSz,
+                                existingSessionUri = fileSessionUri,
+                                onSessionCreated = { uri -> fileSessionUri = uri },
                                 shouldCancel = { DropUploadStateBus.cancelled.get() || DropUploadStateBus.paused.get() },
                                 onProgress = { sent, _ ->
                                     publishProgress(

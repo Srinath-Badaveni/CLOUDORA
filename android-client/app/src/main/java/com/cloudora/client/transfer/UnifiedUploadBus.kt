@@ -29,6 +29,11 @@ data class UnifiedTransferSnapshot(
     val bytesTransferred: Long = 0L,
     val totalBytes: Long = 0L,
     val paused: Boolean = false,
+    val transferState: TransferLifecycleState = TransferLifecycleState.UPLOADING,
+    val speedBytesPerSec: Long = 0L,
+    val etaSeconds: Long = -1L,
+    val resumedFromBytes: Long = 0L,
+    val networkStatus: String = "",
     val statusMessage: String = "",
     val errorMessage: String = "",
     val updatedAtMs: Long = 0L,
@@ -39,6 +44,9 @@ data class UnifiedTransferSnapshot(
             totalFiles > 0 -> (completedFiles.toFloat() / totalFiles.toFloat()).coerceIn(0f, 1f)
             else -> 0f
         }
+
+    val remainingBytes: Long
+        get() = (totalBytes - bytesTransferred).coerceAtLeast(0L)
 }
 
 /**

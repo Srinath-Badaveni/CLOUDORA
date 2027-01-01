@@ -197,91 +197,183 @@ object LanDirectClient {
         sourceUri: Uri,
         fileName: String,
         totalSize: Long,
-        partSizeBytes: Int = 1024 * 1024,
+        partSizeBytes: Int = 4 * 1024 * 1024,
         shouldCancel: () -> Boolean = { false },
         onProgress: (Long, Long) -> Unit = { _, _ -> },
     ): Result<JSONObject> = runCatching {
         val base = baseUrl.trimEnd('/')
-        val sha256 = computeUriSha256(context, sourceUri)
-        val initBody = JSONObject().apply {
-            put("volumeKey", volumeKey)
-            put("parentPath", parentPath)
-            put("fileName", fileName)
-            put("totalSize", totalSize)
-            put("sha256", sha256)
-        }
-        val initReq = Request.Builder()
-            .url("$base/v1/transfers/upload")
-            .header("X-Lan-Session", sessionToken)
-            .post(initBody.toString().toRequestBody("application/json".toMediaType()))
-            .build()
-        val initJson = lanHttp.newCall(initReq).execute().use { resp ->
-            val raw = resp.body?.string() ?: "{}"
-            if (!resp.isSuccessful) throw IllegalStateException("Upload init failed (${resp.code})")
-            JSONObject(raw)
-        }
-        val transferId = initJson.getString("transferId")
-        var offset = initJson.optLong("offset", 0L)
-        val chunkSz = initJson.optInt("chunkSize", partSizeBytes).coerceAtLeast(256 * 1024)
+        val lastModifiedMs = com.cloudora.client.transfer.UploadCheckpointStore.readSourceLastModified(context, sourceUri)
+        val ckptKey = com.cloudora.client.transfer.UploadCheckpointStore.buildKey(
+            destinationDeviceId = base,
+            volumeKey = volumeKey,
+            targetDir = parentPath,
+            fileName = fileName,
+            totalSize = totalSize,
+            lastModifiedMs = lastModifiedMs,
+            routeTag = "lan",
+        )
+        val existingCkpt = com.cloudora.client.transfer.UploadCheckpointStore.getValidForSource(
+            context = context,
+            checkpointKey = ckptKey,
+            expectedSize = totalSize,
+            expectedLastModifiedMs = lastModifiedMs,
+        )
+        val sha256 = existingCkpt?.sha256?.takeIf { it.isNotBlank() } ?: computeUriSha256(context, sourceUri)
+        val stableTransferId = existingCkpt?.transferId?.takeIf { it.isNotBlank() } ?: UUID.randomUUID().toString()
 
-        context.contentResolver.openInputStream(sourceUri)?.use { ins ->
-            if (offset > 0L) {
-                var skipRem = offset
-                val skipBuf = ByteArray(64 * 1024)
-                while (skipRem > 0L) {
-                    val n = ins.read(skipBuf, 0, minOf(skipBuf.size.toLong(), skipRem).toInt())
-                    if (n <= 0) break
-                    skipRem -= n
+        fun initOrRevalidateSession(): Pair<Long, Int> {
+            val statusReq = Request.Builder()
+                .url("$base/v1/transfers/$stableTransferId/status")
+                .header("X-Lan-Session", sessionToken)
+                .get()
+                .build()
+            val statusOffset = runCatching {
+                lanHttp.newCall(statusReq).execute().use { resp ->
+                    if (!resp.isSuccessful) return@use null
+                    val j = JSONObject(resp.body?.string() ?: "{}")
+                    j.optLong("bytesReceived", -1L).takeIf { it >= 0L }
                 }
+            }.getOrNull()
+            if (statusOffset != null) {
+                return statusOffset.coerceIn(0L, totalSize) to partSizeBytes.coerceAtLeast(256 * 1024)
             }
-            val partBuf = ByteArray(chunkSz)
-            while (!shouldCancel()) {
-                var readTotal = 0
-                while (readTotal < partBuf.size) {
-                    val n = ins.read(partBuf, readTotal, partBuf.size - readTotal)
-                    if (n < 0) break
-                    readTotal += n
-                }
-                if (readTotal <= 0) break
-                val body = object : RequestBody() {
-                    override fun contentType() = "application/octet-stream".toMediaType()
-                    override fun contentLength() = readTotal.toLong()
-                    override fun writeTo(sink: BufferedSink) {
-                        sink.write(partBuf, 0, readTotal)
+            val initBody = JSONObject().apply {
+                put("transferId", stableTransferId)
+                put("volumeKey", volumeKey)
+                put("parentPath", parentPath)
+                put("fileName", fileName)
+                put("totalSize", totalSize)
+                put("sha256", sha256)
+            }
+            val initReq = Request.Builder()
+                .url("$base/v1/transfers/upload")
+                .header("X-Lan-Session", sessionToken)
+                .post(initBody.toString().toRequestBody("application/json".toMediaType()))
+                .build()
+            val initJson = lanHttp.newCall(initReq).execute().use { resp ->
+                val raw = resp.body?.string() ?: "{}"
+                if (!resp.isSuccessful) throw IllegalStateException("Upload init failed (${resp.code})")
+                JSONObject(raw)
+            }
+            val off = initJson.optLong("offset", 0L).coerceIn(0L, totalSize)
+            val cSz = initJson.optInt("chunkSize", partSizeBytes).coerceAtLeast(256 * 1024)
+            return off to cSz
+        }
+
+        var (offset, chunkSz) = initOrRevalidateSession()
+        val totalChunks = if (totalSize <= 0L) 1 else ((totalSize + chunkSz - 1L) / chunkSz).toInt()
+        var ckpt = (existingCkpt ?: com.cloudora.client.transfer.UploadCheckpoint(
+            checkpointKey = ckptKey,
+            transferId = stableTransferId,
+            sourceUri = sourceUri.toString(),
+            fileName = fileName,
+            totalSize = totalSize,
+            lastModifiedMs = lastModifiedMs,
+            sha256 = sha256,
+            encryptionSessionId = stableTransferId,
+            totalChunks = totalChunks,
+            chunkSize = chunkSz,
+            destinationDeviceId = base,
+            volumeKey = volumeKey,
+            targetDir = parentPath,
+            provider = "lan_direct",
+            providerJobId = stableTransferId,
+        )).copy(
+            lastAckedByteOffset = offset,
+            lastAckedChunkIndex = if (offset > 0L) ((offset - 1L) / chunkSz).toInt() else -1,
+            state = if (offset > 0L) com.cloudora.client.transfer.TransferLifecycleState.RESUMING
+            else com.cloudora.client.transfer.TransferLifecycleState.UPLOADING,
+        )
+        com.cloudora.client.transfer.UploadCheckpointStore.save(context, ckpt)
+        if (offset > 0L) onProgress(offset, totalSize)
+
+        var reconnectAttempt = 0
+        while (offset < totalSize && !shouldCancel()) {
+            try {
+                context.contentResolver.openInputStream(sourceUri)?.use { ins ->
+                    if (offset > 0L) {
+                        var skipRem = offset
+                        val skipBuf = ByteArray(64 * 1024)
+                        while (skipRem > 0L) {
+                            val n = ins.read(skipBuf, 0, minOf(skipBuf.size.toLong(), skipRem).toInt())
+                            if (n <= 0) break
+                            skipRem -= n
+                        }
                     }
-                }
-                val partReq = Request.Builder()
-                    .url("$base/v1/transfers/$transferId/parts")
-                    .header("X-Lan-Session", sessionToken)
-                    .header("X-Offset", offset.toString())
-                    .post(body)
-                    .build()
-                lanHttp.newCall(partReq).execute().use { resp ->
-                    if (!resp.isSuccessful) throw IllegalStateException("Part upload failed (${resp.code})")
-                }
-                offset += readTotal
-                onProgress(offset, totalSize)
+                    val partBuf = ByteArray(chunkSz)
+                    while (offset < totalSize && !shouldCancel()) {
+                        var readTotal = 0
+                        while (readTotal < partBuf.size) {
+                            val n = ins.read(partBuf, readTotal, partBuf.size - readTotal)
+                            if (n < 0) break
+                            readTotal += n
+                        }
+                        if (readTotal <= 0) break
+                        val body = object : RequestBody() {
+                            override fun contentType() = "application/octet-stream".toMediaType()
+                            override fun contentLength() = readTotal.toLong()
+                            override fun writeTo(sink: BufferedSink) {
+                                sink.write(partBuf, 0, readTotal)
+                            }
+                        }
+                        val partReq = Request.Builder()
+                            .url("$base/v1/transfers/$stableTransferId/parts")
+                            .header("X-Lan-Session", sessionToken)
+                            .header("X-Offset", offset.toString())
+                            .post(body)
+                            .build()
+                        val confirmedOffset = lanHttp.newCall(partReq).execute().use { resp ->
+                            val raw = resp.body?.string() ?: "{}"
+                            if (!resp.isSuccessful) throw java.io.IOException("Part upload failed (${resp.code})")
+                            JSONObject(raw).optLong("bytesReceived", offset + readTotal)
+                        }
+                        offset = confirmedOffset.coerceAtLeast(offset + readTotal)
+                        reconnectAttempt = 0
+                        ckpt = ckpt.copy(
+                            lastAckedByteOffset = offset,
+                            lastAckedChunkIndex = ((offset - 1L).coerceAtLeast(0L) / chunkSz).toInt(),
+                            state = com.cloudora.client.transfer.TransferLifecycleState.UPLOADING,
+                        )
+                        com.cloudora.client.transfer.UploadCheckpointStore.save(context, ckpt)
+                        onProgress(offset, totalSize)
+                    }
+                } ?: throw IllegalStateException("Cannot open source URI")
+            } catch (ioe: java.io.IOException) {
+                if (shouldCancel()) break
+                ckpt = ckpt.copy(state = com.cloudora.client.transfer.TransferLifecycleState.PAUSED)
+                com.cloudora.client.transfer.UploadCheckpointStore.save(context, ckpt)
+                val recovered = com.cloudora.client.transfer.UploadConnectivityMonitor.awaitConnectivity(
+                    context = context,
+                    attempt = reconnectAttempt++,
+                    shouldCancel = shouldCancel,
+                )
+                if (!recovered) throw ioe
+                val (srvOff, srvChunk) = initOrRevalidateSession()
+                offset = srvOff
+                chunkSz = srvChunk
             }
-        } ?: throw IllegalStateException("Cannot open source URI")
+        }
 
         if (shouldCancel()) {
             val delReq = Request.Builder()
-                .url("$base/v1/transfers/$transferId")
+                .url("$base/v1/transfers/$stableTransferId")
                 .header("X-Lan-Session", sessionToken)
                 .delete()
                 .build()
             runCatching { lanHttp.newCall(delReq).execute().close() }
+            com.cloudora.client.transfer.UploadCheckpointStore.remove(context, ckptKey)
             throw IllegalStateException("Upload cancelled")
         }
 
         val compReq = Request.Builder()
-            .url("$base/v1/transfers/$transferId/complete")
+            .url("$base/v1/transfers/$stableTransferId/complete")
             .header("X-Lan-Session", sessionToken)
             .post("{}".toRequestBody("application/json".toMediaType()))
             .build()
         lanHttp.newCall(compReq).execute().use { resp ->
             val raw = resp.body?.string() ?: "{}"
             if (!resp.isSuccessful) throw IllegalStateException("Upload complete failed (${resp.code})")
+            com.cloudora.client.transfer.UploadCheckpointStore.remove(context, ckptKey)
             JSONObject(raw)
         }
     }

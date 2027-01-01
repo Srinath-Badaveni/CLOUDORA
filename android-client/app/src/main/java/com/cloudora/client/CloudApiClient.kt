@@ -2166,82 +2166,161 @@ object CloudApiClient {
         }
         val effectiveVaultId = if (hasV3Vault) vIdCandidate else ""
 
-        fun tryStageViaCloud(onlineFallback: Boolean): Boolean {
-            val cipherFile = File.createTempFile("cloudora-upload-", ".enc", context.cacheDir)
+        fun tryStageViaCloud(onlineFallback: Boolean): Pair<Boolean, Long> {
+            val lastModifiedMs = com.cloudora.client.transfer.UploadCheckpointStore.readSourceLastModified(context, sourceUri)
+            val stageCkptKey = com.cloudora.client.transfer.UploadCheckpointStore.buildKey(
+                destinationDeviceId = deviceId,
+                volumeKey = cleanVolume,
+                targetDir = cleanTargetDir,
+                fileName = safeName,
+                totalSize = resolvedTotalSize,
+                lastModifiedMs = lastModifiedMs,
+                routeTag = "cloud_stage",
+            )
+            val existingStageCkpt = com.cloudora.client.transfer.UploadCheckpointStore.getValidForSource(
+                context = context,
+                checkpointKey = stageCkptKey,
+                expectedSize = resolvedTotalSize,
+                expectedLastModifiedMs = lastModifiedMs,
+                requireCipherFile = true,
+            )
+            val stageDir = File(context.filesDir, "upload_stage").apply { mkdirs() }
+            val cipherFile = if (existingStageCkpt != null) {
+                File(existingStageCkpt.cipherFilePath)
+            } else {
+                File(stageDir, "stage_${fileId}.enc")
+            }
+            val stagePlainChunk = if (useV3) com.cloudora.client.crypto.E2eeCrypto.PLAIN_CHUNK_SIZE else com.cloudora.client.crypto.E2eeCrypto.V2_PLAIN_CHUNK_SIZE
+            val headChunks = mutableListOf<Pair<Int, ByteArray>>()
+            var tailChunk: Pair<Int, ByteArray>? = null
+            val effectiveFileIdForStage = existingStageCkpt?.encryptionSessionId ?: fileId
+            val effectiveEncVerForStage = existingStageCkpt?.encryptionVersion?.ifBlank { effectiveEncVer } ?: effectiveEncVer
+            val effectiveKeyVerForStage = existingStageCkpt?.keyVersion ?: effectiveKeyVersion
+            val effectiveWrappedFekForStage = existingStageCkpt?.wrappedFek?.ifBlank { wrappedFek } ?: wrappedFek
+            var effectiveStreamHdrForStage = existingStageCkpt?.streamHeader ?: ""
+            val effectiveMetaForStage = existingStageCkpt?.encryptedMeta?.ifBlank { encryptedMeta } ?: encryptedMeta
+            val effectiveVaultIdForStage = existingStageCkpt?.vaultId ?: effectiveVaultId
+            val effectiveVaultKeyVerForStage = existingStageCkpt?.vaultKeyVersion ?: vaultKeyVerForFile
+            val effectiveWrapNonceForStage = existingStageCkpt?.keyWrapNonce ?: keyWrapNonce
+
+            var stageSucceeded = false
             try {
-                val headChunks = mutableListOf<Pair<Int, ByteArray>>()
-                var tailChunk: Pair<Int, ByteArray>? = null
-                val stagePlainChunk = if (useV3) com.cloudora.client.crypto.E2eeCrypto.PLAIN_CHUNK_SIZE else com.cloudora.client.crypto.E2eeCrypto.V2_PLAIN_CHUNK_SIZE
-                val stageStream = if (useV3) com.cloudora.client.crypto.E2eeCrypto.EncryptStream(fek, fileId, effectiveKeyVersion) else null
-                val plainBuf = ByteArray(stagePlainChunk)
-                BufferedOutputStream(FileOutputStream(cipherFile)).use { cipherOutput ->
-                    context.contentResolver.openInputStream(sourceUri)?.use { input ->
-                        var plainOff = 0L
-                        var cIdx = 0
-                        while (true) {
-                            var readTotal = 0
-                            while (readTotal < plainBuf.size) {
-                                val n = input.read(plainBuf, readTotal, plainBuf.size - readTotal)
-                                if (n < 0) break
-                                readTotal += n
+                if (existingStageCkpt == null) {
+                    val stageStream = if (useV3) com.cloudora.client.crypto.E2eeCrypto.EncryptStream(fek, fileId, effectiveKeyVersion) else null
+                    effectiveStreamHdrForStage = stageStream?.headerB64 ?: ""
+                    val plainBuf = ByteArray(stagePlainChunk)
+                    BufferedOutputStream(FileOutputStream(cipherFile)).use { cipherOutput ->
+                        context.contentResolver.openInputStream(sourceUri)?.use { input ->
+                            var plainOff = 0L
+                            var cIdx = 0
+                            while (true) {
+                                var readTotal = 0
+                                while (readTotal < plainBuf.size) {
+                                    val n = input.read(plainBuf, readTotal, plainBuf.size - readTotal)
+                                    if (n < 0) break
+                                    readTotal += n
+                                }
+                                if (readTotal <= 0 && cIdx > 0) break
+                                val isFinal = resolvedTotalSize == 0L || (plainOff + readTotal >= resolvedTotalSize)
+                                val ct = if (stageStream != null) {
+                                    stageStream.encryptChunk(plainBuf, readTotal, cIdx, isFinal)
+                                } else {
+                                    com.cloudora.client.crypto.E2eeCrypto.encryptV2Chunk(
+                                        fek = fek,
+                                        fileId = fileId,
+                                        keyVersion = effectiveKeyVersion,
+                                        chunkIndex = cIdx,
+                                        plain = plainBuf,
+                                        plainLen = readTotal,
+                                    )
+                                }
+                                if (mimeCat == "video") {
+                                    if (resolvedTotalSize <= 40L * 1024L * 1024L || cIdx < 4) headChunks.add(cIdx to ct) else tailChunk = cIdx to ct
+                                }
+                                cipherOutput.write(ct)
+                                plainOff += readTotal
+                                cIdx++
+                                onProgress((plainOff * 15L / 100L).coerceAtMost(resolvedTotalSize), resolvedTotalSize)
+                                if (resolvedTotalSize == 0L || readTotal <= 0) break
                             }
-                            if (readTotal <= 0 && cIdx > 0) break
-                            val isFinal = resolvedTotalSize == 0L || (plainOff + readTotal >= resolvedTotalSize)
-                            val ct = if (stageStream != null) {
-                                stageStream.encryptChunk(plainBuf, readTotal, cIdx, isFinal)
-                            } else {
-                                com.cloudora.client.crypto.E2eeCrypto.encryptV2Chunk(
-                                    fek = fek,
-                                    fileId = fileId,
-                                    keyVersion = effectiveKeyVersion,
-                                    chunkIndex = cIdx,
-                                    plain = plainBuf,
-                                    plainLen = readTotal,
-                                )
-                            }
-                            if (mimeCat == "video") {
-                                if (resolvedTotalSize <= 40L * 1024L * 1024L || cIdx < 4) headChunks.add(cIdx to ct) else tailChunk = cIdx to ct
-                            }
-                            cipherOutput.write(ct)
-                            plainOff += readTotal
-                            cIdx++
-                            onProgress(plainOff.coerceAtMost(resolvedTotalSize), resolvedTotalSize)
-                            if (resolvedTotalSize == 0L || readTotal <= 0) break
-                        }
-                    } ?: throw IllegalStateException("Cannot read selected file")
+                        } ?: throw IllegalStateException("Cannot read selected file")
+                    }
+                    com.cloudora.client.transfer.UploadCheckpointStore.save(
+                        context,
+                        com.cloudora.client.transfer.UploadCheckpoint(
+                            checkpointKey = stageCkptKey,
+                            transferId = "stage_$effectiveFileIdForStage",
+                            sourceUri = sourceUri.toString(),
+                            fileName = safeName,
+                            totalSize = resolvedTotalSize,
+                            lastModifiedMs = lastModifiedMs,
+                            sha256 = fileSha256,
+                            encryptionSessionId = effectiveFileIdForStage,
+                            encryptionVersion = effectiveEncVerForStage,
+                            keyVersion = effectiveKeyVerForStage,
+                            vaultKeyVersion = effectiveVaultKeyVerForStage,
+                            vaultId = effectiveVaultIdForStage,
+                            keyWrapNonce = effectiveWrapNonceForStage,
+                            wrappedFek = effectiveWrappedFekForStage,
+                            streamHeader = effectiveStreamHdrForStage,
+                            encryptedMeta = effectiveMetaForStage,
+                            cipherFilePath = cipherFile.absolutePath,
+                            cipherSize = cipherFile.length(),
+                            totalChunks = ((cipherFile.length() + (4L * 1024L * 1024L) - 1L) / (4L * 1024L * 1024L)).toInt().coerceAtLeast(1),
+                            chunkSize = 4 * 1024 * 1024,
+                            destinationDeviceId = deviceId,
+                            volumeKey = cleanVolume,
+                            targetDir = cleanTargetDir,
+                            provider = "cloud_staging",
+                            state = com.cloudora.client.transfer.TransferLifecycleState.UPLOADING,
+                        )
+                    )
+                } else if (existingStageCkpt.lastAckedByteOffset > 0L) {
+                    val approxPlain = ((existingStageCkpt.lastAckedByteOffset.toDouble() / existingStageCkpt.cipherSize.coerceAtLeast(1L)) * resolvedTotalSize).toLong()
+                    onProgress(approxPlain.coerceIn(0L, resolvedTotalSize), resolvedTotalSize)
                 }
+
+                val resumedCipherBytes = existingStageCkpt?.lastAckedByteOffset ?: 0L
                 val stagedJobId = stageEncryptedFileForOfflineDelivery(
                     serverUrl = base,
                     cookie = cookie,
                     destDeviceId = deviceId,
                     volumeKey = cleanVolume,
-                    fileId = fileId,
+                    fileId = effectiveFileIdForStage,
                     parentId = parentId,
-                    encryptionVersion = effectiveEncVer,
-                    keyVersion = effectiveKeyVersion,
-                    wrappedFek = wrappedFek,
-                    streamHeader = stageStream?.headerB64 ?: "",
-                    encryptedMeta = encryptedMeta,
+                    encryptionVersion = effectiveEncVerForStage,
+                    keyVersion = effectiveKeyVerForStage,
+                    wrappedFek = effectiveWrappedFekForStage,
+                    streamHeader = effectiveStreamHdrForStage,
+                    encryptedMeta = effectiveMetaForStage,
                     plainSize = resolvedTotalSize,
                     plainSha256 = fileSha256,
                     mimeCategory = mimeCat,
                     cipherFile = cipherFile,
                     idempotencyKey = "$deviceId:$cleanVolume:$relPath:$resolvedTotalSize",
-                    vaultId = effectiveVaultId,
-                    vaultKeyVersion = vaultKeyVerForFile,
-                    keyWrapNonce = keyWrapNonce,
+                    vaultId = effectiveVaultIdForStage,
+                    vaultKeyVersion = effectiveVaultKeyVerForStage,
+                    keyWrapNonce = effectiveWrapNonceForStage,
                     frameSize = stagePlainChunk,
                     integrityHash = fileSha256,
                     onlineDirectProbe = onlineFallback,
                     exifMeta = exifMeta,
+                    context = context,
+                    checkpointKey = stageCkptKey,
+                    onBytesProgress = { doneCipher, totCipher ->
+                        val approxPlain = if (totCipher > 0L) {
+                            ((doneCipher.toDouble() / totCipher.toDouble()) * resolvedTotalSize).toLong()
+                        } else resolvedTotalSize
+                        onProgress(approxPlain.coerceIn(0L, resolvedTotalSize), resolvedTotalSize)
+                    },
                 ).getOrThrow()
                 if (stagedJobId.isBlank()) {
-                    return false
+                    return false to 0L
                 }
 
                 if (mimeCat == "image" || mimeCat == "video") {
                     runCatching {
-                        uploadEncryptedMediaThumbnail(context, base, cookie, deviceId, cleanVolume, fileId, sourceUri, vrk, isVideo = mimeCat == "video")
+                        uploadEncryptedMediaThumbnail(context, base, cookie, deviceId, cleanVolume, effectiveFileIdForStage, sourceUri, vrk, isVideo = mimeCat == "video")
                     }
                 }
                 if (mimeCat == "video" && headChunks.isNotEmpty()) {
@@ -2251,29 +2330,34 @@ object CloudApiClient {
                         cookie = cookie,
                         deviceId = deviceId,
                         volumeKey = cleanVolume,
-                        fileId = fileId,
+                        fileId = effectiveFileIdForStage,
                         sourceUri = sourceUri,
                         fek = fek,
-                        keyVersion = effectiveKeyVersion,
+                        keyVersion = effectiveKeyVerForStage,
                         plainChunkSize = com.cloudora.client.crypto.E2eeCrypto.V2_PLAIN_CHUNK_SIZE,
                         keepFullOriginalChunks = resolvedTotalSize <= 40L * 1024L * 1024L,
                         headChunks = headChunks,
                         tailChunk = tailChunk,
                     )
                 }
+                stageSucceeded = true
+                com.cloudora.client.transfer.UploadCheckpointStore.remove(context, stageCkptKey, deleteCipherFile = true)
                 onProgress(resolvedTotalSize, resolvedTotalSize)
                 listEtagCache.clear()
-                return true
+                return true to resumedCipherBytes
             } finally {
-                cipherFile.delete()
+                if (stageSucceeded) {
+                    runCatching { cipherFile.delete() }
+                }
             }
         }
 
         fun stageUriOffline(): UploadOutcome {
-            if (!tryStageViaCloud(onlineFallback = false)) {
+            val (ok, resumedBytes) = tryStageViaCloud(onlineFallback = false)
+            if (!ok) {
                 throw IllegalStateException("Direct cloud staging could not be completed; no file was uploaded.")
             }
-            return UploadOutcome(resumedFromBytes = 0L, sha256 = fileSha256)
+            return UploadOutcome(resumedFromBytes = resumedBytes, sha256 = fileSha256)
         }
 
         // Option 2: Zero-Render Online Uploads -> upload to Cloud first only when explicitly enabled
@@ -2288,10 +2372,10 @@ object CloudApiClient {
             }
         }.getOrDefault(true)
         if (useCloudStage) {
-            val directOk = tryStageViaCloud(onlineFallback = true)
+            val (directOk, resumedBytes) = tryStageViaCloud(onlineFallback = true)
             if (directOk) {
                 fek.fill(0)
-                return@runCatching UploadOutcome(resumedFromBytes = 0L, sha256 = fileSha256)
+                return@runCatching UploadOutcome(resumedFromBytes = resumedBytes, sha256 = fileSha256)
             }
             throw IllegalStateException("Direct cloud upload could not be completed. Render file relay is disabled; check cloud-provider configuration and retry.")
         }
@@ -2883,10 +2967,18 @@ object CloudApiClient {
         integrityHash: String = "",
         onlineDirectProbe: Boolean = false,
         exifMeta: ExifExtractResult? = null,
+        context: Context? = null,
+        checkpointKey: String = "",
+        onBytesProgress: (Long, Long) -> Unit = { _, _ -> },
+        shouldCancel: () -> Boolean = { false },
     ): Result<String> = runCatching {
         if (!cipherFile.isFile) throw IllegalArgumentException("Encrypted staging file is missing")
         val encryptedSize = cipherFile.length()
         val base = serverUrl.trim().trimEnd('/')
+        val multipartPartSize = 5L * 1024L * 1024L
+        val requestedMultipartParts = if (encryptedSize > 8L * 1024L * 1024L) {
+            ((encryptedSize + multipartPartSize - 1L) / multipartPartSize).toInt().coerceIn(2, 1000)
+        } else 1
         val createJson = JSONObject().apply {
             put("sourceDeviceId", "android-client")
             put("destDeviceId", destDeviceId)
@@ -2894,6 +2986,7 @@ object CloudApiClient {
             put("fileId", fileId)
             put("parentId", parentId)
             if (idempotencyKey.isNotBlank()) put("idempotencyKey", idempotencyKey)
+            if (requestedMultipartParts > 1) put("multipartParts", requestedMultipartParts)
             put("encryptionVersion", encryptionVersion)
             put("keyVersion", keyVersion)
             put("vaultKeyVersion", vaultKeyVersion)
@@ -2927,19 +3020,20 @@ object CloudApiClient {
             .header("Cookie", cookie)
             .post(createJson.toString().toRequestBody("application/json".toMediaType()))
             .build()
-        val (jobId, uploadUrl, waitingReason, jobStatus, chosenProvider) = http.newCall(createReq).execute().use { resp ->
+        val createRespJson = http.newCall(createReq).execute().use { resp ->
             val j = JSONObject(resp.body?.string() ?: "{}")
             if (!resp.isSuccessful) throw IllegalStateException(j.optString("error", "Delivery init failed (${resp.code})"))
-            val jobObj = j.optJSONObject("job") ?: JSONObject()
-            listOf(
-                jobObj.optString("id", ""),
-                j.optString("uploadUrl", ""),
-                j.optString("reason", ""),
-                jobObj.optString("status", ""),
-                j.optString("provider", ""),
-            )
+            j
         }
-        if (uploadUrl.isBlank()) {
+        val jobObj = createRespJson.optJSONObject("job") ?: JSONObject()
+        val jobId = jobObj.optString("id", "")
+        var uploadUrl = createRespJson.optString("uploadUrl", "").ifBlank { jobObj.optString("uploadUrl", "") }
+        val waitingReason = createRespJson.optString("reason", "").ifBlank { jobObj.optString("reason", "") }
+        val jobStatus = createRespJson.optString("status", "").ifBlank { jobObj.optString("status", "") }
+        val chosenProvider = createRespJson.optString("provider", "").ifBlank { jobObj.optString("provider", "") }
+        val multipartUploadId = createRespJson.optString("multipartUploadId", "").ifBlank { jobObj.optString("multipart_upload_id", "") }
+        val partUrlsArr = createRespJson.optJSONArray("partUrls")
+        if (uploadUrl.isBlank() && multipartUploadId.isBlank()) {
             if (jobId.isNotBlank() && jobStatus in setOf("STAGED", "WAITING_FOR_AGENT", "AGENT_CONNECTED", "DELIVERING", "VERIFYING", "DELIVERED")) {
                 return@runCatching jobId
             }
@@ -2952,8 +3046,50 @@ object CloudApiClient {
             throw IllegalStateException(waitingReason.ifBlank { "Staging storage unavailable; queued waiting for storage" })
         }
 
+        val existingCkpt = if (context != null && checkpointKey.isNotBlank()) {
+            com.cloudora.client.transfer.UploadCheckpointStore.get(context, checkpointKey)
+        } else null
+
         var uploadedDriveFileId = ""
         if (chosenProvider == "gdrive") {
+            if (existingCkpt != null && existingCkpt.providerJobId == jobId && existingCkpt.providerSessionUri.isNotBlank()) {
+                uploadUrl = existingCkpt.providerSessionUri
+            }
+            if (context != null && existingCkpt != null) {
+                com.cloudora.client.transfer.UploadCheckpointStore.save(
+                    context,
+                    existingCkpt.copy(
+                        provider = "gdrive",
+                        providerJobId = jobId,
+                        providerSessionUri = uploadUrl,
+                    ),
+                )
+            }
+            fun queryDriveResumedOffset(sessionUri: String, tot: Long): Pair<Long, String> {
+                val probeReq = Request.Builder()
+                    .url(sessionUri)
+                    .header("Content-Range", "bytes */$tot")
+                    .header("Content-Length", "0")
+                    .put(ByteArray(0).toRequestBody(null))
+                    .build()
+                return streamHttp.newCall(probeReq).execute().use { resp ->
+                    val raw = resp.body?.string() ?: "{}"
+                    when {
+                        resp.code == 308 -> {
+                            val rangeHdr = resp.header("Range").orEmpty()
+                            val m = Regex("bytes=0-(\\d+)").find(rangeHdr)
+                            val nextOff = if (m != null) (m.groupValues[1].toLong() + 1L) else 0L
+                            nextOff.coerceIn(0L, tot) to ""
+                        }
+                        resp.isSuccessful -> {
+                            tot to JSONObject(raw).optString("id", "")
+                        }
+                        resp.code == 404 || resp.code == 410 -> -1L to ""
+                        else -> throw java.io.IOException("Drive status query failed (${resp.code})")
+                    }
+                }
+            }
+
             val chunkSize = 4 * 1024 * 1024 // Exact 256 KiB multiple required by Google Drive resumable upload
             val tot = encryptedSize
             if (tot == 0L) {
@@ -2969,8 +3105,15 @@ object CloudApiClient {
                     uploadedDriveFileId = JSONObject(raw).optString("id", "")
                 }
             } else {
-                var off = 0L
-                while (off < tot) {
+                var off = if (existingCkpt != null && existingCkpt.providerJobId == jobId) {
+                    val (qOff, qDriveId) = runCatching { queryDriveResumedOffset(uploadUrl, tot) }.getOrElse { 0L to "" }
+                    if (qDriveId.isNotBlank()) uploadedDriveFileId = qDriveId
+                    if (qOff >= 0L) qOff else 0L
+                } else 0L
+                if (off > 0L) onBytesProgress(off, tot)
+
+                var reconnectAttempt = 0
+                while (off < tot && !shouldCancel()) {
                     val end = minOf(tot, off + chunkSize)
                     val slice = ByteArray((end - off).toInt())
                     FileInputStream(cipherFile).use { input ->
@@ -2988,18 +3131,208 @@ object CloudApiClient {
                         .header("Content-Range", "bytes $off-${end - 1}/$tot")
                         .put(slice.toRequestBody("application/octet-stream".toMediaType()))
                         .build()
-                    streamHttp.newCall(rangeReq).execute().use { resp ->
-                        val raw = resp.body?.string() ?: "{}"
-                        if (resp.code == 308) {
-                            off = end
-                        } else if (resp.isSuccessful) {
-                            uploadedDriveFileId = JSONObject(raw).optString("id", "")
-                            off = tot
-                        } else {
-                            throw IllegalStateException("Google Drive upload failed (${resp.code}): ${raw.take(140)}")
+                    try {
+                        streamHttp.newCall(rangeReq).execute().use { resp ->
+                            val raw = resp.body?.string() ?: "{}"
+                            if (resp.code == 308) {
+                                val rangeHdr = resp.header("Range").orEmpty()
+                                val m = Regex("bytes=0-(\\d+)").find(rangeHdr)
+                                off = if (m != null) (m.groupValues[1].toLong() + 1L).coerceAtMost(tot) else end
+                                reconnectAttempt = 0
+                            } else if (resp.isSuccessful) {
+                                uploadedDriveFileId = JSONObject(raw).optString("id", "")
+                                off = tot
+                                reconnectAttempt = 0
+                            } else if (resp.code >= 500 || resp.code == 429) {
+                                throw java.io.IOException("Google Drive transient HTTP ${resp.code}")
+                            } else {
+                                throw IllegalStateException("Google Drive upload failed (${resp.code}): ${raw.take(140)}")
+                            }
                         }
+                        if (context != null && checkpointKey.isNotBlank()) {
+                            com.cloudora.client.transfer.UploadCheckpointStore.get(context, checkpointKey)?.let { cur ->
+                                com.cloudora.client.transfer.UploadCheckpointStore.save(
+                                    context,
+                                    cur.copy(
+                                        lastAckedByteOffset = off,
+                                        lastAckedChunkIndex = ((off - 1L).coerceAtLeast(0L) / chunkSize).toInt(),
+                                        providerSessionUri = uploadUrl,
+                                        state = com.cloudora.client.transfer.TransferLifecycleState.UPLOADING,
+                                    ),
+                                )
+                            }
+                        }
+                        onBytesProgress(off, tot)
+                    } catch (ioe: java.io.IOException) {
+                        if (shouldCancel() || context == null) throw ioe
+                        com.cloudora.client.transfer.UploadCheckpointStore.get(context, checkpointKey)?.let { cur ->
+                            com.cloudora.client.transfer.UploadCheckpointStore.save(
+                                context,
+                                cur.copy(state = com.cloudora.client.transfer.TransferLifecycleState.PAUSED),
+                            )
+                        }
+                        val recovered = com.cloudora.client.transfer.UploadConnectivityMonitor.awaitConnectivity(
+                            context = context,
+                            attempt = reconnectAttempt++,
+                            shouldCancel = shouldCancel,
+                        )
+                        if (!recovered) throw ioe
+                        val (qOff, qDriveId) = queryDriveResumedOffset(uploadUrl, tot)
+                        if (qDriveId.isNotBlank()) uploadedDriveFileId = qDriveId
+                        if (qOff < 0L) {
+                            throw IllegalStateException("Google Drive resumable session expired")
+                        }
+                        off = qOff
+                        onBytesProgress(off, tot)
                     }
                 }
+                if (shouldCancel()) throw IllegalStateException("Upload cancelled")
+            }
+        } else if (multipartUploadId.isNotBlank() && partUrlsArr != null && partUrlsArr.length() > 0) {
+            val totalParts = partUrlsArr.length()
+            val ackedParts = mutableMapOf<Int, String>()
+            existingCkpt?.takeIf { it.multipartUploadId == multipartUploadId }?.completedParts?.forEach { p ->
+                if (p.partNumber >= 1 && p.etag.isNotBlank()) ackedParts[p.partNumber] = p.etag
+            }
+            var pendingPartUrls = mutableListOf<Pair<Int, String>>()
+            for (i in 0 until totalParts) {
+                val po = partUrlsArr.optJSONObject(i) ?: continue
+                val pNum = po.optInt("partNumber", 0)
+                val pUrl = po.optString("uploadUrl", "")
+                if (pNum >= 1 && pUrl.isNotBlank() && !ackedParts.containsKey(pNum)) {
+                    pendingPartUrls.add(pNum to pUrl)
+                }
+            }
+            if (context != null && existingCkpt != null) {
+                com.cloudora.client.transfer.UploadCheckpointStore.save(
+                    context,
+                    existingCkpt.copy(
+                        provider = chosenProvider,
+                        providerJobId = jobId,
+                        multipartUploadId = multipartUploadId,
+                        totalChunks = totalParts,
+                    ),
+                )
+            }
+            fun refreshResumeStateFromServer() {
+                val rsReq = Request.Builder()
+                    .url("$base/api/delivery/jobs/$jobId/resume-state")
+                    .header("Cookie", cookie)
+                    .get()
+                    .build()
+                http.newCall(rsReq).execute().use { resp ->
+                    if (!resp.isSuccessful) throw java.io.IOException("Resume state check failed (${resp.code})")
+                    val rs = JSONObject(resp.body?.string() ?: "{}")
+                    val cp = rs.optJSONArray("completedParts")
+                    if (cp != null) {
+                        for (i in 0 until cp.length()) {
+                            val o = cp.optJSONObject(i) ?: continue
+                            val pn = o.optInt("partNumber", 0)
+                            val et = o.optString("etag", "")
+                            if (pn >= 1 && et.isNotBlank()) ackedParts[pn] = et
+                        }
+                    }
+                    val pu = rs.optJSONArray("partUrls")
+                    val refreshed = mutableListOf<Pair<Int, String>>()
+                    if (pu != null) {
+                        for (i in 0 until pu.length()) {
+                            val o = pu.optJSONObject(i) ?: continue
+                            val pn = o.optInt("partNumber", 0)
+                            val u = o.optString("uploadUrl", "")
+                            if (pn >= 1 && u.isNotBlank() && !ackedParts.containsKey(pn)) {
+                                refreshed.add(pn to u)
+                            }
+                        }
+                    }
+                    pendingPartUrls = refreshed
+                }
+            }
+
+            var reconnectAttempt = 0
+            while (pendingPartUrls.isNotEmpty() && !shouldCancel()) {
+                val (partNum, partUrl) = pendingPartUrls.first()
+                val partStart = (partNum - 1).toLong() * multipartPartSize
+                val partEnd = minOf(encryptedSize, partStart + multipartPartSize)
+                val partLen = (partEnd - partStart).toInt()
+                val slice = ByteArray(partLen)
+                FileInputStream(cipherFile).use { input ->
+                    skipFully(input, partStart)
+                    var read = 0
+                    while (read < slice.size) {
+                        val count = input.read(slice, read, slice.size - read)
+                        if (count < 0) throw IOException("Unexpected end of encrypted staging file")
+                        read += count
+                    }
+                }
+                try {
+                    val partPut = Request.Builder()
+                        .url(partUrl)
+                        .header("Connection", "close")
+                        .put(slice.toRequestBody("application/octet-stream".toMediaType()))
+                        .build()
+                    val etag = streamHttp.newCall(partPut).execute().use { resp ->
+                        if (!resp.isSuccessful) throw java.io.IOException("Part $partNum failed (${resp.code})")
+                        resp.header("ETag")?.trim('"')?.ifBlank { "part-$partNum" } ?: "part-$partNum"
+                    }
+                    val ackReq = Request.Builder()
+                        .url("$base/api/delivery/jobs/$jobId/multipart-part-ack")
+                        .header("Cookie", cookie)
+                        .post(
+                            JSONObject().apply {
+                                put("partNumber", partNum)
+                                put("etag", etag)
+                            }.toString().toRequestBody("application/json".toMediaType())
+                        )
+                        .build()
+                    http.newCall(ackReq).execute().close()
+                    ackedParts[partNum] = etag
+                    pendingPartUrls.removeAt(0)
+                    reconnectAttempt = 0
+
+                    val doneBytes = minOf(encryptedSize, ackedParts.size.toLong() * multipartPartSize)
+                    if (context != null && checkpointKey.isNotBlank()) {
+                        com.cloudora.client.transfer.UploadCheckpointStore.get(context, checkpointKey)?.let { cur ->
+                            com.cloudora.client.transfer.UploadCheckpointStore.save(
+                                context,
+                                cur.copy(
+                                    lastAckedByteOffset = doneBytes,
+                                    lastAckedChunkIndex = partNum - 1,
+                                    completedParts = ackedParts.entries.sortedBy { it.key }.map {
+                                        com.cloudora.client.transfer.CompletedPartInfo(it.key, it.value, multipartPartSize)
+                                    },
+                                    state = com.cloudora.client.transfer.TransferLifecycleState.UPLOADING,
+                                ),
+                            )
+                        }
+                    }
+                    onBytesProgress(doneBytes, encryptedSize)
+                } catch (ioe: java.io.IOException) {
+                    if (shouldCancel() || context == null) throw ioe
+                    val recovered = com.cloudora.client.transfer.UploadConnectivityMonitor.awaitConnectivity(
+                        context = context,
+                        attempt = reconnectAttempt++,
+                        shouldCancel = shouldCancel,
+                    )
+                    if (!recovered) throw ioe
+                    refreshResumeStateFromServer()
+                }
+            }
+            if (shouldCancel()) throw IllegalStateException("Upload cancelled")
+            val compPartsArr = org.json.JSONArray().apply {
+                ackedParts.entries.sortedBy { it.key }.forEach { (pn, et) ->
+                    put(JSONObject().apply {
+                        put("partNumber", pn)
+                        put("etag", et)
+                    })
+                }
+            }
+            val compReq = Request.Builder()
+                .url("$base/api/delivery/jobs/$jobId/complete-multipart")
+                .header("Cookie", cookie)
+                .post(JSONObject().put("parts", compPartsArr).toString().toRequestBody("application/json".toMediaType()))
+                .build()
+            http.newCall(compReq).execute().use { resp ->
+                if (!resp.isSuccessful) throw IllegalStateException("Multipart complete failed (${resp.code})")
             }
         } else {
             val putBody = cipherFile.asRequestBody(null)

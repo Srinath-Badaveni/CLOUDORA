@@ -419,10 +419,42 @@ class LanDirectServer(
                 }
                 val tmpDir = File(context?.cacheDir ?: File(System.getProperty("java.io.tmpdir", "/tmp")), "lan_uploads").apply { mkdirs() }
                 val tmpFile = File(tmpDir, "$requestedId.part")
-                val existing = uploadSessions[requestedId]
-                val session = if (existing != null) {
+                val metaFile = File(tmpDir, "$requestedId.meta.json")
+                fun persistSessionMeta(s: LanUploadSession) {
+                    runCatching {
+                        metaFile.writeText(
+                            JSONObject().apply {
+                                put("transferId", s.transferId)
+                                put("volumeKey", s.volumeKey)
+                                put("parentRelPath", s.parentRelPath)
+                                put("fileName", s.fileName)
+                                put("totalSize", s.totalSize)
+                                put("expectedSha256", s.expectedSha256)
+                            }.toString()
+                        )
+                    }
+                }
+                val existing = uploadSessions[requestedId] ?: if (metaFile.isFile && tmpFile.isFile) {
+                    runCatching {
+                        val m = JSONObject(metaFile.readText())
+                        if (m.optString("fileName") == fileName && m.optLong("totalSize", -1L) == totalSize) {
+                            LanUploadSession(
+                                transferId = requestedId,
+                                volumeKey = m.optString("volumeKey", vol),
+                                parentRelPath = m.optString("parentRelPath", parentPath),
+                                fileName = fileName,
+                                totalSize = totalSize,
+                                expectedSha256 = m.optString("expectedSha256", expectedSha256),
+                                tempFile = tmpFile,
+                                bytesReceived = tmpFile.length().coerceAtMost(if (totalSize > 0L) totalSize else Long.MAX_VALUE),
+                            ).also { uploadSessions[requestedId] = it }
+                        } else null
+                    }.getOrNull()
+                } else null
+                val session = if (existing != null && existing.totalSize == totalSize && existing.fileName == fileName) {
                     existing
                 } else {
+                    runCatching { tmpFile.delete() }
                     LanUploadSession(
                         transferId = requestedId,
                         volumeKey = vol,
@@ -431,20 +463,40 @@ class LanDirectServer(
                         totalSize = totalSize,
                         expectedSha256 = expectedSha256,
                         tempFile = tmpFile,
-                        bytesReceived = if (tmpFile.exists()) tmpFile.length() else 0L,
-                    ).also { uploadSessions[requestedId] = it }
+                        bytesReceived = 0L,
+                    ).also {
+                        uploadSessions[requestedId] = it
+                        persistSessionMeta(it)
+                    }
                 }
                 sendJson(out, 200, JSONObject().apply {
                     put("ok", true)
                     put("transferId", session.transferId)
                     put("offset", session.bytesReceived)
-                    put("chunkSize", 1024 * 1024)
+                    put("chunkSize", 4 * 1024 * 1024)
                 })
             }
 
             method == "POST" && pathOnly.startsWith("/v1/transfers/") && pathOnly.endsWith("/parts") -> {
                 val transferId = pathOnly.removePrefix("/v1/transfers/").removeSuffix("/parts").trim('/')
-                val session = uploadSessions[transferId]
+                val tmpDir = File(context?.cacheDir ?: File(System.getProperty("java.io.tmpdir", "/tmp")), "lan_uploads")
+                val session = uploadSessions[transferId] ?: runCatching {
+                    val mf = File(tmpDir, "$transferId.meta.json")
+                    val pf = File(tmpDir, "$transferId.part")
+                    if (mf.isFile && pf.isFile) {
+                        val m = JSONObject(mf.readText())
+                        LanUploadSession(
+                            transferId = transferId,
+                            volumeKey = m.optString("volumeKey", "internal"),
+                            parentRelPath = m.optString("parentRelPath", ""),
+                            fileName = m.optString("fileName", "upload.bin"),
+                            totalSize = m.optLong("totalSize", 0L),
+                            expectedSha256 = m.optString("expectedSha256", ""),
+                            tempFile = pf,
+                            bytesReceived = pf.length(),
+                        ).also { uploadSessions[transferId] = it }
+                    } else null
+                }.getOrNull()
                 if (session == null) {
                     sendSimpleError(out, 404, "Transfer not found")
                     return
@@ -456,17 +508,49 @@ class LanDirectServer(
                     sendSimpleError(out, 400, "Content-Length required")
                     return
                 }
+                if (offset > session.bytesReceived) {
+                    sendSimpleError(out, 409, "Offset gap: expected <= ${session.bytesReceived}, got $offset")
+                    return
+                }
+                // Idempotent duplicate chunk handling: already durably persisted
+                if (offset + contentLength <= session.bytesReceived && session.tempFile.length() >= offset + contentLength) {
+                    val skipBuf = ByteArray(64 * 1024)
+                    var rem = contentLength
+                    while (rem > 0L) {
+                        val n = rawIn.read(skipBuf, 0, minOf(skipBuf.size.toLong(), rem).toInt())
+                        if (n <= 0) break
+                        rem -= n
+                    }
+                    sendJson(out, 200, JSONObject().apply {
+                        put("ok", true)
+                        put("transferId", transferId)
+                        put("bytesReceived", session.bytesReceived)
+                        put("duplicate", true)
+                    })
+                    return
+                }
+                val prevLen = session.bytesReceived
+                var remaining = contentLength
                 RandomAccessFile(session.tempFile, "rw").use { raf ->
                     raf.seek(offset)
                     val buf = ByteArray(256 * 1024)
-                    var remaining = contentLength
                     while (remaining > 0L) {
                         val n = rawIn.read(buf, 0, minOf(buf.size.toLong(), remaining).toInt())
                         if (n <= 0) break
                         raf.write(buf, 0, n)
                         remaining -= n
                     }
-                    session.bytesReceived = raf.length()
+                    if (remaining > 0L) {
+                        raf.setLength(prevLen)
+                        session.bytesReceived = prevLen
+                    } else {
+                        raf.fd.sync()
+                        session.bytesReceived = raf.length()
+                    }
+                }
+                if (remaining > 0L) {
+                    sendSimpleError(out, 400, "Incomplete chunk: missing $remaining bytes")
+                    return
                 }
                 sendJson(out, 200, JSONObject().apply {
                     put("ok", true)
@@ -477,7 +561,24 @@ class LanDirectServer(
 
             method == "GET" && pathOnly.startsWith("/v1/transfers/") && pathOnly.endsWith("/status") -> {
                 val transferId = pathOnly.removePrefix("/v1/transfers/").removeSuffix("/status").trim('/')
-                val session = uploadSessions[transferId]
+                val tmpDir = File(context?.cacheDir ?: File(System.getProperty("java.io.tmpdir", "/tmp")), "lan_uploads")
+                val session = uploadSessions[transferId] ?: runCatching {
+                    val mf = File(tmpDir, "$transferId.meta.json")
+                    val pf = File(tmpDir, "$transferId.part")
+                    if (mf.isFile && pf.isFile) {
+                        val m = JSONObject(mf.readText())
+                        LanUploadSession(
+                            transferId = transferId,
+                            volumeKey = m.optString("volumeKey", "internal"),
+                            parentRelPath = m.optString("parentRelPath", ""),
+                            fileName = m.optString("fileName", "upload.bin"),
+                            totalSize = m.optLong("totalSize", 0L),
+                            expectedSha256 = m.optString("expectedSha256", ""),
+                            tempFile = pf,
+                            bytesReceived = pf.length(),
+                        ).also { uploadSessions[transferId] = it }
+                    } else null
+                }.getOrNull()
                 if (session == null) {
                     sendSimpleError(out, 404, "Transfer not found")
                     return
@@ -535,6 +636,7 @@ class LanDirectServer(
                     }
                 }
                 runCatching { session.tempFile.delete() }
+                runCatching { File(session.tempFile.parentFile, "${session.transferId}.meta.json").delete() }
                 session.status = "completed"
                 uploadSessions.remove(transferId)
                 val relPath = if (session.parentRelPath.isBlank()) session.fileName else "${session.parentRelPath}/${session.fileName}"
@@ -552,6 +654,7 @@ class LanDirectServer(
                 val session = uploadSessions.remove(transferId)
                 if (session != null) {
                     runCatching { session.tempFile.delete() }
+                    runCatching { File(session.tempFile.parentFile, "${session.transferId}.meta.json").delete() }
                     sendJson(out, 200, JSONObject().apply { put("ok", true) })
                 } else {
                     sendSimpleError(out, 404, "Transfer not found")

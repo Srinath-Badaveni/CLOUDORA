@@ -328,10 +328,11 @@ class DropDriveRepository(
                     manifestsId = j.getString("manifestsId"),
                 )
             }.getOrNull()
-            if (loaded != null && loaded.rootId.isNotBlank()) {
+            if (loaded != null && loaded.rootId.isNotBlank() && isFolderAlive(loaded.rootId) && isFolderAlive(loaded.deviceRegistryId)) {
                 cachedFolders = loaded
                 return loaded
             }
+            identity.securePrefs.edit().remove("cached_folders_$acctKey").apply()
         }
         val root = ensureFolder("Cloudora-Drop", null)
         val devices = ensureFolder("Devices", root)
@@ -391,15 +392,75 @@ class DropDriveRepository(
         }
     }
 
-    fun getDropAccountKeyPair(): Pair<ByteArray, ByteArray>? {
-        val folders = ensureFolderStructure()
-        val found = findFileInFolder(folders.deviceRegistryId, "drop_account_key.json") ?: return null
+    private fun isFolderAlive(folderId: String): Boolean {
+        if (folderId.isBlank()) return false
+        val tok = runCatching { getValidAccessToken() }.getOrNull() ?: return false
+        val req = Request.Builder()
+            .url("https://www.googleapis.com/drive/v3/files/$folderId?fields=id,trashed")
+            .header("Authorization", "Bearer $tok")
+            .get()
+            .build()
         return runCatching {
-            val j = JSONObject(downloadSmallText(found.first))
-            val pub = com.pocketcloud.agent.security.LocalVaultCrypto.fromB64Url(j.getString("publicKeyX25519B64"))
-            val priv = com.pocketcloud.agent.security.LocalVaultCrypto.fromB64Url(j.getString("privateKeyX25519B64"))
-            pub to priv
-        }.getOrNull()
+            http.newCall(req).execute().use { resp ->
+                if (!resp.isSuccessful) return@use false
+                val j = JSONObject(resp.body?.string() ?: "{}")
+                !j.optBoolean("trashed", false)
+            }
+        }.getOrDefault(false)
+    }
+
+    fun getDropAccountKeyPair(): Pair<ByteArray, ByteArray>? {
+        val originalAccount = activeBackendAccountId
+        fun loadFromCurrentAccount(): Pair<ByteArray, ByteArray>? {
+            val folders = ensureFolderStructure()
+            val found = findFileInFolder(folders.deviceRegistryId, "drop_account_key.json") ?: return null
+            return runCatching {
+                val j = JSONObject(downloadSmallText(found.first))
+                val pubB64 = j.getString("publicKeyX25519B64")
+                val privB64 = j.getString("privateKeyX25519B64")
+                identity.securePrefs.edit()
+                    .putString("cached_drop_account_key_pub", pubB64)
+                    .putString("cached_drop_account_key_priv", privB64)
+                    .apply()
+                val pub = com.pocketcloud.agent.security.LocalVaultCrypto.fromB64Url(pubB64)
+                val priv = com.pocketcloud.agent.security.LocalVaultCrypto.fromB64Url(privB64)
+                pub to priv
+            }.getOrNull()
+        }
+
+        // 1. Try active account first
+        runCatching { loadFromCurrentAccount() }.getOrNull()?.let { return it }
+
+        // 2. Search across all connected backend Drive accounts
+        val allAccounts = runCatching { listBackendAccountIds() }.getOrDefault(emptyList())
+        try {
+            for (acctId in allAccounts) {
+                if (acctId.isBlank() || acctId == originalAccount) continue
+                val found = runCatching {
+                    switchBackendAccount(acctId)
+                    loadFromCurrentAccount()
+                }.getOrNull()
+                if (found != null) return found
+            }
+        } finally {
+            if (activeBackendAccountId != originalAccount && originalAccount.isNotBlank()) {
+                runCatching { switchBackendAccount(originalAccount) }
+            } else if (originalAccount.isBlank()) {
+                activeBackendAccountId = ""
+                cachedFolders = null
+            }
+        }
+
+        // 3. Fallback to encrypted local cache if previously fetched
+        val cachedPub = identity.securePrefs.getString("cached_drop_account_key_pub", null)
+        val cachedPriv = identity.securePrefs.getString("cached_drop_account_key_priv", null)
+        if (!cachedPub.isNullOrBlank() && !cachedPriv.isNullOrBlank()) {
+            return runCatching {
+                com.pocketcloud.agent.security.LocalVaultCrypto.fromB64Url(cachedPub) to
+                    com.pocketcloud.agent.security.LocalVaultCrypto.fromB64Url(cachedPriv)
+            }.getOrNull()
+        }
+        return null
     }
 
     fun appendDeliveredHashesToDrive(deviceId: String, newHashes: List<String>) {

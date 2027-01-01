@@ -575,26 +575,47 @@ class DropTransferManager(
                     if (switchedAccount) continue
 
                     cumulativeBytes += media.sizeBytes
-                    uploadedItems.add(
-                        DropFileItem(
-                            fileId = fileId,
-                            fileName = media.fileName,
-                            mimeType = media.mimeType,
-                            plainSize = media.sizeBytes,
-                            cipherSize = cipherSize,
-                            sha256 = shaHex,
-                            driveFileId = driveId!!,
-                            capturedAtMs = System.currentTimeMillis(),
-                            mediaKind = media.mediaKind,
-                        )
+                    val item = DropFileItem(
+                        fileId = fileId,
+                        fileName = media.fileName,
+                        mimeType = media.mimeType,
+                        plainSize = media.sizeBytes,
+                        cipherSize = cipherSize,
+                        sha256 = shaHex,
+                        driveFileId = driveId!!,
+                        capturedAtMs = System.currentTimeMillis(),
+                        mediaKind = media.mediaKind,
                     )
+                    uploadedItems.add(item)
+
+                    // Stream per-file manifest immediately so Agent downloads in parallel without waiting for whole batch
+                    val itemTransferId = "${transferId}_$idx"
+                    val itemManifest = manifest.copy(
+                        transferId = itemTransferId,
+                        updatedAt = Instant.now().toString(),
+                        files = listOf(item),
+                        totalSize = item.plainSize,
+                        checksum = item.sha256,
+                        uploadStatus = DropTransferState.READY,
+                        revision = 2,
+                        keyScope = if (usesAccountFallbackKey) "account" else "device",
+                    )
+                    val itemJson = itemManifest.toJson()
+                    runCatching {
+                        drive.upsertJsonFile(activeFolders.manifestsId, "$itemTransferId.json", itemJson)
+                        drive.upsertJsonFile(activeFolders.transfersIncomingId, "${recipient.deviceId}_$itemTransferId.json", itemJson)
+                        onAccountBatchReady(currentAccountId, itemManifest)
+                    }
+                    lastSealedManifest = itemManifest
                     idx++
                 } finally {
                     runCatching { tmpCipher.delete() }
                 }
             }
 
-            sealCurrentBatch()
+            if (lastSealedManifest == null && uploadedItems.isNotEmpty()) {
+                sealCurrentBatch()
+            }
             val finalManifest = lastSealedManifest ?: manifest.copy(
                 updatedAt = Instant.now().toString(),
                 uploadStatus = DropTransferState.READY,

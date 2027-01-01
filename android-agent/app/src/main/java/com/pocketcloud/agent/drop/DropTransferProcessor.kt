@@ -180,86 +180,105 @@ class DropTransferProcessor(
                 .getOrElse { unwrapWithAccountKey() }
         }
         val tmpDir = File(context.cacheDir, "drop_rx").apply { mkdirs() }
-        val savedUris = mutableListOf<Uri>()
+        val savedUris = java.util.Collections.synchronizedList(mutableListOf<Uri>())
         val rawDevName = manifest.optString("senderDeviceName", "")
             .ifBlank { manifest.optString("senderDeviceId", "") }
             .ifBlank { identity.getDeviceName() }
         val deviceTag = rawDevName.trim().replace(Regex("[^A-Za-z0-9._-]+"), "_").trim('_').ifBlank { "Device" }
-        var missingCount = 0
+        val missingCount = java.util.concurrent.atomic.AtomicInteger(0)
+        val completedCount = java.util.concurrent.atomic.AtomicInteger(0)
 
         try {
             val files = manifest.getJSONArray("files")
+            val totalCount = files.length().coerceAtLeast(1)
             notifications.showProgress("Cloudora Drop", "Receiving ${files.length()} file(s)...", 0)
-            for (i in 0 until files.length()) {
-                val f = files.getJSONObject(i)
-                val fileId = f.getString("fileId")
-                val driveFileId = f.getString("driveFileId")
-                val fileName = f.getString("fileName")
-                val mimeType = f.optString("mimeType", "application/octet-stream")
-                val expectedSha = f.getString("sha256")
-                val mediaKind = f.optString("mediaKind", "image")
-                val capturedAtMs = f.optLong("capturedAtMs", System.currentTimeMillis())
 
-                val tmpCipher = File(tmpDir, "$fileId.cldrop")
-                try {
-                    try {
-                        var lastNotifMs = 0L
-                        driveRepo.downloadDriveFile(driveFileId, tmpCipher) { dlBytes, totalBytes ->
-                            val now = System.currentTimeMillis()
-                            if (now - lastNotifMs >= 450L) {
-                                lastNotifMs = now
-                                val pct = if (totalBytes > 0L) {
-                                    ((dlBytes * 100L) / totalBytes).toInt().coerceIn(0, 100)
-                                } else -1
-                                val mbDone = dlBytes / (1024 * 1024)
-                                val label = if (totalBytes > 0L) {
-                                    val mbTotal = (totalBytes / (1024 * 1024)).coerceAtLeast(1L)
-                                    "Downloading $fileName ($mbDone/$mbTotal MB · $pct%)"
-                                } else {
-                                    "Downloading $fileName ($mbDone MB)"
+            val parallelism = minOf(3, totalCount)
+            val pool = java.util.concurrent.Executors.newFixedThreadPool(parallelism)
+            try {
+                val futures = (0 until files.length()).map { i ->
+                    pool.submit(java.util.concurrent.Callable {
+                        val f = files.getJSONObject(i)
+                        val fileId = f.getString("fileId")
+                        val driveFileId = f.getString("driveFileId")
+                        val fileName = f.getString("fileName")
+                        val mimeType = f.optString("mimeType", "application/octet-stream")
+                        val expectedSha = f.getString("sha256")
+                        val mediaKind = f.optString("mediaKind", "image")
+                        val capturedAtMs = f.optLong("capturedAtMs", System.currentTimeMillis())
+
+                        val tmpCipher = File(tmpDir, "$fileId.cldrop")
+                        try {
+                            try {
+                                var lastNotifMs = 0L
+                                driveRepo.downloadDriveFile(driveFileId, tmpCipher) { dlBytes, totalBytes ->
+                                    val now = System.currentTimeMillis()
+                                    if (now - lastNotifMs >= 600L) {
+                                        lastNotifMs = now
+                                        val pct = if (totalBytes > 0L) {
+                                            ((dlBytes * 100L) / totalBytes).toInt().coerceIn(0, 100)
+                                        } else -1
+                                        val mbDone = dlBytes / (1024 * 1024)
+                                        val label = if (totalBytes > 0L) {
+                                            val mbTotal = (totalBytes / (1024 * 1024)).coerceAtLeast(1L)
+                                            "Downloading $fileName ($mbDone/$mbTotal MB · $pct%)"
+                                        } else {
+                                            "Downloading $fileName ($mbDone MB)"
+                                        }
+                                        notifications.showProgress("Cloudora Drop (${completedCount.get()}/$totalCount)", label, pct)
+                                    }
                                 }
-                                notifications.showProgress("Cloudora Drop (${i + 1}/${files.length()})", label, pct)
+                            } catch (dlErr: Throwable) {
+                                val is404 = dlErr.message?.contains("(404)") == true
+                                if (is404) {
+                                    android.util.Log.w("CloudoraDrop", "Drive file $driveFileId already deleted (404), skipping $fileName")
+                                    missingCount.incrementAndGet()
+                                    return@Callable
+                                }
+                                throw dlErr
                             }
-                        }
-                    } catch (dlErr: Throwable) {
-                        val is404 = dlErr.message?.contains("(404)") == true
-                        if (is404) {
-                            android.util.Log.w("CloudoraDrop", "Drive file $driveFileId already deleted (404), skipping $fileName")
-                            missingCount++
-                            continue
-                        }
-                        throw dlErr
-                    }
-                    val (destUri, isSaf) = createDestinationEntry(fileName, mimeType, mediaKind, capturedAtMs, deviceTag)
-                    try {
-                        val actualSha = FileInputStream(tmpCipher).use { cin ->
-                            val outStream = try {
-                                context.contentResolver.openOutputStream(destUri, if (isSaf) "wt" else "w")
-                                    ?: context.contentResolver.openOutputStream(destUri)
-                            } catch (_: IllegalArgumentException) {
-                                context.contentResolver.openOutputStream(destUri)
-                            } ?: throw IllegalStateException("Cannot write $fileName")
-                            outStream.use { pout ->
-                                val sha = decryptDropStream(transferKey, fileId, cin, pout)
-                                pout.flush()
-                                sha
+                            val (destUri, isSaf) = createDestinationEntry(fileName, mimeType, mediaKind, capturedAtMs, deviceTag)
+                            try {
+                                val actualSha = FileInputStream(tmpCipher).use { cin ->
+                                    val outStream = try {
+                                        context.contentResolver.openOutputStream(destUri, if (isSaf) "wt" else "w")
+                                            ?: context.contentResolver.openOutputStream(destUri)
+                                    } catch (_: IllegalArgumentException) {
+                                        context.contentResolver.openOutputStream(destUri)
+                                    } ?: throw IllegalStateException("Cannot write $fileName")
+                                    outStream.use { pout ->
+                                        val sha = decryptDropStream(transferKey, fileId, cin, pout)
+                                        pout.flush()
+                                        sha
+                                    }
+                                }
+                                if (!actualSha.equals(expectedSha, ignoreCase = true)) {
+                                    deleteDestinationEntry(destUri, isSaf)
+                                    throw IllegalStateException("Checksum mismatch for $fileName")
+                                }
+                                if (!isSaf) finalizeMediaStoreEntry(destUri)
+                                savedUris.add(destUri)
+                            } catch (t: Throwable) {
+                                deleteDestinationEntry(destUri, isSaf)
+                                throw t
                             }
+                        } finally {
+                            runCatching { tmpCipher.delete() }
                         }
-                        if (!actualSha.equals(expectedSha, ignoreCase = true)) {
-                            deleteDestinationEntry(destUri, isSaf)
-                            throw IllegalStateException("Checksum mismatch for $fileName")
-                        }
-                        if (!isSaf) finalizeMediaStoreEntry(destUri)
-                        savedUris.add(destUri)
-                    } catch (t: Throwable) {
-                        deleteDestinationEntry(destUri, isSaf)
-                        throw t
-                    }
-                } finally {
-                    runCatching { tmpCipher.delete() }
+                        val done = completedCount.incrementAndGet()
+                        val pct = (done * 100) / totalCount
+                        notifications.showProgress("Cloudora Drop", "Received $done/$totalCount", pct)
+                    })
                 }
-                val pct = ((i + 1) * 100) / files.length().coerceAtLeast(1)
-                notifications.showProgress("Cloudora Drop", "Received ${i + 1}/${files.length()}", pct)
+                for (fut in futures) {
+                    try {
+                        fut.get()
+                    } catch (e: java.util.concurrent.ExecutionException) {
+                        throw (e.cause ?: e)
+                    }
+                }
+            } finally {
+                pool.shutdownNow()
             }
 
             val backupTarget = identity.getBackupTarget()
@@ -280,7 +299,7 @@ class DropTransferProcessor(
             driveRepo.findFileInFolder(folders.manifestsId, "$transferId.json")?.let { (mId, _) ->
                 runCatching { driveRepo.deleteDriveFile(mId) }
             }
-            if (savedUris.isEmpty() && missingCount > 0) {
+            if (savedUris.isEmpty() && missingCount.get() > 0) {
                 notifications.clearProgress()
                 return
             }

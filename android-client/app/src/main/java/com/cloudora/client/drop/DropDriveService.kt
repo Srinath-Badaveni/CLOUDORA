@@ -469,10 +469,11 @@ class DropDriveService(private val context: Context) {
                     tombstonesId = j.getString("tombstonesId"),
                 )
             }.getOrNull()
-            if (loaded != null && loaded.rootId.isNotBlank()) {
+            if (loaded != null && loaded.rootId.isNotBlank() && isFolderAlive(loaded.rootId) && isFolderAlive(loaded.deviceRegistryId) && isFolderAlive(loaded.manifestsId)) {
                 cachedFolders = loaded
                 return loaded
             }
+            securePrefs.edit().remove("cached_folders_$acctKey").apply()
         }
         val root = ensureFolder("Cloudora-Drop", null)
         val devices = ensureFolder("Devices", root)
@@ -705,7 +706,56 @@ class DropDriveService(private val context: Context) {
         upsertJsonFile(folders.rootId, fileName, currentJson)
     }
 
+    private fun isFolderAlive(folderId: String): Boolean {
+        if (folderId.isBlank()) return false
+        val tok = runCatching { getValidAccessToken() }.getOrNull() ?: return false
+        val req = Request.Builder()
+            .url("https://www.googleapis.com/drive/v3/files/$folderId?fields=id,trashed")
+            .header("Authorization", "Bearer $tok")
+            .get()
+            .build()
+        return runCatching {
+            http.newCall(req).execute().use { resp ->
+                if (!resp.isSuccessful) return@use false
+                val j = JSONObject(resp.body?.string() ?: "{}")
+                !j.optBoolean("trashed", false)
+            }
+        }.getOrDefault(false)
+    }
+
+    fun invalidateFolderCache() {
+        val acctKey = (securePrefs.getString("backend_account_id", "")?.ifBlank { getConnectedEmail() } ?: "default").ifBlank { "default" }
+        cachedFolders = null
+        securePrefs.edit().remove("cached_folders_$acctKey").apply()
+    }
+
     fun upsertJsonFile(folderId: String, name: String, json: JSONObject): String {
+        return try {
+            upsertJsonFileInternal(folderId, name, json)
+        } catch (err: IllegalStateException) {
+            if (err.message?.contains("(404)") != true) throw err
+            // Stale folder ID on Drive (404): refresh folder structure and retry once
+            val prev = cachedFolders
+            invalidateFolderCache()
+            val refreshed = ensureFolderStructure()
+            val remappedFolderId = when (folderId) {
+                prev?.rootId -> refreshed.rootId
+                prev?.deviceRegistryId -> refreshed.deviceRegistryId
+                prev?.devicePublicKeysId -> refreshed.devicePublicKeysId
+                prev?.transfersIncomingId -> refreshed.transfersIncomingId
+                prev?.transfersOutgoingId -> refreshed.transfersOutgoingId
+                prev?.transfersActiveId -> refreshed.transfersActiveId
+                prev?.transfersCompletedId -> refreshed.transfersCompletedId
+                prev?.transfersFailedId -> refreshed.transfersFailedId
+                prev?.manifestsId -> refreshed.manifestsId
+                prev?.tombstonesId -> refreshed.tombstonesId
+                else -> folderId
+            }
+            upsertJsonFileInternal(remappedFolderId, name, json)
+        }
+    }
+
+    private fun upsertJsonFileInternal(folderId: String, name: String, json: JSONObject): String {
         val tok = getValidAccessToken()
         val existing = findFileInFolder(folderId, name)
         val bytes = json.toString().toByteArray(Charsets.UTF_8)

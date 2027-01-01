@@ -341,6 +341,7 @@ class DropTransferManager(
         var envelope: DropEncryptionService.WrappedTransferEnvelope? = null
         var uploadedItems = mutableListOf<DropFileItem>()
         var pendingBatchItems = mutableListOf<DropFileItem>()
+        var pendingBatchBytes = 0L
         var batchSeq = 0
         var manifest = DropTransferManifest(
             transferId = transferId,
@@ -383,6 +384,7 @@ class DropTransferManager(
             }
             uploadedItems = mutableListOf()
             pendingBatchItems = mutableListOf()
+            pendingBatchBytes = 0L
             batchSeq = 0
             val activeEnv = envelope!!
             manifest = DropTransferManifest(
@@ -408,6 +410,7 @@ class DropTransferManager(
             val activeEnv = envelope ?: return null
             val batchItems = pendingBatchItems.toList()
             pendingBatchItems.clear()
+            pendingBatchBytes = 0L
             val batchTransferId = "${transferId}_b${batchSeq++}"
             val batchChecksum = batchItems.joinToString(":") { it.sha256 }
             val (batchEphPub, batchWrappedKey) = DropEncryptionService.wrapExistingTransferKey(
@@ -604,7 +607,8 @@ class DropTransferManager(
                     )
                     uploadedItems.add(item)
                     pendingBatchItems.add(item)
-                    if (pendingBatchItems.size >= 50) {
+                    pendingBatchBytes += item.plainSize
+                    if (pendingBatchItems.size >= 25 || pendingBatchBytes >= 100L * 1024L * 1024L) {
                         runCatching { sealCurrentBatch() }
                     }
                     idx++

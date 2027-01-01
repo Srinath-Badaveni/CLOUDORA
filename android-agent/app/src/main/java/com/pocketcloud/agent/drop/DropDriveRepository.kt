@@ -590,18 +590,29 @@ class DropDriveRepository(
         onProgress: (downloadedBytes: Long, totalBytes: Long) -> Unit = { _, _ -> },
     ) {
         val tok = getValidAccessToken()
-        val req = Request.Builder()
+        val partFile = File(dest.parentFile, "${dest.name}.part")
+        val existingLen = if (partFile.exists()) partFile.length() else 0L
+        val reqBuilder = Request.Builder()
             .url("https://www.googleapis.com/drive/v3/files/$driveFileId?alt=media")
             .header("Authorization", "Bearer $tok")
-            .get()
-            .build()
-        http.newCall(req).execute().use { resp ->
+        if (existingLen > 0L) {
+            reqBuilder.header("Range", "bytes=$existingLen-")
+        }
+        http.newCall(reqBuilder.get().build()).execute().use { resp ->
+            if (resp.code == 416 && existingLen > 0L) {
+                if (dest.exists()) dest.delete()
+                partFile.renameTo(dest)
+                onProgress(existingLen, existingLen)
+                return
+            }
             if (!resp.isSuccessful) throw IllegalStateException("Drive download failed (${resp.code})")
             val body = resp.body ?: throw IllegalStateException("Empty Drive response")
-            val totalBytes = body.contentLength()
-            var downloaded = 0L
+            val isAppend = resp.code == 206 && existingLen > 0L
+            val contentLen = body.contentLength()
+            val totalBytes = if (contentLen > 0L) (if (isAppend) existingLen + contentLen else contentLen) else -1L
+            var downloaded = if (isAppend) existingLen else 0L
             body.byteStream().use { ins ->
-                FileOutputStream(dest).use { fos ->
+                FileOutputStream(partFile, isAppend).use { fos ->
                     val buf = ByteArray(256 * 1024)
                     while (true) {
                         val n = ins.read(buf)
@@ -613,6 +624,11 @@ class DropDriveRepository(
                     fos.flush()
                 }
             }
+        }
+        if (dest.exists()) dest.delete()
+        if (!partFile.renameTo(dest)) {
+            partFile.copyTo(dest, overwrite = true)
+            partFile.delete()
         }
     }
 

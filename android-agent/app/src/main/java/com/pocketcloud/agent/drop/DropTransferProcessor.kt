@@ -206,7 +206,15 @@ class DropTransferProcessor(
             val totalCount = files.length().coerceAtLeast(1)
             notifications.showProgress("Cloudora Drop", "Receiving ${files.length()} file(s)...", 0)
 
-            val parallelism = minOf(3, totalCount)
+            var hasLargeFile = false
+            for (i in 0 until files.length()) {
+                val sz = files.getJSONObject(i).optLong("cipherSize", files.getJSONObject(i).optLong("plainSize", 0L))
+                if (sz >= 10L * 1024L * 1024L) {
+                    hasLargeFile = true
+                    break
+                }
+            }
+            val parallelism = minOf(if (hasLargeFile) 2 else 4, totalCount)
             val pool = java.util.concurrent.Executors.newFixedThreadPool(parallelism)
             try {
                 val futures = (0 until files.length()).map { i ->

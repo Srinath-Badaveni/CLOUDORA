@@ -49,6 +49,30 @@ object DropEncryptionService {
         }
     }
 
+    fun wrapExistingTransferKey(
+        transferId: String,
+        transferKey: ByteArray,
+        receiverPublicKeyX25519B64: String,
+    ): Pair<String, String> {
+        val eph = E2eeCrypto.generateBoxKeyPair()
+        val kek = E2eeCrypto.deriveTransitKey(
+            clientPriv = eph.secretKey,
+            clientPub = eph.publicKey,
+            agentPubB64 = receiverPublicKeyX25519B64,
+        )
+        return try {
+            val wrapped = E2eeCrypto.aeadEncrypt(
+                key = kek,
+                plaintext = transferKey,
+                aad = "drop-key:$transferId",
+            )
+            eph.publicKeyB64 to wrapped
+        } finally {
+            kek.fill(0)
+            eph.secretKey.fill(0)
+        }
+    }
+
     fun unwrapTransferKey(
         transferId: String,
         receiverPriv: ByteArray,

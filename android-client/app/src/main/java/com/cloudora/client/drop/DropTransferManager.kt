@@ -590,12 +590,19 @@ class DropTransferManager(
 
                     // Stream per-file manifest immediately so Agent downloads in parallel without waiting for whole batch
                     val itemTransferId = "${transferId}_$idx"
+                    val (itemEphPub, itemWrappedKey) = DropEncryptionService.wrapExistingTransferKey(
+                        transferId = itemTransferId,
+                        transferKey = activeEnv.transferKey,
+                        receiverPublicKeyX25519B64 = targetPubKey,
+                    )
                     val itemManifest = manifest.copy(
                         transferId = itemTransferId,
                         updatedAt = Instant.now().toString(),
                         files = listOf(item),
                         totalSize = item.plainSize,
                         checksum = item.sha256,
+                        senderEphemeralPubB64 = itemEphPub,
+                        wrappedTransferKeyB64 = itemWrappedKey,
                         uploadStatus = DropTransferState.READY,
                         revision = 2,
                         keyScope = if (usesAccountFallbackKey) "account" else "device",

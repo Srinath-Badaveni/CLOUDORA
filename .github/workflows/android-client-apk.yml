@@ -2,7 +2,7 @@ name: Build & Release Cloudora Client APK
 
 on:
   push:
-    branches: [ main ]
+    branches: [ main, cloudora_v3 ]
     paths:
       - 'android-client/**'
       - '.github/workflows/android-client-apk.yml'

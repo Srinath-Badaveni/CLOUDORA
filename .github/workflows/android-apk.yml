@@ -2,7 +2,7 @@ name: Build & Release Cloudora Agent APK
 
 on:
   push:
-    branches: [ main ]
+    branches: [ main, cloudora_v3 ]
     paths:
       - 'android-agent/**'
       - '.github/workflows/android-apk.yml'

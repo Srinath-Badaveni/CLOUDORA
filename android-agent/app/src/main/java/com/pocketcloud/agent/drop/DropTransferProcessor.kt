@@ -159,26 +159,39 @@ class DropTransferProcessor(
         val transferId = manifest.getString("transferId")
         val ephPub = manifest.getString("senderEphemeralPubB64")
         val wrappedKey = manifest.getString("wrappedTransferKeyB64")
-        fun unwrapWithAccountKey(): ByteArray {
-            val (accPub, accPriv) = driveRepo.getDropAccountKeyPair()
-                ?: throw IllegalStateException("Missing Drop account fallback key on Drive")
-            val kek = LocalVaultCrypto.deriveTransitKey(
-                agentPriv = accPriv,
-                agentPub = accPub,
-                clientPubB64 = ephPub,
-            )
-            return try {
-                LocalVaultCrypto.aeadDecrypt(kek, wrappedKey, "drop-key:$transferId")
-            } finally {
-                kek.fill(0)
+        val baseTransferId = transferId.substringBeforeLast('_', "").takeIf {
+            transferId.contains('_') && transferId.substringAfterLast('_').all { ch -> ch.isDigit() }
+        }
+        fun unwrapWithAad(tid: String): ByteArray {
+            fun unwrapWithAccountKey(): ByteArray {
+                val (accPub, accPriv) = driveRepo.getDropAccountKeyPair()
+                    ?: throw IllegalStateException("Missing Drop account fallback key on Drive")
+                val kek = LocalVaultCrypto.deriveTransitKey(
+                    agentPriv = accPriv,
+                    agentPub = accPub,
+                    clientPubB64 = ephPub,
+                )
+                return try {
+                    LocalVaultCrypto.aeadDecrypt(kek, wrappedKey, "drop-key:$tid")
+                } finally {
+                    kek.fill(0)
+                }
+            }
+            return if (manifest.optString("keyScope") == "account") {
+                unwrapWithAccountKey()
+            } else {
+                runCatching { identity.unwrapTransferKey(tid, ephPub, wrappedKey) }
+                    .getOrElse { unwrapWithAccountKey() }
             }
         }
-        val transferKey = if (manifest.optString("keyScope") == "account") {
-            unwrapWithAccountKey()
-        } else {
-            runCatching { identity.unwrapTransferKey(transferId, ephPub, wrappedKey) }
-                .getOrElse { unwrapWithAccountKey() }
-        }
+        val transferKey = runCatching { unwrapWithAad(transferId) }
+            .getOrElse { firstErr ->
+                if (baseTransferId != null) {
+                    runCatching { unwrapWithAad(baseTransferId) }.getOrElse { throw firstErr }
+                } else {
+                    throw firstErr
+                }
+            }
         val tmpDir = File(context.cacheDir, "drop_rx").apply { mkdirs() }
         val savedUris = java.util.Collections.synchronizedList(mutableListOf<Uri>())
         val rawDevName = manifest.optString("senderDeviceName", "")

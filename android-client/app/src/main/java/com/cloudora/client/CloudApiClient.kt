@@ -2042,6 +2042,21 @@ object CloudApiClient {
         }
     }
 
+    private fun queryUriSizeFast(context: Context, uri: Uri): Long {
+        runCatching {
+            context.contentResolver.query(uri, arrayOf(android.provider.OpenableColumns.SIZE), null, null, null)?.use { c ->
+                val idx = c.getColumnIndex(android.provider.OpenableColumns.SIZE)
+                if (idx >= 0 && c.moveToFirst()) {
+                    val sz = c.getLong(idx)
+                    if (sz > 0L) return sz
+                }
+            }
+        }
+        return runCatching {
+            context.contentResolver.openAssetFileDescriptor(uri, "r")?.use { it.length } ?: -1L
+        }.getOrDefault(-1L)
+    }
+
     private fun computeUriSha256AndSize(context: Context, uri: Uri): Pair<String, Long> {
         val digest = MessageDigest.getInstance("SHA-256")
         var count = 0L
@@ -2101,7 +2116,14 @@ object CloudApiClient {
                 ?: throw IllegalStateException("E2EE Vault locked: unlock or pair your vault key before uploading")
         }
 
-        val (fileSha256, measuredSize) = computeUriSha256AndSize(context, sourceUri)
+        val fastSize = if (totalSize > 0L) totalSize else queryUriSizeFast(context, sourceUri)
+        val hasV3Active = !skipEncryption && com.cloudora.client.crypto.E2eeCrypto.activeUserId.isNotBlank() &&
+            com.cloudora.client.crypto.E2eeCrypto.activeVaultKeys.isNotEmpty()
+        val (fileSha256, measuredSize) = if (fastSize > 0L && (skipEncryption || !hasV3Active)) {
+            "" to fastSize
+        } else {
+            computeUriSha256AndSize(context, sourceUri)
+        }
         val resolvedTotalSize = if (measuredSize > 0L) measuredSize else totalSize.coerceAtLeast(0L)
         val fileId = com.cloudora.client.crypto.E2eeCrypto.toB64Url(
             com.cloudora.client.crypto.E2eeCrypto.randomBytes(16)
@@ -2110,7 +2132,7 @@ object CloudApiClient {
         val parentId = if (cleanTargetDir.isBlank()) "root" else com.cloudora.client.crypto.E2eeCrypto.computeBlindIndex(vrk, cleanTargetDir)
         val relPath = if (cleanTargetDir.isBlank()) safeName else "$cleanTargetDir/$safeName"
         val mimeCat = inferCategory(safeName)
-        val exifMeta = if (mimeCat == "image" || mimeCat == "video") {
+        val exifMeta = if (mimeCat == "image" || (mimeCat == "video" && resolvedTotalSize <= 25L * 1024L * 1024L)) {
             PhotosMetadataHelper.extractExifAndBlur(context, sourceUri, safeName, isVideo = mimeCat == "video")
         } else {
             ExifExtractResult()

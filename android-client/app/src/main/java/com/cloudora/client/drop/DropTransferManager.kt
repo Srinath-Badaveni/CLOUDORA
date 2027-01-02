@@ -258,6 +258,11 @@ class DropTransferManager(
         return DropSelectedMedia(uri, name, mime, size, kind)
     }
 
+    @Volatile
+    private var cachedRankedAccounts: List<String> = emptyList()
+    @Volatile
+    private var cachedRankedAtMs: Long = 0L
+
     fun sendMediaBatch(
         items: List<DropSelectedMedia>,
         recipient: DropDeviceRecord,
@@ -291,26 +296,34 @@ class DropTransferManager(
         val settings = repository.settings.value
 
         val rankedAccounts = run {
-            val overviewAccounts = if (serverUrl.startsWith("http") && !cookie.isNullOrBlank()) {
-                com.cloudora.client.CloudApiClient.fetchCloudServicesState(serverUrl, cookie)
-                    .getOrNull()?.gdrive?.accounts.orEmpty()
-                    .filter { it.enabled && !it.status.equals("reauth_required", ignoreCase = true) }
+            val now = System.currentTimeMillis()
+            if (cachedRankedAccounts.isNotEmpty() && (now - cachedRankedAtMs) < 60_000L) {
+                cachedRankedAccounts
             } else {
-                emptyList()
-            }
-            if (overviewAccounts.isEmpty()) {
-                listOf(settings.selectedAccountId)
-            } else {
-                val dropOnly = overviewAccounts.filter { it.mode.equals("drop", ignoreCase = true) }
-                val pool = if (dropOnly.isNotEmpty()) dropOnly else overviewAccounts
-                val rankIdx = settings.rankedAccountIds.withIndex().associate { it.value to it.index }
-                pool.sortedWith(
-                    compareBy(
-                        { rankIdx[it.id] ?: Int.MAX_VALUE },
-                        { if (it.id == settings.selectedAccountId) 0 else 1 },
-                        { -it.freeUsableBytes },
-                    ),
-                ).map { it.id }
+                val overviewAccounts = if (serverUrl.startsWith("http") && !cookie.isNullOrBlank()) {
+                    com.cloudora.client.CloudApiClient.fetchCloudServicesState(serverUrl, cookie)
+                        .getOrNull()?.gdrive?.accounts.orEmpty()
+                        .filter { it.enabled && !it.status.equals("reauth_required", ignoreCase = true) }
+                } else {
+                    emptyList()
+                }
+                val computed = if (overviewAccounts.isEmpty()) {
+                    listOf(settings.selectedAccountId)
+                } else {
+                    val dropOnly = overviewAccounts.filter { it.mode.equals("drop", ignoreCase = true) }
+                    val pool = if (dropOnly.isNotEmpty()) dropOnly else overviewAccounts
+                    val rankIdx = settings.rankedAccountIds.withIndex().associate { it.value to it.index }
+                    pool.sortedWith(
+                        compareBy(
+                            { rankIdx[it.id] ?: Int.MAX_VALUE },
+                            { if (it.id == settings.selectedAccountId) 0 else 1 },
+                            { -it.freeUsableBytes },
+                        ),
+                    ).map { it.id }
+                }
+                cachedRankedAccounts = computed
+                cachedRankedAtMs = now
+                computed
             }
         }
 
@@ -358,7 +371,11 @@ class DropTransferManager(
         var lastSealedManifest: DropTransferManifest? = null
 
         fun openAccountSession(acctId: String) {
-            if (acctId.isNotBlank() && serverUrl.startsWith("http") && !cookie.isNullOrBlank()) {
+            if (acctId.isNotBlank() &&
+                acctId != drive.getActiveBackendAccountId() &&
+                serverUrl.startsWith("http") &&
+                !cookie.isNullOrBlank()
+            ) {
                 drive.switchToBackendAccount(serverUrl, cookie, acctId).getOrThrow()
             }
             val nextFolders = drive.ensureFolderStructure()

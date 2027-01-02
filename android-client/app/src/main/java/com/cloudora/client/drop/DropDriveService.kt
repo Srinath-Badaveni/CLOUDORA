@@ -736,6 +736,9 @@ class DropDriveService(private val context: Context) {
         }.getOrDefault(false)
     }
 
+    fun getActiveBackendAccountId(): String =
+        securePrefs.getString("backend_account_id", "") ?: ""
+
     fun invalidateFolderCache() {
         val acctKey = (securePrefs.getString("backend_account_id", "")?.ifBlank { getConnectedEmail() } ?: "default").ifBlank { "default" }
         cachedFolders = null

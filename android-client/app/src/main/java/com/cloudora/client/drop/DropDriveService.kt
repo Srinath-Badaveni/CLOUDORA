@@ -859,6 +859,145 @@ class DropDriveService(private val context: Context) {
      * Google Drive resumable upload with configurable chunk size (multiples of 256 KiB)
      * and exponential backoff on 5xx / 429 errors.
      */
+    fun uploadUriResumable(
+        context: Context,
+        folderId: String,
+        fileName: String,
+        sourceUri: android.net.Uri,
+        totalSize: Long,
+        chunkSizeBytes: Int = 4 * 1024 * 1024,
+        existingSessionUri: String = "",
+        onSessionCreated: (String) -> Unit = {},
+        shouldCancel: () -> Boolean = { false },
+        onProgress: (Long, Long) -> Unit = { _, _ -> },
+    ): Pair<String, String> {
+        val tok = getValidAccessToken()
+        val total = if (totalSize > 0L) totalSize else {
+            context.contentResolver.openAssetFileDescriptor(sourceUri, "r")?.use { it.length }?.takeIf { it > 0L }
+                ?: throw IllegalStateException("Cannot determine size for $fileName")
+        }
+        var sessionUri = existingSessionUri
+        var offset = 0L
+        if (sessionUri.isNotBlank()) {
+            val probeReq = Request.Builder()
+                .url(sessionUri)
+                .header("Content-Range", "bytes */$total")
+                .header("Content-Length", "0")
+                .put(ByteArray(0).toRequestBody(null))
+                .build()
+            val probeResult = runCatching {
+                http.newCall(probeReq).execute().use { resp ->
+                    when {
+                        resp.code == 308 -> {
+                            val rangeHdr = resp.header("Range").orEmpty()
+                            val m = Regex("bytes=0-(\\d+)").find(rangeHdr)
+                            val nextOff = if (m != null) (m.groupValues[1].toLong() + 1L) else 0L
+                            nextOff.coerceIn(0L, total) to ""
+                        }
+                        resp.isSuccessful -> {
+                            val raw = resp.body?.string() ?: "{}"
+                            total to JSONObject(raw).optString("id", "")
+                        }
+                        else -> -1L to ""
+                    }
+                }
+            }.getOrElse { -1L to "" }
+            if (probeResult.second.isNotBlank()) {
+                if (cachedFreeBytes > total) cachedFreeBytes -= total
+                onProgress(total, total)
+                return probeResult.second to ""
+            }
+            if (probeResult.first >= 0L) {
+                offset = probeResult.first
+            } else {
+                sessionUri = ""
+            }
+        }
+
+        if (sessionUri.isBlank()) {
+            val initMeta = JSONObject().apply {
+                put("name", fileName)
+                put("parents", JSONArray(listOf(folderId)))
+            }
+            val initReq = Request.Builder()
+                .url("https://www.googleapis.com/upload/drive/v3/files?uploadType=resumable&fields=id")
+                .header("Authorization", "Bearer $tok")
+                .header("X-Upload-Content-Type", "application/octet-stream")
+                .header("X-Upload-Content-Length", total.toString())
+                .post(initMeta.toString().toRequestBody("application/json".toMediaType()))
+                .build()
+            sessionUri = http.newCall(initReq).execute().use { resp ->
+                if (!resp.isSuccessful) throw IllegalStateException("Resumable init failed (${resp.code})")
+                resp.header("Location") ?: throw IllegalStateException("Missing resumable upload Location")
+            }
+            onSessionCreated(sessionUri)
+        }
+        if (offset > 0L) onProgress(offset, total)
+
+        val alignedChunk = ((chunkSizeBytes.coerceAtLeast(256 * 1024)) / (256 * 1024)) * (256 * 1024)
+        val buf = ByteArray(alignedChunk)
+        val md = java.security.MessageDigest.getInstance("SHA-256")
+        context.contentResolver.openInputStream(sourceUri)?.use { ins ->
+            var skipRem = offset
+            val skipBuf = ByteArray(64 * 1024)
+            while (skipRem > 0L) {
+                val n = ins.read(skipBuf, 0, minOf(skipBuf.size.toLong(), skipRem).toInt())
+                if (n < 0) break
+                md.update(skipBuf, 0, n)
+                skipRem -= n
+            }
+            while (offset < total && !shouldCancel()) {
+                var readTotal = 0
+                while (readTotal < buf.size) {
+                    val n = ins.read(buf, readTotal, buf.size - readTotal)
+                    if (n < 0) break
+                    readTotal += n
+                }
+                if (readTotal <= 0) break
+                md.update(buf, 0, readTotal)
+                val end = offset + readTotal - 1L
+                var attempt = 0
+                var uploadedId = ""
+                while (true) {
+                    val body = object : RequestBody() {
+                        override fun contentType() = "application/octet-stream".toMediaType()
+                        override fun contentLength() = readTotal.toLong()
+                        override fun writeTo(sink: BufferedSink) {
+                            sink.write(buf, 0, readTotal)
+                        }
+                    }
+                    val putReq = Request.Builder()
+                        .url(sessionUri)
+                        .header("Content-Range", "bytes $offset-$end/$total")
+                        .put(body)
+                        .build()
+                    val code = http.newCall(putReq).execute().use { resp ->
+                        if (resp.code == 200 || resp.code == 201) {
+                            uploadedId = JSONObject(resp.body?.string() ?: "{}").optString("id", "")
+                        }
+                        resp.code
+                    }
+                    if (code == 200 || code == 201 || code == 308) break
+                    if ((code == 429 || code >= 500) && attempt < 4) {
+                        attempt++
+                        Thread.sleep(1000L shl attempt)
+                        continue
+                    }
+                    throw IllegalStateException("Resumable chunk upload failed ($code)")
+                }
+                offset += readTotal
+                onProgress(offset, total)
+                if (uploadedId.isNotBlank()) {
+                    if (cachedFreeBytes > total) cachedFreeBytes -= total
+                    val shaHex = md.digest().joinToString("") { "%02x".format(it) }
+                    return uploadedId to shaHex
+                }
+            }
+        } ?: throw IllegalStateException("Cannot read $fileName")
+        if (shouldCancel()) throw IllegalStateException("Upload cancelled")
+        throw IllegalStateException("Upload finished without Drive file ID")
+    }
+
     fun uploadFileResumable(
         folderId: String,
         fileName: String,

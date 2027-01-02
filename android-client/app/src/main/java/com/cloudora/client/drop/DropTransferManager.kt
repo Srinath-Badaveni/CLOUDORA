@@ -503,41 +503,15 @@ class DropTransferManager(
                             totalBytes = totalPlain,
                         ),
                     )
-                    val (shaHex, cipherSize) = context.contentResolver.openInputStream(media.uri)?.use { plainIn ->
-                        FileOutputStream(tmpCipher).use { cipherOut ->
-                            if (skipEncryption) {
-                                val md = java.security.MessageDigest.getInstance("SHA-256")
-                                val buf = ByteArray(256 * 1024)
-                                var totalCopied = 0L
-                                while (true) {
-                                    val n = plainIn.read(buf)
-                                    if (n <= 0) break
-                                    md.update(buf, 0, n)
-                                    cipherOut.write(buf, 0, n)
-                                    totalCopied += n
-                                }
-                                cipherOut.flush()
-                                val hex = md.digest().joinToString("") { "%02x".format(it) }
-                                hex to totalCopied
-                            } else {
-                                val activeEnv = envelope ?: throw IllegalStateException("Transfer envelope not initialized")
-                                DropEncryptionService.encryptStream(activeEnv.transferKey, fileId, plainIn, cipherOut)
-                            }
-                        }
-                    } ?: throw IllegalStateException("Cannot read ${media.fileName}")
+                    var shaHex: String
+                    var cipherSize: Long
+                    var driveId: String? = null
+                    var fileSessionUri = ""
 
-                    val normSha = shaHex.trim().lowercase()
-                    if (!settings.allowDuplicates &&
-                        (normSha in knownDeliveredHashes || normSha in driveDeliveredHashes || !seenHashesInBatch.add(normSha))
-                    ) {
-                        cumulativeBytes += media.sizeBytes
-                        idx++
-                        continue
-                    }
-
-                    val neededBytes = cipherSize + 4L * 1024L * 1024L
-                    if (drive.getDriveFreeBytes() < neededBytes) {
-                        if (acctIdx + 1 < rankedAccounts.size) {
+                    if (skipEncryption && media.sizeBytes > 0L) {
+                        cipherSize = media.sizeBytes
+                        val neededBytes = cipherSize + 4L * 1024L * 1024L
+                        if (drive.getDriveFreeBytes() < neededBytes && acctIdx + 1 < rankedAccounts.size) {
                             runCatching { sealCurrentBatch() }
                             acctIdx++
                             currentAccountId = rankedAccounts[acctIdx]
@@ -545,98 +519,238 @@ class DropTransferManager(
                             switchedAccount = true
                             continue
                         }
-                    }
-                    while (drive.getDriveFreeBytes() < neededBytes) {
-                        DropUploadStateBus.pause(byNetwork = false)
-                        publishProgress(
-                            DropActiveProgress(
-                                transferId = transferId,
-                                state = DropTransferState.PAUSED,
-                                currentFileName = media.fileName,
-                                completedFiles = idx,
-                                totalFiles = items.size,
-                                bytesTransferred = cumulativeBytes,
-                                totalBytes = totalPlain,
-                                statusMessage = "Paused — All Drive accounts full (waiting for Agent)",
-                            ),
-                        )
-                        Thread.sleep(5_000L)
-                        if (DropUploadStateBus.cancelled.get()) throw IllegalStateException("Transfer cancelled")
-                        if (drive.getDriveFreeBytes() >= neededBytes) {
-                            DropUploadStateBus.resume()
-                            break
+                        while (drive.getDriveFreeBytes() < neededBytes) {
+                            DropUploadStateBus.pause(byNetwork = false)
+                            publishProgress(
+                                DropActiveProgress(
+                                    transferId = transferId,
+                                    state = DropTransferState.PAUSED,
+                                    currentFileName = media.fileName,
+                                    completedFiles = idx,
+                                    totalFiles = items.size,
+                                    bytesTransferred = cumulativeBytes,
+                                    totalBytes = totalPlain,
+                                    statusMessage = "Paused — All Drive accounts full (waiting for Agent)",
+                                ),
+                            )
+                            Thread.sleep(5_000L)
+                            if (DropUploadStateBus.cancelled.get()) throw IllegalStateException("Transfer cancelled")
+                            if (drive.getDriveFreeBytes() >= neededBytes) {
+                                DropUploadStateBus.resume()
+                                break
+                            }
+                            waitWhilePaused()
                         }
-                        waitWhilePaused()
-                    }
 
-                    val activeFolders = folders ?: throw IllegalStateException("Drive folders not initialized")
-                    val targetFolder = when (media.mediaKind) {
-                        "video" -> activeFolders.mediaVideosId
-                        "image" -> activeFolders.mediaImagesId
-                        "document" -> activeFolders.mediaDocumentsId
-                        "audio" -> activeFolders.mediaAudioId
-                        "archive" -> activeFolders.mediaArchivesId
-                        "apk" -> activeFolders.mediaApksId
-                        else -> activeFolders.mediaOthersId
-                    }
+                        val activeFolders = folders ?: throw IllegalStateException("Drive folders not initialized")
+                        val targetFolder = when (media.mediaKind) {
+                            "video" -> activeFolders.mediaVideosId
+                            "image" -> activeFolders.mediaImagesId
+                            "document" -> activeFolders.mediaDocumentsId
+                            "audio" -> activeFolders.mediaAudioId
+                            "archive" -> activeFolders.mediaArchivesId
+                            "apk" -> activeFolders.mediaApksId
+                            else -> activeFolders.mediaOthersId
+                        }
 
-                    var driveId: String? = null
-                    var fileSessionUri = ""
-                    while (driveId == null) {
-                        waitWhilePaused()
-                        try {
-                            driveId = drive.uploadFileResumable(
-                                folderId = targetFolder,
-                                fileName = if (skipEncryption) media.fileName else "${transferId}_$fileId.cldrop",
-                                sourceFile = tmpCipher,
-                                chunkSizeBytes = chunkSz,
-                                existingSessionUri = fileSessionUri,
-                                onSessionCreated = { uri -> fileSessionUri = uri },
-                                shouldCancel = { DropUploadStateBus.cancelled.get() || DropUploadStateBus.paused.get() },
-                                onProgress = { sent, _ ->
+                        var streamedSha = ""
+                        while (driveId == null) {
+                            waitWhilePaused()
+                            try {
+                                val (id, hash) = drive.uploadUriResumable(
+                                    context = context,
+                                    folderId = targetFolder,
+                                    fileName = media.fileName,
+                                    sourceUri = media.uri,
+                                    totalSize = media.sizeBytes,
+                                    chunkSizeBytes = chunkSz,
+                                    existingSessionUri = fileSessionUri,
+                                    onSessionCreated = { uri -> fileSessionUri = uri },
+                                    shouldCancel = { DropUploadStateBus.cancelled.get() || DropUploadStateBus.paused.get() },
+                                    onProgress = { sent, _ ->
+                                        publishProgress(
+                                            DropActiveProgress(
+                                                transferId = transferId,
+                                                state = DropTransferState.UPLOADING,
+                                                currentFileName = media.fileName,
+                                                completedFiles = idx,
+                                                totalFiles = items.size,
+                                                bytesTransferred = cumulativeBytes + minOf(sent, media.sizeBytes),
+                                                totalBytes = totalPlain,
+                                            ),
+                                        )
+                                    },
+                                )
+                                driveId = id
+                                streamedSha = hash
+                            } catch (t: Throwable) {
+                                if (DropUploadStateBus.cancelled.get()) throw t
+                                if (DropUploadStateBus.paused.get() || t is java.io.IOException) {
+                                    DropUploadStateBus.pause(byNetwork = !DropUploadStateBus.paused.get() || DropUploadStateBus.isAutoPausedByNetwork())
                                     publishProgress(
                                         DropActiveProgress(
                                             transferId = transferId,
-                                            state = DropTransferState.UPLOADING,
+                                            state = DropTransferState.PAUSED,
                                             currentFileName = media.fileName,
                                             completedFiles = idx,
                                             totalFiles = items.size,
-                                            bytesTransferred = cumulativeBytes + minOf(sent, media.sizeBytes),
+                                            bytesTransferred = cumulativeBytes,
                                             totalBytes = totalPlain,
+                                            statusMessage = "Paused — waiting for network",
                                         ),
                                     )
-                                },
-                            )
-                        } catch (t: Throwable) {
-                            if (DropUploadStateBus.cancelled.get()) throw t
-                            if (DropUploadStateBus.paused.get() || t is java.io.IOException) {
-                                DropUploadStateBus.pause(byNetwork = !DropUploadStateBus.paused.get() || DropUploadStateBus.isAutoPausedByNetwork())
-                                publishProgress(
-                                    DropActiveProgress(
-                                        transferId = transferId,
-                                        state = DropTransferState.PAUSED,
-                                        currentFileName = media.fileName,
-                                        completedFiles = idx,
-                                        totalFiles = items.size,
-                                        bytesTransferred = cumulativeBytes,
-                                        totalBytes = totalPlain,
-                                        statusMessage = "Paused — waiting for network",
-                                    ),
-                                )
-                                waitWhilePaused()
-                            } else if (acctIdx + 1 < rankedAccounts.size) {
+                                    waitWhilePaused()
+                                } else if (acctIdx + 1 < rankedAccounts.size) {
+                                    runCatching { sealCurrentBatch() }
+                                    acctIdx++
+                                    currentAccountId = rankedAccounts[acctIdx]
+                                    openAccountSession(currentAccountId)
+                                    switchedAccount = true
+                                    break
+                                } else {
+                                    throw t
+                                }
+                            }
+                        }
+                        if (switchedAccount) continue
+                        shaHex = streamedSha
+                        seenHashesInBatch.add(shaHex.trim().lowercase())
+                    } else {
+                        val (encSha, encSize) = context.contentResolver.openInputStream(media.uri)?.use { plainIn ->
+                            FileOutputStream(tmpCipher).use { cipherOut ->
+                                if (skipEncryption) {
+                                    val md = java.security.MessageDigest.getInstance("SHA-256")
+                                    val buf = ByteArray(256 * 1024)
+                                    var totalCopied = 0L
+                                    while (true) {
+                                        val n = plainIn.read(buf)
+                                        if (n <= 0) break
+                                        md.update(buf, 0, n)
+                                        cipherOut.write(buf, 0, n)
+                                        totalCopied += n
+                                    }
+                                    cipherOut.flush()
+                                    val hex = md.digest().joinToString("") { "%02x".format(it) }
+                                    hex to totalCopied
+                                } else {
+                                    val activeEnv = envelope ?: throw IllegalStateException("Transfer envelope not initialized")
+                                    DropEncryptionService.encryptStream(activeEnv.transferKey, fileId, plainIn, cipherOut)
+                                }
+                            }
+                        } ?: throw IllegalStateException("Cannot read ${media.fileName}")
+                        shaHex = encSha
+                        cipherSize = encSize
+
+                        val normSha = shaHex.trim().lowercase()
+                        if (!settings.allowDuplicates &&
+                            (normSha in knownDeliveredHashes || normSha in driveDeliveredHashes || !seenHashesInBatch.add(normSha))
+                        ) {
+                            cumulativeBytes += media.sizeBytes
+                            idx++
+                            continue
+                        }
+
+                        val neededBytes = cipherSize + 4L * 1024L * 1024L
+                        if (drive.getDriveFreeBytes() < neededBytes) {
+                            if (acctIdx + 1 < rankedAccounts.size) {
                                 runCatching { sealCurrentBatch() }
                                 acctIdx++
                                 currentAccountId = rankedAccounts[acctIdx]
                                 openAccountSession(currentAccountId)
                                 switchedAccount = true
-                                break
-                            } else {
-                                throw t
+                                continue
                             }
                         }
+                        while (drive.getDriveFreeBytes() < neededBytes) {
+                            DropUploadStateBus.pause(byNetwork = false)
+                            publishProgress(
+                                DropActiveProgress(
+                                    transferId = transferId,
+                                    state = DropTransferState.PAUSED,
+                                    currentFileName = media.fileName,
+                                    completedFiles = idx,
+                                    totalFiles = items.size,
+                                    bytesTransferred = cumulativeBytes,
+                                    totalBytes = totalPlain,
+                                    statusMessage = "Paused — All Drive accounts full (waiting for Agent)",
+                                ),
+                            )
+                            Thread.sleep(5_000L)
+                            if (DropUploadStateBus.cancelled.get()) throw IllegalStateException("Transfer cancelled")
+                            if (drive.getDriveFreeBytes() >= neededBytes) {
+                                DropUploadStateBus.resume()
+                                break
+                            }
+                            waitWhilePaused()
+                        }
+
+                        val activeFolders = folders ?: throw IllegalStateException("Drive folders not initialized")
+                        val targetFolder = when (media.mediaKind) {
+                            "video" -> activeFolders.mediaVideosId
+                            "image" -> activeFolders.mediaImagesId
+                            "document" -> activeFolders.mediaDocumentsId
+                            "audio" -> activeFolders.mediaAudioId
+                            "archive" -> activeFolders.mediaArchivesId
+                            "apk" -> activeFolders.mediaApksId
+                            else -> activeFolders.mediaOthersId
+                        }
+
+                        while (driveId == null) {
+                            waitWhilePaused()
+                            try {
+                                driveId = drive.uploadFileResumable(
+                                    folderId = targetFolder,
+                                    fileName = "${transferId}_$fileId.cldrop",
+                                    sourceFile = tmpCipher,
+                                    chunkSizeBytes = chunkSz,
+                                    existingSessionUri = fileSessionUri,
+                                    onSessionCreated = { uri -> fileSessionUri = uri },
+                                    shouldCancel = { DropUploadStateBus.cancelled.get() || DropUploadStateBus.paused.get() },
+                                    onProgress = { sent, _ ->
+                                        publishProgress(
+                                            DropActiveProgress(
+                                                transferId = transferId,
+                                                state = DropTransferState.UPLOADING,
+                                                currentFileName = media.fileName,
+                                                completedFiles = idx,
+                                                totalFiles = items.size,
+                                                bytesTransferred = cumulativeBytes + minOf(sent, media.sizeBytes),
+                                                totalBytes = totalPlain,
+                                            ),
+                                        )
+                                    },
+                                )
+                            } catch (t: Throwable) {
+                                if (DropUploadStateBus.cancelled.get()) throw t
+                                if (DropUploadStateBus.paused.get() || t is java.io.IOException) {
+                                    DropUploadStateBus.pause(byNetwork = !DropUploadStateBus.paused.get() || DropUploadStateBus.isAutoPausedByNetwork())
+                                    publishProgress(
+                                        DropActiveProgress(
+                                            transferId = transferId,
+                                            state = DropTransferState.PAUSED,
+                                            currentFileName = media.fileName,
+                                            completedFiles = idx,
+                                            totalFiles = items.size,
+                                            bytesTransferred = cumulativeBytes,
+                                            totalBytes = totalPlain,
+                                            statusMessage = "Paused — waiting for network",
+                                        ),
+                                    )
+                                    waitWhilePaused()
+                                } else if (acctIdx + 1 < rankedAccounts.size) {
+                                    runCatching { sealCurrentBatch() }
+                                    acctIdx++
+                                    currentAccountId = rankedAccounts[acctIdx]
+                                    openAccountSession(currentAccountId)
+                                    switchedAccount = true
+                                    break
+                                } else {
+                                    throw t
+                                }
+                            }
+                        }
+                        if (switchedAccount) continue
                     }
-                    if (switchedAccount) continue
 
                     cumulativeBytes += media.sizeBytes
                     val item = DropFileItem(

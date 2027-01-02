@@ -295,6 +295,25 @@ export function notifyDeviceDropSync(deviceId, accountId = '', transferId = '', 
   return true;
 }
 
+export function notifyUserPlaintextMode(userId, skipEncryption) {
+  const uid = String(userId || '');
+  if (!uid) return 0;
+  let sent = 0;
+  const payload = JSON.stringify({
+    protocolVersion: '1.0',
+    type: 'plaintext_mode_sync',
+    skipEncryption: Boolean(skipEncryption),
+    timestamp: new Date().toISOString(),
+  });
+  for (const entry of activeAgents.values()) {
+    if (entry.userId === uid && entry.ws.readyState === 1) {
+      entry.ws.send(payload);
+      sent += 1;
+    }
+  }
+  return sent;
+}
+
 export function requestDeviceIndexSync(deviceId, volumeKey = null) {
   const entry = activeAgents.get(deviceId);
   if (!entry || entry.ws.readyState !== 1) return false;
@@ -567,6 +586,7 @@ export function createAgentWss() {
 
           await logAudit({ userId: device.user_id, deviceId, eventType: 'DEVICE_ONLINE', ipAddress: req.socket?.remoteAddress, details: { agentVersion: safeVersion } });
 
+          const userRow = await (await col('users')).findOne({ id: device.user_id });
           ws.send(
             JSON.stringify({
               protocolVersion: '1.0',
@@ -577,6 +597,7 @@ export function createAgentWss() {
               deviceName: safeName,
               heartbeatIntervalMs: 30000,
               serverTime: now.toISOString(),
+              skipEncryption: Boolean(userRow?.skip_encryption),
               ...(directSecret ? { directSecret } : {}),
             })
           );

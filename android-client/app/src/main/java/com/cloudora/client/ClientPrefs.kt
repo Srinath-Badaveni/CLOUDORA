@@ -41,6 +41,12 @@ class ClientPrefs(context: Context) {
         loadV3Hierarchy()
     }
 
+    fun isSkipEncryptionEnabled(): Boolean = prefs.getBoolean("skip_encryption_mode", false)
+
+    fun setSkipEncryptionEnabled(enabled: Boolean) {
+        prefs.edit().putBoolean("skip_encryption_mode", enabled).apply()
+    }
+
     fun setServerUrl(url: String) {
         val cleaned = url.trim().trim('"', '\'').trimEnd('/')
         val normalized = if (cleaned.isNotEmpty() && !cleaned.startsWith("http://", ignoreCase = true) && !cleaned.startsWith("https://", ignoreCase = true)) {

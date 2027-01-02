@@ -1852,6 +1852,56 @@ class MainActivity : ComponentActivity() {
 
                 Spacer(Modifier.height(10.dp))
 
+                // Client-only Encryption / Plaintext Mode Toggle (synced to backend & paired Agents)
+                var skipEncryption by remember { mutableStateOf(prefs.isSkipEncryptionEnabled()) }
+                var plainToggleBusy by remember { mutableStateOf(false) }
+                LaunchedEffect(Unit) {
+                    val ck = prefs.getCookie().orEmpty()
+                    val srv = prefs.getServerUrl()
+                    if (ck.isNotBlank() && srv.isNotBlank()) {
+                        val remoteVal = withContext(Dispatchers.IO) { CloudApiClient.fetchPlaintextMode(srv, ck) }
+                        if (remoteVal != null) {
+                            prefs.setSkipEncryptionEnabled(remoteVal)
+                            skipEncryption = remoteVal
+                        }
+                    }
+                }
+                GlassCard {
+                    Row(
+                        modifier = Modifier.fillMaxWidth().padding(14.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                    ) {
+                        Column(modifier = Modifier.weight(1f).padding(end = 12.dp)) {
+                            Text("Skip Encryption (Plaintext Mode)", style = MaterialTheme.typography.titleSmall, color = palette.text)
+                            Text(
+                                "New uploads & Drop transfers skip E2EE on Client & Agents. Existing encrypted files still decrypt automatically.",
+                                style = MaterialTheme.typography.bodySmall,
+                                color = palette.muted,
+                            )
+                        }
+                        Switch(
+                            checked = skipEncryption,
+                            enabled = !plainToggleBusy,
+                            onCheckedChange = { nextVal ->
+                                skipEncryption = nextVal
+                                prefs.setSkipEncryptionEnabled(nextVal)
+                                val ck = prefs.getCookie().orEmpty()
+                                val srv = prefs.getServerUrl()
+                                if (ck.isNotBlank() && srv.isNotBlank()) {
+                                    plainToggleBusy = true
+                                    scope.launch {
+                                        withContext(Dispatchers.IO) { CloudApiClient.setPlaintextMode(srv, ck, nextVal) }
+                                        plainToggleBusy = false
+                                    }
+                                }
+                            },
+                        )
+                    }
+                }
+
+                Spacer(Modifier.height(10.dp))
+
                 // Unified E2EE Devices (matches Web UI: Approve & Send Encrypted Packet + Revoke)
                 var e2eeDevices by remember { mutableStateOf<List<CloudApiClient.E2eeDeviceInfo>>(emptyList()) }
                 var e2eeDevsLoading by remember { mutableStateOf(false) }

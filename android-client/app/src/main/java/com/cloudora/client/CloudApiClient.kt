@@ -2093,8 +2093,13 @@ object CloudApiClient {
         val cleanVolume = volumeKey.ifBlank { "internal" }
         val cleanTargetDir = targetDir.trim('/')
 
-        val (vrk, keyVersion) = prefs?.getVaultKey()
-            ?: throw IllegalStateException("E2EE Vault locked: unlock or pair your vault key before uploading")
+        val skipEncryption = prefs?.isSkipEncryptionEnabled() == true
+        val (vrk, keyVersion) = if (skipEncryption) {
+            ByteArray(0) to 1
+        } else {
+            prefs?.getVaultKey()
+                ?: throw IllegalStateException("E2EE Vault locked: unlock or pair your vault key before uploading")
+        }
 
         val (fileSha256, measuredSize) = computeUriSha256AndSize(context, sourceUri)
         val resolvedTotalSize = if (measuredSize > 0L) measuredSize else totalSize.coerceAtLeast(0L)
@@ -2126,30 +2131,38 @@ object CloudApiClient {
             if (exifMeta.blurDataUrl.isNotBlank()) put("blurDataUrl", exifMeta.blurDataUrl)
             if (exifMeta.isScreenshot) put("isScreenshot", true)
         }
-        val encryptedMeta = com.cloudora.client.crypto.E2eeCrypto.encryptMetadata(
-            vrk = vrk,
-            name = safeName,
-            relativePath = relPath,
-            parentPath = cleanTargetDir,
-            mimeCategory = mimeCat,
-            size = resolvedTotalSize,
-            modifiedAtIso = java.time.Instant.now().toString(),
-            entryId = fileId,
-            extraMeta = extraJson,
-        )
-        val legacyWrappedFek = com.cloudora.client.crypto.E2eeCrypto.wrapFileKey(vrk, fek, fileId, keyVersion)
+        val encryptedMeta = if (skipEncryption) {
+            ""
+        } else {
+            com.cloudora.client.crypto.E2eeCrypto.encryptMetadata(
+                vrk = vrk,
+                name = safeName,
+                relativePath = relPath,
+                parentPath = cleanTargetDir,
+                mimeCategory = mimeCat,
+                size = resolvedTotalSize,
+                modifiedAtIso = java.time.Instant.now().toString(),
+                entryId = fileId,
+                extraMeta = extraJson,
+            )
+        }
+        val legacyWrappedFek = if (skipEncryption) "" else com.cloudora.client.crypto.E2eeCrypto.wrapFileKey(vrk, fek, fileId, keyVersion)
 
         val vType = com.cloudora.client.crypto.E2eeCrypto.categoryToVaultType(mimeCat)
         val vIdCandidate = com.cloudora.client.crypto.E2eeCrypto.defaultVaultIdForType(vType)
-        val vKeyEntry = com.cloudora.client.crypto.E2eeCrypto.activeVaultKeys[vIdCandidate]
-        val vUid = com.cloudora.client.crypto.E2eeCrypto.activeUserId
-        val hasV3Vault = vUid.isNotBlank() && vKeyEntry != null
+        val vKeyEntry = if (skipEncryption) null else com.cloudora.client.crypto.E2eeCrypto.activeVaultKeys[vIdCandidate]
+        val vUid = if (skipEncryption) "" else com.cloudora.client.crypto.E2eeCrypto.activeUserId
+        val hasV3Vault = !skipEncryption && vUid.isNotBlank() && vKeyEntry != null
 
-        val useV3 = hasV3Vault && mimeCat != "video"
+        val useV3 = !skipEncryption && hasV3Vault && mimeCat != "video"
         val vaultKeyVerForFile = if (hasV3Vault) vKeyEntry!!.second else keyVersion
-        val effectiveEncVer = if (hasV3Vault) com.cloudora.client.crypto.E2eeCrypto.E2EE_VERSION_V3 else com.cloudora.client.crypto.E2eeCrypto.E2EE_VERSION_V2
+        val effectiveEncVer = when {
+            skipEncryption -> "plain"
+            hasV3Vault -> com.cloudora.client.crypto.E2eeCrypto.E2EE_VERSION_V3
+            else -> com.cloudora.client.crypto.E2eeCrypto.E2EE_VERSION_V2
+        }
         val effectiveKeyVersion = if (hasV3Vault) vaultKeyVerForFile else keyVersion
-        val encStream = com.cloudora.client.crypto.E2eeCrypto.EncryptStream(fek, fileId, effectiveKeyVersion)
+        val encStream = if (skipEncryption) null else com.cloudora.client.crypto.E2eeCrypto.EncryptStream(fek, fileId, effectiveKeyVersion)
 
         val (wrappedFek, keyWrapNonce) = if (hasV3Vault) {
             com.cloudora.client.crypto.E2eeCrypto.wrapFekWithVaultKey(
@@ -2581,8 +2594,13 @@ object CloudApiClient {
                 put("parentId", parentId)
                 put("encryptionVersion", effectiveEncVer)
                 put("wrappedFek", wrappedFek)
-                put("streamHeader", if (useV3) encStream.headerB64 else "")
+                put("streamHeader", if (useV3 && encStream != null) encStream.headerB64 else "")
                 put("encryptedMeta", encryptedMeta)
+                if (skipEncryption) {
+                    put("name", safeName)
+                    put("relativePath", relPath)
+                    put("mimeCategory", mimeCat)
+                }
                 put("keyVersion", effectiveKeyVersion)
                 if (effectiveVaultId.isNotBlank()) {
                     put("vaultId", effectiveVaultId)
@@ -2651,10 +2669,10 @@ object CloudApiClient {
                 }
                 if (readTotal <= 0 && chunkIdx > 0) break
                 val isFinal = resolvedTotalSize == 0L || (plainOffset + readTotal >= resolvedTotalSize)
-                val cipherBytes = if (useV3) {
-                    encStream.encryptChunk(buffer, readTotal, chunkIdx, isFinal)
-                } else {
-                    com.cloudora.client.crypto.E2eeCrypto.encryptV2Chunk(
+                val cipherBytes = when {
+                    skipEncryption -> buffer.copyOf(readTotal)
+                    useV3 && encStream != null -> encStream.encryptChunk(buffer, readTotal, chunkIdx, isFinal)
+                    else -> com.cloudora.client.crypto.E2eeCrypto.encryptV2Chunk(
                         fek = fek,
                         fileId = fileId,
                         keyVersion = keyVersion,
@@ -4902,6 +4920,39 @@ object CloudApiClient {
             if (!resp.isSuccessful) {
                 throw IllegalStateException(JSONObject(raw).optString("error", "Revoke failed (${resp.code})"))
             }
+        }
+    }
+
+    fun fetchPlaintextMode(serverUrl: String, cookie: String): Boolean? {
+        val base = serverUrl.trim().trimEnd('/')
+        if (!base.startsWith("http") || cookie.isBlank()) return null
+        val req = Request.Builder()
+            .url("$base/api/encryption/plaintext-mode")
+            .header("Cookie", cookie)
+            .get()
+            .build()
+        return runCatching {
+            http.newCall(req).execute().use { resp ->
+                if (!resp.isSuccessful) return@use null
+                JSONObject(resp.body?.string() ?: "{}").optBoolean("skipEncryption", false)
+            }
+        }.getOrNull()
+    }
+
+    fun setPlaintextMode(serverUrl: String, cookie: String, skipEncryption: Boolean): Result<Boolean> = runCatching {
+        val base = serverUrl.trim().trimEnd('/')
+        val body = JSONObject().put("skipEncryption", skipEncryption).toString()
+        val req = Request.Builder()
+            .url("$base/api/encryption/plaintext-mode")
+            .header("Cookie", cookie)
+            .put(body.toRequestBody("application/json".toMediaType()))
+            .build()
+        http.newCall(req).execute().use { resp ->
+            val raw = resp.body?.string() ?: "{}"
+            if (!resp.isSuccessful) {
+                throw IllegalStateException(JSONObject(raw).optString("error", "Update failed (${resp.code})"))
+            }
+            JSONObject(raw).optBoolean("skipEncryption", skipEncryption)
         }
     }
 }

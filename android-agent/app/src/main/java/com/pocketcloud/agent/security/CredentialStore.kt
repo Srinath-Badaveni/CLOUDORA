@@ -181,6 +181,12 @@ class CredentialStore(context: Context) {
 
     fun isHapticsEnabled(): Boolean = prefs.getBoolean("haptics_enabled", true)
 
+    fun setSkipEncryptionEnabled(enabled: Boolean) {
+        prefs.edit().putBoolean("skip_encryption_mode", enabled).apply()
+    }
+
+    fun isSkipEncryptionEnabled(): Boolean = prefs.getBoolean("skip_encryption_mode", false)
+
     fun saveOfflineWrappedVrk(saltB64: String, wrappedVrk: String, keyVersion: Int) {
         prefs.edit()
             .putString("offline_vault_salt", saltB64)

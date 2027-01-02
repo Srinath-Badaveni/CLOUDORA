@@ -356,6 +356,9 @@ class PocketCloudClient(
                     lastHeartbeatAckMs.set(System.currentTimeMillis())
                     val directSec = msg.optString("directSecret", "")
                     if (directSec.isNotBlank()) lanDirectServer?.updateSecret(directSec)
+                    if (msg.has("skipEncryption")) {
+                        credStore.setSkipEncryptionEnabled(msg.optBoolean("skipEncryption", false))
+                    }
                     AgentStateStore.update {
                         it.copy(connectionState = "Online", reconnectAttempt = 0, lastError = null)
                     }
@@ -377,6 +380,10 @@ class PocketCloudClient(
                         it.copy(connectionState = "Rejected", lastError = msg.optString("error"))
                     }
                 }
+            }
+
+            "plaintext_mode_sync" -> {
+                credStore.setSkipEncryptionEnabled(msg.optBoolean("skipEncryption", false))
             }
 
             "drop_sync_now" -> {

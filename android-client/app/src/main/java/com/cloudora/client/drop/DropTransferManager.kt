@@ -285,6 +285,7 @@ class DropTransferManager(
         if (recipient.publicKeyX25519B64.isBlank()) {
             runCatching { repository.registerSelfAndFetchDevices() }
         }
+        val skipEncryption = com.cloudora.client.ClientPrefs(context).isSkipEncryptionEnabled()
         val totalPlain = items.sumOf { it.sizeBytes }
         val drive = repository.driveService
         val settings = repository.settings.value
@@ -362,11 +363,11 @@ class DropTransferManager(
             }
             val nextFolders = drive.ensureFolderStructure()
             folders = nextFolders
-            usesAccountFallbackKey = recipient.publicKeyX25519B64.isBlank()
-            targetPubKey = if (usesAccountFallbackKey) {
-                drive.getOrCreateDropAccountPublicKeyB64(nextFolders)
-            } else {
-                recipient.publicKeyX25519B64
+            usesAccountFallbackKey = !skipEncryption && recipient.publicKeyX25519B64.isBlank()
+            targetPubKey = when {
+                skipEncryption -> ""
+                usesAccountFallbackKey -> drive.getOrCreateDropAccountPublicKeyB64(nextFolders)
+                else -> recipient.publicKeyX25519B64
             }
             if (!settings.allowDuplicates) {
                 driveDeliveredHashes = runCatching {
@@ -375,18 +376,21 @@ class DropTransferManager(
             }
             transferId = "drop_${UUID.randomUUID()}"
             nowIso = Instant.now().toString()
-            envelope = try {
-                DropEncryptionService.createTransferEnvelope(transferId, targetPubKey)
-            } catch (_: Throwable) {
-                usesAccountFallbackKey = true
-                targetPubKey = drive.getOrCreateDropAccountPublicKeyB64(nextFolders)
-                DropEncryptionService.createTransferEnvelope(transferId, targetPubKey)
+            envelope = if (skipEncryption) {
+                null
+            } else {
+                try {
+                    DropEncryptionService.createTransferEnvelope(transferId, targetPubKey)
+                } catch (_: Throwable) {
+                    usesAccountFallbackKey = true
+                    targetPubKey = drive.getOrCreateDropAccountPublicKeyB64(nextFolders)
+                    DropEncryptionService.createTransferEnvelope(transferId, targetPubKey)
+                }
             }
             uploadedItems = mutableListOf()
             pendingBatchItems = mutableListOf()
             pendingBatchBytes = 0L
             batchSeq = 0
-            val activeEnv = envelope!!
             manifest = DropTransferManifest(
                 transferId = transferId,
                 senderDeviceId = repository.getOrCreateDeviceId(),
@@ -396,8 +400,10 @@ class DropTransferManager(
                 updatedAt = nowIso,
                 files = emptyList(),
                 totalSize = totalPlain,
-                senderEphemeralPubB64 = activeEnv.senderEphemeralPubB64,
-                wrappedTransferKeyB64 = activeEnv.wrappedTransferKeyB64,
+                encrypted = !skipEncryption,
+                encryptionVersion = if (skipEncryption) "plain" else "drop-xchacha20-v1",
+                senderEphemeralPubB64 = envelope?.senderEphemeralPubB64 ?: "",
+                wrappedTransferKeyB64 = envelope?.wrappedTransferKeyB64 ?: "",
                 uploadStatus = DropTransferState.UPLOADING,
                 revision = 1,
             )
@@ -407,28 +413,34 @@ class DropTransferManager(
         fun sealCurrentBatch(): DropTransferManifest? {
             if (pendingBatchItems.isEmpty()) return null
             val activeFolders = folders ?: return null
-            val activeEnv = envelope ?: return null
             val batchItems = pendingBatchItems.toList()
             pendingBatchItems.clear()
             pendingBatchBytes = 0L
             val batchTransferId = "${transferId}_b${batchSeq++}"
             val batchChecksum = batchItems.joinToString(":") { it.sha256 }
-            val (batchEphPub, batchWrappedKey) = DropEncryptionService.wrapExistingTransferKey(
-                transferId = batchTransferId,
-                transferKey = activeEnv.transferKey,
-                receiverPublicKeyX25519B64 = targetPubKey,
-            )
+            val (batchEphPub, batchWrappedKey) = if (skipEncryption) {
+                "" to ""
+            } else {
+                val activeEnv = envelope ?: return null
+                DropEncryptionService.wrapExistingTransferKey(
+                    transferId = batchTransferId,
+                    transferKey = activeEnv.transferKey,
+                    receiverPublicKeyX25519B64 = targetPubKey,
+                )
+            }
             val sealed = manifest.copy(
                 transferId = batchTransferId,
                 updatedAt = Instant.now().toString(),
                 files = batchItems,
                 totalSize = batchItems.sumOf { it.plainSize },
                 checksum = batchChecksum,
+                encrypted = !skipEncryption,
+                encryptionVersion = if (skipEncryption) "plain" else "drop-xchacha20-v1",
                 senderEphemeralPubB64 = batchEphPub,
                 wrappedTransferKeyB64 = batchWrappedKey,
                 uploadStatus = DropTransferState.READY,
                 revision = 2,
-                keyScope = if (usesAccountFallbackKey) "account" else "device",
+                keyScope = if (skipEncryption) "plain" else if (usesAccountFallbackKey) "account" else "device",
             )
             val manifestJson = sealed.toJson()
             drive.upsertJsonFile(activeFolders.manifestsId, "$batchTransferId.json", manifestJson)
@@ -474,10 +486,26 @@ class DropTransferManager(
                             totalBytes = totalPlain,
                         ),
                     )
-                    val activeEnv = envelope ?: throw IllegalStateException("Transfer envelope not initialized")
                     val (shaHex, cipherSize) = context.contentResolver.openInputStream(media.uri)?.use { plainIn ->
                         FileOutputStream(tmpCipher).use { cipherOut ->
-                            DropEncryptionService.encryptStream(activeEnv.transferKey, fileId, plainIn, cipherOut)
+                            if (skipEncryption) {
+                                val md = java.security.MessageDigest.getInstance("SHA-256")
+                                val buf = ByteArray(256 * 1024)
+                                var totalCopied = 0L
+                                while (true) {
+                                    val n = plainIn.read(buf)
+                                    if (n <= 0) break
+                                    md.update(buf, 0, n)
+                                    cipherOut.write(buf, 0, n)
+                                    totalCopied += n
+                                }
+                                cipherOut.flush()
+                                val hex = md.digest().joinToString("") { "%02x".format(it) }
+                                hex to totalCopied
+                            } else {
+                                val activeEnv = envelope ?: throw IllegalStateException("Transfer envelope not initialized")
+                                DropEncryptionService.encryptStream(activeEnv.transferKey, fileId, plainIn, cipherOut)
+                            }
                         }
                     } ?: throw IllegalStateException("Cannot read ${media.fileName}")
 

@@ -184,14 +184,20 @@ class DropTransferProcessor(
                     .getOrElse { unwrapWithAccountKey() }
             }
         }
-        val transferKey = runCatching { unwrapWithAad(transferId) }
-            .getOrElse { firstErr ->
-                if (baseTransferId != null) {
-                    runCatching { unwrapWithAad(baseTransferId) }.getOrElse { throw firstErr }
-                } else {
-                    throw firstErr
+        val isEncrypted = manifest.optBoolean("encrypted", true) &&
+            !manifest.optString("encryptionVersion", "").equals("plain", ignoreCase = true)
+        val transferKey = if (!isEncrypted) {
+            ByteArray(0)
+        } else {
+            runCatching { unwrapWithAad(transferId) }
+                .getOrElse { firstErr ->
+                    if (baseTransferId != null) {
+                        runCatching { unwrapWithAad(baseTransferId) }.getOrElse { throw firstErr }
+                    } else {
+                        throw firstErr
+                    }
                 }
-            }
+        }
         val tmpDir = File(context.cacheDir, "drop_rx").apply { mkdirs() }
         val savedUris = java.util.Collections.synchronizedList(mutableListOf<Uri>())
         val rawDevName = manifest.optString("senderDeviceName", "")
@@ -223,6 +229,7 @@ class DropTransferProcessor(
                         downloadAndSaveSingleFile(
                             f = f,
                             tmpDir = tmpDir,
+                            isEncrypted = isEncrypted,
                             transferKey = transferKey,
                             deviceTag = deviceTag,
                             totalCount = totalCount,
@@ -300,6 +307,7 @@ class DropTransferProcessor(
     private fun downloadAndSaveSingleFile(
         f: JSONObject,
         tmpDir: File,
+        isEncrypted: Boolean,
         transferKey: ByteArray,
         deviceTag: String,
         totalCount: Int,
@@ -354,7 +362,11 @@ class DropTransferProcessor(
                         context.contentResolver.openOutputStream(destUri)
                     } ?: throw IllegalStateException("Cannot write $fileName")
                     outStream.use { pout ->
-                        val sha = decryptDropStream(transferKey, fileId, cin, pout)
+                        val sha = if (isEncrypted) {
+                            decryptDropStream(transferKey, fileId, cin, pout)
+                        } else {
+                            copyAndHashPlainStream(cin, pout)
+                        }
                         pout.flush()
                         sha
                     }
@@ -375,6 +387,22 @@ class DropTransferProcessor(
         val done = completedCount.incrementAndGet()
         val pct = (done * 100) / totalCount
         notifications.showProgress("Cloudora Drop", "Received $done/$totalCount", pct)
+    }
+
+    private fun copyAndHashPlainStream(
+        plainIn: java.io.InputStream,
+        plainOut: java.io.OutputStream,
+    ): String {
+        val md = MessageDigest.getInstance("SHA-256")
+        val buf = ByteArray(256 * 1024)
+        while (true) {
+            val n = plainIn.read(buf)
+            if (n <= 0) break
+            md.update(buf, 0, n)
+            plainOut.write(buf, 0, n)
+        }
+        plainOut.flush()
+        return md.digest().joinToString("") { "%02x".format(it) }
     }
 
     private fun decryptDropStream(

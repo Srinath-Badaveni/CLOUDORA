@@ -1,9 +1,11 @@
 import crypto from 'crypto';
 import { Router } from 'express';
 import rateLimit from 'express-rate-limit';
+import argon2 from 'argon2';
 import { col } from '../db/mongo.js';
 import { requireAuth } from '../middleware/auth.js';
 import { logAudit } from '../utils/audit.js';
+import { notifyUserPlaintextMode } from '../ws/agentHub.js';
 
 const router = Router();
 
@@ -893,6 +895,60 @@ router.post('/events', async (req, res) => {
     return res.status(201).json({ ok: true, id: ev.id });
   } catch {
     return res.status(500).json({ error: 'Failed to log security event' });
+  }
+});
+
+router.get('/agent/plaintext-mode', async (req, res) => {
+  try {
+    const auth = String(req.headers.authorization || '');
+    const token = auth.startsWith('Bearer ') ? auth.slice(7).trim() : '';
+    if (!token) return res.status(401).json({ error: 'Missing device token' });
+    const devicesCol = await col('devices');
+    const devices = await devicesCol.find({ status: { $ne: 'revoked' } }).limit(50).toArray();
+    let matchedDevice = null;
+    for (const d of devices) {
+      if (d.token_hash && await argon2.verify(d.token_hash, token).catch(() => false)) {
+        matchedDevice = d;
+        break;
+      }
+    }
+    if (!matchedDevice) return res.status(401).json({ error: 'Invalid device token' });
+    const usersCol = await col('users');
+    const user = await usersCol.findOne({ id: matchedDevice.user_id });
+    return res.json({ skipEncryption: Boolean(user?.skip_encryption) });
+  } catch {
+    return res.status(500).json({ error: 'Failed to load plaintext mode' });
+  }
+});
+
+router.get('/plaintext-mode', requireAuth, async (req, res) => {
+  try {
+    const usersCol = await col('users');
+    const user = await usersCol.findOne({ id: req.session.userId });
+    return res.json({ skipEncryption: Boolean(user?.skip_encryption) });
+  } catch {
+    return res.status(500).json({ error: 'Failed to load plaintext mode' });
+  }
+});
+
+router.put('/plaintext-mode', requireAuth, async (req, res) => {
+  try {
+    const skipEncryption = Boolean(req.body?.skipEncryption);
+    const usersCol = await col('users');
+    await usersCol.updateOne(
+      { id: req.session.userId },
+      { $set: { skip_encryption: skipEncryption, updated_at: new Date() } }
+    );
+    const pushedCount = notifyUserPlaintextMode(req.session.userId, skipEncryption);
+    await recordSecurityEvent({
+      userId: req.session.userId,
+      eventType: 'PLAINTEXT_MODE_UPDATED',
+      ipAddress: req.ip,
+      details: { skipEncryption, pushedAgents: pushedCount },
+    });
+    return res.json({ ok: true, skipEncryption, pushedAgents: pushedCount });
+  } catch {
+    return res.status(500).json({ error: 'Failed to update plaintext mode' });
   }
 });
 

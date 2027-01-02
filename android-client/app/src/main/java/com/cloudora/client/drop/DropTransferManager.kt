@@ -280,12 +280,12 @@ class DropTransferManager(
         require(items.isNotEmpty()) { "Select at least one file" }
         require(!recipient.revoked && recipient.approved) { "Recipient device is not approved" }
 
+        val skipEncryption = com.cloudora.client.ClientPrefs(context).isSkipEncryptionEnabled()
         DropUploadStateBus.cancelled.set(false)
         waitWhilePaused()
-        if (recipient.publicKeyX25519B64.isBlank()) {
+        if (!skipEncryption && recipient.publicKeyX25519B64.isBlank()) {
             runCatching { repository.registerSelfAndFetchDevices() }
         }
-        val skipEncryption = com.cloudora.client.ClientPrefs(context).isSkipEncryptionEnabled()
         val totalPlain = items.sumOf { it.sizeBytes }
         val drive = repository.driveService
         val settings = repository.settings.value
@@ -570,7 +570,7 @@ class DropTransferManager(
                         try {
                             driveId = drive.uploadFileResumable(
                                 folderId = targetFolder,
-                                fileName = "${transferId}_$fileId.cldrop",
+                                fileName = if (skipEncryption) media.fileName else "${transferId}_$fileId.cldrop",
                                 sourceFile = tmpCipher,
                                 chunkSizeBytes = chunkSz,
                                 existingSessionUri = fileSessionUri,

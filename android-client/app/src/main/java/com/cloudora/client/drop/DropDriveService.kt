@@ -469,11 +469,21 @@ class DropDriveService(private val context: Context) {
                     tombstonesId = j.getString("tombstonesId"),
                 )
             }.getOrNull()
-            if (loaded != null && loaded.rootId.isNotBlank() && isFolderAlive(loaded.rootId) && isFolderAlive(loaded.deviceRegistryId) && isFolderAlive(loaded.manifestsId)) {
+            val verifiedAt = securePrefs.getLong("folders_verified_at_$acctKey", 0L)
+            val recentlyVerified = (System.currentTimeMillis() - verifiedAt) < 10L * 60L * 1000L
+            if (loaded != null && loaded.rootId.isNotBlank() &&
+                (recentlyVerified || (isFolderAlive(loaded.rootId) && isFolderAlive(loaded.deviceRegistryId) && isFolderAlive(loaded.manifestsId)))
+            ) {
+                if (!recentlyVerified) {
+                    securePrefs.edit().putLong("folders_verified_at_$acctKey", System.currentTimeMillis()).apply()
+                }
                 cachedFolders = loaded
                 return loaded
             }
-            securePrefs.edit().remove("cached_folders_$acctKey").apply()
+            securePrefs.edit()
+                .remove("cached_folders_$acctKey")
+                .remove("folders_verified_at_$acctKey")
+                .apply()
         }
         val root = ensureFolder("Cloudora-Drop", null)
         val devices = ensureFolder("Devices", root)
@@ -518,7 +528,10 @@ class DropDriveService(private val context: Context) {
                 put("manifestsId", ids.manifestsId)
                 put("tombstonesId", ids.tombstonesId)
             }
-            securePrefs.edit().putString("cached_folders_$acctKey", j.toString()).apply()
+            securePrefs.edit()
+                .putString("cached_folders_$acctKey", j.toString())
+                .putLong("folders_verified_at_$acctKey", System.currentTimeMillis())
+                .apply()
         }
         cachedFolders = ids
         return ids
@@ -726,7 +739,10 @@ class DropDriveService(private val context: Context) {
     fun invalidateFolderCache() {
         val acctKey = (securePrefs.getString("backend_account_id", "")?.ifBlank { getConnectedEmail() } ?: "default").ifBlank { "default" }
         cachedFolders = null
-        securePrefs.edit().remove("cached_folders_$acctKey").apply()
+        securePrefs.edit()
+            .remove("cached_folders_$acctKey")
+            .remove("folders_verified_at_$acctKey")
+            .apply()
     }
 
     fun upsertJsonFile(folderId: String, name: String, json: JSONObject): String {
